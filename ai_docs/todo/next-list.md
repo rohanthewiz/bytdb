@@ -61,12 +61,6 @@ and N-049 are closed.
   `regnamespace` casts and `indclass[...]` subscripts. `enumsQuery` needs
   `pg_enum`. The queries are in atlas's `sql/postgres/inspect.go` and
   `driver.go`. No consumer has asked.
-- **N-057** · raised `2026-1117-2221-n050-numeric-small-coefficient` · value low
-  **The `^` exponent operator.** `SELECT 2.5::numeric ^ 2` fails in the
-  lexer here ("unexpected character", 42601), while Postgres returns `6.25`.
-  `power(x, y)` works (N-052), but the lexer has no `^` token. Postgres defines `^` for numeric and
-  float8. It is left-associative and binds tighter than `*` and `/`. Found
-  by N-050's three-way wire check (all 42 `X ^ 2` cases).
 - **N-058** · raised `2026-1117-2221-n050-numeric-small-coefficient` · value low
   **`::int4` / `::int2` casts don't range-check.** All of bytdb's integers
   are int64, so `SELECT 3000000000::int4` returns the value where Postgres
@@ -271,6 +265,29 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-057** · raised `2026-1117-2221-n050-numeric-small-coefficient` · closed
+  2026-11-28, `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts`. **The `^` exponent
+  operator.** The lexer has a `^` token and the parser a new
+  `exprPow` level between `exprMul` and `exprUnary`: tighter than `*
+  / %`, looser than unary minus, left-associative (`2 ^ 3 ^ 2` = 64,
+  `2 * 3 ^ 2` = 18, `-2 ^ 2` = 4). It stays an ExArith (column
+  `?column?`, not `power`). `typer.powArith` resolves the version as
+  Postgres does: float8 if either operand is float8 or both are
+  integers, numeric if a numeric is present and no float. An untyped
+  literal takes that type, and a non-number is refused with 42883
+  (`text ^ bigint`). `arith` evaluates it through `powerOp`, which is
+  power()'s own evaluator, and exprType gives Describe the same type.
+  The item's "Postgres returns 6.25" was shorthand: `2.5::numeric ^ 2`
+  is `6.2500000000000000`, numeric_power's scale, the same as
+  power(2.5, 2), which N-052 checked against PG 16 on 14,683 calls.
+  Tests: `sql/pow_op_test.go` (precedence, both versions, columns,
+  equality with power(), NULLs, NaN, 2201F refusals, 42883, Describe
+  types and a `$1 ^ 2` placeholder typed float8). The difftest corpus
+  loses its `@todo` on `2 ^ 3` and gains nine cases, unrun because no
+  Postgres is reachable here. Wire check (`/verify`, pgx): OIDs 1700
+  and 701 and values match in both protocols, and 2201F and 42883
+  reach the client. `go test ./...` (root, pgwire, difftest parse),
+  gofmt and vet are clean. Documented in `docs/features.md`.
 - **N-070** · raised `2026-1128-2058-n059-numeric-digit-strings` · closed
   2026-11-28, `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts`. **UNION and VALUES
   resolve a common type across arms.** New `sql/setoptype.go`:

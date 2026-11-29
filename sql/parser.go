@@ -4468,7 +4468,7 @@ func (p *parser) exprAdd() (Expr, error) {
 }
 
 func (p *parser) exprMul() (Expr, error) {
-	e, err := p.exprUnary()
+	e, err := p.exprPow()
 	if err != nil {
 		return nil, err
 	}
@@ -4479,11 +4479,46 @@ func (p *parser) exprMul() (Expr, error) {
 			return e, p.done(d)
 		}
 		p.advance()
-		r, err := p.exprUnary()
+		r, err := p.exprPow()
 		if err != nil {
 			return nil, err
 		}
 		e = &ExArith{Op: t.text, L: e, R: r}
+		d = max(d, p.lastDepth) + 1
+		if err := p.done(d); err != nil { // per term: see exprCmp
+			return nil, err
+		}
+	}
+}
+
+// exprPow parses the exponentiation level: binary ^ (N-057). Postgres
+// puts it between the multiplicative operators and unary minus, and
+// makes it left-associative:
+//
+//	2 * 3 ^ 2    is 2 * (3 ^ 2) = 18
+//	2 ^ 3 ^ 2    is (2 ^ 3) ^ 2 = 64, not 2 ^ 9
+//	-2 ^ 2       is (-2) ^ 2 = 4: the sign binds tighter
+//
+// The operator is power() under another name (typer.arith types it,
+// arith evaluates it through powerOp), but it stays an ExArith so the
+// output column is ?column? as in Postgres, not "power".
+func (p *parser) exprPow() (Expr, error) {
+	e, err := p.exprUnary()
+	if err != nil {
+		return nil, err
+	}
+	d := p.lastDepth
+	for {
+		t := p.cur()
+		if t.kind != tOp || t.text != "^" {
+			return e, p.done(d)
+		}
+		p.advance()
+		r, err := p.exprUnary()
+		if err != nil {
+			return nil, err
+		}
+		e = &ExArith{Op: "^", L: e, R: r}
 		d = max(d, p.lastDepth) + 1
 		if err := p.done(d); err != nil { // per term: see exprCmp
 			return nil, err

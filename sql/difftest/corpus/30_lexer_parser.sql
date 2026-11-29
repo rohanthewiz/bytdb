@@ -27,8 +27,18 @@ select 1 = any(null::int[]);
 select 'a' || 1 || 'b';
 select 3 - -2;
 select -(2 + 3);
--- @todo D-53: ^ exponent operator
 select 2 ^ 3;
+select 2 ^ 3 ^ 2;
+select 2 * 3 ^ 2;
+select -2 ^ 2;
+select 2.5 ^ 2;
+select 2 ^ 0.5;
+select 2::float8 ^ 0.5;
+select 2 ^ -1;
+-- @error
+select 0 ^ -1;
+-- @error
+select (-8) ^ 0.5;
 select 0x7FFF_FFFF_FFFF_FFFF;
 select 1_000.000_5;
 select 0x_ff;

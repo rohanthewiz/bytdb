@@ -794,6 +794,12 @@ func floatToInt(x float64) (any, error) {
 }
 
 func arith(op string, l, r any) (any, error) {
+	if op == "^" {
+		if l == nil || r == nil {
+			return nil, nil
+		}
+		return powerOp(l, r)
+	}
 	if op == "||" {
 		if l == nil || r == nil {
 			return nil, nil
@@ -2435,6 +2441,9 @@ func exprType(sc *scope, e Expr) bytdb.ColType {
 		}
 		if lt == bytdb.TNumeric || rt == bytdb.TNumeric {
 			return bytdb.TNumeric
+		}
+		if n.Op == "^" {
+			return bytdb.TFloat // integer ^ integer is float8 (powArith)
 		}
 		return bytdb.TInt
 	}

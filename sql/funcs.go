@@ -152,6 +152,16 @@ func mathResult(f *funcCall) (bytdb.ColType, error) {
 	return pickMathVersion(f, false)
 }
 
+// powerOp evaluates the ^ operator (N-057) with power()'s own
+// evaluator, so the two can never disagree: numeric ^ numeric through
+// decimal.Pow when a numeric operand is present and no float one, else
+// math.Pow with Postgres's two refusals (zero to a negative power, a
+// negative base to a fractional one; both 2201F). Two integers take the
+// float path, matching powArith's double precision result type.
+func powerOp(l, r any) (any, error) {
+	return scalarFuncs["power"].eval([]any{l, r})
+}
+
 // logResult types log. One argument follows mathResult. Two-argument
 // log exists only as log(numeric, numeric), so integers and untyped
 // arguments resolve to numeric too (log(2, 8) is 3.0000000000000000). A

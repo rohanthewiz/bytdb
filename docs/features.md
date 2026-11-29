@@ -817,7 +817,11 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
     ported step for step (`decimal/math.go`). Integer and untyped
     arguments get the double precision version (`sqrt(2)`), as do
     `cbrt` and every call with a float argument. Domain errors are
-    Postgres's: 2201F for square root and power, 2201E for logarithms;
+    Postgres's: 2201F for square root and power, 2201E for logarithms.
+    The `^` operator is `power` with Postgres's precedence (tighter than
+    `*`, looser than unary minus, left-associative: `2 ^ 3 ^ 2` is 64,
+    `-2 ^ 2` is 4) and the same versions, so `2.5 ^ 2` is numeric
+    `6.2500000000000000` and `2 ^ 3` is double precision `8`;
   - text: `substring`/`substr` (and `SUBSTRING(s FROM a FOR n)`), `left
     right`, `trim`/`btrim`/`ltrim`/`rtrim` (and `TRIM([BOTH|LEADING|
     TRAILING] [chars] FROM s)`), `replace strpos` (and `POSITION(a IN b)`),

@@ -454,7 +454,8 @@ func scanOp(src string, i int) string {
 	switch src[i] {
 	case '=', '<', '>', '(', ')', ',', ';', '*', '.', '+', '-',
 		'~', '[', ']', '/', '%', '?',
-		'&', '|', '#': // bitwise and, or, xor (N-053)
+		'&', '|', '#', // bitwise and, or, xor (N-053)
+		'^': // exponentiation (N-057)
 		return string(src[i])
 	}
 	return ""

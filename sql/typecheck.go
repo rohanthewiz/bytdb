@@ -2001,6 +2001,13 @@ func (t *typer) arith(n *ExArith, ts *tscope) (Expr, bytdb.ColType, error) {
 	if n.Op == "-" && (lt == bytdb.TJSONB) {
 		return rebuilt(bytdb.TJSONB)
 	}
+	if n.Op == "^" {
+		var typ bytdb.ColType
+		if l, r, typ, err = t.powArith(l, lt, r, rt); err != nil {
+			return nil, "", err
+		}
+		return rebuilt(typ)
+	}
 	// An untyped literal operand takes the type Postgres's operator
 	// resolution would give it beside its typed sibling:
 	//
@@ -2063,6 +2070,52 @@ func (t *typer) arith(n *ExArith, ts *tscope) (Expr, bytdb.ColType, error) {
 		return rebuilt(widerNumeric(lt, rt))
 	}
 	return nil, "", noOperator(n.Op, lt, rt)
+}
+
+// powArith types the exponentiation operator ^ (N-057) and returns
+// its operands, an untyped literal among them converted. Postgres has
+// two: numeric ^ numeric and double precision ^ double precision, the
+// same pair power() has, and resolves operands the way power's
+// pickMathVersion does:
+//
+//	operands                       operator   result
+//	float8 with anything numeric   float8     double precision
+//	numeric with integer/numeric   numeric    numeric (2.5 ^ 2 is 6.25)
+//	integer ^ integer              float8     double precision (2 ^ 3 is 8)
+//
+// float8 wins over numeric because numeric casts to float8 implicitly
+// but not back; integer ^ integer reaches float8 as the numeric
+// category's preferred type. An untyped literal takes the chosen
+// operator's type ('2' ^ 3 is float8). An integer beside a numeric
+// needs no cast: powerOp, like power(), takes the exact path whenever
+// a numeric value is present and no float is. Anything that is not a
+// number (money, interval, text) has no ^ and is refused with 42883.
+// An operand of a type the pass cannot see is left to run time, where
+// powerOp picks the version from the values.
+func (t *typer) powArith(l Expr, lt bytdb.ColType, r Expr, rt bytdb.ColType) (Expr, Expr, bytdb.ColType, error) {
+	if (concrete(lt) && !numericType(lt) && lt != tyUnknown) ||
+		(concrete(rt) && !numericType(rt) && rt != tyUnknown) {
+		return nil, nil, "", noOperator("^", outputType(lt), outputType(rt))
+	}
+	if (lt != tyUnknown && !concrete(lt)) || (rt != tyUnknown && !concrete(rt)) {
+		return l, r, "", nil
+	}
+	res := bytdb.ColType(bytdb.TFloat)
+	if lt != bytdb.TFloat && rt != bytdb.TFloat && (lt == bytdb.TNumeric || rt == bytdb.TNumeric) {
+		res = bytdb.TNumeric
+	}
+	var err error
+	if lt == tyUnknown {
+		if l, err = t.coerceTo(l, res); err != nil {
+			return nil, nil, "", err
+		}
+	}
+	if rt == tyUnknown {
+		if r, err = t.coerceTo(r, res); err != nil {
+			return nil, nil, "", err
+		}
+	}
+	return l, r, res, nil
 }
 
 // bitType reports whether t is a bit-string type.
