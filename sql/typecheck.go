@@ -1786,6 +1786,9 @@ func (t *typer) funcExpr(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error) {
 	// text, not citext — except the polymorphic forms, which keep the
 	// type (coalesce of citexts is citext). The cast is explicit in the
 	// tree so evaluation hands the function a plain string.
+	// Decided before citext arguments become text below: whether the
+	// call resolves to the citext extension's case-insensitive version.
+	ci := citextCall(n.Name, argTypes)
 	switch n.Name {
 	case "coalesce", "greatest", "least", "nullif", "pg_typeof":
 	default:
@@ -1913,11 +1916,76 @@ func (t *typer) funcExpr(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error) {
 		}
 		typ = funcTypes[n.Name]
 	}
+	if ci {
+		return citextRewrite(n.Name, args), typ, nil
+	}
 	if !changed {
 		return n, typ, nil
 	}
 	return &ExFunc{Name: n.Name, Args: args}, typ, nil
 }
+
+// citextCall reports whether a call resolves to one of the citext
+// extension's case-insensitive versions (N-068): strpos(citext,
+// citext), replace(citext, citext, citext), split_part(citext, citext,
+// int) and translate(citext, citext, text). Postgres picks the citext
+// version when at least one of its citext positions holds a citext and
+// the rest hold citext or an untyped literal: text casts to citext only
+// by assignment, so strpos(ci_col, text_col) is the text version, while
+// strpos(ci_col, 'x') and strpos('x', ci_col) are citext's.
+func citextCall(name string, types []bytdb.ColType) bool {
+	var ciArgs int // the leading positions that are citext in the citext version
+	switch name {
+	case "strpos", "translate":
+		ciArgs = 2
+	case "replace":
+		ciArgs = 3
+	case "split_part":
+		ciArgs = 2
+	default:
+		return false
+	}
+	if len(types) < ciArgs {
+		return false
+	}
+	seen := false
+	for _, t := range types[:ciArgs] {
+		switch t {
+		case bytdb.TCIText:
+			seen = true
+		case tyUnknown, tyNull:
+		default:
+			return false
+		}
+	}
+	return seen
+}
+
+// citextRewrite builds the citext version of a typed call, after its
+// citext arguments were cast to text. strpos and translate are written
+// in plain functions, exactly as the extension defines them, so the
+// call keeps its own name (and output column name):
+//
+//	strpos(a, b)        strpos(lower(a), lower(b))
+//	translate(s, f, t)  translate(translate(s, lower(f), t), upper(f), t)
+//
+// replace and split_part go to their "~ci" evaluators (funcs.go).
+func citextRewrite(name string, args []Expr) Expr {
+	lower := func(e Expr) Expr { return &ExFunc{Name: "lower", Args: []Expr{e}} }
+	upper := func(e Expr) Expr { return &ExFunc{Name: "upper", Args: []Expr{e}} }
+	switch name {
+	case "strpos":
+		return &ExFunc{Name: name, Args: []Expr{lower(args[0]), lower(args[1])}}
+	case "translate":
+		inner := &ExFunc{Name: name, Args: []Expr{args[0], lower(args[1]), args[2]}}
+		return &ExFunc{Name: name, Args: []Expr{inner, upper(args[1]), args[2]}}
+	}
+	return &ExFunc{Name: name + ciSuffix, Args: args}
+}
+
+// ciSuffix marks a citext version's internal function name (N-068).
+// No identifier can contain '~', so a query cannot call one directly.
+const ciSuffix = "~ci"
 
 // arith types the binary operators: + - * / % and ||.
 func (t *typer) arith(n *ExArith, ts *tscope) (Expr, bytdb.ColType, error) {

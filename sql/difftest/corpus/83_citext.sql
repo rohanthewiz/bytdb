@@ -73,3 +73,9 @@ select 'MiXeD'::citext, 'MiXeD'::citext::text, citext 'Abc', 'x'::text::citext =
 insert into u values (9, 'GRACE@EXAMPLE.COM', 'g', 'g');
 -- @error 23505
 insert into k values ('BANANA', 9);
+-- The extension's case-insensitive functions (N-068).
+select strpos('Hello World'::citext, 'WORLD'), strpos('ABC', 'b'::citext);
+select replace('Hello World'::citext, 'O', '0'), replace('aXbxC'::citext, 'x', '-'), replace('aXbxC'::citext, 'B', '[\&]');
+select split_part('aXbxC'::citext, 'X', 2), split_part('aXbxC'::citext, 'x', 4), split_part('aXbxC'::citext, 'x', 0);
+select translate('Hello World'::citext, 'LO', '10');
+select strpos('ABC'::text, 'b'), translate('12345', '143', 'ax');

@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -319,6 +320,66 @@ func bitFunc(ret bytdb.ColType, intArgs ...int) func(f *funcCall) (bytdb.ColType
 		}
 		return ret, nil
 	}
+}
+
+// translateRunes is Postgres's translate over characters: a rune of s
+// that occurs in from maps to the rune at its first position there in
+// to, and is dropped when to has no rune at that position.
+func translateRunes(s, from, to string) string {
+	fr, tr := []rune(from), []rune(to)
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, c := range s {
+		i := slices.Index(fr, c)
+		switch {
+		case i < 0:
+			b.WriteRune(c)
+		case i < len(tr):
+			b.WriteRune(tr[i])
+		}
+	}
+	return b.String()
+}
+
+// ciLiteralRegexp matches needle literally and case-insensitively, as
+// the citext functions' regexp_replace(needle, '([^a-zA-Z_0-9])',
+// E'\\\1', 'g') quoting plus the 'i' flag does. Go's (?i) folds case
+// by Unicode simple folding, as Postgres's regex engine does per
+// character. An empty needle matches the empty string at every
+// position, as Postgres's empty pattern does.
+func ciLiteralRegexp(needle string) (*regexp.Regexp, error) {
+	return regexp.Compile("(?i)" + regexp.QuoteMeta(needle))
+}
+
+// pgRegexpRepl expands a regexp_replace replacement string for one
+// match m: \& is the match, \\ a backslash, \1..\9 a capture group
+// (a quoted literal pattern has none, so they expand to nothing), and
+// any other backslash is kept with the character after it.
+func pgRegexpRepl(repl, m string) string {
+	if !strings.Contains(repl, `\`) {
+		return repl
+	}
+	var b strings.Builder
+	for i := 0; i < len(repl); i++ {
+		c := repl[i]
+		if c != '\\' || i+1 == len(repl) {
+			b.WriteByte(c)
+			continue
+		}
+		i++
+		switch d := repl[i]; {
+		case d == '&':
+			b.WriteString(m)
+		case d == '\\':
+			b.WriteByte('\\')
+		case d >= '1' && d <= '9':
+			// No capture groups in a quoted literal: nothing.
+		default:
+			b.WriteByte('\\')
+			b.WriteByte(d)
+		}
+	}
+	return b.String()
 }
 
 // overlayType types overlay: a bytea first argument makes it bytea's
@@ -852,6 +913,50 @@ func init() {
 				return int64(0), nil
 			}
 			return int64(utf8.RuneCountInString(s[:i]) + 1), nil
+		}},
+		// translate(s, from, to): each character of s found in from
+		// becomes the character at the same place in to, or is dropped
+		// when to is shorter; the first occurrence in from wins
+		// (N-068, Postgres's translate).
+		"translate": {min: 3, max: 3, typ: textArgs(bytdb.TString), eval: func(a []any) (any, error) {
+			return translateRunes(str(a[0]), str(a[1]), str(a[2])), nil
+		}},
+		// The citext versions (N-068) that need their own evaluation;
+		// typer.citextCall routes a citext call here. The "~ci" names
+		// cannot be written (no identifier contains '~'), and exprName
+		// drops the suffix, so the column is still "replace". Both follow
+		// the citext extension's SQL definitions, which go through the
+		// regex functions with the 'i' flag and the needle quoted:
+		//
+		//   replace:    regexp_replace(s, quote(from), to, 'gi')
+		//   split_part: (regexp_split_to_array(s, quote(d), 'i'))[n]
+		//
+		// so the match ignores case, the rest of s keeps its own, and
+		// to's \& and \\ are regexp_replace's escapes. split_part reads
+		// an array subscript: 0, negative or past the end is NULL, not
+		// text split_part's error or count from the end.
+		"replace~ci": {min: 3, max: 3, ret: bytdb.TString, eval: func(a []any) (any, error) {
+			re, err := ciLiteralRegexp(str(a[1]))
+			if err != nil {
+				return nil, err
+			}
+			repl := str(a[2])
+			return re.ReplaceAllStringFunc(str(a[0]), func(m string) string { return pgRegexpRepl(repl, m) }), nil
+		}},
+		"split_part~ci": {min: 3, max: 3, ret: bytdb.TString, eval: func(a []any) (any, error) {
+			n, err := intArg(a[2])
+			if err != nil {
+				return nil, err
+			}
+			re, err := ciLiteralRegexp(str(a[1]))
+			if err != nil {
+				return nil, err
+			}
+			parts := re.Split(str(a[0]), -1)
+			if n < 1 || n > int64(len(parts)) {
+				return nil, nil
+			}
+			return parts[n-1], nil
 		}},
 		"split_part": {min: 3, max: 3, typ: textArgs(bytdb.TString, 2), eval: func(a []any) (any, error) {
 			n, err := intArg(a[2])

@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-074
+**Next ID:** N-075
 
 ## Open
 
@@ -93,12 +93,6 @@ and N-049 are closed.
   different type, and numeric results like `extract(second ...)` keep
   six decimals there. `interval.Interval.Extract` already returns
   Postgres's numeric; timestamps would need the same.
-- **N-068** · raised `2026-1125-1326-n053-interval-money-citext-bit` · value low
-  **citext's case-insensitive function overloads.** The citext
-  extension redefines strpos, replace, split_part, translate and the
-  regexp_* functions to ignore case for citext arguments. bytdb hands
-  citext to functions as text (N-053), so those match case-sensitively;
-  `lower()` both sides is the workaround (docs/gotchas.md).
 - **N-069** · raised `2026-1125-1326-n053-interval-money-citext-bit` · value low
   **Interval: Postgres 17's infinity, other IntervalStyles,
   to_char(interval).** N-053 targeted Postgres 16, which has no
@@ -130,6 +124,17 @@ and N-049 are closed.
   FK violations already match (`Key (pid)=(99) is not present in
   table "p"`). Some tools show DETAIL to users or log it. Since N-062
   the objects are in their own fields, so only `op` is left.
+- **N-074** · raised `2026-1129-0021-n068-n069-citext-functions-interval-styles` · value low
+  **No regexp_* functions.** `regexp_replace`, `regexp_match`,
+  `regexp_matches`, `regexp_split_to_array`, `regexp_split_to_table`,
+  `regexp_like`, `regexp_count` and friends don't exist here, for text
+  or citext (whose versions add the `i` flag). The operators `~`, `~*`
+  and `!~` work. Three things to settle: Go's RE2 lacks Postgres ARE
+  features (backreferences, lookahead), the replacement syntax (`\1`,
+  `\&`) needs translating (N-068's `pgRegexpRepl` is a start), and
+  `regexp_matches` and `regexp_split_to_table` are set-returning, which
+  the select list can't hold yet (see N-055). Found while doing N-068,
+  whose item listed citext's regexp_* versions.
 
 ## Validate
 
@@ -244,6 +249,31 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-068** · raised `2026-1125-1326-n053-interval-money-citext-bit` · closed
+  2026-11-29, `2026-1129-0021-n068-n069-citext-functions-interval-styles`. **citext's
+  case-insensitive function versions.** `typer.funcExpr` decides,
+  before citext arguments become text, whether a call resolves to the
+  extension's version (`citextCall`): at least one citext in the
+  version's citext positions, the rest citext or untyped, which is
+  Postgres's rule. So `strpos(c, 'X')` ignores case and `strpos(c,
+  text_col)` doesn't. `citextRewrite` writes strpos and translate in
+  plain functions, exactly as the extension defines them
+  (`strpos(lower(a), lower(b))`, translate twice through
+  lower(from)/upper(from)). replace and split_part go to internal
+  `replace~ci` / `split_part~ci` evaluators (`~` can't be lexed into a
+  name, and exprName/exprText strip the suffix, so the column stays
+  `replace`). They follow the extension's regexp_* definitions: a
+  quoted needle with the `i` flag, regexp_replace's `\&` and `\\`
+  escapes, and split_part as an array subscript (0, negative or past
+  the end is NULL). `translate()` itself is new (it didn't exist for
+  text). The item's regexp_* versions can't be done, because bytdb has
+  no regexp_* functions at all: raised as N-074. Tests:
+  `sql/citext_funcs_test.go` (each function, NULLs, text-version
+  resolution, column names, non-callable variants, Postgres's
+  translate example) and 5 difftest cases in `83_citext.sql`, unrun
+  because no Postgres is reachable here. Wire check (`/verify`). The
+  gotchas row is rewritten (citext[] and regexp_* remain) and the
+  `docs/features.md` type table updated.
 - **N-067** · raised `2026-1125-1326-n053-interval-money-citext-bit` · closed
   2026-11-29, `2026-1129-0010-n063-n067-generated-names-bit-aggregates`. **bit_and / bit_or /
   bit_xor, and overlay().** Three new AggFuncs fold with the scalar

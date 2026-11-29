@@ -806,7 +806,7 @@ func exprText(e Expr) string {
 		for i, a := range n.Args {
 			txts[i] = exprText(a)
 		}
-		return n.Name + "(" + strings.Join(txts, ", ") + ")"
+		return strings.TrimSuffix(n.Name, ciSuffix) + "(" + strings.Join(txts, ", ") + ")"
 	case *ExCast:
 		return exprText(n.E) + "::" + n.Type
 	case *ExIndex:
