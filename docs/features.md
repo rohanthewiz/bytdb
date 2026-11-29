@@ -637,13 +637,19 @@ and `CURRENT ROW`; the single-bound form (`ROWS 2 PRECEDING`) means
 peer groups (needs `ORDER BY`), and in `RANGE` mode `CURRENT ROW`
 spans the current row's peers while an offset is a *distance measured
 on the sort key* (Postgres 11 semantics, `last_5min` above): it needs
-exactly one numeric, timestamp or interval `ORDER BY` column, may be
-fractional (`RANGE 0.5 PRECEDING`, over int keys too) or, over a
-timestamp or interval key, an interval (`RANGE BETWEEN INTERVAL '7 days'
-PRECEDING AND CURRENT ROW`, moved on the calendar), flips direction under
-`DESC`, and treats a NULL sort key as within any distance of NULL
-only — a NULL row's offset frame is its peer group, and non-NULL rows
-never reach the NULLs through an offset bound. Offsets must be
+exactly one integer, float8, numeric, timestamp, date or interval `ORDER
+BY` column, may be fractional (`RANGE 0.5 PRECEDING`, over int keys too)
+or, over a timestamp, date or interval key, an interval (`RANGE BETWEEN
+INTERVAL '7 days' PRECEDING AND CURRENT ROW`, moved on the calendar; a
+date counts from its midnight, so `'36 hours'` reaches a day and a
+half), flips direction under `DESC`, and treats a NULL sort key as
+within any distance of NULL only — a NULL row's offset frame is its
+peer group, and non-NULL rows never reach the NULLs through an offset
+bound. A numeric key's distances are exact, and numeric and float8
+keys follow Postgres's rules for their special values: a NaN key is
+within any distance of NaN only, `'Infinity' PRECEDING` from
+`Infinity` takes in every other key, and a quoted offset reads as the
+key's type (`RANGE 'Infinity' PRECEDING`). Offsets must be
 row-independent and non-negative (`$n` binds; a `RANGE` offset
 describes with the sort key's type, so wire drivers can send `0.5` as
 float8); empty frames yield NULL (COUNT 0). The `last_value` line

@@ -102,3 +102,23 @@ select power(0, '-Infinity'::numeric);
 select to_timestamp('NaN'::numeric);
 -- @error 23505
 insert into u (x) values ('NaN');
+
+-- RANGE offset frames over numeric and float8 keys holding the special
+-- values (N-061): in_range_numeric_numeric's and in_range_float8_float8's
+-- rules. The expected counts are in 2026-1120-1558-n051-numeric-nan-infinity.
+-- @setup
+create table r (id int primary key, x numeric, f float8);
+insert into r values (1, '-Infinity', '-Infinity'), (2, -1, -1), (3, 0, 0), (4, 2.5, 2.5), (5, 'Infinity', 'Infinity'), (6, 'NaN', 'NaN'), (7, null, null);
+-- @queries
+-- @ordered
+select id, count(*) over (order by x range between 'Infinity' preceding and current row) a, count(*) over (order by x range between current row and 'Infinity' following) b, count(*) over (order by x range between 1 preceding and 1 following) c, count(*) over (order by x desc range between 'Infinity' preceding and current row) d, count(*) over (order by x range between unbounded preceding and 'Infinity' preceding) e from r order by id;
+-- @ordered
+select id, count(*) over (order by f range between 'Infinity' preceding and current row) a, count(*) over (order by f range between current row and 'Infinity' following) b, count(*) over (order by f range between 1 preceding and 1 following) c, count(*) over (order by f desc range between 'Infinity' preceding and current row) d, count(*) over (order by f range between unbounded preceding and 'Infinity' preceding) e from r order by id;
+-- @ordered
+select id, sum(x) over (order by x range between 0.5 preceding and 2.5 following) from r where x is not null order by id;
+-- @error 22013
+select count(*) over (order by x range between 'NaN' preceding and current row) from r;
+-- @error 22013
+select count(*) over (order by x range between '-Infinity' preceding and current row) from r;
+-- @error 22013
+select count(*) over (order by f range between 'NaN' preceding and current row) from r;

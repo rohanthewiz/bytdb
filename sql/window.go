@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/rohanthewiz/bytdb"
+	"github.com/rohanthewiz/bytdb/decimal"
 	"github.com/rohanthewiz/bytdb/interval"
 	"github.com/rohanthewiz/serr"
 )
@@ -690,8 +691,12 @@ type frameSpec struct {
 	mode             FrameMode
 	start, end       FrameBoundType
 	startOff, endOff int64 // ROWS/GROUPS offsets: row / peer-group counts
-	startNum, endNum any   // RANGE offsets: numeric distances on the sort key
-	exclude          FrameExclusion
+	startNum, endNum any   // RANGE offsets: distances on the sort key, in the key's family
+	// keyType is the window ORDER BY key's type when the frame has RANGE
+	// offsets ("" otherwise): it picks the offset's type and, for a date
+	// key, the timestamp form newFramer gives the keys (N-064).
+	keyType bytdb.ColType
+	exclude FrameExclusion
 }
 
 // hasRangeOffsets reports whether the frame has RANGE offset bounds,
@@ -717,17 +722,18 @@ func resolveFrame(env *exEnv, w *ExWindow) (frameSpec, error) {
 	fs := frameSpec{mode: w.Frame.Mode, start: w.Frame.Start.Type, end: w.Frame.End.Type, exclude: w.Frame.Exclude}
 	var err error
 	if fs.hasRangeOffsets() {
-		// Numeric keys take numeric distances; timestamp and interval
-		// keys take interval ones (N-053), as Postgres's in_range
-		// support functions for those types do: RANGE BETWEEN INTERVAL
-		// '7 days' PRECEDING AND CURRENT ROW over a timestamp. A date
-		// key would too in Postgres; see the plan's follow-ups.
+		// Number keys take distances of their own kind: integer, float8
+		// and (N-061) numeric, as Postgres's in_range_int8_int8,
+		// in_range_float8_float8 and in_range_numeric_numeric do.
+		// Timestamp, interval and (N-064) date keys take interval ones:
+		// RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT ROW.
 		t := exprType(env.sc, w.OrderBy[0].Ex)
 		switch t {
-		case bytdb.TInt, bytdb.TFloat, bytdb.TTimestamp, bytdb.TInterval:
+		case bytdb.TInt, bytdb.TFloat, bytdb.TNumeric, bytdb.TTimestamp, bytdb.TDate, bytdb.TInterval:
 		default:
 			return fs, serr.New("RANGE with offset PRECEDING/FOLLOWING is not supported for column type " + string(t))
 		}
+		fs.keyType = t
 		if fs.startNum, err = rangeOffset(env, w.Frame.Start.Offset, "starting", t); err != nil {
 			return fs, err
 		}
@@ -766,10 +772,22 @@ func frameOffset(env *exEnv, e Expr, which string) (int64, error) {
 	return n, nil
 }
 
-// rangeOffset evaluates one RANGE frame offset: a non-null numeric
-// distance on the sort key, which unlike a row count may be
-// fractional. Negative (and NaN — no ordered distance) sizes get
-// Postgres' runtime wording.
+// rangeOffset evaluates one RANGE frame offset: a non-null distance on
+// the sort key, converted to the key's family so the in_range test
+// (rangeTest) compares like with like:
+//
+//	key type                    offset becomes
+//	timestamp, date, interval   an interval
+//	float8                      a float64 (from any number)
+//	numeric                     a Decimal (an integer exactly; N-061)
+//	integer                     itself (an int64, or a fractional
+//	                            number, which compares as a number)
+//
+// An untyped quoted offset reads as the key's offset type, as Postgres
+// resolves it to the in_range function's argument: '1 day' over a
+// timestamp, 'Infinity' over a float8 or numeric (N-061; it used to be
+// refused as "must be numeric"). A negative or NaN size is Postgres's
+// 22013 runtime error, numeric's -Infinity included.
 func rangeOffset(env *exEnv, e Expr, which string, keyType bytdb.ColType) (any, error) {
 	if e == nil {
 		return nil, nil
@@ -781,7 +799,9 @@ func rangeOffset(env *exEnv, e Expr, which string, keyType bytdb.ColType) (any, 
 	if v == nil {
 		return nil, serr.New("frame " + which + " offset must not be null")
 	}
-	if keyType == bytdb.TTimestamp || keyType == bytdb.TInterval {
+	badSize := func() error { return serr.New("invalid preceding or following size in window function") }
+	switch keyType {
+	case bytdb.TTimestamp, bytdb.TDate, bytdb.TInterval:
 		// An interval distance; an untyped '1 day' reads as one, as
 		// Postgres resolves the offset to the in_range function's type.
 		if s, ok := v.(string); ok {
@@ -794,16 +814,46 @@ func rangeOffset(env *exEnv, e Expr, which string, keyType bytdb.ColType) (any, 
 			return nil, serr.New("frame " + which + " offset must be an interval")
 		}
 		if iv.Cmp(bytdb.Interval{}) < 0 {
-			return nil, serr.New("invalid preceding or following size in window function")
+			return nil, badSize()
 		}
 		return iv, nil
+	case bytdb.TFloat, bytdb.TNumeric, bytdb.TInt:
+		if s, ok := v.(string); ok {
+			if v, err = coerceLit(s, keyType); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if keyType == bytdb.TNumeric {
+		var d bytdb.Decimal
+		switch x := v.(type) {
+		case bytdb.Decimal:
+			d = x
+		case int64:
+			d = decimal.FromInt64(x)
+		case float64:
+			// Postgres has no in_range(numeric, float8); bytdb takes the
+			// float as numeric, as its float8 -> numeric cast reads it.
+			if d, err = decimal.FromFloat64(x, 15); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, serr.New("frame " + which + " offset must be numeric")
+		}
+		if d.IsNaN() || d.Sign() < 0 || d.IsInf(-1) {
+			return nil, badSize()
+		}
+		return d, nil
 	}
 	f, ok := asFloat(v)
 	if !ok {
 		return nil, serr.New("frame " + which + " offset must be numeric")
 	}
 	if f < 0 || math.IsNaN(f) {
-		return nil, serr.New("invalid preceding or following size in window function")
+		return nil, badSize()
+	}
+	if keyType == bytdb.TFloat {
+		return f, nil // in_range_float8_float8 takes a float8 distance
 	}
 	return v, nil
 }
@@ -879,6 +929,17 @@ func newFramer(env *exEnv, w *ExWindow, fs frameSpec, base [][]any, idxs []int, 
 		v, err := evalOn(env, w.OrderBy[0].Ex, base[ri])
 		if err != nil {
 			return nil, err
+		}
+		// A date key is held as its midnight timestamp (N-064), which
+		// is what Postgres's in_range_date_interval compares: it
+		// converts both dates with date2timestamp and defers to the
+		// timestamp version. Done once per row here, the interval
+		// threshold is then exact (date + interval '36 hours' lands
+		// mid-day, between two dates) with no rounding toward the
+		// frame edge. The conversion keeps the order and the
+		// infinities, so the sorted run and its NULL ends are unchanged.
+		if days, ok := v.(int64); ok && fs.keyType == bytdb.TDate {
+			v = bytdb.DateToTimestamp(days)
 		}
 		fr.keys[k] = v
 	}
@@ -1022,19 +1083,164 @@ func (fr *framer) rangeEdge(n int, off any, preceding, end bool) int {
 		}
 		return fr.groups[g].lo
 	}
-	// PRECEDING moves against the sort direction, so under DESC it
-	// adds; the threshold itself is then compared in sort order.
-	t := rangeThreshold(v, off, preceding != fr.desc)
+	// The bound is an in_range test, set up as Postgres's
+	// nodeWindowAgg sets it up (update_frameheadpos / tailpos):
+	//
+	//	bound              sub (v - off)   less (key <= threshold)
+	//	start, PRECEDING   true            false: key >= v - off
+	//	start, FOLLOWING   false           false: key >= v + off
+	//	end,   PRECEDING   true            true:  key <= v - off
+	//	end,   FOLLOWING   false           true:  key <= v + off
+	//
+	// and under DESC both flags flip, since the frame then runs toward
+	// smaller keys. Over the sorted non-NULL run, a start bound's test
+	// is false and then true (the edge is the first row that passes)
+	// and an end bound's true and then false (the edge is the first row
+	// that fails), so one binary search finds either. Postgres walks
+	// the same monotone test row by row.
+	sub, less := preceding, end
+	if fr.desc {
+		sub, less = !sub, !less
+	}
+	rt := newRangeTest(v, off, sub, less)
 	return fr.nnLo + sort.Search(fr.nnHi-fr.nnLo, func(i int) bool {
-		c, _ := compareVals(fr.keys[fr.nnLo+i], t) // both non-NULL numerics
-		if fr.desc {
-			c = -c
-		}
-		if end {
-			return c > 0
-		}
-		return c >= 0
+		return rt.in(fr.keys[fr.nnLo+i]) != end
 	})
+}
+
+// rangeTest is in_range(·, base, off, sub, less) for one current row's
+// key base: whether a key lies on the frame side of base ± off (key >=
+// base ± off, or <= when less). newRangeTest computes the threshold
+// once per row, not per probe. It is a plain value rather than a
+// closure, so building one per row and bound allocates nothing (a
+// returned closure would escape to the heap: 4 allocations a row).
+//
+// Float and numeric distances follow Postgres's in_range_float8_float8
+// and in_range_numeric_numeric, whose special values the threshold
+// alone would get wrong (N-061):
+//
+//   - NaN sorts after every other value, so a NaN key is within any
+//     distance of a NaN base and beyond (after) any other base. A
+//     non-NaN key is before a NaN base.
+//   - An infinite distance from the infinity on its own side (+Inf -
+//     Infinity PRECEDING, -Inf + Infinity FOLLOWING) would be NaN.
+//     Postgres takes in every non-NaN key there, consistent with +Inf
+//     infinitely following +Inf.
+//   - Otherwise base ± off is ordinary arithmetic, infinities included
+//     (-1 - Infinity is -Infinity), and compares as usual.
+//
+// Integer, timestamp (and date, held as timestamps) and interval keys
+// have no NaN, and their thresholds saturate instead of overflowing
+// (rangeThreshold), so the plain comparison is exact for them.
+type rangeTest struct {
+	kind rangeTestKind
+	less bool
+	td   bytdb.Decimal // rtDecimal's threshold
+	tf   float64       // rtFloat's threshold
+	t    any           // rtPlain's threshold
+}
+
+type rangeTestKind uint8
+
+const (
+	rtPlain   rangeTestKind = iota // compareVals against t
+	rtDecimal                      // numeric: NaN rules, then Cmp against td
+	rtFloat                        // float8: NaN rules, then against tf
+	rtNaNBase                      // base is NaN: only NaN keys are at it
+	rtAllIn                        // ±Inf distance from its own infinity
+)
+
+func newRangeTest(base, off any, sub, less bool) rangeTest {
+	rt := rangeTest{less: less}
+	switch o := off.(type) {
+	case bytdb.Decimal:
+		b, _ := asDecimal(base)
+		switch {
+		case b.IsNaN():
+			rt.kind = rtNaNBase
+		case o.IsInf(1) && ((sub && b.IsInf(1)) || (!sub && b.IsInf(-1))):
+			rt.kind = rtAllIn
+		default:
+			rt.kind = rtDecimal
+			var err error
+			if sub {
+				rt.td, err = b.Sub(o)
+			} else {
+				rt.td, err = b.Add(o)
+			}
+			if err != nil { // beyond numeric's range: past every key on that side
+				rt.td = decimal.Inf(1)
+				if sub {
+					rt.td = decimal.Inf(-1)
+				}
+			}
+		}
+		return rt
+	case float64:
+		b, _ := asFloat(base)
+		switch {
+		case math.IsNaN(b):
+			rt.kind = rtNaNBase
+		case math.IsInf(o, 1) && ((sub && math.IsInf(b, 1)) || (!sub && math.IsInf(b, -1))):
+			rt.kind = rtAllIn
+		default:
+			rt.kind = rtFloat
+			if rt.tf = b + o; sub {
+				rt.tf = b - o
+			}
+		}
+		return rt
+	}
+	rt.kind, rt.t = rtPlain, rangeThreshold(base, off, sub)
+	return rt
+}
+
+// in reports whether key (non-NULL) passes the test.
+func (rt *rangeTest) in(key any) bool {
+	var c int
+	switch rt.kind {
+	case rtPlain:
+		c, _ = compareVals(key, rt.t) // both non-NULL
+	case rtNaNBase:
+		// A NaN key is at a NaN base (within any distance); any other
+		// key is before it, so it passes only a "<=" test.
+		return keyIsNaN(key) || rt.less
+	case rtAllIn:
+		// Every non-NaN key; a NaN key is after even an infinity, so it
+		// passes only a ">=" test.
+		return !keyIsNaN(key) || !rt.less
+	case rtDecimal:
+		d, _ := asDecimal(key)
+		if d.IsNaN() {
+			return !rt.less // NaN sorts after every threshold
+		}
+		c = d.Cmp(rt.td)
+	case rtFloat:
+		f, _ := asFloat(key)
+		switch {
+		case math.IsNaN(f):
+			return !rt.less
+		case f < rt.tf:
+			c = -1
+		case f > rt.tf:
+			c = 1
+		}
+	}
+	if rt.less {
+		return c <= 0
+	}
+	return c >= 0
+}
+
+// keyIsNaN reports whether a float or numeric key is NaN.
+func keyIsNaN(key any) bool {
+	switch x := key.(type) {
+	case float64:
+		return math.IsNaN(x)
+	case bytdb.Decimal:
+		return x.IsNaN()
+	}
+	return false
 }
 
 // seg is one contiguous run of frame positions; frame exclusion can
@@ -1096,16 +1302,14 @@ func segPos(segs []seg, k int) int {
 }
 
 // rangeThreshold computes the sort-key boundary v ± off for a RANGE
-// offset bound (sub chooses the sign). Pure-int arithmetic stays
-// exact, with a saturation guard: off is validated non-negative, so
-// wraparound is detectable by direction, and an overflowed threshold
-// lies past every representable key — ±Inf compares the same way.
-// Any float operand switches to float math, whose NaN propagation
-// matches the comparator's ordering: a NaN key sorts after +Inf
-// (cmpFloat), so finite thresholds exclude it, while a NaN current
-// row yields NaN thresholds that equal only its fellow NaNs — the
-// same "NaN is within any distance of NaN, and of nothing else" that
-// Postgres' float in_range implements.
+// offset bound (sub chooses the sign), for rangeTest's integer,
+// timestamp and interval keys. Pure-int arithmetic stays exact, with a
+// saturation guard: off is validated non-negative, so wraparound is
+// detectable by direction, and an overflowed threshold lies past every
+// representable key — ±Inf compares the same way. A float or numeric
+// distance never reaches here since N-061 (rangeTest applies their
+// special-value rules); the float branch below remains for a mixed
+// key and offset that matched neither, as a plain number comparison.
 func rangeThreshold(v, off any, sub bool) any {
 	if iv, ok := off.(bytdb.Interval); ok {
 		return intervalThreshold(v, iv, sub)

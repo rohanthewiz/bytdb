@@ -155,7 +155,6 @@ Parse-time rejections with pointed errors:
 | `money` in another locale (`lc_monetary`), and `avg(money)` (Postgres has none either) | money prints as `$1,234.56` (en_US/C); cast to `numeric` for other formats or an average |
 | `'infinity'::interval` (Postgres 17+), `SET intervalstyle` other than `postgres` (refused, 22023), `to_char(interval, …)` | Intervals follow Postgres 16: finite, printed in the default `postgres` style |
 | `EXTRACT(… FROM interval)` as numeric | float8 here, as `EXTRACT` over a timestamp already is; the values agree |
-| `RANGE … PRECEDING/FOLLOWING` with an interval offset over a `date` key | Order by the date cast to `timestamptz`, or use a timestamp column; timestamp and interval keys work |
 | `round(int)`, `ceil(int)`, `trunc(int)`, `sign(int)` result type | bigint here, double precision in Postgres (values agree); `round(int, n)` is numeric in both |
 | Array types other than `TEXT[]`; multi-dimensional arrays; array `@>`/`&&`/`unnest`/subscripts | One-dimensional text arrays with `= ANY(col)`, `array_to_string`, `array_length` |
 | `jsonb_set`, `jsonb_build_*`, `jsonb_agg`, `to_jsonb`, jsonpath (`@?` `@@`), `#-`, jsonb indexes | Read-modify-write with `\|\|` and `-`; the operator family covers reads |

@@ -107,6 +107,11 @@ select id, count(*) over (order by t desc range between interval '40 days' prece
 select id, count(*) over (order by v range between interval '1 day' preceding and interval '1 day' following) from iv where v is not null order by id;
 -- @error 22013
 select count(*) over (order by t range between interval '-1 day' preceding and current row) from ts;
+-- A date key takes interval offsets too (N-064), compared at midnight.
+-- @ordered
+select id, count(*) over (order by d range between interval '1 mon' preceding and current row), count(*) over (order by d range between current row and interval '36 hours' following) from ts order by id;
+-- @ordered
+select id, count(*) over (order by d desc range between '60 days' preceding and current row) from ts order by id;
 
 -- @ordered
 select id, t - timestamptz '2024-01-01 00:00+00', count(*) over () from ts where id < 5 order by id;

@@ -319,8 +319,9 @@ func describeCore(lk tableLookup, st *Select, note func(any, bytdb.ColType), res
 					if w.Frame.Mode == FrameRange && len(w.OrderBy) == 1 {
 						ft = exprType(sc, w.OrderBy[0].Ex)
 						// A timestamp key's distance is an interval
-						// (N-053), as is an interval key's.
-						if ft == bytdb.TTimestamp {
+						// (N-053), as is an interval key's and (N-064)
+						// a date key's.
+						if ft == bytdb.TTimestamp || ft == bytdb.TDate {
 							ft = bytdb.TInterval
 						}
 					}

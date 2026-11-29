@@ -412,7 +412,12 @@ func TestFrameErrors(t *testing.T) {
 			"invalid preceding or following size in window function"},
 		{`select sum(v) over (order by k range between current row and null following) from f`,
 			"frame ending offset must not be null"},
+		// A quoted RANGE offset reads as the key's type (N-061), as
+		// Postgres resolves it to in_range's argument, so 'x' over an
+		// integer key is invalid integer input.
 		{`select sum(v) over (order by k range 'x' preceding) from f`,
+			"invalid input syntax for type int"},
+		{`select sum(v) over (order by k range true preceding) from f`,
 			"frame starting offset must be numeric"},
 		{`select sum(v) over (groups between 1 preceding and current row) from f`,
 			"GROUPS mode requires an ORDER BY clause"},
