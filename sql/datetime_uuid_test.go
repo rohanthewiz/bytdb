@@ -66,9 +66,15 @@ func TestTimestampDateColumns(t *testing.T) {
 		!strings.Contains(err.Error(), "invalid input syntax for type timestamp") {
 		t.Fatalf("bad timestamp: %v", err)
 	}
-	if _, err := d.Exec(`insert into ev values (9, '2024-01-01', '2024-13-40', null)`); err == nil ||
+	if _, err := d.Exec(`insert into ev values (9, '2024-01-01', 'not a date', null)`); err == nil ||
 		!strings.Contains(err.Error(), "invalid input syntax for type date") {
 		t.Fatalf("bad date: %v", err)
+	}
+	// A date of the right shape with a field out of range is Postgres's
+	// field overflow (22008), not a syntax error (N-066).
+	if _, err := d.Exec(`insert into ev values (9, '2024-01-01', '2024-13-40', null)`); err == nil ||
+		!strings.Contains(err.Error(), "date/time field value out of range") {
+		t.Fatalf("out-of-range date: %v", err)
 	}
 }
 

@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-073
+**Next ID:** N-074
 
 ## Open
 
@@ -76,16 +76,6 @@ and N-049 are closed.
   matter now that N-051 lets keys be NaN or infinite. PG16's answers for
   a 7-row case are in the N-051 session doc. Found by N-051's corpus.
 
-- **N-062** · raised `2026-1120-1609-n060-multi-column-fk-default-name` · value low
-  **ErrorResponse lacks the object fields.** pgwire's errors carry only
-  S, V, C, M, D, H and P (`pgwire/errors.go`). Postgres also sends `n`
-  (constraint name), `t` (table), `c` (column), `s` (schema) and `d`
-  (data type) where they apply, e.g. `n` on 23505/23503/23514 and `t`/`c`
-  on 23502. Clients and ORMs that map a violation to a constraint read
-  `n` (pgx's `PgError.ConstraintName`); against bytdb it is empty, so
-  they must parse the message text. Seen during N-060's wire check: the
-  FK violation named `ch_x_y_fkey` in its message, with an empty
-  `ConstraintName`.
 - **N-063** · raised `2026-1120-1609-n060-multi-column-fk-default-name` · value low
   **Identifiers aren't truncated to 63 bytes.** Postgres truncates any
   identifier longer than NAMEDATALEN-1 (63 bytes) with a NOTICE, and
@@ -112,13 +102,6 @@ and N-049 are closed.
   different type, and numeric results like `extract(second ...)` keep
   six decimals there. `interval.Interval.Extract` already returns
   Postgres's numeric; timestamps would need the same.
-- **N-066** · raised `2026-1125-1326-n053-interval-money-citext-bit` · value low
-  **Bad date/timestamp text is 22P02, Postgres says 22007.** Postgres's
-  datetime input errors (date_in, timestamp_in) are
-  invalid_datetime_format; bytdb maps every "invalid input syntax for
-  type" to 22P02. Interval input already reports 22007 (N-053); date and
-  timestamp should follow (`pgwire/errors.go`). The difftest corpus
-  pins no date error codes today.
 - **N-067** · raised `2026-1125-1326-n053-interval-money-citext-bit` · value low
   **bit_and / bit_or / bit_xor aggregates, and overlay() on bit
   strings.** Postgres has the aggregates for integers and bit strings
@@ -152,6 +135,15 @@ and N-049 are closed.
   needs the declared width kept in the column descriptor (a catalog
   format change), then a check where values are coerced to the
   column. Noticed while doing N-058.
+- **N-073** · raised `2026-1128-2347-n062-n066-error-object-fields-datetime-codes` · value low
+  **Integrity violations' DETAIL isn't Postgres's.** A unique
+  violation's DETAIL is `op: insert` (bytdb's context field) where
+  Postgres writes `Key (id)=(1) already exists.`; a not-null one is
+  `op: insert` where Postgres writes `Failing row contains (2, 1,
+  null).`, and a check violation has none (Postgres: the failing row).
+  FK violations already match (`Key (pid)=(99) is not present in
+  table "p"`). Some tools show DETAIL to users or log it. Since N-062
+  the objects are in their own fields, so only `op` is left.
 
 ## Validate
 
@@ -266,6 +258,42 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-066** · raised `2026-1125-1326-n053-interval-money-citext-bit` · closed
+  2026-11-28, `2026-1128-2347-n062-n066-error-object-fields-datetime-codes`. **Bad date/timestamp text is
+  22007.** `pgwire/errors.go` maps `invalid input syntax for type date`
+  and `… timestamp` to 22007, as interval already was. Beyond the item:
+  text of the right shape with a field out of range (`'2024-13-01'`,
+  `'2024-02-30'`, `'2023-02-29'`, `'… 25:00'`) is now Postgres's `date/time
+  field value out of range`, 22008. ParseDate and ParseTimestamp spot
+  it from Go's `*time.ParseError` ("month out of range"…). One test
+  that pinned the syntax wording for `'2024-13-40'` now expects the
+  overflow, and a malformed case keeps the syntax check. Tests:
+  `datetime_range_test.go` (root: ParseDate/ParseTimestamp, syntax vs
+  range), the second half of `pgwire/error_fields_test.go` (literals,
+  casts, typed literals, insert values and bound text parameters, 22007
+  vs 22008), and 5 difftest cases in `72_input_forms.sql`, unrun because
+  no Postgres is reachable here. Documented in `docs/features.md`.
+- **N-062** · raised `2026-1120-1609-n060-multi-column-fk-default-name` · closed
+  2026-11-28, `2026-1128-2347-n062-n066-error-object-fields-datetime-codes`. **ErrorResponse carries the
+  object fields.** For class 23 errors, `errorBody` lifts the error's
+  `table`, `column` and `constraint` fields into `t`, `c` and `n`, plus
+  `s` = public, instead of folding them into DETAIL as
+  `table: p, constraint: …`. Other classes keep them in DETAIL. The CHECK
+  row violation and the three FK violations (child insert, parent
+  delete/update, ADD FOREIGN KEY validation) gained the fields. The
+  table is the referencing one on both FK sides, as Postgres reports
+  it. Also fixed: the child-side FK DETAIL named the parent's columns
+  (`Key (id)=(99)`), and Postgres names the child's (`Key (pid)=(99)`).
+  ADD FOREIGN KEY's DETAIL was "some row's key is not present" and is
+  now Postgres's `Key (pid)=(42) is not present in table "p"`. Tests:
+  `pgwire/error_fields_test.go` checks pgx's
+  SchemaName/TableName/ColumnName/ConstraintName/Detail for 23505 (pkey,
+  unique column, unique index), 23514 (insert, update, ADD CHECK), 23502
+  (insert, update), 23503 (all three FK paths), and that 42P01, 42601 and
+  42703 leave them empty. Wire check (`/verify`) agrees. `go test ./...`
+  (root, pgwire, difftest parse), gofmt, vet and staticcheck are clean.
+  Leftover DETAIL wording raised as N-073. Documented in
+  `docs/features.md`.
 - **N-058** · raised `2026-1117-2221-n050-numeric-small-coefficient` · closed
   2026-11-28, `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts`. **`::int4` / `::int2`
   casts range-check.** castVal's integer branch now checks the cast

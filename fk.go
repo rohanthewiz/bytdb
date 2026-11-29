@@ -9,6 +9,7 @@ package bytdb
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/rohanthewiz/btypedb"
 	"github.com/rohanthewiz/bytdb/tuple"
@@ -186,9 +187,21 @@ func validateExistingRefs(tx *btypedb.Tx[string, []byte], child, parent *TableDe
 			return err
 		}
 		if !keys[string(kb)] {
+			// Postgres's wording for ADD FOREIGN KEY over a row with no
+			// parent: the first such row's key, named by the child's FK
+			// columns. table and constraint feed the ErrorResponse's t
+			// and n fields (N-062).
+			names := make([]string, len(fk.Cols))
+			vs := make([]string, len(vals))
+			for i, ord := range fk.Cols {
+				names[i] = child.Columns[ord].Name
+				vs[i] = fmt.Sprint(vals[i])
+			}
 			return KindErr(0, `insert or update on table "`+child.Name+
 				`" violates foreign key constraint "`+fk.Name+`"`, []error{ErrForeignKey},
-				"detail", fmt.Sprintf("some row's key is not present in table %q", fk.RefTable))
+				"detail", fmt.Sprintf("Key (%s)=(%s) is not present in table %q",
+					strings.Join(names, ", "), strings.Join(vs, ", "), fk.RefTable),
+				"table", child.Name, "constraint", fk.Name)
 		}
 	}
 	return nil

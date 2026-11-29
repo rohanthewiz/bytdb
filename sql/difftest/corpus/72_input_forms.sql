@@ -23,3 +23,14 @@ select 'y'::boolean, 'fa'::boolean, 'OFF'::boolean, '1'::boolean;
 -- @error
 select 'maybe'::boolean;
 select '2024-02-29 12:00+02'::timestamptz;
+-- Date and timestamp input errors take datetime.c's codes (N-066).
+-- @error 22007
+select 'nope'::date;
+-- @error 22007
+select 'nope'::timestamptz;
+-- @error 22008
+select '2024-13-01'::date;
+-- @error 22008
+select '2024-02-30'::date;
+-- @error 22008
+select '2024-01-01 25:00'::timestamptz;

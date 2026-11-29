@@ -48,9 +48,19 @@ func (d *DB) fkVerifyRow(tx *bytdb.Txn, desc *bytdb.TableDesc, vals []any) error
 			return err
 		}
 		if !found {
+			// The key is named by the child's own FK columns, as
+			// ri_ReportViolation names it on the referencing side: Key
+			// (pid)=(99), not the parent's (id). table and constraint
+			// become the ErrorResponse's t and n fields (N-062); the
+			// table is the referencing one, as Postgres reports it.
+			childCols := make([]string, len(fk.Cols))
+			for j, ord := range fk.Cols {
+				childCols[j] = desc.Columns[ord].Name
+			}
 			return bytdb.KindErr(0, `insert or update on table "`+desc.Name+
 				`" violates foreign key constraint "`+fk.Name+`"`, []error{bytdb.ErrForeignKey},
-				"detail", fkKeyDetail(fk.RefCols, refVals)+` is not present in table "`+fk.RefTable+`"`)
+				"detail", fkKeyDetail(childCols, refVals)+` is not present in table "`+fk.RefTable+`"`,
+				"table", desc.Name, "constraint", fk.Name)
 		}
 	}
 	return nil
@@ -131,9 +141,13 @@ func (d *DB) fkVerifyReferenced(tx *bytdb.Txn, desc *bytdb.TableDesc, refs []byt
 			return err
 		}
 		if found {
+			// Parent side: the key is the parent's referenced columns,
+			// but the table Postgres reports (t, N-062) is still the
+			// referencing child's, the constraint's owner.
 			return bytdb.KindErr(0, `update or delete on table "`+desc.Name+
 				`" violates foreign key constraint "`+r.FK.Name+`" on table "`+r.Child.Name+`"`, []error{bytdb.ErrForeignKey},
-				"detail", fkKeyDetail(r.FK.RefCols, refVals)+` is still referenced from table "`+r.Child.Name+`"`)
+				"detail", fkKeyDetail(r.FK.RefCols, refVals)+` is still referenced from table "`+r.Child.Name+`"`,
+				"table", r.Child.Name, "constraint", r.FK.Name)
 		}
 	}
 	return nil

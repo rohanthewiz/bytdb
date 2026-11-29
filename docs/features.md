@@ -1158,10 +1158,17 @@ subquery's regclass column sees the number. Use `::regclass::text` there.
 
 Errors carry Postgres SQLSTATEs (42P01 undefined_table, 23505
 unique_violation, 23503 foreign_key_violation, 22P02
-invalid_text_representation, 25P02 in_failed_sql_transaction, 2BP01
+invalid_text_representation, 22007 invalid_datetime_format for bad date,
+timestamp or interval text and 22008 for a field out of range in one
+(`'2024-02-30'`), 25P02 in_failed_sql_transaction, 2BP01
 dependent_objects_still_exist, 08P01 protocol_violation, ...) and
 1-based statement positions, so client error handling behaves as against
-Postgres.
+Postgres. Integrity violations (class 23) also name their objects in
+Postgres's ErrorResponse fields: schema (`public`), table, column (for
+NOT NULL) and constraint. A driver's constraint name (pgx's
+`PgError.ConstraintName`, psycopg's `diag.constraint_name`) works as it
+does against Postgres. As there, a foreign key violation names the
+referencing table, from either side.
 
 TLS, SCRAM-SHA-256(-PLUS) authentication, out-of-band query cancellation,
 `statement_timeout`, connection caps, and idle timeouts are covered in

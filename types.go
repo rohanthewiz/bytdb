@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -128,12 +129,36 @@ func ParseTimestamp(s string) (int64, error) {
 	if rest, loc := splitZoneName(s); loc != nil {
 		s, in = rest, loc
 	}
+	var rangeErr bool
 	for _, layout := range tsLayouts {
-		if t, err := time.ParseInLocation(layout, s, in); err == nil {
+		t, err := time.ParseInLocation(layout, s, in)
+		if err == nil {
 			return t.UnixMicro(), nil
 		}
+		rangeErr = rangeErr || isFieldRangeErr(err)
+	}
+	if rangeErr {
+		return 0, errFieldRange(s)
 	}
 	return 0, serr.New("invalid input syntax for type timestamp", "value", s)
+}
+
+// isFieldRangeErr reports whether a time.Parse failure is a field out
+// of its range (month 13, February 30, hour 25) rather than text of
+// the wrong shape. Go's parser says "month out of range", "day out of
+// range" and so on in the *time.ParseError's Message.
+func isFieldRangeErr(err error) bool {
+	var pe *time.ParseError
+	return errors.As(err, &pe) && strings.HasSuffix(pe.Message, " out of range")
+}
+
+// errFieldRange is datetime.c's DTERR_FIELD_OVERFLOW report, for a date
+// or timestamp whose text has the right shape but a field outside its
+// range: '2024-13-01' or '2024-02-30'. Postgres raises it as 22008
+// (datetime_field_overflow), apart from a malformed string's 22007
+// (N-066).
+func errFieldRange(s string) error {
+	return serr.New("date/time field value out of range", "value", s)
 }
 
 // ParseBool reads Postgres's boolean input forms, case-insensitively and
@@ -269,13 +294,22 @@ func ParseDate(s string) (int64, error) {
 	t, err := time.Parse("2006-01-02", s)
 	if err != nil {
 		parsed := false
+		rangeErr := isFieldRangeErr(err)
 		for _, layout := range tsLayouts {
 			if t, err = time.Parse(layout, s); err == nil {
 				parsed = true
 				break
 			}
+			rangeErr = rangeErr || isFieldRangeErr(err)
 		}
 		if !parsed {
+			// A layout that matched the shape but not a field's range
+			// ('2024-13-01') is Postgres's field overflow, not a syntax
+			// error. Only a layout that got as far as the field can say
+			// so, so no shape-mismatched layout can claim it.
+			if rangeErr {
+				return 0, errFieldRange(s)
+			}
 			return 0, serr.New("invalid input syntax for type date", "value", s)
 		}
 	}

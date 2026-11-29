@@ -112,8 +112,15 @@ func sqlstate(msg string, hasPos bool) string {
 	// Interval input (N-053) takes datetime.c's codes, not the generic
 	// 22P02: a malformed interval is invalid_datetime_format, a field
 	// that overflows its unit interval_field_overflow.
-	case strings.Contains(msg, "invalid input syntax for type interval"):
+	// Date and timestamp input follow (N-066): date_in and timestamp_in
+	// report a malformed string as 22007, and a well-formed one whose
+	// field is out of range ('2024-13-01', '2024-02-30') as 22008.
+	case strings.Contains(msg, "invalid input syntax for type interval"),
+		strings.Contains(msg, "invalid input syntax for type date"),
+		strings.Contains(msg, "invalid input syntax for type timestamp"):
 		return "22007" // invalid_datetime_format
+	case msg == "date/time field value out of range":
+		return "22008" // datetime_field_overflow
 	case strings.Contains(msg, "interval field value out of range"):
 		return "22015" // interval_field_overflow
 	// Every per-type literal parse failure (int, float, bool, bytea,
@@ -444,6 +451,67 @@ func noticeBody(msg string) wbuf {
 	return b
 }
 
+// sqlPos reports the "pos" field's byte offset, or -1 when the error
+// has none (or it does not parse). errorBody needs the SQLSTATE, which
+// depends on it, before walking the rest of the fields.
+func sqlPos(flds []string) int {
+	for i := 0; i+1 < len(flds); i += 2 {
+		if flds[i] == "pos" {
+			if p, err := strconv.Atoi(flds[i+1]); err == nil {
+				return p
+			}
+		}
+	}
+	return -1
+}
+
+// objFields collects an integrity violation's object names for the
+// ErrorResponse's s/t/c/n fields (N-062). The first value of each kind
+// wins: an error wrapped twice repeats its table field, and the inner,
+// original one comes first.
+type objFields struct {
+	table, column, constraint string
+}
+
+// take records k=v if k names an object field, reporting whether it did.
+func (o *objFields) take(k, v string) bool {
+	var dst *string
+	switch k {
+	case "table":
+		dst = &o.table
+	case "column":
+		dst = &o.column
+	case "constraint":
+		dst = &o.constraint
+	default:
+		return false
+	}
+	if *dst == "" {
+		*dst = v
+	}
+	return true
+}
+
+// write appends the fields in Postgres's order (schema, table, column,
+// constraint). Every bytdb relation lives in the public schema, so s is
+// public whenever there is a table to qualify.
+func (o *objFields) write(b *wbuf) {
+	if o.table != "" {
+		b.byte('s')
+		b.cstr("public")
+		b.byte('t')
+		b.cstr(o.table)
+	}
+	if o.column != "" {
+		b.byte('c')
+		b.cstr(o.column)
+	}
+	if o.constraint != "" {
+		b.byte('n')
+		b.cstr(o.constraint)
+	}
+}
+
 // errorBody builds an ErrorResponse body. query is the full text the
 // position should index into and base the byte offset of the failing
 // statement within it (0 when they are the same string).
@@ -465,10 +533,25 @@ func errorBody(err error, query string, base int) wbuf {
 	msg := err.Error()
 	flds := serr.SErrFromErr(err).UserFields()
 	pos := -1
+	code := sqlstateOf(err, msg, sqlPos(flds) >= 0)
+	// Integrity violations (class 23) name the objects involved in
+	// Postgres's typed fields (N-062): s schema, t table, c column, n
+	// constraint. Clients map a violation to its constraint by n (pgx's
+	// PgError.ConstraintName, SQLAlchemy's diag.constraint_name), which
+	// was empty here, so they had to parse the message. The values are
+	// the error's own table/column/constraint context fields. They leave
+	// DETAIL, which had carried them as "table: t, constraint: c" (a
+	// shape no client matches). Other classes keep those fields in
+	// DETAIL: their table context is not Postgres's object report.
+	var obj objFields
+	lift := strings.HasPrefix(code, "23")
 	var detail []string
 	var explicit, hint string
 	for i := 0; i+1 < len(flds); i += 2 {
 		k, v := flds[i], flds[i+1]
+		if lift && obj.take(k, v) {
+			continue
+		}
 		if k == "pos" {
 			if p, perr := strconv.Atoi(v); perr == nil {
 				pos = p
@@ -503,7 +586,7 @@ func errorBody(err error, query string, base int) wbuf {
 	b.byte('V')
 	b.cstr("ERROR")
 	b.byte('C')
-	b.cstr(sqlstateOf(err, msg, pos >= 0))
+	b.cstr(code)
 	b.byte('M')
 	b.cstr(msg)
 	if len(detail) > 0 {
@@ -522,6 +605,7 @@ func errorBody(err error, query string, base int) wbuf {
 			b.cstr(strconv.Itoa(utf8.RuneCountInString(query[:off]) + 1))
 		}
 	}
+	obj.write(&b)
 	b.byte(0)
 	return b
 }

@@ -161,8 +161,11 @@ func checkRow(env *exEnv, table string, checks []namedCheck, vals []any) error {
 			return serr.Wrap(err, "constraint", ck.name)
 		}
 		if t == triFalse {
+			// table and constraint become the ErrorResponse's t and n
+			// fields (N-062), which ORMs read to map the violation.
 			return bytdb.KindErr(0, `new row for relation "`+table+
-				`" violates check constraint "`+ck.name+`"`, []error{bytdb.ErrCheck})
+				`" violates check constraint "`+ck.name+`"`, []error{bytdb.ErrCheck},
+				"table", table, "constraint", ck.name)
 		}
 	}
 	return nil
