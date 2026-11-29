@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/rohanthewiz/bytdb"
+	"github.com/rohanthewiz/bytdb/interval"
 	"github.com/rohanthewiz/serr"
 )
 
@@ -536,7 +537,14 @@ func (s *Session) setVar(sv *SetVar) (*Result, error) {
 	if s.vars == nil {
 		s.vars = map[string]string{}
 	}
-	s.vars[sv.Name] = sv.Value
+	value := sv.Value
+	if sv.Name == "intervalstyle" {
+		// Stored by its canonical name, as SHOW prints an enum setting
+		// (SET intervalstyle = ISO_8601 shows iso_8601).
+		st, _ := interval.ParseStyle(value)
+		value = st.String()
+	}
+	s.vars[sv.Name] = value
 	return &Result{Tag: sv.Tag}, nil
 }
 
@@ -610,17 +618,34 @@ func (s *Session) discard(st *Discard) (*Result, error) {
 	return &Result{Tag: command(st)}, nil
 }
 
-// intervalStyleErr refuses SET intervalstyle to anything but postgres
-// (N-053). Intervals print in the postgres style only; Postgres also has
-// postgres_verbose, sql_standard and iso_8601, and accepting those while
-// printing postgres style anyway would hand a client text in a format it
-// did not ask for. nil for every other statement.
+// intervalStyleErr refuses SET intervalstyle to a value that is not one
+// of Postgres's four styles. N-053 accepted only postgres; since N-069
+// postgres_verbose, sql_standard and iso_8601 change how the session's
+// intervals print as text (Session.IntervalStyle). nil for every other
+// statement.
 func intervalStyleErr(sv *SetVar) error {
-	if sv.Name != "intervalstyle" || sv.IsDefault || strings.EqualFold(strings.TrimSpace(sv.Value), "postgres") {
+	if sv.Name != "intervalstyle" || sv.IsDefault {
+		return nil
+	}
+	if _, ok := interval.ParseStyle(sv.Value); ok {
 		return nil
 	}
 	return serr.New(`invalid value for parameter "intervalstyle": "`+sv.Value+`"`,
-		"hint", "bytdb writes intervals in the postgres style only")
+		"hint", "Available values: "+interval.StyleNames+".")
+}
+
+// IntervalStyle is the session's SET intervalstyle (N-069): the style
+// an interval's text takes, in a wire server's text-format results and
+// in the SQL layer's interval-to-text casts. The default is postgres.
+func (s *Session) IntervalStyle() interval.Style {
+	if s == nil {
+		return interval.StylePostgres // a connection without a session (tests)
+	}
+	if v, ok := s.vars["intervalstyle"]; ok {
+		st, _ := interval.ParseStyle(v)
+		return st
+	}
+	return interval.StylePostgres
 }
 
 // deallocateStmt runs DEALLOCATE [PREPARE] name | ALL against the wire

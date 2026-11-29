@@ -86,6 +86,16 @@ func (*exOrd) expr()      {}
 // chain, innermost scope first. An ON condition evaluates against a
 // partial combined row, so an ordinal past its end (a column of a
 // table that has not joined yet) is an error, as in Postgres.
+// intervalStyle is the IntervalStyle of the session the statement runs
+// in (N-069): postgres for a bare DB, which has no SET state, and for a
+// nil environment (casts evaluated with no row context).
+func (env *exEnv) intervalStyle() interval.Style {
+	if env == nil || env.d == nil || env.d.ss == nil || env.d.ss.ses == nil {
+		return interval.StylePostgres
+	}
+	return env.d.ss.ses.IntervalStyle()
+}
+
 func (env *exEnv) lookupVal(c ColRef) (any, error) {
 	var firstErr error
 	for e := env; e != nil; e = e.outer {
@@ -1225,6 +1235,13 @@ func castValFrom(env *exEnv, v any, from bytdb.ColType, typ string) (any, error)
 	}
 	switch typ {
 	case "text", "varchar", "name", "char", "bpchar", "cstring":
+		// An interval's text follows the session's IntervalStyle
+		// (N-069); every other type has one text form.
+		if iv, ok := v.(bytdb.Interval); ok && from == bytdb.TInterval {
+			if st := env.intervalStyle(); st != interval.StylePostgres {
+				return iv.StyleText(st), nil
+			}
+		}
 		return typedText(v, from), nil
 	}
 	to := castColType(typ)

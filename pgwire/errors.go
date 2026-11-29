@@ -121,6 +121,9 @@ func sqlstate(msg string, hasPos bool) string {
 		return "22007" // invalid_datetime_format
 	case msg == "date/time field value out of range":
 		return "22008" // datetime_field_overflow
+	// to_char(interval) with a calendar pattern (Day, Month, AM; N-069).
+	case msg == "invalid format specification for an interval value":
+		return "22007" // invalid_datetime_format
 	case strings.Contains(msg, "interval field value out of range"):
 		return "22015" // interval_field_overflow
 	// Every per-type literal parse failure (int, float, bool, bytea,

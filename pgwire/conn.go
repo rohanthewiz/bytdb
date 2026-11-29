@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/rohanthewiz/bytdb"
+	"github.com/rohanthewiz/bytdb/interval"
 	"github.com/rohanthewiz/bytdb/sql"
 	"github.com/rohanthewiz/serr"
 )
@@ -556,6 +557,9 @@ func (c *conn) startup() error {
 				{"server_encoding", "UTF8"},
 				{"client_encoding", "UTF8"},
 				{"DateStyle", "ISO, MDY"},
+				// Reported as Postgres reports it; a startup parameter
+				// may have set it (N-069).
+				{"IntervalStyle", c.sess.IntervalStyle().String()},
 				{"integer_datetimes", "on"},
 				{"standard_conforming_strings", "on"},
 			} {
@@ -1179,6 +1183,10 @@ func (c *conn) sendDataRows(rows [][]any, formats []int, types []bytdb.ColType, 
 			c.rowBuf = buf[:0]
 		}
 	}()
+	// The session's IntervalStyle (N-069) shapes text-format interval
+	// cells; binary ones are interval_send's bytes whatever the style.
+	// Read once per result, not per cell.
+	ivStyle := c.sess.IntervalStyle()
 	for _, row := range rows {
 		buf = append(buf[:0], msgDataRow, 0, 0, 0, 0) // length patched below
 		buf = binary.BigEndian.AppendUint16(buf, uint16(len(row)))
@@ -1194,7 +1202,14 @@ func (c *conn) sendDataRows(rows [][]any, formats []int, types []bytdb.ColType, 
 			at := len(buf)
 			buf = append(buf, 0, 0, 0, 0)
 			var err error
-			if buf, err = appendValue(buf, v, formatFor(formats, i), t); err != nil {
+			format := formatFor(formats, i)
+			if iv, ok := v.(bytdb.Interval); ok && t == bytdb.TInterval &&
+				format == fmtText && ivStyle != interval.StylePostgres {
+				buf = iv.AppendStyle(buf, ivStyle)
+				binary.BigEndian.PutUint32(buf[at:], uint32(len(buf)-at-4))
+				continue
+			}
+			if buf, err = appendValue(buf, v, format, t); err != nil {
 				col := fmt.Sprint(i + 1)
 				if i < len(cols) {
 					col = cols[i]

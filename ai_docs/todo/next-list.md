@@ -94,12 +94,28 @@ and N-049 are closed.
   six decimals there. `interval.Interval.Extract` already returns
   Postgres's numeric; timestamps would need the same.
 - **N-069** · raised `2026-1125-1326-n053-interval-money-citext-bit` · value low
-  **Interval: Postgres 17's infinity, other IntervalStyles,
-  to_char(interval).** N-053 targeted Postgres 16, which has no
-  `'infinity'::interval`; Postgres 17 does (all fields at their
-  extremes, with its own arithmetic rules). `SET intervalstyle` other
-  than postgres is refused (22023) rather than printing the wrong style,
-  and `to_char` takes timestamps only.
+  **Interval: Postgres 17's infinity, and sql_standard input.** **Done
+  2026-11-29** (`2026-1129-0021-n068-n069-citext-functions-interval-styles`): `SET intervalstyle`
+  takes all four styles. `interval.Style` and `AppendStyle` port
+  EncodeInterval's postgres_verbose, sql_standard and iso_8601
+  branches, checked against the manual's example table and the
+  regression output (`+0-0 -1 +1:00:00`). The session's style shapes
+  pgwire's text-format interval cells and the SQL layer's
+  interval-to-text cast (so `||` too). Binary is unchanged, and
+  IntervalStyle is in the startup ParameterStatus, from a startup
+  parameter too. `to_char(interval, …)` follows interval_to_char's
+  rules (HH24 unbounded, HH mod 12, a negative field one wider, DDD
+  with 30-day months; names and AM/PM are 22007). Still open:
+  **(1) `'infinity'::interval`. Question for the user:** bytdb follows
+  Postgres 16, which refuses it (22007), and the difftest corpus pins
+  PG16. Postgres 17 has it (every field at its extreme, with its own
+  arithmetic). Should bytdb move to Postgres 17's behaviour here? That
+  would also decide which version the corpus targets. **(2)** Under
+  sql_standard, Postgres reads a leading sign on interval *input* as
+  applying to every field (`'-1 2:03:04'` is -1 day -2:03:04).
+  bytdb's parser always reads the postgres way, because literal
+  coercion has no session context. string_agg of intervals also keeps
+  the default style.
 - **N-071** · raised `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts` · value low
   **`WITH x AS (VALUES ...)` is a syntax error.** A CTE body must start
   with SELECT here ("syntax error at or near \"values\""), where

@@ -135,3 +135,76 @@ func TestIntervalOverWire(t *testing.T) {
 		t.Errorf("catalog: %s oid %d typmod %#x", typ, oid, typmod)
 	}
 }
+
+// TestIntervalStyleOverWire (N-069): SET intervalstyle shapes the text
+// format of interval results (the simple protocol), binary results stay
+// interval_send's bytes, and the server reports IntervalStyle at
+// startup, from a startup parameter too.
+func TestIntervalStyleOverWire(t *testing.T) {
+	ctx := context.Background()
+	addr := startServer(t)
+	c := connect(t, addr)
+	if got := c.PgConn().ParameterStatus("IntervalStyle"); got != "postgres" {
+		t.Errorf("startup IntervalStyle = %q", got)
+	}
+	const q = `select interval '1 year 2 mons 3 days 04:05:06'`
+	for style, want := range map[string]string{
+		"postgres":         "1 year 2 mons 3 days 04:05:06",
+		"sql_standard":     "+1-2 +3 +4:05:06",
+		"iso_8601":         "P1Y2M3DT4H5M6S",
+		"postgres_verbose": "@ 1 year 2 mons 3 days 4 hours 5 mins 6 secs",
+	} {
+		mustExec(t, c, `set intervalstyle = `+style)
+		var text string
+		if err := c.QueryRow(ctx, q+`::text`).Scan(&text); err != nil || text != want {
+			t.Errorf("%s ::text: %q %v, want %q", style, text, err, want)
+		}
+		// The simple protocol sends the interval itself as text.
+		rows, err := c.Query(ctx, q, pgx.QueryExecModeSimpleProtocol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			if raw := string(rows.RawValues()[0]); raw != want {
+				t.Errorf("%s text cell: %q, want %q", style, raw, want)
+			}
+		}
+		rows.Close()
+		// Binary is unaffected: pgx decodes interval_send's bytes.
+		var iv pgtype.Interval
+		if err := c.QueryRow(ctx, q).Scan(&iv); err != nil || iv.Months != 14 || iv.Days != 3 ||
+			iv.Microseconds != (4*3600+5*60+6)*1_000_000 {
+			t.Errorf("%s binary: %+v %v", style, iv, err)
+		}
+	}
+	// A startup parameter sets it from the first statement, and the
+	// ParameterStatus reports it.
+	cfg, err := pgx.ParseConfig(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.RuntimeParams["intervalstyle"] = "iso_8601"
+	c2, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close(ctx)
+	if got := c2.PgConn().ParameterStatus("IntervalStyle"); got != "iso_8601" {
+		t.Errorf("startup IntervalStyle with a startup parameter = %q", got)
+	}
+	var text string
+	if err := c2.QueryRow(ctx, q+`::text`).Scan(&text); err != nil || text != "P1Y2M3DT4H5M6S" {
+		t.Errorf("startup-param style: %q %v", text, err)
+	}
+}
+
+// TestToCharIntervalCode: to_char(interval) with a calendar pattern is
+// Postgres's 22007 (N-069).
+func TestToCharIntervalCode(t *testing.T) {
+	c := connect(t, startServer(t))
+	_, err := c.Exec(context.Background(), `select to_char(interval '1 day', 'Day')`)
+	var pe *pgconn.PgError
+	if !errors.As(err, &pe) || pe.Code != "22007" {
+		t.Errorf("%v, want 22007", err)
+	}
+}

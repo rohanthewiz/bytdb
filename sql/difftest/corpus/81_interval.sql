@@ -153,3 +153,8 @@ select date_trunc('epoch', interval '1 day');
 insert into ik values ('720 hours', 99);
 -- @error 22007
 insert into iv (id, v) values (99, 'soon');
+-- to_char over intervals (N-069).
+select to_char(interval '15h 2m 12s', 'HH24:MI:SS'), to_char(interval '100 hours 5 minutes', 'HH24:MI'), to_char(interval '15 hours', 'HH12');
+select to_char(interval '1 year 2 mons 3 days', 'YYYY-MM-DD DDD'), to_char(interval '1.234567 seconds', 'SS.MS.US'), to_char(interval '-5 hours -3 minutes', 'HH24:MI');
+-- @error 22007
+select to_char(interval '1 day', 'Day');

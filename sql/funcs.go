@@ -1149,11 +1149,17 @@ func init() {
 			if !textOrUnknown(f.types[1]) {
 				return "", noFunc(f.name, f.types)
 			}
+			if f.types[0] == bytdb.TInterval {
+				return bytdb.TString, nil // to_char(interval, text) (N-069)
+			}
 			return bytdb.TString, temporalArg(f, 0)
 		}, eval: func(a []any) (any, error) {
+			if iv, ok := a[0].(bytdb.Interval); ok {
+				return toCharInterval(iv, str(a[1]))
+			}
 			micros, ok := a[0].(int64)
 			if !ok {
-				return nil, serr.New("to_char supports timestamp and date arguments only")
+				return nil, serr.New("to_char supports timestamp, date and interval arguments only")
 			}
 			return toChar(micros, str(a[1])), nil
 		}},
@@ -1685,6 +1691,109 @@ func toChar(micros int64, layout string) string {
 		}
 	}
 	return b.String()
+}
+
+// toCharInterval renders an interval with a to_char template (N-069),
+// as Postgres's interval_to_char does: the interval is broken into
+// interval2itm's fields (years and months from the month count, days as
+// stored, the clock as hours, minutes, seconds and microseconds, each
+// truncated toward zero) and formatted with DCH_to_char's interval
+// rules:
+//
+//	HH24          the hours, unbounded (an interval can hold 100 of them)
+//	HH, HH12      hours on a 12-hour clock: h mod 12, with 0 shown as 12
+//	MI SS MS US   minutes, seconds, milliseconds, microseconds
+//	YYYY YY       years (no BC adjustment), YY its last two digits
+//	MM DD         months (0-11) and days
+//	DDD           the span in days, approximated with 30-day months
+//	Q             the quarter of the month field (nothing for month 0)
+//
+// A negative field prints one wider (-05). The patterns that name a
+// calendar position (month and day names, D, AM/PM) are refused with
+// Postgres's error, since an interval is not tied to a date.
+func toCharInterval(iv bytdb.Interval, layout string) (string, error) {
+	months := int64(iv.Months)
+	year, mon, mday := months/12, months%12, int64(iv.Days)
+	t := iv.Micros
+	hour := t / 3_600_000_000
+	t -= hour * 3_600_000_000
+	min := t / 60_000_000
+	t -= min * 60_000_000
+	sec := t / 1_000_000
+	fsec := t - sec*1_000_000
+	yday := (year*12+mon)*30 + mday
+	// num pads v to width, one wider when the field it comes from (of)
+	// is negative, as Postgres's "%0*d" with (field >= 0) ? w : w+1
+	// does. HH and YY print a remainder but test the whole field: an
+	// hour of -12 shows as 012. MS, US and DDD have a fixed width.
+	num := func(b *strings.Builder, v, of int64, width int) {
+		if of < 0 {
+			width++
+		}
+		fmt.Fprintf(b, "%0*d", width, v)
+	}
+	var b strings.Builder
+	for i := 0; i < len(layout); {
+		if layout[i] == '"' {
+			j := strings.IndexByte(layout[i+1:], '"')
+			if j < 0 {
+				b.WriteString(layout[i+1:])
+				break
+			}
+			b.WriteString(layout[i+1 : i+1+j])
+			i += j + 2
+			continue
+		}
+		matched := ""
+		for _, p := range toCharPatterns {
+			if strings.HasPrefix(layout[i:], p) {
+				matched = p
+				break
+			}
+		}
+		if matched == "" {
+			b.WriteByte(layout[i])
+			i++
+			continue
+		}
+		i += len(matched)
+		switch matched {
+		case "HH24":
+			num(&b, hour, hour, 2)
+		case "HH", "HH12":
+			h := hour % 12
+			if h == 0 {
+				h = 12
+			}
+			num(&b, h, hour, 2)
+		case "MI":
+			num(&b, min, min, 2)
+		case "SS":
+			num(&b, sec, sec, 2)
+		case "MS":
+			num(&b, fsec/1000, 0, 3)
+		case "US":
+			num(&b, fsec, 0, 6)
+		case "YYYY":
+			num(&b, year, year, 4)
+		case "YY":
+			num(&b, year%100, year, 2)
+		case "MM":
+			num(&b, mon, mon, 2)
+		case "DD":
+			num(&b, mday, mday, 2)
+		case "DDD":
+			num(&b, yday, 0, 3)
+		case "Q":
+			if mon != 0 {
+				fmt.Fprintf(&b, "%d", (mon-1)/3+1)
+			}
+		default: // month and day names, D, AM/PM
+			return "", serr.New("invalid format specification for an interval value",
+				"hint", "Intervals are not tied to specific calendar dates.")
+		}
+	}
+	return b.String(), nil
 }
 
 // knownFuncs are the functions evalFunc's switch (and evalEx's special

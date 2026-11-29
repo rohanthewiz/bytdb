@@ -154,9 +154,13 @@ func TestIntervalStyleSetting(t *testing.T) {
 	d := openDB(t)
 	exec(t, d, `set intervalstyle = postgres`)
 	exec(t, d, `set intervalstyle to 'Postgres'`)
-	if _, err := d.Exec(`set intervalstyle = iso_8601`); err == nil ||
+	// All four of Postgres's styles are accepted since N-069 (the
+	// session tests are in interval_style_test.go); anything else is
+	// refused with the list.
+	exec(t, d, `set intervalstyle = iso_8601`)
+	if _, err := d.Exec(`set intervalstyle = iso`); err == nil ||
 		!strings.Contains(err.Error(), `invalid value for parameter "intervalstyle"`) {
-		t.Errorf("iso_8601: %v", err)
+		t.Errorf("iso: %v", err)
 	}
 	exec(t, d, `reset intervalstyle`)
 }
