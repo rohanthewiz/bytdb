@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-072
+**Next ID:** N-073
 
 ## Open
 
@@ -61,14 +61,6 @@ and N-049 are closed.
   `regnamespace` casts and `indclass[...]` subscripts. `enumsQuery` needs
   `pg_enum`. The queries are in atlas's `sql/postgres/inspect.go` and
   `driver.go`. No consumer has asked.
-- **N-058** · raised `2026-1117-2221-n050-numeric-small-coefficient` · value low
-  **`::int4` / `::int2` casts don't range-check.** All of bytdb's integers
-  are int64, so `SELECT 3000000000::int4` returns the value where Postgres
-  raises 22003 "integer out of range". The fix is a range check on the
-  narrowing casts, keeping the int64 storage. Also, binary-format integer
-  results are 8 bytes even when the column is described as int4. Clients
-  read them by the described OID, which the wire check didn't exercise.
-  Found by N-050's wire check.
 - **N-061** · raised `2026-1120-1558-n051-numeric-nan-infinity` · value low
   **RANGE offset frames on numeric, and a quoted offset.** `RANGE BETWEEN
   1 PRECEDING AND 1 FOLLOWING` over a numeric ORDER BY key fails with
@@ -151,6 +143,15 @@ and N-049 are closed.
   Postgres takes any query, VALUES included: `WITH v(x) AS (VALUES (1),
   (2)) SELECT * FROM v`. `FROM (VALUES ...) AS v(x)` works, and is the
   workaround. Found while testing N-070.
+- **N-072** · raised `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts` · value low
+  **Columns declared INT or SMALLINT take any int64.** Postgres raises
+  22003 when 3000000000 goes into an `integer` column. bytdb stores
+  every width as int64 and doesn't record the declared one: the cast
+  check N-058 added doesn't apply to INSERT or UPDATE, and
+  `information_schema.columns` can't say `integer` vs `bigint`. A fix
+  needs the declared width kept in the column descriptor (a catalog
+  format change), then a check where values are coerced to the
+  column. Noticed while doing N-058.
 
 ## Validate
 
@@ -265,6 +266,30 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-058** · raised `2026-1117-2221-n050-numeric-small-coefficient` · closed
+  2026-11-28, `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts`. **`::int4` / `::int2`
+  casts range-check.** castVal's integer branch now checks the cast
+  target's bounds (`narrowInt`) from every source kind, keeping int64
+  storage. Out of range is Postgres's wording, mapped to 22003:
+  `integer out of range` / `smallint out of range` from a number, and
+  `value "3000000000" is out of range for type integer` from text (also
+  for text past int64 into bigint, which used to be 22P02). A malformed
+  string names the type as Postgres does (`invalid input syntax for
+  type integer`, not `int4`). `1e300::int` now says integer, not
+  bigint, since `int` is int4; `cast_cover_test` is updated to match.
+  oid is left unchecked. **The item's second half had a wrong
+  premise:** no column is ever described as int4. Every integer is
+  int8 (OID 20) with 8 binary bytes, so clients decode them correctly.
+  The difference from Postgres is the described type, which is by
+  design: one integer type, and the difftest harness's typeClass
+  already treats it so. That is now stated in the type table in
+  `docs/features.md`. Declared column widths are raised as N-072.
+  Tests: `sql/int_cast_range_test.go` (bounds pass from int, text,
+  numeric and float; refusals and wording; per-row column casts),
+  `pgwire/int_cast_test.go` (22003 over pgx), and 9 difftest cases in
+  `20_typing.sql`, unrun because no Postgres is reachable here. Wire
+  check (`/verify`). `go test ./...` (root, pgwire, difftest parse),
+  gofmt and vet are clean.
 - **N-057** · raised `2026-1117-2221-n050-numeric-small-coefficient` · closed
   2026-11-28, `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts`. **The `^` exponent
   operator.** The lexer has a `^` token and the parser a new

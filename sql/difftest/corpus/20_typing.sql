@@ -66,3 +66,20 @@ select 'a' || 1 = 1;
 select 1.5::text, '-0'::float8::text, 1e300::float8::text, 0.00001::float8::text;
 select true::text, 1::bool, 0::bool, false::int;
 select at::date::text from ev;
+-- Narrowing integer casts range-check (N-058).
+select 2147483647::int4, (-2147483648)::int4, 32767::int2, (-32768)::int2;
+select '2147483647'::int4, 2147483647.4::int4, 3000000000::int8;
+-- @error 22003
+select 3000000000::int4;
+-- @error 22003
+select 40000::smallint;
+-- @error 22003
+select 3e9::int4;
+-- @error 22003
+select '3000000000'::int4;
+-- @error 22003
+select '70000'::int2;
+-- @error 22003
+select '99999999999999999999'::int8;
+-- @error 22P02
+select 'x'::int4;

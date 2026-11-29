@@ -66,10 +66,12 @@ func TestCastValErrors(t *testing.T) {
 		{`select 1::json`, "unsupported cast"},
 		// Out-of-range and NaN float→int raise 22003 as Postgres does;
 		// Go's native conversion was implementation-defined (saturates
-		// on arm64, wraps on amd64).
-		{`select 1e300::int`, "bigint out of range"},
+		// on arm64, wraps on amd64). int is int4 in Postgres, so its
+		// wording is "integer out of range" (N-058).
+		{`select 1e300::int`, "integer out of range"},
 		{`select (-1e300)::bigint`, "bigint out of range"},
-		{`select ('nan'::float8)::int`, "bigint out of range"},
+		{`select ('nan'::float8)::int`, "integer out of range"},
+		{`select ('nan'::float8)::bigint`, "bigint out of range"},
 	} {
 		if _, err := d.Exec(c.q); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: err %v, want containing %q", c.q, err, c.want)

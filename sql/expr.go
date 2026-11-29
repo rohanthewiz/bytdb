@@ -11,6 +11,7 @@ package sql
 
 import (
 	crand "crypto/rand"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -776,6 +777,49 @@ func likeRegex(pat string) (string, error) {
 // use keeps serr stack context; the constructor is trivial.
 func errIntRange() error { return serr.New("bigint out of range") }
 
+// intTypeName is Postgres's name for an integer cast target: integer
+// for int/int4, smallint for int2, bigint otherwise.
+func intTypeName(typ string) string {
+	switch typ {
+	case "int", "integer", "int4":
+		return "integer"
+	case "smallint", "int2":
+		return "smallint"
+	}
+	return "bigint"
+}
+
+// intRangeErr is the 22003 error a cast to the integer type typ raises
+// for a value outside it: "integer out of range", "smallint out of
+// range" or "bigint out of range", Postgres's wording for each.
+func intRangeErr(typ string) error { return serr.New(intTypeName(typ) + " out of range") }
+
+// narrowInt range-checks n against the integer cast target typ (N-058).
+// int4 and int2 have Postgres's bounds; bigint and oid take any int64.
+// The result is n itself: bytdb's one integer representation is int64.
+func narrowInt(n int64, typ string) (any, error) {
+	switch intTypeName(typ) {
+	case "integer":
+		if n < math.MinInt32 || n > math.MaxInt32 {
+			return nil, intRangeErr(typ)
+		}
+	case "smallint":
+		if n < math.MinInt16 || n > math.MaxInt16 {
+			return nil, intRangeErr(typ)
+		}
+	}
+	return n, nil
+}
+
+// isRangeErr reports whether err is an integer range failure: strconv's
+// ErrRange (text past int64) or narrowInt's refusal.
+func isRangeErr(err error) bool {
+	if errors.Is(err, strconv.ErrRange) {
+		return true
+	}
+	return strings.HasSuffix(err.Error(), " out of range")
+}
+
 // floatToInt is the float→integer cast: round half to even (Postgres
 // float8→int uses rint), then range-check. Go's native conversion is
 // implementation-defined out of range — it saturates on arm64 and wraps
@@ -1270,13 +1314,23 @@ func castVal(env *exEnv, v any, typ string) (any, error) {
 	}
 	switch typ {
 	case "oid", "int", "integer", "bigint", "smallint", "int2", "int4", "int8":
+		// Every integer is an int64 at run time, but the narrowing casts
+		// still range-check as Postgres's do (N-058): 3000000000::int4
+		// is 22003 "integer out of range" there, and was 3000000000
+		// here. The value keeps its int64 form; only the check is the
+		// named type's. oid is left alone: it is unsigned in Postgres,
+		// and bytdb's OIDs are small.
 		switch x := v.(type) {
 		case nil:
 			return nil, nil
 		case int64:
-			return x, nil
+			return narrowInt(x, typ)
 		case float64:
-			return floatToInt(x)
+			n, err := floatToInt(x)
+			if err != nil {
+				return nil, intRangeErr(typ)
+			}
+			return narrowInt(n.(int64), typ)
 		case bytdb.Decimal:
 			// numeric -> bigint rounds half away from zero (2.5 is 3),
 			// unlike float8 -> bigint's half to even. NaN and the
@@ -1286,15 +1340,30 @@ func castVal(env *exEnv, v any, typ string) (any, error) {
 			}
 			n, ok := x.Int64()
 			if !ok {
-				return nil, errIntRange()
+				return nil, intRangeErr(typ)
 			}
-			return n, nil
+			return narrowInt(n, typ)
 		case string:
 			n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
-			if err != nil {
-				return nil, serr.New("invalid input syntax for type "+typ, "value", x)
+			if err == nil {
+				_, err = narrowInt(n, typ)
 			}
-			return n, nil
+			switch {
+			case err == nil:
+				return n, nil
+			case isRangeErr(err) && typ != "oid":
+				// Text input names the value, as int4in/int8in do:
+				// value "3000000000" is out of range for type integer.
+				return nil, serr.New(`value "` + strings.TrimSpace(x) +
+					`" is out of range for type ` + intTypeName(typ))
+			}
+			// Postgres names the type (integer, smallint, bigint), not
+			// the spelling the cast used; oid keeps its own name.
+			name := typ
+			if typ != "oid" {
+				name = intTypeName(typ)
+			}
+			return nil, serr.New("invalid input syntax for type "+name, "value", x)
 		}
 	case "regclass":
 		switch x := v.(type) {

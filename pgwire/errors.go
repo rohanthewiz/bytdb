@@ -123,11 +123,14 @@ func sqlstate(msg string, hasPos bool) string {
 	// Arithmetic range and domain errors, numeric's (N-048) and the
 	// integer ones that predate it, which used to fall through to XX000.
 	case msg == "bigint out of range", msg == "integer out of range",
+		msg == "smallint out of range", // ::int2 (N-058)
 		msg == "numeric field overflow",
 		msg == "value overflows numeric format",
 		msg == "money out of range",
 		msg == "value out of range: overflow",
-		strings.HasSuffix(msg, `is out of range for type money`):
+		// Text input past the type: money's, and the integer casts'
+		// value "3000000000" is out of range for type integer (N-058).
+		strings.HasPrefix(msg, `value "`) && strings.Contains(msg, `" is out of range for type `):
 		return "22003" // numeric_value_out_of_range
 	case msg == "division by zero":
 		return "22012" // division_by_zero
