@@ -839,7 +839,14 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
 - `UNION`, `INTERSECT`, `EXCEPT` (each with `ALL`), with `INTERSECT`
   binding tighter and parenthesized operands keeping their own `ORDER BY` /
   `LIMIT`; `VALUES (…), (…)` as a query and as a derived table
-  (`FROM (VALUES …) AS v(a, b)`); `SELECT` without `FROM` (`SELECT 1`)
+  (`FROM (VALUES …) AS v(a, b)`); `SELECT` without `FROM` (`SELECT 1`).
+  The arms resolve to a common column type as Postgres's do: integer →
+  numeric → double precision, date → timestamp, bit → bit varying, and a
+  text or NULL arm takes the others' type (`SELECT 1 UNION SELECT 2.5` is
+  numeric, `VALUES ('5'), (1)` is two integers). Arms with no common type
+  (`SELECT true UNION SELECT 1`) are refused with SQLSTATE 42804. Unlike
+  Postgres, a real text column is read like an untyped literal: it parses
+  as the other arms' type instead of being refused.
 - `ORDER BY … NULLS FIRST | LAST`; `GROUP BY` an output alias; `LIMIT ALL`,
   `OFFSET n ROWS`, `FETCH FIRST | NEXT n ROWS ONLY`
 - `SELECT … FOR UPDATE | SHARE [OF t] [NOWAIT | SKIP LOCKED]`: in the default

@@ -88,7 +88,10 @@ func sqlstate(msg string, hasPos bool) string {
 		strings.HasPrefix(msg, "duplicate key value violates unique constraint"),
 		strings.Contains(msg, "could not create unique index"):
 		return "23505" // unique_violation
-	case strings.Contains(msg, "cannot be cast automatically"):
+	// "UNION types boolean and bigint cannot be matched": a set
+	// operation's arms with no common type (N-070), Postgres's wording.
+	case strings.Contains(msg, "cannot be cast automatically"),
+		strings.HasSuffix(msg, "cannot be matched"):
 		return "42804" // datatype_mismatch
 	// Every refusal here protects the one-primary-key-per-table
 	// invariant. Postgres itself uses 42P16 for a second key (in CREATE

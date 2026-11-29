@@ -1694,6 +1694,18 @@ func (d *DB) runSelectCore(s *Select) (*Result, error) {
 // and each distinct arm dedups everything accumulated so far. ORDER
 // BY applies to the combined output and takes select-list positions
 // or output column names.
+//
+// Every arm runs before any combining, because the output column
+// types depend on all of them (N-070): SELECT 1 UNION SELECT 2.5 is
+// numeric, so the first arm's 1 must become a numeric before dedup
+// compares it, and before the combined rows reach a wire encoder that
+// was told "numeric". setOpTypes picks the types and convertSetOpArm
+// casts each arm to them (setoptype.go).
+//
+//	run head, arm1..armN ──▶ setOpTypes ──▶ convert each ──▶ combine in order
+//
+// Peak memory is unchanged in kind: the arms' rows were all held by
+// the accumulation before too, only deduped as they arrived.
 func (d *DB) execUnion(s *Select) (*Result, error) {
 	head := *s
 	head.Union, head.OrderBy = nil, nil
@@ -1702,16 +1714,31 @@ func (d *DB) execUnion(s *Select) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows := res.Rows
-	for _, arm := range s.Union {
-		armRes, err := d.runSelectCore(arm.Sel)
+	armRes := make([]*Result, len(s.Union))
+	armTypes := make([][]bytdb.ColType, 1, len(s.Union)+1)
+	armTypes[0] = res.Types
+	for i, arm := range s.Union {
+		r, err := d.runSelectCore(arm.Sel)
 		if err != nil {
 			return nil, err
 		}
-		if len(armRes.Cols) != len(res.Cols) {
+		if len(r.Cols) != len(res.Cols) {
 			return nil, serr.New("each " + arm.Op.String() + " query must have the same number of columns")
 		}
-		if err := unionCoerceArm(res.Types, armRes); err != nil {
+		armRes[i] = r
+		armTypes = append(armTypes, r.Types)
+	}
+	types, err := setOpTypes(armTypes, chainOps(s.Union), true)
+	if err != nil {
+		return nil, err
+	}
+	if err := convertSetOpArm(types, res); err != nil {
+		return nil, err
+	}
+	rows := res.Rows
+	for i, arm := range s.Union {
+		armRes := armRes[i]
+		if err := convertSetOpArm(types, armRes); err != nil {
 			return nil, err
 		}
 		switch arm.Op {
@@ -1745,32 +1772,6 @@ func (d *DB) execUnion(s *Select) (*Result, error) {
 	res.Rows = sortLimitRows(rows, keys, s.Offset, s.Limit)
 	res.RowsAffected = 0
 	return res, nil
-}
-
-// unionCoerceArm converts a later UNION arm's text values to the first
-// arm's column type where that type is a concrete non-text one, the way
-// Postgres resolves an unknown literal against its union partner:
-// VALUES ('a'::citext), ('A') is two citexts, so DISTINCT folds them;
-// SELECT date '2024-01-01' UNION ALL SELECT '2024-01-02' is two dates.
-// Only string values convert — a value already of another kind is left
-// for the executor, as before — so a real text column against a typed
-// one fails as invalid input rather than mixing kinds in one column.
-func unionCoerceArm(types []bytdb.ColType, arm *Result) error {
-	for c, t := range types {
-		if !concrete(t) || t == bytdb.TString || c >= len(arm.Types) || arm.Types[c] != bytdb.TString {
-			continue
-		}
-		for _, row := range arm.Rows {
-			if s, ok := row[c].(string); ok {
-				v, err := coerceLit(s, t)
-				if err != nil {
-					return err
-				}
-				row[c] = v
-			}
-		}
-	}
-	return nil
 }
 
 // execSelectDistinct runs a SELECT DISTINCT of any shape (plain,

@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/rohanthewiz/bytdb"
+	"github.com/rohanthewiz/serr"
 )
 
 // StmtInfo describes a prepared statement without executing it — what
@@ -199,16 +200,12 @@ func (d *DB) describeInto(st Statement, note func(any, bytdb.ColType), info *Stm
 			return err
 		}
 		lk = dd.shapeLookup(dd.e.TableShared)
+		// A UNION's names are its first arm's and its types are
+		// resolved across every arm (describeSelect, N-070); each arm
+		// contributes its parameter positions.
 		res := &Result{}
 		if err := describeSelect(lk, st, note, res); err != nil {
 			return err
-		}
-		// A UNION's shape is its first arm's; later arms only
-		// contribute parameter positions.
-		for _, arm := range st.Union {
-			if err := describeSelect(lk, arm.Sel, note, &Result{}); err != nil {
-				return err
-			}
 		}
 		info.Cols, info.Types = res.Cols, res.Types
 	}
@@ -232,9 +229,44 @@ func describeReturning(sc *scope, r *Returning, info *StmtInfo) error {
 	return nil
 }
 
-// describeSelect infers one SELECT core's parameter types and output
-// shape without executing it.
+// describeSelect infers a SELECT's parameter types and output shape
+// without executing it. For a set-operation chain (UNION, INTERSECT,
+// EXCEPT, VALUES) the column names are the first arm's and the types
+// are resolved across all arms by setOpTypes, exactly as execUnion
+// resolves them, so a statement's Describe, a CTE's static shape and
+// a view's shape all match the rows execution produces (N-070).
+// Before N-070 only the first arm's types were reported, and SELECT 1
+// UNION SELECT 2.5 described as bigint while its rows were numeric.
 func describeSelect(lk tableLookup, st *Select, note func(any, bytdb.ColType), res *Result) error {
+	if err := describeCore(lk, st, note, res); err != nil {
+		return err
+	}
+	if len(st.Union) == 0 {
+		return nil
+	}
+	armTypes := make([][]bytdb.ColType, 1, len(st.Union)+1)
+	armTypes[0] = res.Types
+	for _, arm := range st.Union {
+		ar := &Result{}
+		if err := describeCore(lk, arm.Sel, note, ar); err != nil {
+			return err
+		}
+		if len(ar.Cols) != len(res.Cols) {
+			return serr.New("each " + arm.Op.String() + " query must have the same number of columns")
+		}
+		armTypes = append(armTypes, ar.Types)
+	}
+	types, err := setOpTypes(armTypes, chainOps(st.Union), true)
+	if err != nil {
+		return err
+	}
+	res.Types = types
+	return nil
+}
+
+// describeCore infers one SELECT core's parameter types and output
+// shape without executing it; a chain's arms are describeSelect's.
+func describeCore(lk tableLookup, st *Select, note func(any, bytdb.ColType), res *Result) error {
 	// LIMIT/OFFSET counts are integers by definition; declaring the
 	// type here lets wire drivers that encode bindings by the described
 	// OID send them as int8 rather than text.

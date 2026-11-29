@@ -259,8 +259,9 @@ func typeRowExpr(sc *scope, ex Expr) (Expr, error) {
 // --- SELECT ---
 
 // sel types one SELECT (its WITH entries, body and UNION arms) and
-// returns the output column types of its first core, where they can be
-// determined ("" otherwise).
+// returns its output column types, where they can be determined (""
+// otherwise): the core's, or for a set-operation chain the types
+// resolved across every arm (setOpTypes).
 func (t *typer) sel(s *Select, outer *tscope) (*Select, []bytdb.ColType, error) {
 	if s == nil {
 		return nil, nil, nil
@@ -310,14 +311,25 @@ func (t *typer) sel(s *Select, outer *tscope) (*Select, []bytdb.ColType, error) 
 	if len(s.Union) > 0 {
 		arms := make([]UnionArm, len(s.Union))
 		armsChanged := false
+		// The chain's output types are resolved across every arm
+		// (N-070), so a scalar subquery over SELECT 1 UNION SELECT 2.5
+		// types as numeric, as its rows will be. Non-strict: a column
+		// the pass cannot settle resolves to "", and a mismatch is left
+		// for execUnion to refuse in its own words.
+		armTypes := make([][]bytdb.ColType, 1, len(s.Union)+1)
+		armTypes[0] = types
 		for i, arm := range s.Union {
-			typed, _, err := t.sel(arm.Sel, outer)
+			typed, at, err := t.sel(arm.Sel, outer)
 			if err != nil {
 				return nil, nil, err
 			}
 			arms[i] = arm
 			arms[i].Sel = typed
 			armsChanged = armsChanged || typed != arm.Sel
+			armTypes = append(armTypes, at)
+		}
+		if types != nil {
+			types, _ = setOpTypes(armTypes, nil, false)
 		}
 		if armsChanged {
 			newUnion = arms

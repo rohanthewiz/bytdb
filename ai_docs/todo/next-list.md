@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-071
+**Next ID:** N-072
 
 ## Open
 
@@ -151,22 +151,12 @@ and N-049 are closed.
   extremes, with its own arithmetic rules). `SET intervalstyle` other
   than postgres is refused (22023) rather than printing the wrong style,
   and `to_char` takes timestamps only.
-- **N-070** · raised `2026-1128-2058-n059-numeric-digit-strings` · value medium
-  **UNION and VALUES don't resolve a common type across arms.** The
-  output column takes the first arm's type, and a row of another type
-  then fails at the wire encoder with "result value does not match its
-  column type" (XX000) after the first row has been sent: `SELECT 1
-  UNION SELECT 1.5`, `SELECT 1::numeric UNION SELECT 2.5::float8` (and
-  the reverse), `SELECT 1 UNION SELECT 2.5::float8`, `VALUES (1), (2.5)`
-  and `VALUES (1.5::numeric), (2.5::float8)` all fail. Postgres resolves
-  the arms to a common type (select_common_type: int + numeric →
-  numeric, numeric + float8 → float8) and casts each arm. `SELECT 1.5
-  UNION SELECT 1` works because N-053 made a later arm's untyped literal
-  take the first arm's type. A seven-arm UNION mixing 1, 1.0, 1.00::float8,
-  NaN (numeric and float8), 2.5 and 2.50::float8 returns 4 rows where
-  resolution to float8 would give 3; that is probably the same gap.
-  Identical on v0.25.0 and with N-059, so not a regression. Found by
-  N-059's wire check.
+- **N-071** · raised `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts` · value low
+  **`WITH x AS (VALUES ...)` is a syntax error.** A CTE body must start
+  with SELECT here ("syntax error at or near \"values\""), where
+  Postgres takes any query, VALUES included: `WITH v(x) AS (VALUES (1),
+  (2)) SELECT * FROM v`. `FROM (VALUES ...) AS v(x)` works, and is the
+  workaround. Found while testing N-070.
 
 ## Validate
 
@@ -281,6 +271,29 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-070** · raised `2026-1128-2058-n059-numeric-digit-strings` · closed
+  2026-11-28, `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts`. **UNION and VALUES
+  resolve a common type across arms.** New `sql/setoptype.go`:
+  `setOpTypes` picks each column's type from every arm (text and NULL
+  adopt the others' type; integer → numeric → float8, date →
+  timestamp, bit → varbit; anything else is refused as "UNION types X
+  and Y cannot be matched", mapped to 42804 in `pgwire/errors.go`), and
+  `convertSetOpArm` casts each arm through `castValFrom`, copying rows
+  rather than writing into them (a CTE's rows can be shared). The one
+  resolver serves `execUnion` (which now runs every arm before
+  combining), `describeSelect` (so Describe, CTE and view shapes match
+  execution) and the typer (a scalar subquery over a chain types as the
+  resolved type). The old `unionCoerceArm` rule is rule 1, now also
+  applied to the first arm (`SELECT '5' UNION SELECT 1` is two
+  integers). Every case in the item passes, and the seven-arm UNION
+  returns 3 rows. Tests: `sql/setoptype_test.go` (rules, execution
+  values and Go kinds, dedup and INTERSECT/EXCEPT after conversion,
+  Describe = Exec for chains, CTEs, derived tables and a view; rows not
+  mutated) and `pgwire/setop_types_test.go` (pgx, extended and simple
+  protocol: column OIDs and values; 42804 refusals). A mutation that
+  restores first-arm typing fails the wire test with the original
+  XX000. `go test ./...` (root, pgwire), gofmt, vet and staticcheck
+  v0.8.2 are clean. Documented in `docs/features.md`.
 - **N-059** · raised `2026-1117-2221-n050-numeric-small-coefficient` · closed
   2026-11-28, `2026-1128-2058-n059-numeric-digit-strings`. **Numeric digit strings left on two
   paths.** Measured first, as the item asked: new benchmarks for GROUP
