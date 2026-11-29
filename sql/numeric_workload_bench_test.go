@@ -146,3 +146,51 @@ func benchFetch(b *testing.B, t string) {
 
 func BenchmarkNumericFetch10k(b *testing.B)      { benchFetch(b, "li") }
 func BenchmarkNumericFetch10kFloat(b *testing.B) { benchFetch(b, "lif") }
+
+// Grouping, DISTINCT and hash joins on a numeric column (N-059). Each
+// row's key goes hashKey → tuple.Encode → the value's mantissa digits,
+// so these measure the per-value cost of that encoding next to the same
+// queries over float8. discount has 11 values (one group each), price
+// is nearly unique per row (a group per row), and the join builds a
+// hash table over 100k price keys and probes it 100k times. discount's
+// 0.00 and price's whole-dollar values are integral and fold to int64
+// in hashNorm; every other value reaches the decimal encoder.
+//
+// Measured 2026-11-28 (Apple M4, -count 6, means), before and after
+// N-059 (the mantissa digits on the stack, and hashKey no longer
+// re-boxing or copying a key it leaves unchanged):
+//
+//	                  before     after    float8 after   allocs/row before → after
+//	GROUP BY, 11      24.0 ms   21.5 ms    16.5 ms        7.0 → 5.2
+//	GROUP BY, ~100k   53.0 ms   49.2 ms    43.9 ms       12.0 → 9.0
+//	count(DISTINCT)   30.9 ms   27.6 ms    22.7 ms        8.0 → 5.0
+//	hash join         64.8 ms   63.6 ms    53.8 ms         14 → 12   (per probe row)
+//
+// discount's mantissas are one digit, and Go converts a one-byte slice
+// to a string without allocating, so on GROUP BY discount the win is
+// the hashKey half alone. float8 gains from that half too (it was
+// 18.4, 46.3 and 24.4 ms on the first three).
+func BenchmarkNumericGroupByFew(b *testing.B) {
+	benchLI(b, `SELECT discount, count(*) FROM li GROUP BY discount`)
+}
+func BenchmarkNumericGroupByFewFloat(b *testing.B) {
+	benchLI(b, `SELECT discount, count(*) FROM lif GROUP BY discount`)
+}
+func BenchmarkNumericGroupByMany(b *testing.B) {
+	benchLI(b, `SELECT price, count(*) FROM li GROUP BY price`)
+}
+func BenchmarkNumericGroupByManyFloat(b *testing.B) {
+	benchLI(b, `SELECT price, count(*) FROM lif GROUP BY price`)
+}
+func BenchmarkNumericDistinct(b *testing.B) {
+	benchLI(b, `SELECT count(DISTINCT price) FROM li`)
+}
+func BenchmarkNumericDistinctFloat(b *testing.B) {
+	benchLI(b, `SELECT count(DISTINCT price) FROM lif`)
+}
+func BenchmarkNumericHashJoin(b *testing.B) {
+	benchLI(b, `SELECT count(*) FROM li a JOIN li b ON a.price = b.price`)
+}
+func BenchmarkNumericHashJoinFloat(b *testing.B) {
+	benchLI(b, `SELECT count(*) FROM lif a JOIN lif b ON a.price = b.price`)
+}

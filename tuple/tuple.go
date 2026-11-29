@@ -249,7 +249,13 @@ func appendDecimal(buf []byte, mask byte, d decimal.Decimal, withScale bool) []b
 		tag = tagDecimalScaled
 	}
 	buf = append(buf, tag^mask)
-	neg, digits, exp := d.Mantissa()
+	// The digits go to a stack array (N-059): this runs once per numeric
+	// value per key or stored row, and Mantissa's string was the one
+	// allocation left in it for a small-form value. A coefficient of
+	// more than 40 digits grows the slice onto the heap, which is rare
+	// and no worse than the string was.
+	var da [40]byte
+	digits, neg, exp := d.AppendMantissa(da[:0])
 	switch {
 	case d.IsNaN():
 		buf = append(buf, decNaN^mask)
@@ -257,7 +263,7 @@ func appendDecimal(buf []byte, mask byte, d decimal.Decimal, withScale bool) []b
 		buf = append(buf, decPosInf^mask)
 	case d.IsInf(-1):
 		buf = append(buf, decNegInf^mask)
-	case digits == "":
+	case len(digits) == 0:
 		buf = append(buf, decZero^mask)
 	default:
 		// inv flips the magnitude bytes of a negative value so that its

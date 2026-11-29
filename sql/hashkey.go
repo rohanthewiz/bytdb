@@ -45,47 +45,57 @@ import (
 // are numbers never holds bytes, so it cannot collide.
 var nanKey = []byte("\xff\xffNaN")
 
-// hashNorm is one value's canonical key form.
-func hashNorm(v any) any {
+// hashNorm is one value's canonical key form, and whether that differs
+// from v.
+//
+// A value that needs no change comes back as v itself with changed
+// false, not as the unwrapped d or f: converting those back to any
+// boxes a fresh copy (24 bytes for a Decimal), and changed false lets
+// hashKey skip copying the key slice. Both were an allocation per row
+// on every GROUP BY, DISTINCT or partition key holding a non-integral
+// numeric or float8 (N-059).
+func hashNorm(v any) (norm any, changed bool) {
 	if d, ok := v.(bytdb.Decimal); ok {
 		if !d.IsFinite() {
 			if d.IsNaN() {
-				return nanKey
+				return nanKey, true
 			}
-			return d.Float64() // ±Inf
+			return d.Float64(), true // ±Inf
 		}
 		if d.IsInteger() {
 			if n, ok := d.Int64(); ok {
-				return n
+				return n, true
 			}
 		}
-		return d
+		return v, false
 	}
 	f, ok := v.(float64)
 	if !ok {
-		return v
+		return v, false
 	}
 	switch {
 	case math.IsNaN(f):
-		return nanKey
+		return nanKey, true
 	case f == math.Trunc(f) && f >= -(1<<63) && f < 1<<63:
-		return int64(f)
+		return int64(f), true
 	}
-	return f
+	return v, false
 }
 
-// hashKey encodes vals as one map key under SQL equality.
+// hashKey encodes vals as one map key under SQL equality. vals is
+// often the caller's row or key slice, so it is never written: the
+// first value that changes under hashNorm switches to a copy.
 func hashKey(vals ...any) ([]byte, error) {
 	norm := vals
 	for i, v := range vals {
-		_, isFloat := v.(float64)
-		_, isDec := v.(bytdb.Decimal)
-		if isFloat || isDec {
-			if &norm[0] == &vals[0] {
-				norm = append([]any(nil), vals...) // copy before the first change
-			}
-			norm[i] = hashNorm(v)
+		nv, changed := hashNorm(v)
+		if !changed {
+			continue
 		}
+		if &norm[0] == &vals[0] {
+			norm = append([]any(nil), vals...) // copy before the first change
+		}
+		norm[i] = nv
 	}
 	return tuple.Encode(norm...)
 }

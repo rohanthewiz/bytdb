@@ -1400,21 +1400,53 @@ var float64pow10 = [...]float64{
 // scale). Zero returns ("", 0), and so does a special value, which has
 // no digits: an encoder checks IsFinite first and writes its own
 // marker (package tuple has a class byte for each).
+//
+// It is AppendMantissa's digits as a string, so it allocates that
+// string; an encoder that only reads the digits (package tuple) calls
+// AppendMantissa with a stack buffer instead.
 func (d Decimal) Mantissa() (neg bool, digits string, exp int) {
+	var a [20]byte // every small-form coefficient fits; a wide one grows past it
+	out, neg, exp := d.AppendMantissa(a[:0])
+	return neg, string(out), exp
+}
+
+// AppendMantissa is Mantissa that appends the digits to buf rather than
+// returning them as a new string: the digits are out[len(buf):], and
+// out is buf itself whenever they fit its capacity. Zero and the
+// special values append nothing and return (buf, false, 0).
+//
+// This is the per-value step of every numeric key and stored value
+// (package tuple: GROUP BY, DISTINCT and hash-join keys, index keys,
+// row encoding), so the small form does it with no allocation at all
+// given a buffer of 19 bytes or more. The wide form still allocates
+// inside big.Int's formatting, once.
+func (d Decimal) AppendMantissa(buf []byte) (out []byte, neg bool, exp int) {
 	if d.IsZero() || d.kind != finite {
-		return false, "", 0
+		return buf, false, 0
 	}
+	start := len(buf)
 	if d.isSmall() {
-		// The digits come from the stack; only the trimmed string the
-		// caller keeps is allocated.
-		var a [20]byte
-		full := strconv.AppendUint(a[:0], absU64(d.small), 10)
-		exp = len(full) - int(d.scale)
-		return d.small < 0, string(bytes.TrimRight(full, "0")), exp
+		neg = d.small < 0
+		buf = strconv.AppendUint(buf, absU64(d.small), 10)
+	} else {
+		// big.Int's Append writes a '-' ahead of a negative value's
+		// digits; formatting d.wide directly (rather than a copy made
+		// positive with Abs, as Text needs) saves that copy, so the
+		// sign is shifted out of the buffer instead.
+		neg = d.wide.Sign() < 0
+		buf = d.wide.Append(buf, 10)
+		if neg {
+			copy(buf[start:], buf[start+1:])
+			buf = buf[:len(buf)-1]
+		}
 	}
-	full := new(big.Int).Abs(d.wide).Text(10)
-	exp = len(full) - int(d.scale)
-	return d.wide.Sign() < 0, strings.TrimRight(full, "0"), exp
+	// exp counts the integer digits (negative: the zeros between the
+	// point and the first digit), so it is taken from the full digit
+	// count before the trailing zeros, which only the scale accounts
+	// for, are trimmed off. The coefficient is nonzero, so its leading
+	// digit is too and the trim stops before start.
+	exp = len(buf) - start - int(d.scale)
+	return bytes.TrimRight(buf, "0"), neg, exp
 }
 
 // FromMantissaU64 is FromMantissa for a mantissa already parsed into

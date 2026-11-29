@@ -12,6 +12,7 @@ import (
 	"math"
 	"math/big"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -141,6 +142,15 @@ func checkUnary(t *testing.T, a Decimal) {
 	xneg, xdigits, xexp := w.Mantissa()
 	if neg != xneg || digits != xdigits || exp != xexp {
 		t.Fatalf("Mantissa(%s) = %v,%q,%d, wide path %v,%q,%d", name, neg, digits, exp, xneg, xdigits, xexp)
+	}
+	// AppendMantissa (N-059), on both forms, keeps a prefix that ends in
+	// '0' (the trailing-zero trim must stop at the digits' start) and
+	// appends exactly Mantissa's digits.
+	for _, v := range []Decimal{a, w} {
+		out, aneg, aexp := v.AppendMantissa([]byte("p0"))
+		if string(out) != "p0"+digits || aneg != neg || aexp != exp {
+			t.Fatalf("AppendMantissa(%s) = %q,%v,%d, want %q,%v,%d", name, out, aneg, aexp, "p0"+digits, neg, exp)
+		}
 	}
 	back, err := FromMantissa(neg, digits, exp, a.scale)
 	sameResult(t, "FromMantissa(Mantissa("+name+"))", back, err, a, nil)
@@ -277,4 +287,57 @@ func FuzzSmallMatchesWide(f *testing.F) {
 		checkBinary(t, a, b)
 		checkBinary(t, b, a)
 	})
+}
+
+// TestAppendMantissa (N-059) checks the mantissa against the text form,
+// an oracle independent of both coefficient paths: the digits of
+// String() with the sign, the point and the leading and trailing zeros
+// removed, and exp the number of integer digits, or minus the zeros
+// between the point and the first digit. It covers wide values beyond
+// smallValues' reach, both signs, and a long run of zeros on each side.
+func TestAppendMantissa(t *testing.T) {
+	for _, s := range []string{
+		"1", "-1", "10", "100.00", "0.001", "-0.0010", "1234567.89", "-900.47",
+		"9223372036854775807", "-9223372036854775808", "9223372036854775808",
+		"123456789012345678901234567890", "-123456789012345678901234567890.123456789000",
+		"100000000000000000000000000000000000000000000", "0.000000000000000000000000000000000000000000001",
+		"-50000000000000000000000.000000000000000000000000005",
+	} {
+		d := MustParse(s)
+		txt := strings.TrimPrefix(d.String(), "-")
+		intPart, frac, _ := strings.Cut(txt, ".")
+		intPart = strings.TrimLeft(intPart, "0")
+		wantExp := len(intPart)
+		all := intPart + frac
+		if intPart == "" {
+			lead := len(frac) - len(strings.TrimLeft(frac, "0"))
+			wantExp = -lead
+			all = frac[lead:]
+		}
+		want := strings.TrimRight(all, "0")
+		out, neg, exp := d.AppendMantissa(nil)
+		if string(out) != want || neg != (d.Sign() < 0) || exp != wantExp {
+			t.Errorf("AppendMantissa(%s) = %q,%v,%d, want %q,%v,%d", s, out, neg, exp, want, d.Sign() < 0, wantExp)
+		}
+	}
+	// Zero (at any scale) and the special values append nothing.
+	for _, d := range []Decimal{{}, MustParse("0.000"), NaN(), Inf(1), Inf(-1)} {
+		if out, neg, exp := d.AppendMantissa([]byte("p")); string(out) != "p" || neg || exp != 0 {
+			t.Errorf("AppendMantissa(%s) = %q,%v,%d, want \"p\",false,0", d, out, neg, exp)
+		}
+	}
+}
+
+// TestAppendMantissaNoAlloc pins the point of AppendMantissa: a small
+// value's digits written to a caller's buffer allocate nothing.
+func TestAppendMantissaNoAlloc(t *testing.T) {
+	vals := []Decimal{MustParse("-922337203685477580.7"), MustParse("900.47"), MustParse("0.05")}
+	var buf [20]byte
+	if n := testing.AllocsPerRun(100, func() {
+		for _, d := range vals {
+			d.AppendMantissa(buf[:0])
+		}
+	}); n != 0 {
+		t.Fatalf("AppendMantissa allocated %v times per run on small values", n)
+	}
 }

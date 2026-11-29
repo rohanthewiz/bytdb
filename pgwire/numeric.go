@@ -31,7 +31,6 @@ package pgwire
 import (
 	"encoding/binary"
 	"math/big"
-	"strings"
 
 	"github.com/rohanthewiz/bytdb"
 	"github.com/rohanthewiz/bytdb/decimal"
@@ -55,6 +54,27 @@ const (
 )
 
 // appendNumericBinary appends d in numeric's binary format.
+//
+// The base-10000 groups are read off d's text form, rendered into a
+// stack array: for a small-form value (up to 18 significant digits,
+// every numeric(15,2) amount) AppendText allocates nothing, and neither
+// does anything below, so a binary-format numeric costs only dst's own
+// growth (N-059). It used to go through Coef (a big.Int), Text (a
+// string) and string concatenation for the padding, several
+// allocations per value on the path pgx takes by default. AppendText is
+// API the released bytdb already has, so a GOWORK=off pgwire build
+// keeps compiling against its pinned version.
+//
+// The text is "-"? int "." frac, with exactly Scale digits in frac and
+// at least "0" in int. The decimal point is always a group boundary, so
+// the integer digits are left-padded to whole groups and the fraction
+// right-padded:
+//
+//	1234567.89  →  0123 4567 . 8900  →  groups 123, 4567, 8900; weight 1
+//	0.0001      →  0000 . 0001       →  groups 0, 1 → leading 0 dropped → 1; weight -1
+//
+// The group count and weight go in the header ahead of the groups, so
+// the header is written with zeros and patched once the groups are out.
 func appendNumericBinary(dst []byte, d bytdb.Decimal) []byte {
 	switch {
 	case d.IsNaN():
@@ -64,53 +84,74 @@ func appendNumericBinary(dst []byte, d bytdb.Decimal) []byte {
 	case d.IsInf(-1):
 		return appendNumericHeader(dst, 0, 0, numericNInf, infDscale)
 	}
+	scale := int(d.Scale())
+	if d.IsZero() {
+		return appendNumericHeader(dst, 0, 0, numericPos, uint16(scale))
+	}
 	sign := uint16(numericPos)
 	if d.Sign() < 0 {
 		sign = numericNeg
 	}
-	scale := int(d.Scale())
-	c := d.Coef()
-	digits := c.Abs(c).Text(10)
-	if d.IsZero() {
-		return appendNumericHeader(dst, 0, 0, numericPos, uint16(scale))
+	// 64 bytes hold any small-form value at a typical scale; a wide or
+	// very long one grows txt onto the heap, which is rare and costs no
+	// more than the old path did.
+	var ta [64]byte
+	txt := d.AppendText(ta[:0])
+	if txt[0] == '-' {
+		txt = txt[1:]
 	}
-	// Split at the decimal point, then pad each side to whole groups:
-	// the integer part on the left, the fraction on the right.
-	intPart, frac := "", digits
-	if len(digits) > scale {
-		intPart, frac = digits[:len(digits)-scale], digits[len(digits)-scale:]
-	} else {
-		frac = strings.Repeat("0", scale-len(digits)) + digits
+	intPart, frac := txt, txt[:0]
+	if scale > 0 {
+		intPart, frac = txt[:len(txt)-scale-1], txt[len(txt)-scale:]
 	}
-	if r := len(intPart) % nbaseDigits; r != 0 {
-		intPart = strings.Repeat("0", nbaseDigits-r) + intPart
-	}
-	if r := len(frac) % nbaseDigits; r != 0 {
-		frac += strings.Repeat("0", nbaseDigits-r)
-	}
-	all := intPart + frac
-	groups := make([]uint16, 0, len(all)/nbaseDigits)
-	for i := 0; i < len(all); i += nbaseDigits {
-		g := uint16(0)
-		for _, c := range all[i : i+nbaseDigits] {
-			g = g*10 + uint16(c-'0')
+
+	hdr := len(dst)
+	dst = appendNumericHeader(dst, 0, 0, sign, uint16(scale))
+	// lpad is the integer part's left padding: the zero digits that make
+	// it a whole number of groups. weight is the power of 10000 of the
+	// first (padded) group; each leading zero group dropped lowers it.
+	lpad := (nbaseDigits - len(intPart)%nbaseDigits) % nbaseDigits
+	weight := (lpad+len(intPart))/nbaseDigits - 1
+	ngroups := 0
+	// emit writes one complete group, skipping leading zero groups. A
+	// non-escaping closure: it captures by reference without a heap
+	// allocation.
+	emit := func(g uint16) {
+		if ngroups == 0 && g == 0 {
+			weight--
+			return
 		}
-		groups = append(groups, g)
-	}
-	weight := len(intPart)/nbaseDigits - 1
-	// Drop leading zero groups (each moves the weight down one) and
-	// trailing zero groups (dscale still says how many decimals show).
-	for len(groups) > 0 && groups[0] == 0 {
-		groups = groups[1:]
-		weight--
-	}
-	for len(groups) > 0 && groups[len(groups)-1] == 0 {
-		groups = groups[:len(groups)-1]
-	}
-	dst = appendNumericHeader(dst, len(groups), weight, sign, uint16(scale))
-	for _, g := range groups {
 		dst = binary.BigEndian.AppendUint16(dst, g)
+		ngroups++
 	}
+	// The padding counts as digits already in the first group, so the
+	// integer part ends exactly on a group boundary (k back to 0) and
+	// the fraction starts a fresh group.
+	g, k := uint16(0), lpad
+	for _, part := range [2][]byte{intPart, frac} {
+		for _, c := range part {
+			g = g*10 + uint16(c-'0')
+			if k++; k == nbaseDigits {
+				emit(g)
+				g, k = 0, 0
+			}
+		}
+	}
+	if k > 0 {
+		// The fraction's last group, right-padded with zeros.
+		for ; k < nbaseDigits; k++ {
+			g *= 10
+		}
+		emit(g)
+	}
+	// Trailing zero groups are not sent: dscale already says how many
+	// decimals show. The value is nonzero, so at least one group stays.
+	for ngroups > 0 && binary.BigEndian.Uint16(dst[len(dst)-2:]) == 0 {
+		dst = dst[:len(dst)-2]
+		ngroups--
+	}
+	binary.BigEndian.PutUint16(dst[hdr:], uint16(int16(ngroups)))
+	binary.BigEndian.PutUint16(dst[hdr+2:], uint16(int16(weight)))
 	return dst
 }
 

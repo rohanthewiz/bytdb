@@ -648,3 +648,19 @@ func TestCITextForms(t *testing.T) {
 		t.Fatalf("skip key form: %v", err)
 	}
 }
+
+// TestDecimalEncodeNoAlloc (N-059): encoding a small-form decimal, as a
+// key or a stored value, allocates nothing beyond the caller's buffer.
+// Its mantissa digits used to be a string per value, which every GROUP
+// BY, DISTINCT and hash-join key on a numeric column paid for.
+func TestDecimalEncodeNoAlloc(t *testing.T) {
+	vals := []any{decimal.MustParse("900.47"), decimal.MustParse("-0.05"), decimal.MustParse("-922337203685477580.7")}
+	buf := make([]byte, 0, 128)
+	for name, enc := range map[string]func([]byte, ...any) ([]byte, error){
+		"Append": Append, "AppendValue": AppendValue, "AppendDesc": AppendDesc,
+	} {
+		if n := testing.AllocsPerRun(100, func() { buf, _ = enc(buf[:0], vals...) }); n != 0 {
+			t.Errorf("%s allocated %v times per run", name, n)
+		}
+	}
+}
