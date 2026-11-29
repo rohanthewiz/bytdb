@@ -84,7 +84,9 @@ func (s *seqSession) currval(name string) (any, error) {
 // identitySeqName is the implied sequence name of an identity column,
 // matching the nextval('...') default information_schema reports.
 func identitySeqName(table, column string) string {
-	return table + "_" + column + "_seq"
+	// Postgres's ChooseRelationName(table, column, "seq"), shortened to
+	// 63 bytes by makeObjectName's rule (N-063).
+	return bytdb.MakeObjectName(table, column, "seq")
 }
 
 // identityBySeqName resolves an implied identity sequence name (with an
@@ -98,7 +100,10 @@ func identityBySeqName(e *bytdb.Engine, name string) (table, column string, ok b
 		return "", "", false
 	}
 	for _, tn := range e.Tables() {
-		if !strings.HasPrefix(name, tn+"_") {
+		// A cheap filter: a generated name starts with its table's name,
+		// or (N-063) with a prefix of it when makeObjectName shortened a
+		// long one, so the first byte must match.
+		if tn == "" || name[0] != tn[0] {
 			continue
 		}
 		desc := e.TableShared(tn)

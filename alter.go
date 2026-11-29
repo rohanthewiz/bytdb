@@ -257,7 +257,7 @@ func (e *Engine) SetPrimaryKey(table string, cols ...string) error {
 // PKConstraintName is the name bytdb reports for a table's primary-key
 // constraint, following Postgres's default: <table>_pkey. There is no
 // stored name — the key is structural — so a rename carries it along.
-func PKConstraintName(table string) string { return table + "_pkey" }
+func PKConstraintName(table string) string { return MakeObjectName(table, "", "pkey") }
 
 // rebuildTable re-derives a table's entire key space — rows and every
 // secondary index — from its current rows under a new descriptor.

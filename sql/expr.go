@@ -1874,7 +1874,7 @@ func indexdef(d *DB, oid int64, colNo int64) any {
 		unique := false
 		found := false
 		if oid == indexOID(desc.ID, 0) {
-			name, cols, unique, found = desc.Name+"_pkey", desc.PKCols, true, true
+			name, cols, unique, found = bytdb.PKConstraintName(desc.Name), desc.PKCols, true, true
 		} else {
 			for _, ix := range desc.Indexes {
 				if oid == indexOID(desc.ID, ix.ID) {

@@ -912,7 +912,12 @@ func (d *DB) dispatch(st Statement, args []any) (*Result, error) {
 			}
 			idxName := u.Name
 			if idxName == "" {
-				idxName = s.Table + "_" + strings.Join(u.Cols, "_") + "_key"
+				// table_cols_key, shortened to 63 bytes and numbered past
+				// a taken name like every generated name (N-063). The
+				// table exists by now, so freeIndexName sees the uniques
+				// already created: two that shorten to the same name get
+				// key and key1, as in Postgres.
+				idxName = d.freeIndexName(s.Table, u.Cols, "key")
 			}
 			// CreateIndexCols leaves IndexOnly false: a constraint.
 			if _, err := d.e.CreateIndexCols(s.Table, idxName, true, keys); err != nil {
@@ -1127,7 +1132,7 @@ func (d *DB) dispatch(st Statement, args []any) (*Result, error) {
 		if name == "" {
 			// Postgres's table_cols_key, numbered past a taken name as
 			// its generated names are.
-			name = d.freeIndexName(s.Table, s.Unique.Cols, "_key")
+			name = d.freeIndexName(s.Table, s.Unique.Cols, "key")
 		}
 		if _, err := d.e.CreateIndexCols(s.Table, name, true, keys); err != nil {
 			return nil, err
@@ -1278,22 +1283,25 @@ func (d *DB) dispatch(st Statement, args []any) (*Result, error) {
 // (table_col_idx1, ...) when that name is taken by another relation or
 // by one of the table's indexes.
 func (d *DB) generatedIndexName(table string, cols []string) string {
-	return d.freeIndexName(table, cols, "_idx")
+	return d.freeIndexName(table, cols, "idx")
 }
 
-// freeIndexName is generatedIndexName with the suffix given: "_idx" for
-// an index, "_key" for a UNIQUE constraint's, as Postgres names them.
-func (d *DB) freeIndexName(table string, cols []string, suffix string) string {
-	base := table + "_" + strings.Join(cols, "_") + suffix
+// freeIndexName is generatedIndexName with the label given: "idx" for
+// an index, "key" for a UNIQUE constraint's, as Postgres names them.
+// The name fits in 63 bytes by makeObjectName's rule, and a collision
+// numbers the label (idx1, key2), as ChooseRelationName does, so the
+// parts shrink to make room for the digits (N-063).
+func (d *DB) freeIndexName(table string, cols []string, label string) string {
+	addition := bytdb.NameAddition(cols)
 	taken := func(name string) bool {
 		if desc := d.e.TableShared(table); desc != nil && desc.Index(name) != nil {
 			return true
 		}
 		return d.relationExists(name)
 	}
-	name := base
+	name := bytdb.MakeObjectName(table, addition, label)
 	for i := 1; taken(name); i++ {
-		name = base + strconv.Itoa(i)
+		name = bytdb.MakeObjectName(table, addition, label+strconv.Itoa(i))
 	}
 	return name
 }

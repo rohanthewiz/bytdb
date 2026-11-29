@@ -531,7 +531,7 @@ var sysTables = map[string]*sysTableDef{
 			// index, Postgres's three for a sequence.
 			for _, desc := range d.userDescs() {
 				rel(int64(desc.ID), desc.Name, "r", true, len(desc.Checks), len(desc.Columns))
-				rel(indexOID(desc.ID, 0), desc.Name+"_pkey", "i", false, 0, len(desc.PKCols))
+				rel(indexOID(desc.ID, 0), bytdb.PKConstraintName(desc.Name), "i", false, 0, len(desc.PKCols))
 				for _, ix := range desc.Indexes {
 					rel(indexOID(desc.ID, ix.ID), ix.Name, "i", false, 0, len(ix.Cols))
 				}

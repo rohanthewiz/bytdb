@@ -41,13 +41,13 @@ func resolveChecks(ct *CreateTable, cols []bytdb.Column) ([]bytdb.CheckDesc, err
 		}
 		name := ck.Name
 		if name == "" {
-			base := ct.Table + "_check"
-			if ck.Col != "" {
-				base = ct.Table + "_" + ck.Col + "_check"
-			}
-			name = base
+			// Postgres's ChooseConstraintName: table_col_check for a
+			// column check, table_check for a table one, numbered in the
+			// label (check1, check2) past a taken name, and shortened to
+			// 63 bytes by makeObjectName's rule (N-063).
+			name = bytdb.MakeObjectName(ct.Table, ck.Col, "check")
 			for n := 1; taken[name]; n++ {
-				name = fmt.Sprintf("%s%d", base, n)
+				name = bytdb.MakeObjectName(ct.Table, ck.Col, fmt.Sprintf("check%d", n))
 			}
 			taken[name] = true
 		}
@@ -191,10 +191,11 @@ func (d *DB) execAddConstraint(s *AddConstraint) (*Result, error) {
 		for _, ck := range desc.Checks {
 			taken[ck.Name] = true
 		}
-		base := s.Table + "_check" // ALTER adds table-level checks only
-		name = base
+		// ALTER adds table-level checks only: table_check, numbered in
+		// the label past a taken name (N-063's makeObjectName rule).
+		name = bytdb.MakeObjectName(s.Table, "", "check")
 		for n := 1; taken[name]; n++ {
-			name = fmt.Sprintf("%s%d", base, n)
+			name = bytdb.MakeObjectName(s.Table, "", fmt.Sprintf("check%d", n))
 		}
 	}
 	// Checks cannot hold subqueries, so evaluation never needs a
@@ -267,7 +268,7 @@ func (d *DB) execDropConstraint(s *DropConstraint) (*Result, error) {
 		}
 	}
 	if !existed {
-		if s.Name == s.Table+"_pkey" {
+		if s.Name == bytdb.PKConstraintName(s.Table) {
 			return nil, serr.New(`cannot drop constraint "`+s.Name+`" of relation "`+s.Table+`"`,
 				"hint", "a bytdb table always has a primary key; replace it with DROP CONSTRAINT "+
 					s.Name+", ADD PRIMARY KEY (...)")

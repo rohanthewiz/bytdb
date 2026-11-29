@@ -250,6 +250,16 @@ ALTER TABLE child DROP CONSTRAINT IF EXISTS child_p_fkey;
 - An unnamed FK is named `table_cols_fkey` from **all** its columns, as in
   Postgres: `FOREIGN KEY (x, y)` on `ch` is `ch_x_y_fkey`, with a numeric
   suffix (`ch_x_y_fkey1`) when that name is taken.
+- Every generated name (`_pkey`, `_key`, `_idx`, `_fkey`, `_check`, and the
+  `_seq` of a serial or identity column) is built by Postgres's
+  `makeObjectName` rule, so it is at most 63 bytes. When the parts are
+  too long, the longer of the table and column parts is shortened first
+  and the label is kept whole, so a migration tool that computes
+  Postgres's name finds bytdb's. The pkey name is derived from the
+  table's name, not stored, so two tables whose names agree in their
+  first 58 bytes get the same `_pkey` name; Postgres would number the
+  second one (`_pkey1`). Identifiers you write are kept at full length,
+  where Postgres truncates them to 63 bytes.
 - `ON DELETE NO ACTION` / `RESTRICT` refuse a parent DELETE while children
   reference it. **`ON DELETE CASCADE`** removes referencing rows transitively
   instead. `ON UPDATE CASCADE` and `SET NULL/DEFAULT` are rejected at parse

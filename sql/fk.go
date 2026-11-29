@@ -429,10 +429,13 @@ func resolveFK(desc *bytdb.TableDesc, def FKDef) (bytdb.FKDesc, error) {
 		// computes Postgres's default can't find to drop. Names already
 		// stored in a descriptor are kept as they are; only new,
 		// unnamed constraints pick up this form.
-		base := desc.Name + "_" + strings.Join(def.Cols, "_") + "_fkey"
-		fkd.Name = base
+		// The name fits in 63 bytes by makeObjectName's rule, and a
+		// collision numbers the label (fkey1), as ChooseConstraintName
+		// does (N-063).
+		cols := bytdb.NameAddition(def.Cols)
+		fkd.Name = bytdb.MakeObjectName(desc.Name, cols, "fkey")
 		for n := 1; taken[fkd.Name]; n++ {
-			fkd.Name = fmt.Sprintf("%s%d", base, n)
+			fkd.Name = bytdb.MakeObjectName(desc.Name, cols, fmt.Sprintf("fkey%d", n))
 		}
 	}
 	return fkd, nil

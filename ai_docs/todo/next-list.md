@@ -62,14 +62,29 @@ and N-049 are closed.
   `pg_enum`. The queries are in atlas's `sql/postgres/inspect.go` and
   `driver.go`. No consumer has asked.
 - **N-063** · raised `2026-1120-1609-n060-multi-column-fk-default-name` · value low
-  **Identifiers aren't truncated to 63 bytes.** Postgres truncates any
-  identifier longer than NAMEDATALEN-1 (63 bytes) with a NOTICE, and
-  `makeObjectName` shortens the parts of a generated name
-  (`table_cols_fkey`, `_key`, `_idx`, `_pkey`) so the whole fits in 63
-  bytes. bytdb keeps every name at full length (`resolveFK` in
-  `sql/fk.go`, `freeIndexName` in `sql/sql.go`), so with long table or
-  column names a migration tool computing Postgres's name misses
-  bytdb's. Noticed while fixing N-060.
+  **Identifiers aren't truncated to 63 bytes (half done; the rest needs
+  a decision).** **Done 2026-11-29**
+  (`2026-1129-0010-n063-n067-generated-names-bit-aggregates`): every
+  generated name (`_pkey`, `_key`, `_idx`, `_fkey`, `_check`, `_seq`)
+  goes through `bytdb.MakeObjectName`, a port of makeObjectName (the
+  longer part shrinks first, UTF-8 clipped, the label kept whole, the
+  collision number in the label), so it fits in 63 bytes as
+  Postgres's does. **Still open: truncating identifiers that are
+  written.** Postgres's scanner truncates any identifier over 63 bytes
+  with a NOTICE (42622). bytdb has always accepted longer names and
+  stored them whole. If the lexer starts truncating, an existing table,
+  column, index or constraint whose name is over 63 bytes becomes
+  unreachable: the truncated name no longer matches it, and not even
+  DROP or RENAME can name it. **Question for the user:**
+  (a) Truncate in the lexer like Postgres, and resolve a name that
+  matches nothing against stored names by their 63-byte prefix, so old
+  objects stay reachable (recommended, if you want Postgres's
+  behaviour). (b) Truncate only names in CREATE and RENAME, so new
+  objects fit and old ones keep their names. (c) Leave written names
+  alone; Postgres's rule then matters only to DDL that relies on
+  truncation, which is rare. The NOTICE also needs a path from the
+  parser to the Result (the parse cache can carry it). Prepared
+  statements would not show it.
 - **N-065** · raised `2026-1125-1326-n053-interval-money-citext-bit` · value low
   **EXTRACT returns float8, Postgres 14+ returns numeric.** EXTRACT
   lowers to date_part, so `extract(epoch from ts)` and, since N-053,
