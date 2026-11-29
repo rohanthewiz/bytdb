@@ -519,6 +519,8 @@ func (t *typer) aggType(fn AggFunc, star bool, arg bytdb.ColType, _ ColRef) bytd
 		return typ
 	}
 	switch fn {
+	case AggBitAnd, AggBitOr, AggBitXor:
+		return sumAvgType(fn, arg) // bit for bit strings, else the argument's
 	case AggSum, AggAvg:
 		if concrete(arg) {
 			return sumAvgType(fn, arg)

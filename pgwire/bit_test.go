@@ -7,9 +7,11 @@ package pgwire_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -56,5 +58,37 @@ func TestBitOverWire(t *testing.T) {
 		join pg_class c on c.oid = a.attrelid where c.relname = 'b' and a.attname = 'f'`).Scan(&oid, &typ); err != nil ||
 		oid != 1560 || typ != "bit(10)" {
 		t.Errorf("catalog: %d %q %v", oid, typ, err)
+	}
+}
+
+// TestBitAggOverlayOverWire (N-067): the bitwise aggregates and overlay
+// over pgx, binary bit results included, and their error codes.
+func TestBitAggOverlayOverWire(t *testing.T) {
+	ctx := context.Background()
+	c := connect(t, startServer(t))
+	mustExec(t, c, `create table bagg (id int primary key, i int, x bit(4))`)
+	mustExec(t, c, `insert into bagg values (1, 12, B'1100'), (2, 10, B'1010'), (3, 6, B'0110')`)
+	var and, or, xor int64
+	var bx pgtype.Bits
+	if err := c.QueryRow(ctx, `select bit_and(i), bit_or(i), bit_xor(i), bit_or(x) from bagg`).Scan(&and, &or, &xor, &bx); err != nil {
+		t.Fatal(err)
+	}
+	if and != 0 || or != 14 || xor != 0 || bx.Len != 4 || bx.Bytes[0] != 0xE0 {
+		t.Errorf("aggregates: %d %d %d %+v", and, or, xor, bx)
+	}
+	var s string
+	if err := c.QueryRow(ctx, `select overlay('Txxxxas' placing 'hom' from 2 for 4)`).Scan(&s); err != nil || s != "Thomas" {
+		t.Errorf("overlay: %q %v", s, err)
+	}
+	for q, code := range map[string]string{
+		`select overlay('abc' placing 'x' from 0)`:              "22011",
+		`select bit_or(v) from (values (B'101'), (B'11')) t(v)`: "22026",
+		`select bit_and(x::text) from bagg`:                     "42883",
+	} {
+		_, err := c.Exec(ctx, q)
+		var pe *pgconn.PgError
+		if !errors.As(err, &pe) || pe.Code != code {
+			t.Errorf("%s: %v, want %s", q, err, code)
+		}
 	}
 }

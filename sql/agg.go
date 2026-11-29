@@ -64,6 +64,7 @@ type accum struct {
 	numArg  bool // the argument is statically numeric: the total is exact even if only integers arrive
 	sorted  bool // items are in spec.order's order; collect clears it
 	boolVal bool // bool_and / bool_or running result once count > 0
+	bits    any  // bit_and / bit_or / bit_xor running result once count > 0: an int64 or a bit string (N-067)
 	count   int64
 	sumI    int64
 	sumF    float64      // the float inputs only; see floatTotal
@@ -245,6 +246,42 @@ func (a *accum) add(env *exEnv, vals []any) error {
 		default:
 			a.boolVal = a.boolVal || b
 		}
+	case AggBitAnd, AggBitOr, AggBitXor:
+		// The first value starts the fold; each later one combines with
+		// the running value through the scalar operator, so the rules
+		// are the operators' own: integer bits, or bit strings of equal
+		// length ("cannot AND bit strings of different sizes", 22026),
+		// as Postgres's bit_and(bit) uses bitand.
+		switch v.(type) {
+		case int64, string:
+		default:
+			return serr.New(a.fn.name()+" requires an integer or bit string argument", "got", fmt.Sprintf("%T", v))
+		}
+		if a.count == 1 {
+			a.bits = v
+			return nil
+		}
+		op := a.fn.bitOp()
+		if x, ok := v.(int64); ok {
+			y, ok := a.bits.(int64)
+			if !ok {
+				return serr.New(a.fn.name() + " got integers and bit strings mixed")
+			}
+			switch op {
+			case "&":
+				a.bits = x & y
+			case "|":
+				a.bits = x | y
+			default:
+				a.bits = x ^ y
+			}
+			return nil
+		}
+		r, err := bitEval(op, a.bits, v)
+		if err != nil {
+			return err
+		}
+		a.bits = r
 	case AggStringAgg, AggArrayAgg:
 		return a.collect(env, v)
 	}
@@ -425,6 +462,8 @@ func (a *accum) value() any {
 			return nil
 		}
 		return a.boolVal
+	case AggBitAnd, AggBitOr, AggBitXor:
+		return a.bits // nil over zero non-NULL inputs
 	case AggStringAgg:
 		// Over zero non-NULL inputs the result is NULL, not ''. Each
 		// value after the first is preceded by its own row's delimiter.
@@ -985,6 +1024,12 @@ func aggArgCheck(fn AggFunc, arg, sep bytdb.ColType) error {
 		}
 	case AggBoolAnd, AggBoolOr:
 		if concrete(arg) && arg != bytdb.TBool {
+			return noFunc(fn.name(), []bytdb.ColType{arg})
+		}
+	case AggBitAnd, AggBitOr, AggBitXor:
+		// Postgres has them for the integer types and bit (N-067);
+		// bit varying reaches bit's version through its implicit cast.
+		if concrete(arg) && arg != bytdb.TInt && !bitType(arg) {
 			return noFunc(fn.name(), []bytdb.ColType{arg})
 		}
 	case AggArrayAgg:

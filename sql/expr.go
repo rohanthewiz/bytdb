@@ -1450,6 +1450,19 @@ func castVal(env *exEnv, v any, typ string) (any, error) {
 		case string:
 			return bytdb.ParseUUID(x)
 		}
+	case "bytea":
+		// '\x0203'::bytea reads bytea text input as a bytea column does
+		// (coerceLit: the hex form, else the bytes as written). It used
+		// to be "unsupported cast"; overlay's untyped replacement beside
+		// a bytea needs it (N-067).
+		switch x := v.(type) {
+		case nil:
+			return nil, nil
+		case []byte:
+			return x, nil
+		case string:
+			return coerceLit(x, bytdb.TBytes)
+		}
 	case "json", "jsonb":
 		// '{"a":1}'::jsonb validates and canonicalizes — the jsonb
 		// value IS its canonical text (see bytdb.TJSONB), so the cast
@@ -2525,6 +2538,11 @@ func exprType(sc *scope, e Expr) bytdb.ColType {
 // numeric), float otherwise. Other aggregates (MIN, MAX) keep the
 // argument's type.
 func sumAvgType(fn AggFunc, arg bytdb.ColType) bytdb.ColType {
+	if fn.bitOp() != "" && bitType(arg) {
+		// bit_and/or/xor(bit) return bit, for a bit varying argument
+		// too (N-067); over integers they keep the argument's type.
+		return bytdb.TBit
+	}
 	if arg == bytdb.TInterval && (fn == AggSum || fn == AggAvg) {
 		return bytdb.TInterval // interval totals and averages (N-053)
 	}
@@ -2615,6 +2633,8 @@ func castColType(typ string) bytdb.ColType {
 		return bytdb.TDate
 	case "uuid":
 		return bytdb.TUUID
+	case "bytea":
+		return bytdb.TBytes
 	case "money":
 		return bytdb.TMoney
 	case "citext":

@@ -321,6 +321,41 @@ func bitFunc(ret bytdb.ColType, intArgs ...int) func(f *funcCall) (bytdb.ColType
 	}
 }
 
+// overlayType types overlay: a bytea first argument makes it bytea's
+// (the replacement bytea too, an untyped literal read as one), else
+// bitOrText's rule picks the bit or the text version. Positions 2 and 3
+// are integers.
+func overlayType(f *funcCall) (bytdb.ColType, error) {
+	if len(f.types) > 0 && f.types[0] == bytdb.TBytes {
+		for i, t := range f.types {
+			switch {
+			case i >= 2:
+				if !numericOrUnknown(t) {
+					return "", noFunc(f.name, f.types)
+				}
+			case t == tyUnknown:
+				f.castArg(i, "bytea")
+			case t != bytdb.TBytes && t != tyNull:
+				return "", noFunc(f.name, f.types)
+			}
+		}
+		return bytdb.TBytes, nil
+	}
+	return bitOrText(textArgs(bytdb.TString, 2, 3), bytdb.TBit, 2, 3)(f)
+}
+
+// spliceOverlay is text_overlay on a slice: s[:from-1] + r + s[from-1+n:],
+// with both cuts clamped to s the way text_substring clamps them (from
+// is at least 1; a tail before the start of s keeps all of s).
+func spliceOverlay[T any](s, r []T, from, n int64) []T {
+	head := min(from-1, int64(len(s)))
+	tail := max(min(from-1+n, int64(len(s))), 0)
+	out := make([]T, 0, int(head)+len(r)+len(s)-int(tail))
+	out = append(out, s[:head]...)
+	out = append(out, r...)
+	return append(out, s[tail:]...)
+}
+
 // bitOrText types a text function that also takes bit strings: when its
 // first argument is one, every non-integer argument must be one (an
 // untyped literal read as one) and the result is bitRet; otherwise the
@@ -741,6 +776,46 @@ func init() {
 				return "", nil
 			}
 			return string(r[from-1 : end-1]), nil
+		}},
+		// overlay(s placing r from n [for m]) (N-067): s with m
+		// characters from position n replaced by r, m defaulting to r's
+		// length. Text, bit strings (their '0'/'1' text, one byte per
+		// bit, so the same code serves) and bytea, as Postgres defines
+		// textoverlay, bitoverlay and byteaoverlay.
+		//
+		// It is Postgres's text_overlay over runes (or bytes for bytea):
+		// substring(s, 1, n-1) || r || substring(s, n+m). A start before
+		// 1 is refused as Postgres refuses it (the SQL standard defines
+		// OVERLAY through SUBSTRING, hence "negative substring length");
+		// m may be negative, which reaches back before n.
+		"overlay": {min: 3, max: 4, typ: overlayType, eval: func(a []any) (any, error) {
+			from, err := intArg(a[2])
+			if err != nil {
+				return nil, err
+			}
+			if from <= 0 {
+				return nil, serr.New("negative substring length not allowed")
+			}
+			count := func(def int) (int64, error) {
+				if len(a) > 3 {
+					return intArg(a[3])
+				}
+				return int64(def), nil
+			}
+			if b, ok := a[0].([]byte); ok {
+				r, _ := a[1].([]byte)
+				n, err := count(len(r))
+				if err != nil {
+					return nil, err
+				}
+				return spliceOverlay(b, r, from, n), nil
+			}
+			sr, rr := runes(str(a[0])), runes(str(a[1]))
+			n, err := count(len(rr))
+			if err != nil {
+				return nil, err
+			}
+			return string(spliceOverlay(sr, rr, from, n)), nil
 		}},
 		"left": {min: 2, max: 2, typ: textArgs(bytdb.TString, 1), eval: func(a []any) (any, error) {
 			r := runes(str(a[0]))

@@ -93,11 +93,6 @@ and N-049 are closed.
   different type, and numeric results like `extract(second ...)` keep
   six decimals there. `interval.Interval.Extract` already returns
   Postgres's numeric; timestamps would need the same.
-- **N-067** · raised `2026-1125-1326-n053-interval-money-citext-bit` · value low
-  **bit_and / bit_or / bit_xor aggregates, and overlay() on bit
-  strings.** Postgres has the aggregates for integers and bit strings
-  (bit_xor since 14) and `overlay(b placing b from n [for n])`; bytdb
-  has neither. The bitwise operators themselves arrived with N-053.
 - **N-068** · raised `2026-1125-1326-n053-interval-money-citext-bit` · value low
   **citext's case-insensitive function overloads.** The citext
   extension redefines strpos, replace, split_part, translate and the
@@ -249,6 +244,28 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-067** · raised `2026-1125-1326-n053-interval-money-citext-bit` · closed
+  2026-11-29, `2026-1129-0010-n063-n067-generated-names-bit-aggregates`. **bit_and / bit_or /
+  bit_xor, and overlay().** Three new AggFuncs fold with the scalar
+  operators (`&`, `|`, `#`): int64 bits, or bit strings of one length
+  through `bitEval` (22026 otherwise). The result is the argument's
+  type, `bit` for bit and varbit (sumAvgType and typer.aggType).
+  aggArgCheck refuses other types with 42883. NULLs are skipped, and no
+  input gives NULL. As with the other non-classic aggregates, they are
+  not window functions. `overlay(s PLACING r FROM n [FOR m])` and the
+  plain call form are parsed beside SUBSTRING/TRIM, and evaluate as
+  Postgres's text_overlay over runes, which also serves bit strings,
+  and over bytes for bytea. A start before 1 is 22011 (newly mapped in
+  pgwire). Also added: a `::bytea` cast (it was "unsupported cast"), so
+  an untyped replacement beside a bytea reads as one. Results match
+  Postgres's documented examples (`Thomas`, `0111110101010101010`,
+  `\x12020390`), plus negative and past-the-end positions and
+  two's-complement integer folds. Tests: `sql/bit_agg_overlay_test.go`
+  (values, types, Describe, refusals) and
+  `TestBitAggOverlayOverWire` (pgx: binary bit results, 22011, 22026,
+  42883). Wire check (`/verify`). Thirteen difftest cases are in
+  `84_bit.sql`, unrun because no Postgres is reachable here. The
+  gotchas row is removed and `docs/features.md` updated.
 - **N-064** · raised `2026-1125-1326-n053-interval-money-citext-bit` · closed
   2026-11-29, `2026-1129-0003-n061-n064-range-frames-numeric-date`. **RANGE interval offsets
   over a date key.** resolveFrame accepts a date ORDER BY key with an

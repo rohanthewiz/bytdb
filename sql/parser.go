@@ -5851,6 +5851,38 @@ func (p *parser) sqlFuncForm(name string) (Expr, bool, error) {
 			args = append(args, count)
 		}
 		return &ExFunc{Name: "substring", Args: args}, true, p.expectOp(")")
+	case "overlay":
+		// OVERLAY(s PLACING r FROM n [FOR m]) (N-067); without PLACING
+		// it is the ordinary call overlay(s, r, n[, m]), which Postgres
+		// 14+ accepts too.
+		save := p.i
+		p.advance()
+		p.advance()
+		s, err := p.expression()
+		if err != nil || !p.acceptKw("placing") {
+			p.i = save
+			return nil, false, nil
+		}
+		r, err := p.expression()
+		if err != nil {
+			return nil, true, err
+		}
+		if err := p.expectKw("from"); err != nil {
+			return nil, true, err
+		}
+		from, err := p.expression()
+		if err != nil {
+			return nil, true, err
+		}
+		args := []Expr{s, r, from}
+		if p.acceptKw("for") {
+			count, err := p.expression()
+			if err != nil {
+				return nil, true, err
+			}
+			args = append(args, count)
+		}
+		return &ExFunc{Name: "overlay", Args: args}, true, p.expectOp(")")
 	case "trim":
 		p.advance()
 		p.advance()

@@ -402,12 +402,17 @@ const (
 	AggArrayAgg  // array_agg(x): bytdb's text[] (elements as text)
 	AggBoolAnd   // bool_and(bool), also spelled every
 	AggBoolOr    // bool_or(bool)
+	// N-067: the bitwise aggregates, over integers and bit strings.
+	AggBitAnd // bit_and(x): x & x & ...
+	AggBitOr  // bit_or(x)
+	AggBitXor // bit_xor(x), Postgres 14+
 )
 
 var aggNames = map[string]AggFunc{
 	"count": AggCount, "sum": AggSum, "avg": AggAvg, "min": AggMin, "max": AggMax,
 	"string_agg": AggStringAgg, "array_agg": AggArrayAgg,
 	"bool_and": AggBoolAnd, "every": AggBoolAnd, "bool_or": AggBoolOr,
+	"bit_and": AggBitAnd, "bit_or": AggBitOr, "bit_xor": AggBitXor,
 }
 
 func (f AggFunc) name() string {
@@ -430,6 +435,27 @@ func (f AggFunc) name() string {
 		return "bool_and"
 	case AggBoolOr:
 		return "bool_or"
+	case AggBitAnd:
+		return "bit_and"
+	case AggBitOr:
+		return "bit_or"
+	case AggBitXor:
+		return "bit_xor"
+	}
+	return ""
+}
+
+// bitOp is a bitwise aggregate's operator, the scalar one it folds
+// with ("" for every other aggregate): & for bit_and, | for bit_or and
+// # for bit_xor, Postgres's spelling of xor.
+func (f AggFunc) bitOp() string {
+	switch f {
+	case AggBitAnd:
+		return "&"
+	case AggBitOr:
+		return "|"
+	case AggBitXor:
+		return "#"
 	}
 	return ""
 }

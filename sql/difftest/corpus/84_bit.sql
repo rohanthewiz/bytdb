@@ -73,3 +73,22 @@ select max(f) from b;
 select B'1' + B'1';
 -- @error 23505
 insert into bk values ('10', 9);
+-- The bitwise aggregates and overlay() (N-067).
+-- @setup
+create table bagg (id int primary key, i int, x bit(4), g int);
+insert into bagg values (1, 12, B'1100', 1), (2, 10, B'1010', 1), (3, 6, B'0110', 2), (4, null, null, 2);
+-- @queries
+select bit_and(i), bit_or(i), bit_xor(i), bit_and(x), bit_or(x), bit_xor(x) from bagg;
+-- @ordered
+select g, bit_and(i), bit_or(x), bit_xor(i) from bagg group by g order by g;
+select bit_and(i), bit_or(x) from bagg where id = 4;
+select bit_and(n), bit_or(n), bit_xor(n) from (values (-1), (5), (-8)) v(n);
+-- @error 22026
+select bit_or(v) from (values (B'101'), (B'11')) t(v);
+select overlay(B'01010101010101010' placing B'11111' from 2 for 3);
+select overlay(B'0101' placing B'11' from 2);
+select overlay('Txxxxas' placing 'hom' from 2 for 4);
+select overlay('abcdef' placing 'X' from 3 for -1), overlay('abcdef' placing 'X' from 10);
+select overlay('\x1234567890'::bytea placing '\x0203'::bytea from 2 for 3);
+-- @error 22011
+select overlay('abc' placing 'x' from 0);

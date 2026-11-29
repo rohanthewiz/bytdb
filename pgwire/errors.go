@@ -181,6 +181,10 @@ func sqlstate(msg string, hasPos bool) string {
 		return "22026" // string_data_length_mismatch
 	case strings.HasPrefix(msg, "bit string too long for type bit varying("):
 		return "22001" // string_data_right_truncation
+	// substring with a negative length, and overlay starting before
+	// position 1 (N-067), which the standard defines through substring.
+	case msg == "negative substring length not allowed":
+		return "22011" // substring_error
 	case strings.HasPrefix(msg, "bit index ") && strings.Contains(msg, " out of valid range"):
 		return "2202E" // array_subscript_error
 	case msg == "new bit must be 0 or 1":

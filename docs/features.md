@@ -563,6 +563,11 @@ Beyond the classic five:
   and dates as text, booleans as `t`/`f`. An array argument is refused
   (arrays are one-dimensional).
 - `bool_and(b)` / `every(b)`, `bool_or(b)`.
+- `bit_and(x)`, `bit_or(x)`, `bit_xor(x)` over integers (bigint result)
+  and bit strings (a `bit` result, for `bit varying` input too; the
+  strings must be one length, or 22026 as in Postgres). NULLs are
+  skipped, and no input gives NULL. Like the other aggregates beyond the
+  classic five, they are not window functions here.
 - `agg(...) FILTER (WHERE cond)` on any aggregate feeds it only the rows
   where `cond` is true; `count(*) FILTER (WHERE paid)` beside `count(*)` is
   the usual pivot.
@@ -842,7 +847,9 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
     right`, `trim`/`btrim`/`ltrim`/`rtrim` (and `TRIM([BOTH|LEADING|
     TRAILING] [chars] FROM s)`), `replace strpos` (and `POSITION(a IN b)`),
     `split_part repeat reverse lpad rpad initcap starts_with md5 ascii chr
-    octet_length bit_length concat concat_ws`;
+    octet_length bit_length concat concat_ws`, and `overlay(s PLACING r
+    FROM n [FOR m])` (or `overlay(s, r, n[, m])`) over text, bit strings
+    and bytea (`'\x0203'::bytea` reads bytea text input);
   - date/time: `EXTRACT(field FROM x)` / `date_part`, `date_trunc`
     (timestamps and intervals), `to_char` (the date/time template
     patterns), `to_timestamp(seconds)`, `make_date`, `x AT TIME ZONE z`
