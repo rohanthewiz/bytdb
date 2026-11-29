@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-070
+**Next ID:** N-071
 
 ## Open
 
@@ -75,18 +75,6 @@ and N-049 are closed.
   results are 8 bytes even when the column is described as int4. Clients
   read them by the described OID, which the wire check didn't exercise.
   Found by N-050's wire check.
-- **N-059** · raised `2026-1117-2221-n050-numeric-small-coefficient` · value low
-  **Numeric digit strings left on two paths.** After N-050, GROUP BY,
-  DISTINCT and hash joins on a numeric column (`sql/hashkey.go` →
-  `tuple.Encode` → `Decimal.Mantissa`) still allocate a digit string per
-  value, and pgwire's `appendNumericBinary` (`Coef` + `Text` + string
-  padding) allocates several per value. pgx asks for binary numeric results,
-  so it takes the second path. An `AppendMantissa(buf)` in package decimal
-  would serve the first. The second can render through `AppendText` into a
-  stack buffer, which uses only API already released, so a GOWORK=off
-  pgwire build is unaffected. Measure a GROUP BY numeric query and a pgx
-  fetch first.
-
 - **N-061** · raised `2026-1120-1558-n051-numeric-nan-infinity` · value low
   **RANGE offset frames on numeric, and a quoted offset.** `RANGE BETWEEN
   1 PRECEDING AND 1 FOLLOWING` over a numeric ORDER BY key fails with
@@ -163,6 +151,22 @@ and N-049 are closed.
   extremes, with its own arithmetic rules). `SET intervalstyle` other
   than postgres is refused (22023) rather than printing the wrong style,
   and `to_char` takes timestamps only.
+- **N-070** · raised `2026-1128-2058-n059-numeric-digit-strings` · value medium
+  **UNION and VALUES don't resolve a common type across arms.** The
+  output column takes the first arm's type, and a row of another type
+  then fails at the wire encoder with "result value does not match its
+  column type" (XX000) after the first row has been sent: `SELECT 1
+  UNION SELECT 1.5`, `SELECT 1::numeric UNION SELECT 2.5::float8` (and
+  the reverse), `SELECT 1 UNION SELECT 2.5::float8`, `VALUES (1), (2.5)`
+  and `VALUES (1.5::numeric), (2.5::float8)` all fail. Postgres resolves
+  the arms to a common type (select_common_type: int + numeric →
+  numeric, numeric + float8 → float8) and casts each arm. `SELECT 1.5
+  UNION SELECT 1` works because N-053 made a later arm's untyped literal
+  take the first arm's type. A seven-arm UNION mixing 1, 1.0, 1.00::float8,
+  NaN (numeric and float8), 2.5 and 2.50::float8 returns 4 rows where
+  resolution to float8 would give 3; that is probably the same gap.
+  Identical on v0.25.0 and with N-059, so not a regression. Found by
+  N-059's wire check.
 
 ## Validate
 
@@ -276,6 +280,46 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-059** · raised `2026-1117-2221-n050-numeric-small-coefficient` · closed
+  2026-11-28, `2026-1128-2058-n059-numeric-digit-strings`. **Numeric digit strings left on two
+  paths.** Measured first, as the item asked: new benchmarks for GROUP
+  BY (11 groups and ~100k), count(DISTINCT) and a hash join on the
+  100k-row lineitem table (`sql/numeric_workload_bench_test.go`), and a
+  10k-row pgx fetch of four numeric(15,2) columns in binary and text
+  (`pgwire/numeric_bench_test.go`). The pgx binary fetch was the big
+  one: 7.03 ms against 3.12 ms for text, with 4 allocations per value.
+  Changes: `decimal.AppendMantissa(buf)` (the small form writes no heap
+  bytes; the wide form formats `d.wide` with `big.Int.Append` instead
+  of copying it through Abs), with Mantissa now a wrapper over it;
+  `tuple.appendDecimal` calls it with a 40-byte stack array, so encoding
+  a small decimal allocates nothing (pinned by
+  `TestDecimalEncodeNoAlloc`). pgwire's `appendNumericBinary` now reads
+  the base-10000 groups off `AppendText` in a 64-byte stack array and
+  patches the header after the groups, so it uses only released API (a
+  GOWORK=off pgwire build and test against v0.25.0 pass). Also on the
+  GROUP BY path, beyond the item's text: `hashNorm` returned the
+  unwrapped Decimal or float64, which re-boxed it (24 bytes), and
+  `hashKey` copied the key slice even when nothing changed; it now
+  returns v itself with a changed flag. Results, means of 6 runs (M4):
+  pgx binary fetch 7.03 → 3.60 ms at 7.0 allocations per row, the same
+  as text; the encoder per value 111 → 36 ns and 3 → 0 allocations;
+  GROUP BY 11 groups 24.0 → 21.5 ms, ~100k groups 53.0 → 49.2 ms,
+  count(DISTINCT) 30.9 → 27.6 ms, hash join 64.8 → 63.6 ms; float8
+  grouping gains too (the hashKey half). Q1, Q6 and the text fetch are
+  unchanged. Tests: the original encoder is kept in
+  `numeric_internal_test.go` as `appendNumericBinaryRef`, and the new
+  one must match it byte for byte on every padding remainder each side
+  of the point, the int64 edge, 60-digit values and 20,000 random
+  coefficients. `FuzzNumericBinaryMatchesReference` ran 60 s (3.4M
+  execs) clean, and two deliberate mutations were both caught. Both
+  encoders are pinned to Postgres 16's bytes. AppendMantissa is checked
+  against the text form and against Mantissa on both coefficient forms.
+  `go test ./...` (root, pgwire), `-race` on sql, decimal and tuple, and
+  a pgx wire check (`/verify`: binary results decode to exactly the
+  simple protocol's text for stored, computed, divided and rounded
+  values including NaN and ±Infinity; GROUP BY, DISTINCT, IN and join
+  counts) all pass. Follow-up raised: N-070.
 
 - **N-053** · raised `2026-1111-1759-numeric-type-n048` · closed
   2026-11-25, `2026-1125-1326-n053-interval-money-citext-bit`. **`interval`, `money`, `citext` and `bit` /
