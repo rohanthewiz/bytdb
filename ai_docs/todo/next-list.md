@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-075
+**Next ID:** N-076
 
 ## Open
 
@@ -116,12 +116,6 @@ and N-049 are closed.
   bytdb's parser always reads the postgres way, because literal
   coercion has no session context. string_agg of intervals also keeps
   the default style.
-- **N-071** · raised `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts` · value low
-  **`WITH x AS (VALUES ...)` is a syntax error.** A CTE body must start
-  with SELECT here ("syntax error at or near \"values\""), where
-  Postgres takes any query, VALUES included: `WITH v(x) AS (VALUES (1),
-  (2)) SELECT * FROM v`. `FROM (VALUES ...) AS v(x)` works, and is the
-  workaround. Found while testing N-070.
 - **N-072** · raised `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts` · value low
   **Columns declared INT or SMALLINT take any int64.** Postgres raises
   22003 when 3000000000 goes into an `integer` column. bytdb stores
@@ -151,6 +145,16 @@ and N-049 are closed.
   `regexp_matches` and `regexp_split_to_table` are set-returning, which
   the select list can't hold yet (see N-055). Found while doing N-068,
   whose item listed citext's regexp_* versions.
+- **N-075** · raised `2026-1129-0033-n071-with-values-run-wrap` · value low
+  **Aggregate columns are named `sum(id)`, Postgres says `sum`.** An
+  unaliased aggregate over a column or `*` is named `fn(arg)` here
+  (`aggQuery.resultCols`: `count(*)`, `sum(id)`), where Postgres names
+  it after the function alone (`count`, `sum`). An aggregate over an
+  expression already gets the function's name (exprName). **Question
+  for the user:** switching to Postgres's names matches clients that
+  read columns by name as against Postgres, but breaks embedded callers
+  and scripts that read `count(*)` by name today. Switch, or keep and
+  list it in docs/gotchas.md? Noticed while testing N-071.
 
 ## Validate
 
@@ -265,6 +269,16 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-071** · raised `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts` · closed
+  2026-11-29, `2026-1129-0033-n071-with-values-run-wrap`. **`WITH x AS (VALUES ...)`.**
+  withStmt parses the body with `queryExpr`, the entry derived tables
+  use, so it takes VALUES, a parenthesized set operation, and
+  ORDER BY / LIMIT inside, as well as SELECT. Types flow through
+  N-070's resolution (`VALUES (1, 'a'), (2.5, 'b')` is numeric, text).
+  Tests: `sql/with_values_test.go` (rows, column names, types and
+  Describe for five shapes; empty VALUES refused) and 2 difftest cases
+  in `10_subqueries.sql`, unrun because no Postgres is reachable here.
+  Wire check (`/verify`). `go test ./...` (root, pgwire) is clean.
 - **N-068** · raised `2026-1125-1326-n053-interval-money-citext-bit` · closed
   2026-11-29, `2026-1129-0021-n068-n069-citext-functions-interval-styles`. **citext's
   case-insensitive function versions.** `typer.funcExpr` decides,

@@ -717,7 +717,7 @@ func (p *parser) explainOptBool() bool {
 	return true
 }
 
-// withStmt parses WITH name [(cols)] AS (select), ... SELECT ...;
+// withStmt parses WITH name [(cols)] AS (query), ... SELECT ...;
 // "with" is consumed. Entries land in p.ctes (dependency order — each
 // may use the ones before it), and Parse attaches them to the SELECT.
 // RECURSIVE is rejected: there is no iteration machinery behind it.
@@ -742,17 +742,17 @@ func (p *parser) withStmt() (Statement, error) {
 		if err := p.expectOp("("); err != nil {
 			return nil, err
 		}
-		if err := p.expectKw("select"); err != nil {
-			return nil, err
-		}
-		st, err := p.selectStmt()
+		// The body is any query: SELECT, VALUES (N-071: WITH v(x) AS
+		// (VALUES (1), (2)) was a syntax error) or a parenthesized one,
+		// the same entry a derived table in FROM uses.
+		sel, err := p.queryExpr()
 		if err != nil {
 			return nil, err
 		}
 		if err := p.expectOp(")"); err != nil {
 			return nil, err
 		}
-		p.ctes = append(p.ctes, CTE{Name: name, Cols: cols, Sel: st.(*Select)})
+		p.ctes = append(p.ctes, CTE{Name: name, Cols: cols, Sel: sel})
 		if !p.acceptOp(",") {
 			break
 		}

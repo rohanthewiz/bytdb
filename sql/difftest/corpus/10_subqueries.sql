@@ -22,3 +22,7 @@ select id from o where id in (select 1 union select 2);
 select exists (select cust from o group by cust);
 select id from o where amt > (select avg(amt) from o);
 select count(*) from o where id not in (select cust from o);
+-- A WITH body may be VALUES (N-071).
+-- @ordered
+with v(x) as (values (3), (1), (2)) select x from v order by x;
+with v as (values (1, 'a'), (2.5, 'b')) select column1, column2 from v;
