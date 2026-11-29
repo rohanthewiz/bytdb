@@ -61,21 +61,6 @@ and N-049 are closed.
   `regnamespace` casts and `indclass[...]` subscripts. `enumsQuery` needs
   `pg_enum`. The queries are in atlas's `sql/postgres/inspect.go` and
   `driver.go`. No consumer has asked.
-- **N-061** · raised `2026-1120-1558-n051-numeric-nan-infinity` · value low
-  **RANGE offset frames on numeric, and a quoted offset.** `RANGE BETWEEN
-  1 PRECEDING AND 1 FOLLOWING` over a numeric ORDER BY key fails with
-  "RANGE with offset PRECEDING/FOLLOWING is not supported for column type
-  numeric" (XX000), where Postgres runs it. On float8 the frame works,
-  but a quoted offset (`'Infinity' PRECEDING`) isn't converted to the
-  key's type ("frame starting offset must be numeric"). Postgres also
-  refuses a NaN or negative offset with 22013. For numeric the work is
-  `rangeThreshold` (`sql/window.go`) in exact Decimal arithmetic rather
-  than through float64, plus `in_range_numeric_numeric`'s special-value
-  rules: a NaN key is within any distance of NaN only, and an infinite
-  offset from the same-signed infinity takes in every value. Those rules
-  matter now that N-051 lets keys be NaN or infinite. PG16's answers for
-  a 7-row case are in the N-051 session doc. Found by N-051's corpus.
-
 - **N-063** · raised `2026-1120-1609-n060-multi-column-fk-default-name` · value low
   **Identifiers aren't truncated to 63 bytes.** Postgres truncates any
   identifier longer than NAMEDATALEN-1 (63 bytes) with a NOTICE, and
@@ -85,15 +70,6 @@ and N-049 are closed.
   `sql/fk.go`, `freeIndexName` in `sql/sql.go`), so with long table or
   column names a migration tool computing Postgres's name misses
   bytdb's. Noticed while fixing N-060.
-- **N-064** · raised `2026-1125-1326-n053-interval-money-citext-bit` · value low
-  **RANGE offsets in intervals over a date key.** `RANGE BETWEEN
-  INTERVAL '7 days' PRECEDING AND CURRENT ROW` works over timestamp and
-  interval ORDER BY keys since N-053, but a date key is still "not
-  supported for column type date". Postgres's in_range_date_interval
-  adds the interval to the date's midnight and compares as timestamps;
-  date keys are day counts here, so the threshold has to round toward
-  the frame edge (floor on the end side, ceiling on the start side),
-  which is why it was left out. Workaround: order by `d::timestamptz`.
 - **N-065** · raised `2026-1125-1326-n053-interval-money-citext-bit` · value low
   **EXTRACT returns float8, Postgres 14+ returns numeric.** EXTRACT
   lowers to date_part, so `extract(epoch from ts)` and, since N-053,
@@ -258,6 +234,51 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-064** · raised `2026-1125-1326-n053-interval-money-citext-bit` · closed
+  2026-11-29, `2026-1129-0003-n061-n064-range-frames-numeric-date`. **RANGE interval offsets
+  over a date key.** resolveFrame accepts a date ORDER BY key with an
+  interval offset (an untyped `'1 day'` reads as one, and an integer
+  is refused as in Postgres). newFramer holds each date key as its
+  midnight timestamp, which is what in_range_date_interval compares
+  (date2timestamp both sides, then the timestamp version). The
+  existing interval threshold is then exact, and no rounding toward
+  the frame edge is needed: the item's worry applied only to comparing
+  a computed threshold against day counts. Order and infinities are
+  kept. A `$n` offset over a date key describes as interval. Tests in
+  `sql/window_range_special_test.go`: 7 days, 36 hours each way (Jan 1
+  12:00 lies between dates), a calendar month (Jan 31 + 1 mon = Feb
+  29), DESC, NULL and infinity keys, the integer and negative-interval
+  refusals, and Describe. The gotchas row is removed and
+  `docs/features.md` updated. Two difftest cases are in
+  `81_interval.sql`, unrun because no Postgres is reachable here;
+  bytdb's answers were checked by hand.
+- **N-061** · raised `2026-1120-1558-n051-numeric-nan-infinity` · closed
+  2026-11-29, `2026-1129-0003-n061-n064-range-frames-numeric-date`. **RANGE offset frames on
+  numeric, quoted offsets, special values.** resolveFrame accepts
+  numeric keys. rangeOffset converts the offset to the key's family
+  (Decimal for numeric, exactly from an integer; float64 for float8),
+  reads a quoted offset as the key's type (`'Infinity'`), and refuses
+  NaN, negative and `-Infinity` sizes with 22013. rangeEdge now
+  binary-searches an in_range test (`rangeTest`, a value type),
+  replacing the threshold comparison. sub and less are set as
+  nodeWindowAgg sets them, flipped under DESC. For numeric and float8
+  the test applies in_range_numeric_numeric's and
+  in_range_float8_float8's rules: a NaN key against a NaN base, an
+  infinite offset from the same-signed infinity takes in every non-NaN
+  key, and otherwise exact Decimal or IEEE arithmetic. Integer,
+  timestamp and interval keys compare against the saturating threshold
+  as before. Every cell of the N-051 PG16 reference table (5 frames × 7
+  rows) matches on numeric and float8 keys, in unit tests and over the
+  wire (`/verify`, both protocols). Exactness is pinned: 0.1's frame up
+  to 0.2 FOLLOWING excludes 0.30000000000000000001. A first version
+  returned closures (4 allocations a row); as a value type, the new
+  `BenchmarkWindowRangeFrame` (50k rows) shows allocations equal to
+  HEAD on an int key and one fewer per row on a float8 key, with time
+  within noise. `window_frame_test`'s `range 'x' preceding` now expects
+  invalid integer input, which is what Postgres gives. Seven difftest
+  cases are in `80_numeric_special.sql`, unrun because no Postgres is
+  reachable here. `go test ./...`, gofmt, vet and staticcheck are
+  clean. Documented in `docs/features.md`.
 - **N-066** · raised `2026-1125-1326-n053-interval-money-citext-bit` · closed
   2026-11-28, `2026-1128-2347-n062-n066-error-object-fields-datetime-codes`. **Bad date/timestamp text is
   22007.** `pgwire/errors.go` maps `invalid input syntax for type date`
