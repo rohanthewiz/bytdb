@@ -124,7 +124,7 @@ and N-049 are closed.
   bump), tag btypedb v0.11.1 first, as the release skill orders, and
   bump every pin to it. No API change, so a patch tag is enough.
 
-- **N-077** · raised `SESSDOC2` · value low
+- **N-077** · raised `2026-1201-1155-n073-n074-integrity-detail-regexp-funcs` · value low
   **Set-returning functions.** Nothing in bytdb returns a set:
   a function call in FROM parses (psql's catalog queries carry them)
   but errors if its scan is built, and the select list has no SRF
@@ -273,7 +273,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-074** · raised `2026-1129-0021-n068-n069-citext-functions-interval-styles` · closed
-  2026-12-01, `SESSDOC2`. **No regexp_* functions.** New
+  2026-12-01, `2026-1201-1155-n073-n074-integrity-detail-regexp-funcs`. **No regexp_* functions.** New
   `sql/regexp_funcs.go`: `regexp_like`, `regexp_match`, `regexp_replace`
   (flags form and `start [, N [, flags]]` form, `\1`..`\9` `\&` `\\`),
   `regexp_split_to_array`, `regexp_count`, `regexp_instr`,
@@ -297,7 +297,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   Describe types, the pattern scanners) and
   `sql/difftest/corpus/86_regexp.sql` (~60 calls, matching PG16 live).
 - **N-073** · raised `2026-1128-2347-n062-n066-error-object-fields-datetime-codes` · closed
-  2026-12-01, `SESSDOC2`. **Integrity violations' DETAIL isn't
+  2026-12-01, `2026-1201-1155-n073-n074-integrity-detail-regexp-funcs`. **Integrity violations' DETAIL isn't
   Postgres's.** New `detail.go`: `ValueOutText` renders a value as its
   type's output function does (t/f, `\x` hex, `$5.00`, null), `KeyDetail`
   the `Key (a, b)=(1, x)` part, and `FailingRowDetail` the whole row,
