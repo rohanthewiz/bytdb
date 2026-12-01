@@ -15,7 +15,7 @@ Sixteen storage types, with the Postgres aliases you'd expect
 | `NUMERIC`, `DECIMAL`, `DEC`, with optional `(p)` / `(p, s)` | `bytdb.Decimal`, exact | arbitrary precision with a display scale, as Postgres's numeric: `1.0 = 1.00` (one key in a unique index) but each reads back as written. `numeric(p, s)` rounds half away from zero to `s` places on every write and refuses a value needing more than `p - s` integer digits (`numeric field overflow`, 22003, with Postgres's DETAIL); negative `s` and `s > p` work as in Postgres 15+. A literal with a point or an exponent (`1.5`, `1e3`) is numeric, so `0.1 + 0.2` is exactly `0.3`; `int` ∘ `numeric` is numeric, `numeric` ∘ `float8` is float8. Division keeps at least 16 significant digits (`1/3.0` = `0.33333333333333333333`), `avg` over integers or numerics is numeric. OID 1700 in both wire formats; the `database/sql` driver returns the exact text (`"19.99"`), the Go API a `Decimal` (`Row.Decimal`). `'NaN'`, `'Infinity'` and `'-Infinity'` work as in Postgres 14+: NaN equals itself and sorts above everything (one key in a unique index), the infinities fit unconstrained `numeric` but not `numeric(p, s)` (22003), arithmetic, `sum`/`avg` and the math functions follow Postgres's rules (`Infinity - Infinity` is NaN, `1 / Infinity` is 0), casting either to an integer is 0A000, and both wire formats carry them |
 | `MONEY` | `int64` cents | Postgres's money with its `en_US`/`C` text: `$1,234.56`, `-$1,234.56`. Input as `cash_in` reads it (`'(1.50)'`, `'1.50-'`, `'$ 1,000'`, a third fraction digit rounds), out-of-range is 22003. An integer or numeric assigned to money is whole units (`5` is `$5.00`), float8 has no cast; money ± money, money × or ÷ an integer (exact on cents), money × or ÷ float8 or numeric (rounded half to even to cents), money ÷ money is float8; casts to and from numeric; `sum`, `min`, `max`, `cash_words`. OID 790 in both wire formats (binary is the int8 of cents); the `database/sql` driver returns the text, the Go API the cents (`Insert` takes a Go integer as cents, a `Decimal` as units, or money text). `lc_monetary` is not modelled |
 | `TEXT`, `STRING`, `VARCHAR(n)` | `string` | the `(n)` limit is **enforced** on every write, Postgres wording, SQLSTATE 22001 |
-| `CITEXT` | `bytdb.CIText`, the text as written | the citext extension's case-insensitive text (`CREATE EXTENSION citext` is accepted and not needed): equality, ordering, `GROUP BY`/`DISTINCT`, joins, unique and primary-key indexes, foreign keys and upserts ignore case (`'ABC' = 'abc'`, one key), and every value reads back as written. `LIKE`, `ILIKE` and `~` on a citext ignore case. citext against `text` is text against text (case-sensitive), as in Postgres; functions and `\|\|` take citext as text and return text, except the extension's own case-insensitive `strpos`, `replace`, `split_part` and `translate`, chosen as Postgres chooses them (a citext argument, the others citext or untyped: `strpos(c, 'X')` ignores case, `strpos(c, text_col)` does not); `min`/`max` return citext. Lowercasing is Unicode simple case mapping; comparison is then byte order (bytdb's C collation). A fixed oid (2100000000; Postgres assigns one per database), named `citext` in `pg_type`; text in both wire formats; `Row.String` returns its text |
+| `CITEXT` | `bytdb.CIText`, the text as written | the citext extension's case-insensitive text (`CREATE EXTENSION citext` is accepted and not needed): equality, ordering, `GROUP BY`/`DISTINCT`, joins, unique and primary-key indexes, foreign keys and upserts ignore case (`'ABC' = 'abc'`, one key), and every value reads back as written. `LIKE`, `ILIKE` and `~` on a citext ignore case. citext against `text` is text against text (case-sensitive), as in Postgres; functions and `\|\|` take citext as text and return text, except the extension's own case-insensitive `strpos`, `replace`, `split_part`, `translate`, `regexp_match`, `regexp_replace` and `regexp_split_to_array`, chosen as Postgres chooses them (a citext argument, the others citext or untyped: `strpos(c, 'X')` ignores case, `strpos(c, text_col)` does not); `min`/`max` return citext. Lowercasing is Unicode simple case mapping; comparison is then byte order (bytdb's C collation). A fixed oid (2100000000; Postgres assigns one per database), named `citext` in `pg_type`; text in both wire formats; `Row.String` returns its text |
 | `BIT(n)`, `BIT VARYING(n)`, `VARBIT(n)` | `string` of `'0'`/`'1'` | bit strings, one character per bit (whose byte order is Postgres's bit-string order, so keys and comparison need nothing new). `bit(n)` takes exactly n bits on every write and a bare `bit` is `bit(1)`; `varbit(n)` takes at most n (22026 / 22001 otherwise), while an explicit cast pads or truncates (`B'101'::bit(5)` is `10100`). Constants `B'0101'` and `X'1F'`, text in binary or `x`-hex; `& \| #` (equal lengths), `~`, `<< >>`, `\|\|`; `length`, `bit_length`, `octet_length`, `bit_count`, `get_bit`, `set_bit`, `substring`, `position`; casts to and from `int`/`bigint` (two's complement) and text. OIDs 1560 / 1562 in both wire formats (binary is a bit count and packed bytes); the Go value is the `'0'`/`'1'` string |
 | `BOOL`, `BOOLEAN` | `bool` | text input as Postgres reads it: `true`/`false`, `yes`/`no`, `on`/`off`, `1`/`0`, and unique prefixes (`t`, `fa`, `y`); an integer `0`/`1` is also accepted (SQLite booleans, `database/sql`'s `driver.Bool` rule); any other integer is refused. Unlike Postgres, this includes a literal `VALUES (1)` |
 | `BYTEA`, `BYTES` | `[]byte` | |
@@ -742,7 +742,8 @@ WHERE x BETWEEN SYMMETRIC 20 AND 10   -- bounds in either order
 ```
 *(verified in `sql/like_array_test.go` and `sql/between_test.go`)*
 
-- `LIKE`/`ILIKE` share the regex machinery (`~ !~ ~* !~*` also work). An
+- `LIKE`/`ILIKE` share the regex machinery (`~ !~ ~* !~*` also work, and
+  as in Postgres `.` matches a newline in them). An
   `ESCAPE` character other than backslash is rejected rather than silently
   misapplied, and `LIKE` on a non-text column errors rather than coercing.
 - `BETWEEN` has no AST node of its own — it desugars at parse into the plain
@@ -854,6 +855,20 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
     octet_length bit_length concat concat_ws`, and `overlay(s PLACING r
     FROM n [FOR m])` (or `overlay(s, r, n[, m])`) over text, bit strings
     and bytea (`'\x0203'::bytea` reads bytea text input);
+  - regular expressions: `regexp_like`, `regexp_match` (a `text[]` of the
+    groups), `regexp_replace` (with `\1`..`\9` and `\&`, the flags form
+    and the `start [, N]` form), `regexp_split_to_array`, `regexp_count`,
+    `regexp_instr` and `regexp_substr`, with Postgres's flags (`i c g n m
+    s p w q x`), character positions, and its rules for successive and
+    empty matches (`regexp_replace('baaac', 'a*', 'X', 'g')` is
+    `XbXXcX`); `regexp_match`, `regexp_replace` and
+    `regexp_split_to_array` on citext ignore case, as the extension's do.
+    Patterns are RE2 syntax, which takes most ARE patterns but not
+    backreferences or lookaround (2201B), nor basic syntax (`b`, 0A000).
+    An all-greedy pattern matches leftmost-longest, as in Postgres
+    (`regexp_match('ab', 'a|ab')` is `{ab}`); with a non-greedy
+    quantifier the preference is RE2's (Perl's). `regexp_matches` and
+    `regexp_split_to_table` return sets, which bytdb has no functions for;
   - date/time: `EXTRACT(field FROM x)` / `date_part`, `date_trunc`
     (timestamps and intervals), `to_char` (the date/time template
     patterns), `to_timestamp(seconds)`, `make_date`, `x AT TIME ZONE z`

@@ -1946,7 +1946,12 @@ func (t *typer) funcExpr(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error) {
 // citextCall reports whether a call resolves to one of the citext
 // extension's case-insensitive versions (N-068): strpos(citext,
 // citext), replace(citext, citext, citext), split_part(citext, citext,
-// int) and translate(citext, citext, text). Postgres picks the citext
+// int) and translate(citext, citext, text), and (N-074)
+// regexp_match(citext, citext [, text]), regexp_replace(citext, citext,
+// text [, text]) and regexp_split_to_array(citext, citext [, text]).
+// regexp_replace's integer-start forms have no citext version, so a
+// call with a fourth argument that is an integer is the text one.
+// Postgres picks the citext
 // version when at least one of its citext positions holds a citext and
 // the rest hold citext or an untyped literal: text casts to citext only
 // by assignment, so strpos(ci_col, text_col) is the text version, while
@@ -1958,7 +1963,12 @@ func citextCall(name string, types []bytdb.ColType) bool {
 		ciArgs = 2
 	case "replace":
 		ciArgs = 3
-	case "split_part":
+	case "split_part", "regexp_match", "regexp_split_to_array":
+		ciArgs = 2
+	case "regexp_replace":
+		if len(types) > 4 || (len(types) == 4 && types[3] == bytdb.TInt) {
+			return false
+		}
 		ciArgs = 2
 	default:
 		return false
@@ -1987,7 +1997,9 @@ func citextCall(name string, types []bytdb.ColType) bool {
 //	strpos(a, b)        strpos(lower(a), lower(b))
 //	translate(s, f, t)  translate(translate(s, lower(f), t), upper(f), t)
 //
-// replace and split_part go to their "~ci" evaluators (funcs.go).
+// replace and split_part go to their "~ci" evaluators (funcs.go), and
+// the regexp functions to theirs (regexp_funcs.go), which add the 'i'
+// flag as the extension does.
 func citextRewrite(name string, args []Expr) Expr {
 	lower := func(e Expr) Expr { return &ExFunc{Name: "lower", Args: []Expr{e}} }
 	upper := func(e Expr) Expr { return &ExFunc{Name: "upper", Args: []Expr{e}} }

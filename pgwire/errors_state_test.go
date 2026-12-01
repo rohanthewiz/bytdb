@@ -81,6 +81,12 @@ func TestSQLStateMapping(t *testing.T) {
 		{"new row violates check constraint chk_age", false, "23514"},
 		{"check constraint chk_age is violated by some row", false, "23514"},
 
+		// The regexp functions (N-074), in Postgres's codes.
+		{`invalid regular expression option: "z"`, false, "22023"},
+		{`regexp_match() does not support the "global" option`, false, "22023"},
+		{"invalid regular expression: missing closing )", false, "2201B"},
+		{`regular expression option "b" (basic syntax) is not supported`, false, "0A000"},
+
 		{"constraint chk_age already exists", false, "42710"},
 		// Any relation kind's duplicate is 42P07 (N-054), including one
 		// whose name contains "constraint", which the 42710 case would

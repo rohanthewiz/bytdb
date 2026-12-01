@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-077
+**Next ID:** N-078
 
 ## Open
 
@@ -102,17 +102,6 @@ and N-049 are closed.
   and pgwire's text parameters pass the session's. string_agg needed
   nothing: it refuses a non-text argument (42883, as Postgres does),
   and `string_agg(v::text, …)` goes through the styled cast.
-- **N-074** · raised `2026-1129-0021-n068-n069-citext-functions-interval-styles` · value low
-  **No regexp_* functions.** `regexp_replace`, `regexp_match`,
-  `regexp_matches`, `regexp_split_to_array`, `regexp_split_to_table`,
-  `regexp_like`, `regexp_count` and friends don't exist here, for text
-  or citext (whose versions add the `i` flag). The operators `~`, `~*`
-  and `!~` work. Three things to settle: Go's RE2 lacks Postgres ARE
-  features (backreferences, lookahead), the replacement syntax (`\1`,
-  `\&`) needs translating (N-068's `pgRegexpRepl` is a start), and
-  `regexp_matches` and `regexp_split_to_table` are set-returning, which
-  the select list can't hold yet (see N-055). Found while doing N-068,
-  whose item listed citext's regexp_* versions.
 - **N-075** · raised `2026-1129-0033-n071-with-values-run-wrap` · value low
   **Aggregate columns are named `sum(id)`, Postgres says `sum`.** An
   unaliased aggregate over a column or `*` is named `fn(arg)` here
@@ -134,6 +123,19 @@ and N-049 are closed.
   (v0.26.0, which N-069's IntervalStyle API already makes a minor
   bump), tag btypedb v0.11.1 first, as the release skill orders, and
   bump every pin to it. No API change, so a patch tag is enough.
+
+- **N-077** · raised `SESSDOC2` · value low
+  **Set-returning functions.** Nothing in bytdb returns a set:
+  a function call in FROM parses (psql's catalog queries carry them)
+  but errors if its scan is built, and the select list has no SRF
+  expansion. That leaves out `regexp_matches` and
+  `regexp_split_to_table` (the rest of N-074's regexp_* family is done:
+  `regexp_match`, `regexp_count`, `regexp_substr(s, p, 1, n)` and
+  `regexp_split_to_array` cover most uses), `generate_series` and
+  `unnest`, which N-055's atlas queries need in the select list. A
+  first step would be FROM-clause SRFs (a virtual table per call,
+  LATERAL-free), then select-list expansion with Postgres 10+'s
+  lock-step rule. No consumer has asked.
 
 ## Validate
 
@@ -270,6 +272,30 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-074** · raised `2026-1129-0021-n068-n069-citext-functions-interval-styles` · closed
+  2026-12-01, `SESSDOC2`. **No regexp_* functions.** New
+  `sql/regexp_funcs.go`: `regexp_like`, `regexp_match`, `regexp_replace`
+  (flags form and `start [, N [, flags]]` form, `\1`..`\9` `\&` `\\`),
+  `regexp_split_to_array`, `regexp_count`, `regexp_instr`,
+  `regexp_substr`, and the citext versions of match/replace/split
+  (flag `i` unless `c`, via `citextCall`). The three things to settle:
+  RE2 vs ARE is documented (backreferences and lookaround are 2201B,
+  basic syntax `b` is 0A000, non-greedy preference is Perl's), and an
+  all-greedy pattern matches leftmost-longest as Postgres's does
+  (`a|ab` gives `ab`); the replacement syntax is expanded by
+  `expandPGRepl`; the SRFs `regexp_matches` / `regexp_split_to_table`
+  can't be done without set-returning functions, split off as N-077.
+  The match loop is `setup_regexp_matches`' (an empty match right after
+  a match counts, so `'baaac'` with `a*` has 4 matches, which Go's
+  FindAll gives as 3), and a search from an offset keeps its left
+  context (`^` only at the real start) by matching `(?s:.)(P)` from one
+  character back. Flags: i c g n m s p w q x e t, per parse_re_flags.
+  Also: the `~` operators now read `.` as matching a newline, Postgres's
+  default (`E'a\nb' ~ 'a.b'` was false), and pgwire maps the regex
+  errors to 2201B / 22023 / 0A000 (they were XX000). Tests:
+  `sql/regexp_funcs_test.go` (~45 calls with PG16's answers, errors,
+  Describe types, the pattern scanners) and
+  `sql/difftest/corpus/86_regexp.sql` (~60 calls, matching PG16 live).
 - **N-073** · raised `2026-1128-2347-n062-n066-error-object-fields-datetime-codes` · closed
   2026-12-01, `SESSDOC2`. **Integrity violations' DETAIL isn't
   Postgres's.** New `detail.go`: `ValueOutText` renders a value as its

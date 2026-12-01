@@ -150,7 +150,8 @@ Parse-time rejections with pointed errors:
 | `TRUNCATE ... CASCADE` | Name every referencing table: `TRUNCATE parent, child` (the error's HINT lists them) |
 | `ON CONFLICT ON CONSTRAINT name`, index predicates in the conflict target | Name the columns: `ON CONFLICT (col, ...)` |
 | Time-of-day, `CHAR(n)` | `TIME` → use `TIMESTAMP` |
-| `regexp_replace`, `regexp_match(es)`, `regexp_split_to_array/table` (for text, and citext's case-insensitive versions); `citext[]` arrays | Match with `~` / `~*` (case-insensitive on citext); `replace`, `split_part` and `strpos` cover literal patterns, and ignore case on citext |
+| `regexp_matches` and `regexp_split_to_table` (set-returning); backreferences and lookaround in patterns, and basic-syntax patterns (flag `b`); `citext[]` arrays | `regexp_match` for the first match's groups, `regexp_count` / `regexp_substr(s, p, 1, n)` to walk matches, `regexp_split_to_array` for the pieces; patterns are RE2 syntax |
+| A regex with a non-greedy quantifier and greedy ones (`(.*?)(\d+)(.*)`) | RE2 picks Perl's match (`{abc,01234,xyz}`) where Postgres's mixed-greediness rule gives `{abc,0,""}`; an all-greedy pattern matches as in Postgres |
 | `money` in another locale (`lc_monetary`), and `avg(money)` (Postgres has none either) | money prints as `$1,234.56` (en_US/C); cast to `numeric` for other formats or an average |
 | `'infinity'::interval` (Postgres 17+) | Intervals follow Postgres 16 and are finite |
 | `EXTRACT(… FROM interval)` as numeric | float8 here, as `EXTRACT` over a timestamp already is; the values agree |

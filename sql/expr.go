@@ -720,6 +720,12 @@ type patKey struct {
 	pat         string
 	like        bool // a LIKE pattern, translated by likeRegex
 	insensitive bool
+	// fn marks a regexp_* function's pattern (N-074, regexp_funcs.go):
+	// prefix is its flags' Go spelling ("(?is)"), longest asks for
+	// leftmost-longest matching, and shifted for the `(?s:.)(P)` form
+	// that searches from an offset with the left context in place.
+	fn, longest, shifted bool
+	prefix               string
 }
 
 var (
@@ -733,18 +739,38 @@ func compilePattern(k patKey) (*regexp.Regexp, error) {
 		return re.(*regexp.Regexp), nil
 	}
 	src := k.pat
-	if k.like {
+	switch {
+	case k.fn:
+		if k.shifted {
+			src = "(?s:.)(" + src + ")"
+		}
+		src = k.prefix + src
+	case k.like:
 		var err error
 		if src, err = likeRegex(k.pat); err != nil {
 			return nil, err
 		}
-	}
-	if k.insensitive {
-		src = "(?i)" + src
+		if k.insensitive {
+			src = "(?i)" + src
+		}
+	default:
+		// The ~ operators read the pattern with Postgres's default
+		// flags, under which . matches a newline (N-074): E'a\nb' ~
+		// 'a.b' is true. ~* adds case-insensitivity.
+		src = "(?s)" + src
+		if k.insensitive {
+			src = "(?i)" + src
+		}
 	}
 	re, err := regexp.Compile(src)
 	if err != nil {
-		return nil, serr.New("invalid regular expression", "pattern", k.pat)
+		if k.like {
+			return nil, serr.New("invalid regular expression", "pattern", k.pat)
+		}
+		return nil, reCompileErr(k.pat, err)
+	}
+	if k.longest {
+		re.Longest()
 	}
 	if patSize.Add(1) > reCacheMax {
 		// Data-driven patterns (WHERE a LIKE b) would grow the cache

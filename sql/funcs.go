@@ -1393,6 +1393,7 @@ func init() {
 	scalarFuncs["substr"] = scalarFuncs["substring"]
 	scalarFuncs["json_typeof"] = scalarFuncs["jsonb_typeof"]
 	scalarFuncs["json_array_length"] = scalarFuncs["jsonb_array_length"]
+	registerRegexpFuncs(scalarFuncs)
 	registerSessionFuncs()
 }
 

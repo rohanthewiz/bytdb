@@ -317,6 +317,15 @@ func sqlstate(msg string, hasPos bool) string {
 		return "26000" // invalid_sql_statement_name
 	case strings.HasPrefix(msg, "unrecognized configuration parameter"):
 		return "42704" // undefined_object
+	// The regexp functions (N-074): a bad flag, 'g' where the function
+	// has no global form, and a pattern RE2 refuses.
+	case strings.HasPrefix(msg, "invalid regular expression option: "),
+		strings.HasSuffix(msg, `() does not support the "global" option`):
+		return "22023" // invalid_parameter_value
+	case strings.HasPrefix(msg, "invalid regular expression"):
+		return "2201B" // invalid_regular_expression
+	case strings.HasPrefix(msg, `regular expression option "b"`):
+		return "0A000" // feature_not_supported
 	case strings.HasPrefix(msg, "invalid value for parameter"),
 		strings.HasPrefix(msg, "parameter \"") && strings.HasSuffix(msg, "requires a Boolean value"):
 		return "22023" // invalid_parameter_value
