@@ -93,9 +93,9 @@ FROM pg_catalog.pg_attribute a
 WHERE a.attrelid = '%d' AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY a.attnum`, oid))
 	wantCols := [][]any{
-		{"id", "bigint", nil, true, nil, "", ""},
+		{"id", "integer", nil, true, nil, "", ""}, // declared int (N-072)
 		{"name", "text", nil, false, nil, "", ""},
-		{"age", "bigint", nil, false, nil, "", ""},
+		{"age", "integer", nil, false, nil, "", ""},
 	}
 	if !reflect.DeepEqual(res.Rows, wantCols) {
 		t.Fatalf("got %v", res.Rows)
@@ -191,7 +191,7 @@ AND i.indrelid = c2.oid`, oid))
 FROM pg_catalog.pg_attribute a
 WHERE a.attrelid = '%d' AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY a.attnum`, oid, oid))
-	if !reflect.DeepEqual(res.Rows, [][]any{{"id", "bigint", "yes", "id"}}) {
+	if !reflect.DeepEqual(res.Rows, [][]any{{"id", "integer", "yes", "id"}}) {
 		t.Fatalf("got %v", res.Rows)
 	}
 }

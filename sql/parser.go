@@ -1098,11 +1098,12 @@ func (p *parser) colDef() (ColDef, bool, []CheckDef, error) {
 	}
 	col := ColDef{Name: name}
 	switch t := p.cur(); {
-	case t.kind == tIdent && serialTypes[t.text]:
+	case t.kind == tIdent && serialTypes[t.text] != 0:
 		// SERIAL is Postgres sugar for an int identity column, NOT NULL
-		// included.
+		// included, as wide as its name says (serial is integer).
 		p.advance()
 		col.Type, col.Identity, col.NotNull = bytdb.TInt, true, true
+		col.IntBytes = serialTypes[t.text] % 8 // bigserial's 8 is bigint, stored as 0
 	default:
 		var mods typeMods
 		if col.Type, mods, err = p.typeName(); err != nil {
@@ -1110,6 +1111,7 @@ func (p *parser) colDef() (ColDef, bool, []CheckDef, error) {
 		}
 		col.MaxLen, col.Precision, col.Scale = mods.MaxLen, mods.Precision, mods.Scale
 		col.IntervalTypmod = mods.IntervalTypmod
+		col.IntBytes = mods.IntBytes
 	}
 	pk := false
 	var checks []CheckDef
@@ -1438,11 +1440,25 @@ func (p *parser) checkExpr() (Expr, string, error) {
 }
 
 // serialTypes are the Postgres serial pseudo-types: an int column
-// that is identity and NOT NULL. Only valid in a column definition,
-// so colDef handles them before typeName.
-var serialTypes = map[string]bool{
-	"serial": true, "bigserial": true, "smallserial": true,
-	"serial2": true, "serial4": true, "serial8": true,
+// that is identity and NOT NULL, mapped to the width in bytes of the
+// integer type each stands for (N-072). Only valid in a column
+// definition, so colDef handles them before typeName.
+var serialTypes = map[string]int{
+	"serial": 4, "bigserial": 8, "smallserial": 2,
+	"serial2": 2, "serial4": 4, "serial8": 8,
+}
+
+// intTypeBytes is the width in bytes an integer type name declares
+// (Column.IntBytes): 2 for smallint, 4 for integer, 0 for bigint, which
+// is also every name that isn't an integer type.
+func intTypeBytes(name string) int {
+	switch name {
+	case "smallint", "int2":
+		return 2
+	case "int", "integer", "int4":
+		return 4
+	}
+	return 0
 }
 
 // typeName parses a column type, accepting common Postgres aliases,
@@ -1479,8 +1495,12 @@ func (p *parser) typeName() (typ bytdb.ColType, mods typeMods, err error) {
 		}
 		return bytdb.TNumeric, typeMods{Precision: prec, Scale: scale}, nil
 	}
+	name := p.cur().text
 	if typ, mods.MaxLen, err = p.typeNameBase(); err != nil {
 		return "", typeMods{}, err
+	}
+	if typ == bytdb.TInt {
+		mods.IntBytes = intTypeBytes(name) // the declared width (N-072)
 	}
 	if !p.acceptOp("[") {
 		return typ, mods, nil
@@ -1501,11 +1521,13 @@ func (p *parser) typeName() (typ bytdb.ColType, mods typeMods, err error) {
 }
 
 // typeMods is a column type's modifiers: VARCHAR(n)'s length, or
-// numeric(p, s)'s precision and scale (all zero: none).
+// numeric(p, s)'s precision and scale (all zero: none), an interval's
+// qualifier, or an integer type's width.
 type typeMods struct {
 	MaxLen           int
 	Precision, Scale int32
 	IntervalTypmod   int32 // 0: none (interval.NoTypmod is not stored)
+	IntBytes         int   // 2 smallint, 4 integer, 0 bigint (bytdb.Column.IntBytes)
 }
 
 // intervalMods parses the modifiers that may follow INTERVAL (the word
@@ -2353,7 +2375,8 @@ func (p *parser) alterColumnType(table, col string) (Statement, error) {
 		return nil, err
 	}
 	st := &AlterColumnType{Table: table, Col: col, Type: typ, MaxLen: mods.MaxLen,
-		Precision: mods.Precision, Scale: mods.Scale, IntervalTypmod: mods.IntervalTypmod}
+		Precision: mods.Precision, Scale: mods.Scale, IntervalTypmod: mods.IntervalTypmod,
+		IntBytes: mods.IntBytes}
 	if p.acceptKw("using") {
 		start := p.cur().pos
 		if st.Using, err = p.expression(); err != nil {

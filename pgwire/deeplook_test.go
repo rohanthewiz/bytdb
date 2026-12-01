@@ -302,7 +302,7 @@ func TestPreparedStatementAfterSchemaChange(t *testing.T) {
 	ctx := context.Background()
 	url := startServer(t)
 	a, b := connect(t, url), connect(t, url)
-	mustExec(t, a, `create table t (id int primary key, n int)`)
+	mustExec(t, a, `create table t (id int primary key, n bigint)`)
 	mustExec(t, a, `insert into t values (1, 4702111234474983745)`)
 
 	var n int64

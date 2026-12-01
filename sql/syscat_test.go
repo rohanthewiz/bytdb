@@ -75,8 +75,8 @@ func TestSystemCatalog(t *testing.T) {
 		join pg_type t on t.oid = a.atttypid
 		where c.relname = 'users' order by a.attnum`)
 	want := [][]any{
-		{"id", "int8", true}, {"name", "text", false},
-		{"age", "int8", false}, {"city", "text", false},
+		{"id", "int4", true}, {"name", "text", false}, // declared int (N-072)
+		{"age", "int4", false}, {"city", "text", false},
 	}
 	if !reflect.DeepEqual(res.Rows, want) {
 		t.Fatalf("pg_attribute join: %v", res.Rows)
@@ -100,7 +100,7 @@ func TestSystemCatalog(t *testing.T) {
 	res = exec(t, d, `select column_name, data_type, is_nullable from information_schema.columns
 		where table_name = 'orders' order by ordinal_position`)
 	want = [][]any{
-		{"id", "bigint", "NO"}, {"user_id", "bigint", "YES"}, {"total", "double precision", "YES"},
+		{"id", "integer", "NO"}, {"user_id", "integer", "YES"}, {"total", "double precision", "YES"},
 	}
 	if !reflect.DeepEqual(res.Rows, want) {
 		t.Fatalf("info columns: %v", res.Rows)

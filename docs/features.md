@@ -10,7 +10,7 @@ Sixteen storage types, with the Postgres aliases you'd expect
 
 | Declared as | Stored as | Notes |
 |---|---|---|
-| `INT`, `INTEGER`, `BIGINT`, `INT2/4/8`, `SMALLINT` | `int64` | one integer type: every width stores and presents as `bigint` (OID 20, 8 bytes in binary). The casts `::int4`/`::integer` and `::int2`/`::smallint` still range-check as Postgres's do, 22003 `integer out of range` (or `value "…" is out of range for type integer` from text); a column declared `INT` or `SMALLINT` does not |
+| `INT`, `INTEGER`, `BIGINT`, `INT2/4/8`, `SMALLINT`, `SERIAL`/`SMALLSERIAL`/`BIGSERIAL` | `int64` | one runtime integer type: every value is an int64, and query results and parameters present as `bigint` (OID 20, 8 bytes in binary). A column keeps its declared width: one declared `INT` or `SMALLINT` (or `SERIAL`, `SMALLSERIAL`) refuses a value outside int4 or int2 on every write, 22003 `integer out of range` / `smallint out of range` (`value "…" is out of range for type integer` for quoted text), and the catalogs report it as Postgres does (`integer`/`int4`/32 bits in `information_schema.columns`, int4 and 4 bytes in `pg_attribute`, so `format_type` says `integer`). Tables created before widths were recorded read as `bigint`. The casts `::int4`/`::integer` and `::int2`/`::smallint` range-check the same way. An integer identity column is bounded by its column at insert (22003) rather than by its sequence's maximum |
 | `FLOAT`, `FLOAT4/8`, `REAL`, `DOUBLE PRECISION` | `float64` | |
 | `NUMERIC`, `DECIMAL`, `DEC`, with optional `(p)` / `(p, s)` | `bytdb.Decimal`, exact | arbitrary precision with a display scale, as Postgres's numeric: `1.0 = 1.00` (one key in a unique index) but each reads back as written. `numeric(p, s)` rounds half away from zero to `s` places on every write and refuses a value needing more than `p - s` integer digits (`numeric field overflow`, 22003, with Postgres's DETAIL); negative `s` and `s > p` work as in Postgres 15+. A literal with a point or an exponent (`1.5`, `1e3`) is numeric, so `0.1 + 0.2` is exactly `0.3`; `int` ∘ `numeric` is numeric, `numeric` ∘ `float8` is float8. Division keeps at least 16 significant digits (`1/3.0` = `0.33333333333333333333`), `avg` over integers or numerics is numeric. OID 1700 in both wire formats; the `database/sql` driver returns the exact text (`"19.99"`), the Go API a `Decimal` (`Row.Decimal`). `'NaN'`, `'Infinity'` and `'-Infinity'` work as in Postgres 14+: NaN equals itself and sorts above everything (one key in a unique index), the infinities fit unconstrained `numeric` but not `numeric(p, s)` (22003), arithmetic, `sum`/`avg` and the math functions follow Postgres's rules (`Infinity - Infinity` is NaN, `1 / Infinity` is 0), casting either to an integer is 0A000, and both wire formats carry them |
 | `MONEY` | `int64` cents | Postgres's money with its `en_US`/`C` text: `$1,234.56`, `-$1,234.56`. Input as `cash_in` reads it (`'(1.50)'`, `'1.50-'`, `'$ 1,000'`, a third fraction digit rounds), out-of-range is 22003. An integer or numeric assigned to money is whole units (`5` is `$5.00`), float8 has no cast; money ± money, money × or ÷ an integer (exact on cents), money × or ÷ float8 or numeric (rounded half to even to cents), money ÷ money is float8; casts to and from numeric; `sum`, `min`, `max`, `cash_words`. OID 790 in both wire formats (binary is the int8 of cents); the `database/sql` driver returns the text, the Go API the cents (`Insert` takes a Go integer as cents, a `Decimal` as units, or money text). `lc_monetary` is not modelled |
@@ -193,9 +193,13 @@ CREATE TABLE items (
   either side of a foreign key (drop the constraint first) and an identity
   column to a non-int type. A `TYPE` that names the column's current type
   is a no-op with no rewrite, as in Postgres. So is a `USING c` or `USING
-  c::type` that restates it. GORM's AutoMigrate sends that form on every run
-  for a `smallint` field, because bytdb stores smallint as int8. Postgres
-  would rewrite the table for any `USING`, with the same result. `SET
+  c::type` that restates it (GORM's AutoMigrate sends that form on every
+  run). Postgres would rewrite the table for any `USING`, with the same
+  result. A change of integer width alone (`TYPE bigint` on an `integer`
+  column, or back to `integer`) rewrites nothing either, since every width
+  is stored as int64: widening only updates the catalog, narrowing reads
+  every row and fails with 22003 on one outside the new range, and either
+  is allowed on a foreign-key column. `SET
   STORAGE`, `SET COMPRESSION`, and `SET STATISTICS` are accepted as no-ops (bytdb has no TOAST and no planner
   statistics), so pg_dump output runs unmodified.
 - **Replacing the primary key** uses Postgres's two-action spelling:
@@ -1160,7 +1164,7 @@ accepted and ignored), and `information_schema.schemata`, `.views`,
 its delete rule) and `.constraint_column_usage` (for an FK, the referenced
 columns). `pg_tables` lists user tables only. `information_schema.columns`
 carries `numeric_precision` / `_radix` / `_scale` (bits, as Postgres reports
-int8 and float8), `datetime_precision`, `is_identity` (`NO`: serial-style
+int2, int4, int8 and float8), `datetime_precision`, `is_identity` (`NO`: serial-style
 columns report their `nextval` default instead, as a Postgres serial does)
 and `is_generated`. A `VARCHAR(n)` column reads as `character varying` /
 `varchar` there and as varchar with typmod n+4 in `pg_attribute`, so

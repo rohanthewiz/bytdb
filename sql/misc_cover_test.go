@@ -204,8 +204,10 @@ func TestSyscatColumnTypes(t *testing.T) {
 
 	res := exec(t, d, `select attname, atttypid, attlen from pg_attribute
 		where attrelid = 'alltypes'::regclass order by attnum`)
+	// id is declared int: int4, four bytes, as Postgres reports it
+	// (N-072; before, every int column read as int8).
 	want := [][]any{
-		{"id", int64(20), int64(8)},
+		{"id", int64(23), int64(4)},
 		{"f", int64(701), int64(8)},
 		{"b", int64(16), int64(1)},
 		{"bs", int64(17), int64(-1)},
@@ -218,7 +220,7 @@ func TestSyscatColumnTypes(t *testing.T) {
 	res = exec(t, d, `select column_name, data_type, udt_name from information_schema.columns
 		where table_name = 'alltypes' order by ordinal_position`)
 	want = [][]any{
-		{"id", "bigint", "int8"},
+		{"id", "integer", "int4"},
 		{"f", "double precision", "float8"},
 		{"b", "boolean", "bool"},
 		{"bs", "bytea", "bytea"},

@@ -12,6 +12,7 @@ package bytdb
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"strconv"
 
@@ -138,6 +139,9 @@ func enforceTypmod(v any, c *Column) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.Type == TInt && c.IntBytes != 0 {
+		return enforceIntWidth(v, c)
+	}
 	if c.Type == TInterval && c.IntervalTypmod != 0 {
 		if iv, ok := v.(Interval); ok {
 			return interval.Adjust(iv, c.IntervalTypmod)
@@ -145,6 +149,41 @@ func enforceTypmod(v any, c *Column) (any, error) {
 		return v, nil
 	}
 	return enforceNumericTypmod(v, c)
+}
+
+// enforceIntWidth refuses an integer outside a smallint or integer
+// column's range, in Postgres's words: "smallint out of range" or
+// "integer out of range" (SQLSTATE 22003). The value is already an
+// int64 (coerce ran first), and it is stored as one: the width is a
+// bound on writes, not a storage format (see Column.IntBytes).
+func enforceIntWidth(v any, c *Column) (any, error) {
+	n, ok := v.(int64)
+	if !ok {
+		return v, nil // NULL
+	}
+	switch c.IntBytes {
+	case 2:
+		if n < math.MinInt16 || n > math.MaxInt16 {
+			return nil, serr.New("smallint out of range")
+		}
+	case 4:
+		if n < math.MinInt32 || n > math.MaxInt32 {
+			return nil, serr.New("integer out of range")
+		}
+	}
+	return v, nil
+}
+
+// IntTypeName spells an int column's type as Postgres's format_type
+// does for its width: "smallint", "integer" or "bigint".
+func IntTypeName(c Column) string {
+	switch c.IntBytes {
+	case 2:
+		return "smallint"
+	case 4:
+		return "integer"
+	}
+	return "bigint"
 }
 
 // enforceNumericTypmod rounds a numeric column's value to its declared
@@ -174,6 +213,16 @@ func enforceNumericTypmod(v any, c *Column) (any, error) {
 // allows precision 1..1000 and scale -1000..1000, and only numeric
 // columns carry one.
 func validTypmod(c Column) error {
+	if c.IntBytes != 0 {
+		if c.Type != TInt {
+			return serr.New("an integer width is only valid on int columns",
+				"column", c.Name, "type", string(c.Type))
+		}
+		if c.IntBytes != 2 && c.IntBytes != 4 {
+			return serr.New("an int column's IntBytes must be 2 (smallint), 4 (integer) or 0 (bigint)",
+				"column", c.Name, "int_bytes", fmt.Sprint(c.IntBytes))
+		}
+	}
 	if c.IntervalTypmod != 0 {
 		if c.Type != TInterval {
 			return serr.New("an interval type modifier is only valid on interval columns",

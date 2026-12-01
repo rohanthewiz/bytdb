@@ -713,8 +713,18 @@ func (s *Stmt) ExecCtx(ctx context.Context, args ...any) (*Result, error) {
 func toEngineColumn(c ColDef) (bytdb.Column, error) {
 	col := bytdb.Column{Name: c.Name, Type: c.Type, NotNull: c.NotNull,
 		Identity: c.Identity, MaxLen: c.MaxLen, Precision: c.Precision, Scale: c.Scale,
-		IntervalTypmod: c.IntervalTypmod}
+		IntervalTypmod: c.IntervalTypmod, IntBytes: c.IntBytes}
 	if c.HasDefault {
+		// A quoted default is integer *input*, which Postgres range-checks
+		// when the table is created: smallint default '40000' fails there
+		// with int2in's message. (An unquoted 40000 is a constant of its
+		// own type, and Postgres only finds it too wide at insert time,
+		// as the engine's write check does here.)
+		if s, ok := c.Default.(string); ok && c.Type == bytdb.TInt && c.IntBytes != 0 {
+			if _, err := castVal(nil, s, bytdb.IntTypeName(col)); err != nil {
+				return bytdb.Column{}, serr.Wrap(err, "clause", "DEFAULT", "column", c.Name)
+			}
+		}
 		text, err := renderDefault(c.Default, c.Type, c.Name)
 		if err != nil {
 			return bytdb.Column{}, err

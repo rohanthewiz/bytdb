@@ -52,6 +52,10 @@ type ColumnTypeChange struct {
 	// IntervalTypmod is an interval column's new modifier (0 = plain
 	// interval; see Column.IntervalTypmod).
 	IntervalTypmod int32
+	// IntBytes is an int column's new width (2 smallint, 4 integer, 0
+	// bigint; see Column.IntBytes). Narrowing it re-checks every row,
+	// and a value outside the new range fails the change (N-072).
+	IntBytes int
 
 	// Using, when non-nil, computes each row's new value from the whole
 	// old row — the engine side of SQL's USING expression, which may
@@ -78,7 +82,8 @@ type ColumnTypeChange struct {
 // Refused outright:
 //   - a column on either side of a foreign key — the parent and child
 //     types must stay comparable, and changing both sides in one
-//     statement is not expressible; drop the constraint first;
+//     statement is not expressible; drop the constraint first. (A
+//     change of integer width alone is allowed: the values stay int64.)
 //   - an identity column to anything but int;
 //   - a type pair with no automatic cast when Using is nil (Postgres's
 //     "cannot be cast automatically", naming USING as the way out).
@@ -107,6 +112,7 @@ func (e *Engine) AlterColumnType(table, column string, ch ColumnTypeChange) erro
 		newCol.Type, newCol.MaxLen = ch.Type, ch.MaxLen
 		newCol.Precision, newCol.Scale = ch.Precision, ch.Scale
 		newCol.IntervalTypmod = ch.IntervalTypmod
+		newCol.IntBytes = ch.IntBytes
 		if err := validMaxLen(newCol); err != nil {
 			return nil, serr.Wrap(err, "table", table)
 		}
@@ -117,7 +123,26 @@ func (e *Engine) AlterColumnType(table, column string, ch ColumnTypeChange) erro
 		if ch.Using == nil && oldCol.Type == ch.Type && oldCol.MaxLen == ch.MaxLen &&
 			oldCol.Precision == ch.Precision && oldCol.Scale == ch.Scale &&
 			oldCol.IntervalTypmod == ch.IntervalTypmod {
-			return nil, nil // nothing changes; Postgres also skips the rewrite
+			if oldCol.IntBytes == ch.IntBytes {
+				return nil, nil // nothing changes; Postgres also skips the rewrite
+			}
+			// Only an int column's width changes (N-072). Every width is
+			// stored as the same int64, in rows, keys and index entries,
+			// so nothing is rewritten: widening (integer to bigint) can't
+			// refuse a value and only publishes the descriptor, and
+			// narrowing (bigint to integer) reads every row to refuse one
+			// outside the new range, as Postgres's rewrite would. A
+			// foreign key is no obstacle here, unlike a real type change:
+			// the values, and so their comparison with the other side,
+			// stay the same.
+			next := old.clone()
+			next.Columns[ord] = newCol
+			if intWidth(ch.IntBytes) < intWidth(oldCol.IntBytes) {
+				if err := checkIntWidth(tx, old, ord, &newCol); err != nil {
+					return nil, serr.Wrap(err, "table", table, "column", column)
+				}
+			}
+			return next, nil
 		}
 		if err := refuseFKColumn(e, tx, old, ord, "change the type of"); err != nil {
 			return nil, err
@@ -258,6 +283,37 @@ func (e *Engine) SetPrimaryKey(table string, cols ...string) error {
 // constraint, following Postgres's default: <table>_pkey. There is no
 // stored name — the key is structural — so a rename carries it along.
 func PKConstraintName(table string) string { return MakeObjectName(table, "", "pkey") }
+
+// intWidth is a Column.IntBytes as a byte count, bigint's 0 as 8, so
+// widths compare.
+func intWidth(b int) int {
+	if b == 0 {
+		return 8
+	}
+	return b
+}
+
+// checkIntWidth reads every row of desc's table and refuses the first
+// whose column ord falls outside col's (narrower) integer width, with
+// the write path's error (enforceIntWidth). It writes nothing: a width
+// change leaves the stored values as they are.
+func checkIntWidth(tx *btypedb.Tx[string, []byte], desc *TableDesc, ord int, col *Column) error {
+	prefix := tablePrefix(desc.ID)
+	end := string(tuple.PrefixEnd(prefix))
+	for k, v := range tx.Ascend(string(prefix)) {
+		if k >= end {
+			break
+		}
+		row, err := decodeRow(desc, k, v)
+		if err != nil {
+			return err
+		}
+		if _, err := enforceIntWidth(row.Vals[ord], col); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // rebuildTable re-derives a table's entire key space — rows and every
 // secondary index — from its current rows under a new descriptor.

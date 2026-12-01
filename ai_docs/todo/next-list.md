@@ -102,15 +102,6 @@ and N-049 are closed.
   and pgwire's text parameters pass the session's. string_agg needed
   nothing: it refuses a non-text argument (42883, as Postgres does),
   and `string_agg(v::text, …)` goes through the styled cast.
-- **N-072** · raised `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts` · value low
-  **Columns declared INT or SMALLINT take any int64.** Postgres raises
-  22003 when 3000000000 goes into an `integer` column. bytdb stores
-  every width as int64 and doesn't record the declared one: the cast
-  check N-058 added doesn't apply to INSERT or UPDATE, and
-  `information_schema.columns` can't say `integer` vs `bigint`. A fix
-  needs the declared width kept in the column descriptor (a catalog
-  format change), then a check where values are coerced to the
-  column. Noticed while doing N-058.
 - **N-073** · raised `2026-1128-2347-n062-n066-error-object-fields-datetime-codes` · value low
   **Integrity violations' DETAIL isn't Postgres's.** A unique
   violation's DETAIL is `op: insert` (bytdb's context field) where
@@ -288,6 +279,30 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-072** · raised `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts` · closed
+  2026-12-01, `SESSDOC1`. **Columns declared INT or SMALLINT take any
+  int64.** `bytdb.Column.IntBytes` (2 smallint, 4 integer, 0 bigint, the
+  zero value, so old descriptors read as bigint; JSON `omitempty`, no
+  format bump) records the declared width, from every spelling and the
+  serials. `enforceTypmod` refuses a value outside it on every write
+  (`integer out of range` / `smallint out of range`, 22003), and the
+  typer gives quoted text int4in's message (`value "3000000000" is out
+  of range for type integer`); a quoted DEFAULT is checked at CREATE,
+  an unquoted one at insert, as in Postgres. `information_schema.columns`
+  (data_type, udt_name, precision 16/32 bits) and `pg_attribute`
+  (int2/int4, attlen) report the width, as does the CLI's `.schema`.
+  ALTER COLUMN TYPE between widths rewrites nothing: widening publishes
+  the descriptor, narrowing reads every row (22003 leaves the table as
+  it was), and it is allowed on FK columns; a USING cast narrower than
+  the target is a real conversion. Result and parameter OIDs stay int8,
+  and an integer identity column is bounded by the column rather than
+  its sequence (documented). Tests: `int_width_test.go` (engine: bounds,
+  reopen, validation, ALTER without log growth), `sql/int_width_test.go`
+  (every spelling's catalog rows, each write path's message, defaults,
+  identity, ALTER), `pgwire/int_width_test.go` (22003 in three pgx
+  modes) and `sql/difftest/corpus/85_int_width.sql` (matches PG16). Seven
+  existing expectations moved from bigint to integer, as Postgres
+  reports them. Wire check (`/verify`, across a bytdbd restart).
 - **N-071** · raised `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts` · closed
   2026-11-29, `2026-1129-0033-n071-with-values-run-wrap`. **`WITH x AS (VALUES ...)`.**
   withStmt parses the body with `queryExpr`, the entry derived tables

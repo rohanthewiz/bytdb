@@ -211,12 +211,14 @@ func TestInfoSchemaIdentityFamily(t *testing.T) {
 	}
 }
 
-// TestAlterTypeIdentityUsingSkipsRewrite: GORM's AutoMigrate re-sends
-// `ALTER COLUMN c TYPE smallint USING c::smallint` on every run (bytdb
-// stores smallint as int8, so the type never reads back as smallint). A
-// USING that only casts the column to the type it already has is an
-// identity, and must not rewrite the table each time. The log's growth
-// shows whether rows were rewritten.
+// TestAlterTypeIdentityUsingSkipsRewrite: GORM's AutoMigrate re-sent
+// `ALTER COLUMN c TYPE smallint USING c::smallint` on every run while
+// bytdb reported every int column as bigint (before N-072). A USING
+// that only casts the column to the type it already has is an
+// identity, and must not rewrite the table each time. Neither does a
+// change of integer width alone (N-072): bigint and int widen and
+// narrow without rewriting a row, since every width is stored as int64.
+// The log's growth shows whether rows were rewritten.
 func TestAlterTypeIdentityUsingSkipsRewrite(t *testing.T) {
 	d := openDB(t)
 	exec(t, d, `create table g (id int primary key, age smallint, name varchar(64), bal numeric(10,2))`)

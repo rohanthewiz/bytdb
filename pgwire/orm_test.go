@@ -60,7 +60,8 @@ func TestClientProbes(t *testing.T) {
 	if rows.Err() != nil {
 		t.Fatal(rows.Err())
 	}
-	if len(atts) != 3 || atts[0] != (att{"id", "int8", true}) || atts[2] != (att{"age", "int8", false}) {
+	// id and age are declared int: int4, as in Postgres (N-072).
+	if len(atts) != 3 || atts[0] != (att{"id", "int4", true}) || atts[2] != (att{"age", "int4", false}) {
 		t.Fatalf("attributes: %+v", atts)
 	}
 

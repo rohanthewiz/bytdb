@@ -69,10 +69,12 @@ func typeName(t bytdb.ColType) string {
 }
 
 // columnTypeName is a declared column's type with its modifier, as
-// .schema and .describe show it: varchar(n), numeric(p,s), or the bare
-// type name.
+// .schema and .describe show it: varchar(n), numeric(p,s), smallint or
+// integer for a narrow int column, or the bare type name.
 func columnTypeName(c bytdb.Column) string {
 	switch {
+	case c.Type == bytdb.TInt:
+		return bytdb.IntTypeName(c)
 	case c.Type == bytdb.TString && c.MaxLen > 0:
 		return "varchar(" + strconv.Itoa(c.MaxLen) + ")"
 	case c.Type == bytdb.TNumeric:

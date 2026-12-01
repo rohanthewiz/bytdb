@@ -812,6 +812,17 @@ func (t *typer) value(v any, col bytdb.Column, ts *tscope) (any, error) {
 			return interval.ParseTypmodStyle(s, col.IntervalTypmod, t.d.intervalStyle())
 		}
 	}
+	// Text bound for a smallint or integer column is that type's input
+	// (N-072), so a value past the width is int4in's or int2in's error
+	// (value "3000000000" is out of range for type integer), as the
+	// integer cast reads it (N-058). A number past it is the engine's
+	// write check ("integer out of range"), which is Postgres's message
+	// for that case.
+	if ct == bytdb.TInt && col.IntBytes != 0 {
+		if s, ok := untypedText(v); ok {
+			return castVal(nil, s, bytdb.IntTypeName(col))
+		}
+	}
 	// A number assigned to money is whole units (N-053), and a
 	// money column's runtime value is cents, so a typed integer or
 	// numeric expression gets Postgres's assignment cast; float8 has

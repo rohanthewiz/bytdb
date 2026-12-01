@@ -35,12 +35,30 @@ func init() {
 const pgVarchar = int64(1043)
 
 // colTypeOID is the pg_type oid a column reports: its type's, except a
-// length-limited text column, which is varchar.
+// length-limited text column, which is varchar, and a smallint or
+// integer column, which is int2 or int4 (N-072).
 func colTypeOID(c bytdb.Column) int64 {
 	if c.Type == bytdb.TString && c.MaxLen > 0 {
 		return pgVarchar
 	}
+	if c.Type == bytdb.TInt {
+		switch c.IntBytes {
+		case 2:
+			return 21 // int2
+		case 4:
+			return 23 // int4
+		}
+	}
 	return typeOID(c.Type)
+}
+
+// colTypeLen is pg_attribute.attlen: the declared width of a smallint
+// or integer column, else its type's length.
+func colTypeLen(c bytdb.Column) int64 {
+	if c.Type == bytdb.TInt && c.IntBytes != 0 {
+		return int64(c.IntBytes)
+	}
+	return typeLen(c.Type)
 }
 
 // colTypmod is pg_attribute.atttypmod: VARCHAR(n) carries n plus the
@@ -68,15 +86,21 @@ var typmodNone any = int64(-1)
 // colDataType / colUdtName are information_schema.columns' data_type
 // and udt_name, varchar-aware.
 func colDataType(c bytdb.Column) string {
-	if c.Type == bytdb.TString && c.MaxLen > 0 {
+	switch {
+	case c.Type == bytdb.TString && c.MaxLen > 0:
 		return "character varying"
+	case c.Type == bytdb.TInt:
+		return bytdb.IntTypeName(c) // smallint, integer or bigint (N-072)
 	}
 	return sqlTypeName(c.Type)
 }
 
 func colUdtName(c bytdb.Column) string {
-	if c.Type == bytdb.TString && c.MaxLen > 0 {
+	switch {
+	case c.Type == bytdb.TString && c.MaxLen > 0:
 		return "varchar"
+	case c.Type == bytdb.TInt && c.IntBytes != 0:
+		return "int" + strconv.Itoa(c.IntBytes) // int2, int4
 	}
 	return udtName(c.Type)
 }
@@ -98,6 +122,10 @@ func numericPrecision(t bytdb.ColType) (prec, radix, scale any) {
 // precision and scale are its declaration's, in decimal digits (radix
 // 10), and NULL for an unconstrained numeric, as Postgres reports them.
 func colNumericPrecision(c bytdb.Column) (prec, radix, scale any) {
+	if c.Type == bytdb.TInt && c.IntBytes != 0 {
+		// Bits, as for bigint: smallint 16, integer 32 (N-072).
+		return int64(8 * c.IntBytes), int64(2), int64(0)
+	}
 	if c.Type != bytdb.TNumeric {
 		return numericPrecision(c.Type)
 	}

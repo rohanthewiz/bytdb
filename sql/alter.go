@@ -34,7 +34,7 @@ func (d *DB) execAlterColumnType(s *AlterColumnType) (*Result, error) {
 			"table", s.Table, "column", s.Col)
 	}
 	ch := bytdb.ColumnTypeChange{Type: s.Type, MaxLen: s.MaxLen, Precision: s.Precision, Scale: s.Scale,
-		IntervalTypmod: s.IntervalTypmod}
+		IntervalTypmod: s.IntervalTypmod, IntBytes: s.IntBytes}
 
 	// An identity USING is left off, so the engine sees that nothing
 	// changes and skips the table rewrite. Its no-op shortcut needs Using
@@ -157,9 +157,9 @@ func rowEnvFor(d *DB, table string) func(bytdb.Row) *exEnv {
 // row and rebuild every index to store the same values.
 //
 // It's an identity because col already has the target type: a cast to
-// a value's own type returns the value. Integer casts don't range-check
-// (smallint is int8 here), type modifiers on casts other than numeric's
-// are not applied, and a numeric(p,s) cast to the column's own (p,s)
+// a value's own type returns the value. An integer cast only
+// range-checks (N-058), and a column's own width already bounds what it
+// holds; type modifiers on casts other than numeric's are not applied, and a numeric(p,s) cast to the column's own (p,s)
 // only rounds what is already rounded. Postgres rewrites the table for
 // any USING, but the rows come out the same, so skipping the rewrite
 // changes nothing a reader can see.
@@ -169,6 +169,10 @@ func rowEnvFor(d *DB, table string) func(bytdb.Row) *exEnv {
 // change with no USING, applies the automatic cast, and refuses when
 // there is none.
 func usingIsIdentity(s *AlterColumnType, col bytdb.Column) bool {
+	// The integer width is left out: a USING that is an identity apart
+	// from it is dropped, and the engine then handles a width-only
+	// change without rewriting the table (widening publishes the
+	// descriptor, narrowing checks every row).
 	if col.Type != s.Type || col.MaxLen != s.MaxLen || col.Precision != s.Precision || col.Scale != s.Scale ||
 		col.IntervalTypmod != s.IntervalTypmod {
 		return false
@@ -191,6 +195,16 @@ func usingIsIdentity(s *AlterColumnType, col bytdb.Column) bool {
 		switch cast.Type {
 		case "text", "varchar", "string", "name":
 		default:
+			return false
+		}
+	}
+	// An integer cast range-checks (N-058). One at least as wide as the
+	// column's new type refuses nothing that type's own write check
+	// (the engine's) wouldn't, so it is an identity; a narrower one
+	// (a::smallint into an integer column) can refuse a value the
+	// column would take, so it is a real conversion.
+	if s.Type == bytdb.TInt {
+		if w := intTypeBytes(cast.Type); w != 0 && (s.IntBytes == 0 || w < s.IntBytes) {
 			return false
 		}
 	}

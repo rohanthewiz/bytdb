@@ -205,6 +205,19 @@ type Column struct {
 	// the qualifier in mind ('5' is five minutes in an interval minute
 	// column). Only valid on interval columns.
 	IntervalTypmod int32 `json:"interval_typmod,omitempty"`
+	// IntBytes is an int column's declared width in bytes: 2 for
+	// smallint (int2, smallserial), 4 for integer (int, int4, serial),
+	// 0 for bigint. Every int column holds an int64 at run time and in
+	// storage, whatever its width; the width only bounds what a write
+	// may store (outside it is "integer out of range" or "smallint out
+	// of range", 22003, as in Postgres) and is what the catalogs report
+	// (integer vs bigint in information_schema, int4 vs int8 in
+	// pg_attribute). 0 is the zero value so that descriptors written
+	// before widths were recorded (N-072) read as bigint, which is how
+	// they have always behaved; a build predating the field ignores it
+	// and simply doesn't bound the column, so the addition doesn't bump
+	// descFormatVersion. Only valid on int columns.
+	IntBytes int `json:"int_bytes,omitempty"`
 }
 
 // CheckDesc is one CHECK constraint: a SQL boolean expression over the

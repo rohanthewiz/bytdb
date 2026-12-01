@@ -77,7 +77,8 @@ func TestCatalogColumnsAndTypmods(t *testing.T) {
 	q := `select column_name, data_type, udt_name, character_maximum_length, numeric_precision,
 		numeric_scale, datetime_precision, is_identity, column_default
 		from information_schema.columns where table_name = 't' order by ordinal_position`
-	want := "id bigint int8 <nil> 64 0 <nil> NO nextval('t_id_seq'::regclass) | " +
+	// id is serial: integer, 32 bits, as Postgres reports it (N-072).
+	want := "id integer int4 <nil> 32 0 <nil> NO nextval('t_id_seq'::regclass) | " +
 		"name character varying varchar 20 <nil> <nil> <nil> NO <nil> | " +
 		"x double precision float8 <nil> 53 <nil> <nil> NO <nil> | " +
 		"ts timestamp with time zone timestamptz <nil> <nil> <nil> 6 NO <nil>"

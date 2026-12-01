@@ -191,7 +191,7 @@ func TestUpdateSetExpressionParams(t *testing.T) {
 // not wrap silently. Float SUM and AVG never take that path.
 func TestSumOverflow(t *testing.T) {
 	d := openDB(t)
-	exec(t, d, `create table s (id int primary key, n int, f float)`)
+	exec(t, d, `create table s (id int primary key, n bigint, f float)`)
 	exec(t, d, `insert into s values (1, 9223372036854775807, 1.0), (2, 1, 2.0)`)
 
 	if msg := execErr(t, d, `select sum(n) from s`); !strings.Contains(msg, "bigint out of range") {

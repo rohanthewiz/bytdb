@@ -577,7 +577,7 @@ var sysTables = map[string]*sysTableDef{
 				// format_type renders "character varying(n)" (it read as
 				// text, -1).
 				rows = append(rows, []any{
-					relid, c.Name, colTypeOID(c), typeLen(c.Type),
+					relid, c.Name, colTypeOID(c), colTypeLen(c),
 					int64(num), notNull, c.Default != "", false,
 					colTypmod(c), int64(0), identity, "",
 					"p", "", int64(-1),

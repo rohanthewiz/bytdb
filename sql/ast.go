@@ -685,6 +685,9 @@ type ColDef struct {
 	// IntervalTypmod is an interval column's modifier (interval day to
 	// second(3)); 0 when none (see bytdb.Column.IntervalTypmod).
 	IntervalTypmod int32
+	// IntBytes is an int column's declared width: 2 for smallint, 4 for
+	// integer, 0 for bigint (see bytdb.Column.IntBytes).
+	IntBytes int
 	// Unique marks a UNIQUE column constraint — sugar the executor
 	// lowers to a single-column unique index named table_col_key.
 	Unique bool
@@ -951,8 +954,10 @@ type AlterColumnType struct {
 	Scale     int32
 	// IntervalTypmod is the new interval modifier; 0 when none.
 	IntervalTypmod int32
-	Using          Expr
-	UsingText      string
+	// IntBytes is the new integer width (2, 4, or 0 for bigint).
+	IntBytes  int
+	Using     Expr
+	UsingText string
 }
 
 // AlterColumnRestart is ALTER TABLE t ALTER [COLUMN] c RESTART
