@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-076
+**Next ID:** N-077
 
 ## Open
 
@@ -155,6 +155,17 @@ and N-049 are closed.
   read columns by name as against Postgres, but breaks embedded callers
   and scripts that read `count(*)` by name today. Switch, or keep and
   list it in docs/gotchas.md? Noticed while testing N-071.
+- **N-076** · raised `2026-1201-1105-btypedb-fuzz-oom-fix` · value medium
+  **Ship btypedb's WAL allocation fix: tag btypedb v0.11.1 and bump
+  the pin.** btypedb `925a1af` (on its main, untagged) stops
+  `readRecord` from allocating a record header's claimed klen+vlen (up
+  to 2 GiB) before the CRC. A corrupt or crafted file could make `Open`
+  allocate gigabytes, and the nightly `FuzzOpenEncryptedFile` OOMed on
+  it. bytdb's root, pgwire, bench and sql/difftest go.mod files still pin btypedb
+  v0.11.0, so bytdb users don't get the fix yet. At the next release
+  (v0.26.0, which N-069's IntervalStyle API already makes a minor
+  bump), tag btypedb v0.11.1 first, as the release skill orders, and
+  bump every pin to it. No API change, so a patch tag is enough.
 
 ## Validate
 
