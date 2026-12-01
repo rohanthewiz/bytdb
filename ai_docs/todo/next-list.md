@@ -94,7 +94,7 @@ and N-049 are closed.
   PG16. Postgres 17 has it (every field at its extreme, with its own
   arithmetic). Should bytdb move to Postgres 17's behaviour here? That
   would also decide which version the corpus targets. **(2) Done
-  2026-12-01** (`SESSDOC1`): under sql_standard, a leading `-` with
+  2026-12-01** (`2026-1201-1133-n055-n069-n072-sqlstd-interval-input-int-widths`): under sql_standard, a leading `-` with
   no other sign covers every field (`'-1 2:03:04'` is -1 day
   -02:03:04), applied per field as Postgres 16's force_negative does
   (`'-1.5 2:00:00'` is -1 day -14:00:00). `interval.ParseTypmodStyle`
@@ -201,7 +201,7 @@ arrives.
   `regnamespace` casts and `indclass[...]` subscripts. `enumsQuery` needs
   `pg_enum`. The queries are in atlas's `sql/postgres/inspect.go` and
   `driver.go`. No consumer has asked.
-  *Moved to Roadmap 2026-12-01 by `/work-next-list`*: it is several
+  *Moved to Roadmap 2026-12-01 by `/work-next-list` (`2026-1201-1133-n055-n069-n072-sqlstd-interval-input-int-widths`)*: it is several
   sessions of catalog work (set-returning functions in the select list,
   row-value comparison, int2vector subscripts, `regnamespace`, five more
   catalogs), and no consumer has asked. **Trigger:** someone wants
@@ -280,7 +280,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-072** · raised `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts` · closed
-  2026-12-01, `SESSDOC1`. **Columns declared INT or SMALLINT take any
+  2026-12-01, `2026-1201-1133-n055-n069-n072-sqlstd-interval-input-int-widths`. **Columns declared INT or SMALLINT take any
   int64.** `bytdb.Column.IntBytes` (2 smallint, 4 integer, 0 bigint, the
   zero value, so old descriptors read as bigint; JSON `omitempty`, no
   format bump) records the declared width, from every spelling and the
