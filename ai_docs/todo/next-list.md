@@ -44,23 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-055** · raised `2026-1114-1610-n033-linux-pty-n049-orm-capture` · value low
-  **atlas schema inspection.** atlas v1.3.0 (`ariga.io/atlas/sql/postgres`)
-  connects and locks against bytdb (`TestAtlasVerbatim`), but every inspect
-  query it sends fails, each on different catalog surface (probed
-  2026-11-14). `schemasQuery` and `tablesQuery` need `pg_depend` and
-  `pg_partitioned_table`. `columnsQuery` needs `information_schema.columns`
-  `character_set_name`/`collation_name` (`interval_type` exists since
-  N-053), plus
-  `col_description`, `pg_get_serial_sequence` and `quote_ident`. `fksQuery`
-  needs set-returning functions in the select list (`generate_series`,
-  `unnest` over `conkey`). `checksQuery` needs `array_position` over the
-  int2[] text form. The indexes query needs row-value comparison
-  `(a, b) = (c, d)`, `jsonb_object_agg`, `pg_get_expr`, three-argument
-  `pg_get_indexdef`, `pg_index_column_has_property`, `pg_opclass`,
-  `regnamespace` casts and `indclass[...]` subscripts. `enumsQuery` needs
-  `pg_enum`. The queries are in atlas's `sql/postgres/inspect.go` and
-  `driver.go`. No consumer has asked.
 - **N-063** · raised `2026-1120-1609-n060-multi-column-fk-default-name` · value low
   **Identifiers aren't truncated to 63 bytes (half done; the rest needs
   a decision).** **Done 2026-11-29**
@@ -207,6 +190,28 @@ arrives.
   commit `dd7a25d` (closing N-022) deleted the whole Roadmap and Non-goals
   sections with no closing line. Premise re-checked against btypedb then:
   still absent, and both citations still hold.*
+- **N-055** · raised `2026-1114-1610-n033-linux-pty-n049-orm-capture` · value low
+  **atlas schema inspection.** atlas v1.3.0 (`ariga.io/atlas/sql/postgres`)
+  connects and locks against bytdb (`TestAtlasVerbatim`), but every inspect
+  query it sends fails, each on different catalog surface (probed
+  2026-11-14). `schemasQuery` and `tablesQuery` need `pg_depend` and
+  `pg_partitioned_table`. `columnsQuery` needs `information_schema.columns`
+  `character_set_name`/`collation_name` (`interval_type` exists since
+  N-053), plus
+  `col_description`, `pg_get_serial_sequence` and `quote_ident`. `fksQuery`
+  needs set-returning functions in the select list (`generate_series`,
+  `unnest` over `conkey`). `checksQuery` needs `array_position` over the
+  int2[] text form. The indexes query needs row-value comparison
+  `(a, b) = (c, d)`, `jsonb_object_agg`, `pg_get_expr`, three-argument
+  `pg_get_indexdef`, `pg_index_column_has_property`, `pg_opclass`,
+  `regnamespace` casts and `indclass[...]` subscripts. `enumsQuery` needs
+  `pg_enum`. The queries are in atlas's `sql/postgres/inspect.go` and
+  `driver.go`. No consumer has asked.
+  *Moved to Roadmap 2026-12-01 by `/work-next-list`*: it is several
+  sessions of catalog work (set-returning functions in the select list,
+  row-value comparison, int2vector subscripts, `regnamespace`, five more
+  catalogs), and no consumer has asked. **Trigger:** someone wants
+  `atlas schema inspect` (or a tool built on it) against bytdb.
 
 ## Non-goals
 
