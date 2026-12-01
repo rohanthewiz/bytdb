@@ -804,8 +804,9 @@ func rangeOffset(env *exEnv, e Expr, which string, keyType bytdb.ColType) (any, 
 	case bytdb.TTimestamp, bytdb.TDate, bytdb.TInterval:
 		// An interval distance; an untyped '1 day' reads as one, as
 		// Postgres resolves the offset to the in_range function's type.
+		// The text reads under the session's IntervalStyle (N-069 (2)).
 		if s, ok := v.(string); ok {
-			if v, err = bytdb.ParseInterval(s); err != nil {
+			if v, err = interval.ParseTypmodStyle(s, interval.NoTypmod, env.intervalStyle()); err != nil {
 				return nil, err
 			}
 		}

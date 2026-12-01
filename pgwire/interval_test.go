@@ -198,6 +198,58 @@ func TestIntervalStyleOverWire(t *testing.T) {
 	}
 }
 
+// TestIntervalStyleSQLStandardParams (N-069 (2)): under sql_standard,
+// a text-format interval parameter reads a leading '-' as covering
+// every field, as Postgres's interval_in does in that session, so the
+// style's own text output round-trips through a parameter. A binary
+// parameter carries its fields and doesn't depend on the style.
+func TestIntervalStyleSQLStandardParams(t *testing.T) {
+	ctx := context.Background()
+	c := connect(t, startServer(t))
+	mustExec(t, c, `create table iv (id int primary key, v interval)`)
+	mustExec(t, c, `set intervalstyle = sql_standard`)
+	// pgx sends a string for an interval placeholder in text format; the
+	// simple protocol inlines it as a literal, which the typer reads.
+	modes := []pgx.QueryExecMode{pgx.QueryExecModeDescribeExec, pgx.QueryExecModeExec, pgx.QueryExecModeSimpleProtocol}
+	for i, mode := range modes {
+		mustExec(t, c, `insert into iv values ($1, $2)`, mode, i, "-1 2:03:04")
+	}
+	mustExec(t, c, `insert into iv values ($1, $2)`, 9,
+		pgtype.Interval{Days: -1, Microseconds: 2*3600_000_000 + 3*60_000_000 + 4_000_000, Valid: true})
+	rows, err := c.Query(ctx, `select id, v from iv order by id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMicros := map[int]int64{0: -7384_000_000, 1: -7384_000_000, 2: -7384_000_000, 9: 7384_000_000}
+	n := 0
+	for rows.Next() {
+		var id int
+		var iv pgtype.Interval
+		if err := rows.Scan(&id, &iv); err != nil {
+			t.Fatal(err)
+		}
+		if iv.Months != 0 || iv.Days != -1 || iv.Microseconds != wantMicros[id] {
+			t.Errorf("id %d: %+v, want -1 day %d us", id, iv, wantMicros[id])
+		}
+		n++
+	}
+	if err := rows.Err(); err != nil || n != 4 {
+		t.Fatalf("rows: %d %v", n, err)
+	}
+	// Round trip: the style's text for each row, bound back as a text
+	// parameter, matches the row.
+	for _, id := range []int{0, 9} {
+		var text string
+		if err := c.QueryRow(ctx, `select v::text from iv where id = $1`, id).Scan(&text); err != nil {
+			t.Fatal(err)
+		}
+		var same bool
+		if err := c.QueryRow(ctx, `select v = $1 from iv where id = $2`, text, id).Scan(&same); err != nil || !same {
+			t.Errorf("id %d: %q read back unequal (%v)", id, text, err)
+		}
+	}
+}
+
 // TestToCharIntervalCode: to_char(interval) with a calendar pattern is
 // Postgres's 22007 (N-069).
 func TestToCharIntervalCode(t *testing.T) {

@@ -98,3 +98,100 @@ func TestToCharInterval(t *testing.T) {
 		t.Errorf("timestamp: %q", got)
 	}
 }
+
+// TestIntervalStyleSQLStandardInput: under sql_standard, a leading '-'
+// with no other sign makes every field negative (N-069 (2)), wherever
+// the session's interval text is read: literals, casts, typed literals,
+// values bound for a column (with and without a type modifier),
+// comparisons, UPDATE SET, ON CONFLICT DO UPDATE and bound arguments.
+// What the style prints reads back to the same value. Expected values
+// are Postgres 16's (see interval/sqlstd_input_test.go).
+func TestIntervalStyleSQLStandardInput(t *testing.T) {
+	d := openDB(t)
+	s := d.NewSession()
+	defer s.Close()
+	run := func(q string, args ...any) *Result {
+		t.Helper()
+		res, err := s.Exec(q, args...)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return res
+	}
+	// Each value printed in the postgres style, so the check doesn't
+	// depend on the output side.
+	pg := func(q string, args ...any) []any {
+		t.Helper()
+		run(`set intervalstyle = sql_standard`)
+		res := run(q, args...)
+		run(`set intervalstyle = postgres`)
+		var out []any
+		for _, r := range res.Rows {
+			for _, v := range r {
+				out = append(out, valText(v))
+			}
+		}
+		return out
+	}
+	want := func(got []any, w ...string) {
+		t.Helper()
+		if len(got) != len(w) {
+			t.Fatalf("got %v, want %v", got, w)
+		}
+		for i := range w {
+			if got[i] != w[i] {
+				t.Errorf("value %d: got %q, want %q", i, got[i], w[i])
+			}
+		}
+	}
+
+	want(pg(`select '-1 2:03:04'::interval, interval '-1 2:03:04', cast('-1.5 2:00:00' as interval),
+		'-1 +2:03:04'::interval, '-1-2 3 4:05:06'::interval, '-1 2:03'::interval day to minute`),
+		"-1 days -02:03:04", "-1 days -02:03:04", "-1 days -14:00:00",
+		"-1 days +02:03:04", "-1 years -2 mons -3 days -04:05:06", "-1 days -02:03:00")
+
+	run(`create table iv (id int primary key, v interval, m interval day to minute)`)
+	run(`set intervalstyle = sql_standard`)
+	run(`insert into iv values (1, '-1 2:03:04', '-1 2:03'), (2, '1 2:03:04', '1 2:03')`)
+	run(`set intervalstyle = postgres`)
+	want(pg(`select v, m from iv order by id`),
+		"-1 days -02:03:04", "-1 days -02:03:00", "1 day 02:03:04", "1 day 02:03:00")
+	// A comparison literal reads the same way.
+	want(pg(`select id from iv where v = '-1 2:03:04'`), "1")
+	want(pg(`select id from iv where v in ('-1 2:03:04', '-5 0:00:00')`), "1")
+	// UPDATE SET and ON CONFLICT DO UPDATE.
+	pg(`update iv set v = '-2 1:00:00' where id = 2`)
+	pg(`insert into iv values (1, '0 0:00:00', null) on conflict (id) do update set m = '-3 4:05'`)
+	want(pg(`select v, m from iv order by id`),
+		"-1 days -02:03:04", "-3 days -04:05:00", "-2 days -01:00:00", "1 day 02:03:00")
+	// A bound text argument bound for an interval column.
+	pg(`insert into iv values ($1, $2, null)`, int64(3), "-4 5:06:07")
+	want(pg(`select v from iv where id = 3`), "-4 days -05:06:07")
+
+	// Round trip: the style's own text reads back to the value, for
+	// uniform and mixed signs alike.
+	run(`set intervalstyle = sql_standard`)
+	for _, id := range []int{1, 2, 3} {
+		txt := run(`select v::text from iv where id = $1`, int64(id)).Rows[0][0].(string)
+		res := run(`select v = $1::interval, v = '`+txt+`'::interval from iv where id = $2`, txt, int64(id))
+		if res.Rows[0][0] != true || res.Rows[0][1] != true {
+			t.Errorf("id %d: %q doesn't read back: %v", id, txt, res.Rows[0])
+		}
+	}
+	// string_agg takes the text the style prints.
+	if got := run(`select string_agg(v::text, '|' order by id) from iv`).Rows[0][0]; got != "-1 2:03:04|-2 1:00:00|-4 5:06:07" {
+		t.Errorf("string_agg: %v", got)
+	}
+	run(`set intervalstyle = postgres`)
+
+	// The other styles, and a bare DB, read the postgres way.
+	for _, st := range []string{"postgres", "postgres_verbose", "iso_8601"} {
+		run(`set intervalstyle = ` + st)
+		if got := run(`select '-1 2:03:04'::interval = interval '-1 day' + interval '02:03:04'`).Rows[0][0]; got != true {
+			t.Errorf("%s: leading sign applied to every field", st)
+		}
+	}
+	if got := exec(t, d, `select '-1 2:03:04'::interval`).Rows[0][0]; valText(got) != "-1 days +02:03:04" {
+		t.Errorf("bare DB: %v", got)
+	}
+}

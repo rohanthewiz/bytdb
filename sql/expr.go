@@ -90,10 +90,21 @@ func (*exOrd) expr()      {}
 // in (N-069): postgres for a bare DB, which has no SET state, and for a
 // nil environment (casts evaluated with no row context).
 func (env *exEnv) intervalStyle() interval.Style {
-	if env == nil || env.d == nil || env.d.ss == nil || env.d.ss.ses == nil {
+	if env == nil {
 		return interval.StylePostgres
 	}
-	return env.d.ss.ses.IntervalStyle()
+	return env.d.intervalStyle()
+}
+
+// intervalStyle is the IntervalStyle of the session d runs statements
+// for: postgres when d is a bare DB (no SET state) or nil. Interval text
+// reads with it as well as printing with it, since sql_standard input
+// treats a leading '-' differently (N-069 (2), interval.ParseTypmodStyle).
+func (d *DB) intervalStyle() interval.Style {
+	if d == nil || d.ss == nil || d.ss.ses == nil {
+		return interval.StylePostgres
+	}
+	return d.ss.ses.IntervalStyle()
 }
 
 func (env *exEnv) lookupVal(c ColRef) (any, error) {
@@ -1495,7 +1506,7 @@ func castVal(env *exEnv, v any, typ string) (any, error) {
 		return castToNumeric(v, typ)
 	}
 	if tm, ok := intervalCastTypmod(typ); ok {
-		return castToInterval(v, tm)
+		return castToInterval(v, tm, env.intervalStyle())
 	}
 	if varying, n, ok := bitCastSpec(typ); ok {
 		return castToBits(v, varying, n)
@@ -1547,14 +1558,15 @@ func castToBits(v any, varying bool, n int) (any, error) {
 }
 
 // castToInterval is E::interval[modifier] (N-053): text parses (a bare
-// number in the modifier's last unit), an interval passes, and the
-// modifier then truncates and rounds as Postgres's interval_scale does.
-func castToInterval(v any, tm int32) (any, error) {
+// number in the modifier's last unit, a leading sign as the session's
+// IntervalStyle reads it), an interval passes, and the modifier then
+// truncates and rounds as Postgres's interval_scale does.
+func castToInterval(v any, tm int32, st interval.Style) (any, error) {
 	switch x := v.(type) {
 	case nil:
 		return nil, nil
 	case string:
-		return interval.ParseTypmod(x, tm)
+		return interval.ParseTypmodStyle(x, tm, st)
 	case bytdb.Interval:
 		return interval.Adjust(x, tm)
 	}

@@ -878,11 +878,12 @@ func (c *conn) bind(r *rbuf) {
 		return
 	}
 	args := make([]any, len(vals))
+	ivStyle := c.sess.IntervalStyle()
 	for i := range vals {
 		if nulls[i] {
 			continue // nil arg = SQL NULL
 		}
-		v, err := decodeParam(vals[i], formatFor(pformats, i), p.paramOID(i))
+		v, err := decodeParamStyle(vals[i], formatFor(pformats, i), p.paramOID(i), ivStyle)
 		if err != nil {
 			c.sendError(serr.Wrap(err, "param", fmt.Sprintf("$%d", i+1)), "", 0)
 			return

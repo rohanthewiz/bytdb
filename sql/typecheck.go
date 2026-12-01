@@ -143,6 +143,13 @@ type typer struct {
 	note func(any, bytdb.ColType)
 }
 
+// coerceLit is coerceLit under the typer's session IntervalStyle: the
+// literals the typer converts are the ones a client wrote, so they read
+// as the session reads interval text (N-069 (2)).
+func (t *typer) coerceLit(v any, ct bytdb.ColType) (any, error) {
+	return coerceLitStyle(v, ct, t.d.intervalStyle())
+}
+
 func (d *DB) newTyper(note func(any, bytdb.ColType)) *typer {
 	tableFn := d.e.TableShared
 	if d.tx != nil {
@@ -802,7 +809,7 @@ func (t *typer) value(v any, col bytdb.Column, ts *tscope) (any, error) {
 	// type alone like every other literal.
 	if ct == bytdb.TInterval && col.IntervalTypmod != 0 {
 		if s, ok := untypedText(v); ok {
-			return interval.ParseTypmod(s, col.IntervalTypmod)
+			return interval.ParseTypmodStyle(s, col.IntervalTypmod, t.d.intervalStyle())
 		}
 	}
 	// A number assigned to money is whole units (N-053), and a
@@ -848,7 +855,7 @@ func (t *typer) value(v any, col bytdb.Column, ts *tscope) (any, error) {
 	if ct == bytdb.TMoney {
 		return moneyAssign(v) // a constant: numbers are whole units
 	}
-	return coerceLit(v, ct)
+	return t.coerceLit(v, ct)
 }
 
 // untypedText is a value's text when it is an untyped string literal,
@@ -1023,7 +1030,7 @@ func (t *typer) pred(n *Pred, ts *tscope, having bool) (BoolExpr, error) {
 	}
 	vt := litStaticType(n.Val, "")
 	if vt == tyUnknown {
-		cv, err := coerceLit(n.Val, lt)
+		cv, err := t.coerceLit(n.Val, lt)
 		if err != nil {
 			return nil, err
 		}
@@ -1204,7 +1211,7 @@ func (t *typer) coerceTo(e Expr, ct bytdb.ColType) (Expr, error) {
 		if ct == bytdb.TString {
 			return e, nil
 		}
-		cv, err := coerceLit(n.Val, ct)
+		cv, err := t.coerceLit(n.Val, ct)
 		if err != nil {
 			return nil, err
 		}
@@ -1650,7 +1657,7 @@ func (t *typer) anyAll(n *ExAny, ts *tscope) (Expr, bytdb.ColType, error) {
 					return nil, "", err
 				}
 				for i, el := range elems {
-					if elems[i], err = coerceLit(el, xt); err != nil {
+					if elems[i], err = t.coerceLit(el, xt); err != nil {
 						return nil, "", err
 					}
 				}

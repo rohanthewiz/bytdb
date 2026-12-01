@@ -102,7 +102,7 @@ func (d *DB) prepareUpsert(tx *bytdb.Txn, table string, desc *bytdb.TableDesc, o
 	if len(checks) > 0 {
 		u.setVals = make(map[string]any, len(oc.Set))
 		for col, v := range oc.Set {
-			cv, err := coerceLit(v, desc.Columns[u.setOrds[col]].Type)
+			cv, err := coerceLitStyle(v, desc.Columns[u.setOrds[col]].Type, d.intervalStyle())
 			if err != nil {
 				return nil, serr.Wrap(err, "table", table, "column", col)
 			}
@@ -284,7 +284,7 @@ func (u *upsert) resolve(tx *bytdb.Txn, existing bytdb.Row, proposed []any) (byt
 			if err != nil {
 				return bytdb.Row{}, false, err
 			}
-			cv, err := coerceLit(v, u.desc.Columns[u.setOrds[col]].Type)
+			cv, err := coerceLitStyle(v, u.desc.Columns[u.setOrds[col]].Type, rowEnv.intervalStyle())
 			if err != nil {
 				return bytdb.Row{}, false, serr.Wrap(err, "table", u.table, "column", col)
 			}

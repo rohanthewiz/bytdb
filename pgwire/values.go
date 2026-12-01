@@ -13,6 +13,7 @@ import (
 
 	"github.com/rohanthewiz/bytdb"
 	"github.com/rohanthewiz/bytdb/decimal"
+	"github.com/rohanthewiz/bytdb/interval"
 	"github.com/rohanthewiz/serr"
 )
 
@@ -385,6 +386,15 @@ func appendByKind(dst []byte, v any, format int) ([]byte, error) {
 // column type. Unrecognized OIDs pass through as text strings in text
 // format and are refused in binary.
 func decodeParam(raw []byte, format int, oid uint32) (any, error) {
+	return decodeParamStyle(raw, format, oid, interval.StylePostgres)
+}
+
+// decodeParamStyle is decodeParam for a session whose IntervalStyle is
+// st. Text-format interval parameters read under it (N-069 (2)): under
+// sql_standard, '-1 2:03:04' is -1 day -02:03:04, as interval_in reads
+// a bound parameter in that session in Postgres. Binary intervals carry
+// their fields and don't depend on the style.
+func decodeParamStyle(raw []byte, format int, oid uint32, st interval.Style) (any, error) {
 	if format == fmtText {
 		s := string(raw)
 		switch oid {
@@ -429,7 +439,7 @@ func decodeParam(raw []byte, format int, oid uint32) (any, error) {
 		case oidNumeric:
 			return bytdb.ParseDecimal(s)
 		case oidInterval:
-			return bytdb.ParseInterval(s)
+			return interval.ParseTypmodStyle(s, interval.NoTypmod, st)
 		case bytdb.CITextOID:
 			return bytdb.CIText(s), nil
 		case oidBit, oidVarBit:

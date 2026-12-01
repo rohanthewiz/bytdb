@@ -69,6 +69,20 @@ func Parse(s string) (Interval, error) { return ParseTypmod(s, NoTypmod) }
 // means ('5' is 5 minutes for interval minute) and then truncates or
 // rounds the result to the modifier's fields and precision.
 func ParseTypmod(s string, typmod int32) (Interval, error) {
+	return ParseTypmodStyle(s, typmod, StylePostgres)
+}
+
+// ParseTypmodStyle is ParseTypmod under IntervalStyle st, which is how
+// interval_in reads text in a session (N-069). Only StyleSQLStandard
+// reads differently: a leading '-' on the first field, with no other
+// explicit sign anywhere, makes every field negative, so
+// '-1 2:03:04' is -1 day -02:03:04 (the other styles read +02:03:04).
+// That is the reading that makes sql_standard output round-trip, since
+// that style prints a uniformly negative interval with one leading
+// sign. Text with a second sign ('-1 +2:03:04', which the postgres
+// style prints) keeps each field's own sign, so postgres-style dumps
+// still load. ISO 8601 input is never affected.
+func ParseTypmodStyle(s string, typmod int32, st Style) (Interval, error) {
 	rng := fullRange
 	if typmod != NoTypmod {
 		rng = typmodRange(typmod)
@@ -76,7 +90,7 @@ func ParseTypmod(s string, typmod int32) (Interval, error) {
 	var itm itmIn
 	err := errBadFormat
 	if fields, ok := tokenize(s); ok {
-		err = decode(fields, rng, &itm)
+		err = decode(fields, rng, st == StyleSQLStandard && leadingSignOnly(fields), &itm)
 	}
 	if err == errBadFormat {
 		itm = itmIn{}
@@ -408,9 +422,35 @@ func lookupUnit(w string) (unit, bool) {
 	return u, ok
 }
 
-// decode is DecodeInterval for a non-SQL-standard IntervalStyle: fields
-// right to left, each number scaled by the unit to its right.
-func decode(fields []field, rng int32, itm *itmIn) error {
+// leadingSignOnly is DecodeInterval's force_negative test for the
+// sql_standard style: the first field starts with '-' and no later
+// field carries a sign of its own. Postgres looks only at each field's
+// first byte, so a sign inside a field ('1-2', the years-months form)
+// doesn't count, and neither does a word ('ago').
+func leadingSignOnly(fields []field) bool {
+	if len(fields) == 0 || fields[0].s[0] != '-' {
+		return false
+	}
+	for _, f := range fields[1:] {
+		if f.s[0] == '-' || f.s[0] == '+' {
+			return false
+		}
+	}
+	return true
+}
+
+// decode is DecodeInterval: fields right to left, each number scaled
+// by the unit to its right.
+//
+// forceNeg is the sql_standard reading (see leadingSignOnly). As in
+// Postgres 15+, it is applied to each field as that field is decoded,
+// not to the totals afterwards, and the difference shows when a
+// fraction cascades into a field already read: '-1.5 2:00:00' is
+// -1 day -14:00:00 (-2h, then -0.5 day adds -12h), where negating the
+// totals would give -1 day -10:00:00. A clock field overwrites the
+// microseconds (see decodeTimeForInterval), so negating itm.usec right
+// after one negates exactly that field.
+func decode(fields []field, rng int32, forceNeg bool, itm *itmIn) error {
 	isBefore := false
 	fmask := 0
 	typ := uNone
@@ -422,6 +462,9 @@ func decode(fields []field, rng int32, itm *itmIn) error {
 			m, err := decodeTimeForInterval(f.s, rng, itm)
 			if err != nil {
 				return err
+			}
+			if forceNeg && itm.usec > 0 {
+				itm.usec = -itm.usec
 			}
 			tmask = m
 			typ = uDay // a bare number left of a clock is days: '3 04:05'
@@ -436,6 +479,9 @@ func decode(fields []field, rng int32, itm *itmIn) error {
 						}
 						itm.usec = -itm.usec
 					}
+					if forceNeg && itm.usec > 0 {
+						itm.usec = -itm.usec
+					}
 					tmask = m
 					typ = uDay
 					break
@@ -445,7 +491,7 @@ func decode(fields []field, rng int32, itm *itmIn) error {
 			if typ == uNone {
 				typ = rangeUnit(rng)
 			}
-			m, err := decodeNumber(f.s, &typ, itm)
+			m, err := decodeNumber(f.s, &typ, forceNeg, itm)
 			if err != nil {
 				return err
 			}
@@ -507,8 +553,10 @@ func rangeUnit(rng int32) unit {
 // decodeNumber applies one numeric field (with any fraction, or the
 // "years-months" form) in unit *typ, and returns the field mask it
 // claims. An hour moves *typ on to days for the next field ('1 2
-// hours' is 1 day 2 hours).
-func decodeNumber(s string, typ *unit, itm *itmIn) (int, error) {
+// hours' is 1 day 2 hours). forceNeg (sql_standard's leading sign, see
+// decode) makes the field's whole and fractional parts negative before
+// they are scaled.
+func decodeNumber(s string, typ *unit, forceNeg bool, itm *itmIn) (int, error) {
 	val, rest, err := strtoi64(s)
 	if err != nil {
 		return 0, err
@@ -547,6 +595,16 @@ func decodeNumber(s string, typ *unit, itm *itmIn) (int, error) {
 	case rest == "":
 	default:
 		return 0, errBadFormat
+	}
+	if forceNeg {
+		// Postgres tests both parts, since a field like '-0.5' has a
+		// zero whole part and only the fraction to negate.
+		if val > 0 {
+			val = -val
+		}
+		if fval > 0 {
+			fval = -fval
+		}
 	}
 	ok := true
 	var tmask int

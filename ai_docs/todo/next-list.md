@@ -93,12 +93,15 @@ and N-049 are closed.
   Postgres 16, which refuses it (22007), and the difftest corpus pins
   PG16. Postgres 17 has it (every field at its extreme, with its own
   arithmetic). Should bytdb move to Postgres 17's behaviour here? That
-  would also decide which version the corpus targets. **(2)** Under
-  sql_standard, Postgres reads a leading sign on interval *input* as
-  applying to every field (`'-1 2:03:04'` is -1 day -2:03:04).
-  bytdb's parser always reads the postgres way, because literal
-  coercion has no session context. string_agg of intervals also keeps
-  the default style.
+  would also decide which version the corpus targets. **(2) Done
+  2026-12-01** (`SESSDOC1`): under sql_standard, a leading `-` with
+  no other sign covers every field (`'-1 2:03:04'` is -1 day
+  -02:03:04), applied per field as Postgres 16's force_negative does
+  (`'-1.5 2:00:00'` is -1 day -14:00:00). `interval.ParseTypmodStyle`
+  takes the style; the typer, casts, frame offsets, UPDATE/upsert SET
+  and pgwire's text parameters pass the session's. string_agg needed
+  nothing: it refuses a non-text argument (42883, as Postgres does),
+  and `string_agg(v::text, …)` goes through the styled cast.
 - **N-072** · raised `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts` · value low
   **Columns declared INT or SMALLINT take any int64.** Postgres raises
   22003 when 3000000000 goes into an `integer` column. bytdb stores

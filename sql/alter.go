@@ -62,7 +62,7 @@ func (d *DB) execAlterColumnType(s *AlterColumnType) (*Result, error) {
 			// The engine coerces to the column type the way an insert
 			// would; clock values from a USING expression need the SQL
 			// layer's literal coercion first (time.Time -> micros/days).
-			return coerceLit(v, s.Type)
+			return coerceLitStyle(v, s.Type, d.intervalStyle())
 		}
 	}
 

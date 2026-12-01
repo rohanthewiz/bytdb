@@ -58,6 +58,23 @@ func moneyAssign(v any) (any, error) {
 	return coerceLit(v, bytdb.TMoney)
 }
 
+// coerceLitStyle is coerceLit with interval text read under the
+// session's IntervalStyle st (N-069 (2)): under sql_standard, '-1
+// 2:03:04' is -1 day -02:03:04, as Postgres's interval_in reads it in
+// that session. Every other type, and every other style, reads as
+// coerceLit does. Callers that can see the session use this one, so
+// that what the session prints as interval text reads back the same;
+// the rest (stored defaults, IN-list keys already coerced by the typer)
+// keep the postgres reading, which no session can change.
+func coerceLitStyle(v any, t bytdb.ColType, st interval.Style) (any, error) {
+	if t == bytdb.TInterval && st == interval.StyleSQLStandard {
+		if s, ok := v.(string); ok {
+			return interval.ParseTypmodStyle(s, interval.NoTypmod, st)
+		}
+	}
+	return coerceLit(v, t)
+}
+
 // coerceLit converts a string value to a non-string column type's
 // value kind, per Postgres literal syntax. Non-strings and string
 // columns pass through. A bound time.Time converts here too — only

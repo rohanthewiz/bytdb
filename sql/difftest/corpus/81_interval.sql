@@ -158,3 +158,12 @@ select to_char(interval '15h 2m 12s', 'HH24:MI:SS'), to_char(interval '100 hours
 select to_char(interval '1 year 2 mons 3 days', 'YYYY-MM-DD DDD'), to_char(interval '1.234567 seconds', 'SS.MS.US'), to_char(interval '-5 hours -3 minutes', 'HH24:MI');
 -- @error 22007
 select to_char(interval '1 day', 'Day');
+-- IntervalStyle sql_standard reads a leading '-' as covering every
+-- field when no other field has a sign (N-069 (2)).
+set intervalstyle = sql_standard;
+select interval '-1 2:03:04', '-1.5 2:00:00'::interval, '-1 +2:03:04'::interval, '-1-2 3 4:05:06'::interval, '-0 2:00'::interval;
+select '-1 day 2 hours ago'::interval, '-1 years 2.5 mons'::interval, '-1 2'::interval day to hour, '1 -2:03'::interval;
+insert into iv (id, v) values (90, '-1 2:03:04');
+select id, v from iv where v = '-1 2:03:04';
+set intervalstyle = postgres;
+select v from iv where id = 90;

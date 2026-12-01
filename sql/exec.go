@@ -1360,7 +1360,7 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 		if len(checks) > 0 {
 			setVals = make(map[string]any, len(set))
 			for col, v := range set {
-				cv, err := coerceLit(v, desc.Columns[setOrds[col]].Type)
+				cv, err := coerceLitStyle(v, desc.Columns[setOrds[col]].Type, d.intervalStyle())
 				if err != nil {
 					return serr.Wrap(err, "table", s.Table, "column", col)
 				}
@@ -1457,7 +1457,7 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 					if err != nil {
 						return err
 					}
-					cv, err := coerceLit(v, desc.Columns[setOrds[col]].Type)
+					cv, err := coerceLitStyle(v, desc.Columns[setOrds[col]].Type, d.intervalStyle())
 					if err != nil {
 						return serr.Wrap(err, "table", s.Table, "column", col)
 					}

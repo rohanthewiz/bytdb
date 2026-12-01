@@ -152,7 +152,7 @@ Parse-time rejections with pointed errors:
 | Time-of-day, `CHAR(n)` | `TIME` → use `TIMESTAMP` |
 | `regexp_replace`, `regexp_match(es)`, `regexp_split_to_array/table` (for text, and citext's case-insensitive versions); `citext[]` arrays | Match with `~` / `~*` (case-insensitive on citext); `replace`, `split_part` and `strpos` cover literal patterns, and ignore case on citext |
 | `money` in another locale (`lc_monetary`), and `avg(money)` (Postgres has none either) | money prints as `$1,234.56` (en_US/C); cast to `numeric` for other formats or an average |
-| `'infinity'::interval` (Postgres 17+); under `intervalstyle = sql_standard`, a leading sign on interval *input* applying to every field (`'-1 2:03:04'`) | Intervals follow Postgres 16 and are finite. Input reads each field's sign on its own, as the default style does; write `'-1 -2:03:04'` |
+| `'infinity'::interval` (Postgres 17+) | Intervals follow Postgres 16 and are finite |
 | `EXTRACT(… FROM interval)` as numeric | float8 here, as `EXTRACT` over a timestamp already is; the values agree |
 | `round(int)`, `ceil(int)`, `trunc(int)`, `sign(int)` result type | bigint here, double precision in Postgres (values agree); `round(int, n)` is numeric in both |
 | Array types other than `TEXT[]`; multi-dimensional arrays; array `@>`/`&&`/`unnest`/subscripts | One-dimensional text arrays with `= ANY(col)`, `array_to_string`, `array_length` |
