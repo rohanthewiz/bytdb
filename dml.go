@@ -162,7 +162,7 @@ func insertRow(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc 
 				"reason", "identity draw raced a concurrent counter reset", "table", desc.Name)
 		}
 		tx.MarkRead(key) // failed probe: see above
-		return nil, errUniqueViolation(desc.Name, PKConstraintName(desc.Name), true)
+		return nil, errUniqueViolation(desc, PKConstraintName(desc.Name), true, desc.PKCols, row)
 	}
 	type entry struct {
 		key string
@@ -184,7 +184,7 @@ func insertRow(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc 
 					"table", desc.Name, "index", desc.Indexes[i].Name)
 			}
 			tx.MarkRead(ek) // failed probe: see the primary-key probe above
-			return nil, errUniqueViolation(desc.Name, desc.Indexes[i].Name, false)
+			return nil, errUniqueViolation(desc, desc.Indexes[i].Name, false, desc.Indexes[i].Cols, row)
 		}
 		entries[i] = entry{ek, ev}
 	}
@@ -265,6 +265,7 @@ func updateRow(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc 
 	if len(desc.Indexes) > 0 {
 		touched = make([]bool, len(desc.Columns))
 	}
+	var nulled []int // SET columns that became NULL, checked below
 	for col, v := range set {
 		ord := desc.ColIndex(col)
 		if ord < 0 {
@@ -278,15 +279,20 @@ func updateRow(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc 
 			return nil, false, serr.Wrap(err, "table", desc.Name, "column", col)
 		}
 		if cv == nil {
-			if desc.isPK(ord) {
-				return nil, false, notNullErr(desc, col)
-			}
-			// Identity implies NOT NULL.
-			if desc.Columns[ord].NotNull || desc.Columns[ord].Identity {
-				return nil, false, notNullErr(desc, col)
-			}
+			nulled = append(nulled, ord)
 		}
 		newVals[ord] = cv
+	}
+	// NULL checks come after every SET value is in, as in coerceRow, so
+	// the error names the first offending column in column order (set is
+	// a map, whose order would otherwise pick one at random) and its
+	// DETAIL shows the whole new row.
+	slices.Sort(nulled)
+	for _, ord := range nulled {
+		// Identity implies NOT NULL, and so does the key.
+		if c := &desc.Columns[ord]; desc.isPK(ord) || c.NotNull || c.Identity {
+			return nil, false, notNullErr(desc, c.Name, newVals)
+		}
 	}
 	newKey, err := rowKey(desc, pkValues(desc, newVals))
 	if err != nil {
@@ -298,7 +304,7 @@ func updateRow(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc 
 	}
 	if newKey != oldKey && tx.Contains(newKey) {
 		tx.MarkRead(newKey) // failed probe: see above
-		return nil, false, errUniqueViolation(desc.Name, PKConstraintName(desc.Name), true)
+		return nil, false, errUniqueViolation(desc, PKConstraintName(desc.Name), true, desc.PKCols, newVals)
 	}
 	// Index entries that change: compute and uniqueness-check them all
 	// before writing anything. An occupant of a changed unique key must
@@ -333,7 +339,7 @@ func updateRow(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc 
 		}
 		if enforced && nk != ok && tx.Contains(nk) {
 			tx.MarkRead(nk) // failed probe: see above
-			return nil, false, errUniqueViolation(desc.Name, idx.Name, false)
+			return nil, false, errUniqueViolation(desc, idx.Name, false, idx.Cols, newVals)
 		}
 		moves = append(moves, move{ok, nk, nv})
 	}
@@ -591,6 +597,12 @@ func scanRowsRev(v kvView, desc *TableDesc, fromPK, toPK []any, toIncl bool, nee
 
 // coerceRow validates arity and coerces every value to its column
 // type, rejecting nil in primary-key and NOT NULL columns.
+//
+// Every value is coerced before any is checked for NULL, the order
+// Postgres follows (the whole new row is formed, then ExecConstraints
+// checks NOT NULL column by column): a bad value anywhere in the row
+// is reported before a missing one, and a NOT NULL violation's DETAIL
+// can show the whole row (N-073).
 func coerceRow(desc *TableDesc, vals []any) ([]any, error) {
 	if len(vals) != len(desc.Columns) {
 		return nil, serr.New("wrong number of values",
@@ -598,22 +610,19 @@ func coerceRow(desc *TableDesc, vals []any) ([]any, error) {
 	}
 	out := make([]any, len(vals))
 	for i, v := range vals {
-		c := desc.Columns[i]
-		cv, err := coerceColumn(v, &c)
+		c := &desc.Columns[i]
+		cv, err := coerceColumn(v, c)
 		if err != nil {
 			return nil, serr.Wrap(err, "table", desc.Name, "column", c.Name)
 		}
-		if cv == nil {
-			if desc.isPK(i) {
-				return nil, notNullErr(desc, c.Name)
-			}
-			// Identity implies NOT NULL (insert never gets here with one:
-			// fillIdentity already drew the value).
-			if c.NotNull || c.Identity {
-				return nil, notNullErr(desc, c.Name)
-			}
-		}
 		out[i] = cv
+	}
+	for i, cv := range out {
+		// Identity implies NOT NULL (insert never gets here with one:
+		// fillIdentity already drew the value), and so does the key.
+		if c := &desc.Columns[i]; cv == nil && (desc.isPK(i) || c.NotNull || c.Identity) {
+			return nil, notNullErr(desc, c.Name, out)
+		}
 	}
 	return out, nil
 }
@@ -661,11 +670,13 @@ func enforceMaxLen(v any, c *Column) (any, error) {
 }
 
 // notNullErr is the NOT NULL violation, worded as Postgres words it
-// and matching ErrNotNull. A primary-key column reports the same way:
-// Postgres's key columns are NOT NULL columns.
-func notNullErr(desc *TableDesc, col string) error {
+// and matching ErrNotNull, with the new row as its DETAIL ("Failing row
+// contains (2, null)", N-073). A primary-key column reports the same
+// way: Postgres's key columns are NOT NULL columns.
+func notNullErr(desc *TableDesc, col string, row []any) error {
 	return KindErr(1, `null value in column "`+col+`" of relation "`+
-		desc.Name+`" violates not-null constraint`, []error{ErrNotNull}, "table", desc.Name, "column", col)
+		desc.Name+`" violates not-null constraint`, []error{ErrNotNull},
+		"detail", FailingRowDetail(desc, row), "table", desc.Name, "column", col)
 }
 
 // coerce maps v onto the canonical Go type for a column type.

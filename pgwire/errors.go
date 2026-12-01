@@ -584,6 +584,14 @@ func errorBody(err error, query string, base int) wbuf {
 		}
 		detail = append(detail, k+": "+v)
 	}
+	if lift {
+		// A class-23 DETAIL is Postgres's sentence or nothing (N-073):
+		// the key, the failing row, or (ADD CHECK over existing rows)
+		// none at all. Context fields left after the objects were lifted
+		// ("op: insert") are bytdb's bookkeeping, not anything Postgres
+		// would send, so they stay out.
+		detail = nil
+	}
 	if explicit != "" {
 		detail = []string{explicit}
 	}

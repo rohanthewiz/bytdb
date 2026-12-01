@@ -114,6 +114,7 @@ func (e *Engine) CreateIndexSpec(table string, spec IndexSpec) (*IndexDesc, erro
 		type entry struct {
 			key string
 			val []byte
+			row []any // the row's values, to name a duplicated key
 		}
 		var entries []entry
 		prefix := tablePrefix(desc.ID)
@@ -134,11 +135,13 @@ func (e *Engine) CreateIndexSpec(table string, spec IndexSpec) (*IndexDesc, erro
 			if err != nil {
 				return nil, err
 			}
-			entries = append(entries, entry{ek, ev})
+			entries = append(entries, entry{ek, ev, row.Vals})
 		}
 		for _, en := range entries {
 			if idx.Unique && tx.Contains(en.key) {
-				return nil, KindErr(0, "existing rows violate unique index", []error{ErrUniqueViolation}, "table", table, "index", name)
+				// Postgres's wording for a unique build over duplicates,
+				// naming the key (N-073): Key (a)=(x) is duplicated.
+				return nil, duplicateKeyErr(desc, name, idx.Cols, en.row)
 			}
 			if err := tx.Set(en.key, en.val); err != nil {
 				return nil, err

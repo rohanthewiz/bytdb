@@ -102,15 +102,6 @@ and N-049 are closed.
   and pgwire's text parameters pass the session's. string_agg needed
   nothing: it refuses a non-text argument (42883, as Postgres does),
   and `string_agg(v::text, …)` goes through the styled cast.
-- **N-073** · raised `2026-1128-2347-n062-n066-error-object-fields-datetime-codes` · value low
-  **Integrity violations' DETAIL isn't Postgres's.** A unique
-  violation's DETAIL is `op: insert` (bytdb's context field) where
-  Postgres writes `Key (id)=(1) already exists.`; a not-null one is
-  `op: insert` where Postgres writes `Failing row contains (2, 1,
-  null).`, and a check violation has none (Postgres: the failing row).
-  FK violations already match (`Key (pid)=(99) is not present in
-  table "p"`). Some tools show DETAIL to users or log it. Since N-062
-  the objects are in their own fields, so only `op` is left.
 - **N-074** · raised `2026-1129-0021-n068-n069-citext-functions-interval-styles` · value low
   **No regexp_* functions.** `regexp_replace`, `regexp_match`,
   `regexp_matches`, `regexp_split_to_array`, `regexp_split_to_table`,
@@ -279,6 +270,29 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-073** · raised `2026-1128-2347-n062-n066-error-object-fields-datetime-codes` · closed
+  2026-12-01, `SESSDOC2`. **Integrity violations' DETAIL isn't
+  Postgres's.** New `detail.go`: `ValueOutText` renders a value as its
+  type's output function does (t/f, `\x` hex, `$5.00`, null), `KeyDetail`
+  the `Key (a, b)=(1, x)` part, and `FailingRowDetail` the whole row,
+  clipping each value at 64 bytes on a character boundary with `...`.
+  Unique violations (insert and update, pk and index) say `Key (id)=(1)
+  already exists.`; NOT NULL and CHECK (insert, update, ON CONFLICT DO
+  UPDATE) say `Failing row contains (…).`; FK details gained their
+  closing period and typed values (dates, money, bytea were
+  `fmt.Sprint`). CREATE UNIQUE INDEX / ADD UNIQUE over duplicates is now
+  Postgres's `could not create unique index "x"` (a 23505 naming the
+  index as its constraint, `Key (a)=(x) is duplicated.`), where it was
+  "existing rows violate unique index". `coerceRow` and the update loop
+  now check NOT NULL after the whole row is coerced, in column order
+  (Postgres's order; the update's choice of column was random with two
+  nulls). pgwire sends a class-23 DETAIL only when there is a sentence,
+  so `op: …` is gone and ADD CHECK has none, as in Postgres. jsonb keeps
+  bytdb's compact text there, as everywhere. Tests: `detail_test.go`
+  (renderer per type, clip edges incl. multi-byte, engine details and
+  ordering), `pgwire/error_fields_test.go` (every class-23 case and a
+  rich-type table, each DETAIL copied from PG16's output). Two tests
+  that pinned the old texts were updated.
 - **N-072** · raised `2026-1128-2124-n070-n057-n058-setop-types-caret-int-casts` · closed
   2026-12-01, `2026-1201-1133-n055-n069-n072-sqlstd-interval-input-int-widths`. **Columns declared INT or SMALLINT take any
   int64.** `bytdb.Column.IntBytes` (2 smallint, 4 integer, 0 bigint, the

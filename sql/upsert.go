@@ -299,7 +299,7 @@ func (u *upsert) resolve(tx *bytdb.Txn, existing bytdb.Row, proposed []any) (byt
 		for col := range u.oc.SetEx {
 			nv[u.setOrds[col]] = set[col]
 		}
-		if err := checkRow(u.checkEnv, u.table, u.checks, nv); err != nil {
+		if err := checkRow(u.checkEnv, u.desc, u.checks, nv); err != nil {
 			return bytdb.Row{}, false, err
 		}
 	}

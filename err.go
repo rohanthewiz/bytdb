@@ -96,14 +96,17 @@ func ColumnMissingMsg(table, column string) string {
 
 // errUniqueViolation is a write that would duplicate a unique key:
 // Postgres's message, naming the constraint (the primary key's is
-// table_pkey). A primary-key duplicate also matches ErrDuplicateKey.
-func errUniqueViolation(table, constraint string, primary bool) error {
+// table_pkey), with its DETAIL naming the key, "Key (id)=(1) already
+// exists." (N-073): ords are the key's columns, row the new row. A
+// primary-key duplicate also matches ErrDuplicateKey.
+func errUniqueViolation(desc *TableDesc, constraint string, primary bool, ords []int, row []any) error {
 	kinds := []error{ErrUniqueViolation}
 	if primary {
 		kinds = append(kinds, ErrDuplicateKey)
 	}
 	return KindErr(1, `duplicate key value violates unique constraint "`+constraint+`"`, kinds,
-		"table", table, "constraint", constraint)
+		"detail", keyDetailOrds(desc, ords, row)+" already exists.",
+		"table", desc.Name, "constraint", constraint)
 }
 
 // ErrTxConflict is the kv store's optimistic-concurrency conflict,

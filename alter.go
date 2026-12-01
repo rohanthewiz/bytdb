@@ -2,7 +2,6 @@ package bytdb
 
 import (
 	"encoding/hex"
-	"fmt"
 	"math"
 	"slices"
 	"strconv"
@@ -442,22 +441,16 @@ func refuseFKColumn(e *Engine, tx *btypedb.Tx[string, []byte], desc *TableDesc, 
 	return nil
 }
 
-// duplicateKeyErr is Postgres's rebuild-time uniqueness failure,
-// "could not create unique index", with the colliding key in the
-// detail the way Postgres renders it: Key (a, b)=(1, x) is duplicated.
+// duplicateKeyErr is Postgres's uniqueness failure when an index is
+// built over existing rows (CREATE UNIQUE INDEX, ADD UNIQUE, or a
+// rebuild), "could not create unique index", with the colliding key in
+// the detail the way Postgres renders it: Key (a, b)=(1, x) is
+// duplicated. As in Postgres, it is a unique violation (23505) whose
+// constraint is the index.
 func duplicateKeyErr(desc *TableDesc, index string, ords []int, row []any) error {
-	names := make([]string, len(ords))
-	vals := make([]string, len(ords))
-	for i, ord := range ords {
-		names[i] = desc.Columns[ord].Name
-		if s, err := castToText(row[ord], desc.Columns[ord].Type); err == nil {
-			vals[i] = s
-		} else {
-			vals[i] = fmt.Sprint(row[ord])
-		}
-	}
-	return serr.New(`could not create unique index "`+index+`"`,
-		"detail", "Key ("+strings.Join(names, ", ")+")=("+strings.Join(vals, ", ")+") is duplicated.")
+	return KindErr(1, `could not create unique index "`+index+`"`, []error{ErrUniqueViolation},
+		"detail", keyDetailOrds(desc, ords, row)+" is duplicated.",
+		"table", desc.Name, "constraint", index)
 }
 
 // cannotCastErr is Postgres's wording (SQLSTATE 42804) for a type

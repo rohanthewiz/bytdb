@@ -1195,7 +1195,14 @@ Postgres's ErrorResponse fields: schema (`public`), table, column (for
 NOT NULL) and constraint. A driver's constraint name (pgx's
 `PgError.ConstraintName`, psycopg's `diag.constraint_name`) works as it
 does against Postgres. As there, a foreign key violation names the
-referencing table, from either side.
+referencing table, from either side. Their DETAIL is Postgres's sentence:
+`Key (id)=(1) already exists.` for a unique violation (and `Key (a)=(x)
+is duplicated.` when a unique index is built over duplicates), `Failing
+row contains (2, x, null).` for NOT NULL and CHECK (values as their
+type prints them, each clipped at 64 bytes with `...`), and `Key
+(pid)=(99) is not present in table "p".` or `... is still referenced
+from table "c".` for a foreign key. ADD CHECK over existing rows has
+none, as in Postgres. jsonb values show bytdb's compact text.
 
 TLS, SCRAM-SHA-256(-PLUS) authentication, out-of-band query cancellation,
 `statement_timeout`, connection caps, and idle timeouts are covered in

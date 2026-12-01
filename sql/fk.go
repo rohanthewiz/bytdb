@@ -20,7 +20,6 @@ package sql
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/rohanthewiz/bytdb"
 )
@@ -59,7 +58,7 @@ func (d *DB) fkVerifyRow(tx *bytdb.Txn, desc *bytdb.TableDesc, vals []any) error
 			}
 			return bytdb.KindErr(0, `insert or update on table "`+desc.Name+
 				`" violates foreign key constraint "`+fk.Name+`"`, []error{bytdb.ErrForeignKey},
-				"detail", fkKeyDetail(childCols, refVals)+` is not present in table "`+fk.RefTable+`"`,
+				"detail", bytdb.KeyDetail(desc, childCols, refVals)+` is not present in table "`+fk.RefTable+`".`,
 				"table", desc.Name, "constraint", fk.Name)
 		}
 	}
@@ -146,7 +145,7 @@ func (d *DB) fkVerifyReferenced(tx *bytdb.Txn, desc *bytdb.TableDesc, refs []byt
 			// referencing child's, the constraint's owner.
 			return bytdb.KindErr(0, `update or delete on table "`+desc.Name+
 				`" violates foreign key constraint "`+r.FK.Name+`" on table "`+r.Child.Name+`"`, []error{bytdb.ErrForeignKey},
-				"detail", fkKeyDetail(r.FK.RefCols, refVals)+` is still referenced from table "`+r.Child.Name+`"`,
+				"detail", bytdb.KeyDetail(desc, r.FK.RefCols, refVals)+` is still referenced from table "`+r.Child.Name+`".`,
 				"table", r.Child.Name, "constraint", r.FK.Name)
 		}
 	}
@@ -316,15 +315,6 @@ func (d *DB) fkRowExists(tx *bytdb.Txn, table string, cols []string, vals []any)
 		return false
 	})
 	return found, err
-}
-
-// fkKeyDetail renders Postgres's Key (a, b)=(1, 2) detail text.
-func fkKeyDetail(cols []string, vals []any) string {
-	vs := make([]string, len(vals))
-	for i, v := range vals {
-		vs[i] = fmt.Sprint(v)
-	}
-	return "Key (" + strings.Join(cols, ", ") + ")=(" + strings.Join(vs, ", ") + ")"
 }
 
 // parentKeyRecheck is the parent side of NO ACTION for one statement

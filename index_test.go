@@ -1,11 +1,14 @@
 package bytdb
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/rohanthewiz/serr"
 )
 
 func peopleTable(t *testing.T, e *Engine) {
@@ -243,9 +246,15 @@ func TestUniqueBackfillViolation(t *testing.T) {
 	peopleTable(t, e)
 	insertPeople(t, e, []any{1, "a", 1, "same@x"}, []any{2, "b", 2, "same@x"})
 
+	// Postgres's wording, a unique violation naming the duplicated key
+	// in its detail (N-073).
 	_, err := e.CreateIndex("people", "by-email", true, "email")
-	if err == nil || !strings.Contains(err.Error(), "violate unique index") {
+	if err == nil || !strings.Contains(err.Error(), `could not create unique index "by-email"`) ||
+		!errors.Is(err, ErrUniqueViolation) {
 		t.Fatalf("backfill over duplicates: %v", err)
+	}
+	if got := serr.SErrFromErr(err).UserFields(); !slices.Contains(got, "Key (email)=(same@x) is duplicated.") {
+		t.Fatalf("backfill over duplicates: fields %v", got)
 	}
 	// The failed creation must leave no trace: not in the catalog, and
 	// recreatable as non-unique with a clean backfill.

@@ -150,9 +150,12 @@ func tableChecks(desc *bytdb.TableDesc) ([]namedCheck, error) {
 	return out, nil
 }
 
-// checkRow evaluates every check against one row (vals in declared
-// column order), erroring on the first definitely-false one.
-func checkRow(env *exEnv, table string, checks []namedCheck, vals []any) error {
+// checkRow evaluates every check against one row of desc's table (vals
+// in declared column order), erroring on the first definitely-false
+// one. The error's DETAIL is the row, as Postgres reports it: "Failing
+// row contains (5, v, -1)." (N-073).
+func checkRow(env *exEnv, desc *bytdb.TableDesc, checks []namedCheck, vals []any) error {
+	table := desc.Name
 	rowEnv := *env // one copy per row, not per check
 	rowEnv.row = vals
 	for _, ck := range checks {
@@ -165,6 +168,7 @@ func checkRow(env *exEnv, table string, checks []namedCheck, vals []any) error {
 			// fields (N-062), which ORMs read to map the violation.
 			return bytdb.KindErr(0, `new row for relation "`+table+
 				`" violates check constraint "`+ck.name+`"`, []error{bytdb.ErrCheck},
+				"detail", bytdb.FailingRowDetail(desc, vals),
 				"table", table, "constraint", ck.name)
 		}
 	}

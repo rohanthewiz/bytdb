@@ -1244,7 +1244,7 @@ func (d *DB) execInsert(s *Insert) (*Result, error) {
 				}
 			}
 			if env != nil && len(vals) == len(desc.Columns) && !drawsIdentity {
-				if err := checkRow(env, s.Table, checks, vals); err != nil {
+				if err := checkRow(env, desc, checks, vals); err != nil {
 					return err
 				}
 			}
@@ -1257,7 +1257,7 @@ func (d *DB) execInsert(s *Insert) (*Result, error) {
 				return err
 			}
 			if env != nil && drawsIdentity {
-				if err := checkRow(env, s.Table, checks, stored.Vals); err != nil {
+				if err := checkRow(env, desc, checks, stored.Vals); err != nil {
 					return err
 				}
 			}
@@ -1475,7 +1475,7 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 				for col := range setEx {
 					nv[setOrds[col]] = set[col]
 				}
-				if err := checkRow(env, s.Table, checks, nv); err != nil {
+				if err := checkRow(env, desc, checks, nv); err != nil {
 					return err
 				}
 			}

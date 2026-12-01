@@ -73,7 +73,7 @@ func TestUniqueConstraintNames(t *testing.T) {
 	exec(t, d, `insert into u values (1, 1, 1, 1), (2, 2, 2, 2)`)
 	exec(t, d, `alter table u add column dup int`)
 	exec(t, d, `update u set dup = 7`)
-	wantErr(t, d, `alter table u add constraint u_dup unique (dup)`, "existing rows violate unique index")
+	wantErr(t, d, `alter table u add constraint u_dup unique (dup)`, `could not create unique index "u_dup"`)
 	wantErr(t, d, `alter table u add constraint uni_u_a unique (dup)`, `relation "uni_u_a" already exists`)
 	wantErr(t, d, `alter table u add unique (nope)`, "not declared")
 	// The constraint enforces, and drops by its name.

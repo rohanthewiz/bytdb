@@ -7,9 +7,7 @@ package bytdb
 // belongs to the SQL layer; see FKDesc.
 
 import (
-	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/rohanthewiz/btypedb"
 	"github.com/rohanthewiz/bytdb/tuple"
@@ -192,15 +190,14 @@ func validateExistingRefs(tx *btypedb.Tx[string, []byte], child, parent *TableDe
 			// columns. table and constraint feed the ErrorResponse's t
 			// and n fields (N-062).
 			names := make([]string, len(fk.Cols))
-			vs := make([]string, len(vals))
 			for i, ord := range fk.Cols {
 				names[i] = child.Columns[ord].Name
-				vs[i] = fmt.Sprint(vals[i])
 			}
+			// Values as their type's output prints them, and the
+			// sentence's closing period, as Postgres writes it (N-073).
 			return KindErr(0, `insert or update on table "`+child.Name+
 				`" violates foreign key constraint "`+fk.Name+`"`, []error{ErrForeignKey},
-				"detail", fmt.Sprintf("Key (%s)=(%s) is not present in table %q",
-					strings.Join(names, ", "), strings.Join(vs, ", "), fk.RefTable),
+				"detail", KeyDetail(child, names, vals)+` is not present in table "`+fk.RefTable+`".`,
 				"table", child.Name, "constraint", fk.Name)
 		}
 	}
