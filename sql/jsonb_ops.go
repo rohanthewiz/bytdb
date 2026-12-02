@@ -188,7 +188,10 @@ func jsonbGetPath(doc any, path []any) (any, bool) {
 
 // jsonbAsText is the ->> / #>> result form: a JSON string yields its
 // content (no quotes), JSON null yields SQL NULL, and containers and
-// other scalars yield their canonical text.
+// other scalars yield their text as jsonb output prints it (N-098):
+// '{"a":{"x":1,"bb":2}}'->>'a' is {"x": 1, "bb": 2} and a 1e3 member
+// is 1000, as in Postgres. The result is text, not jsonb, so it is
+// output form rather than the canonical one.
 func jsonbAsText(v any) (any, error) {
 	switch s := v.(type) {
 	case nil:
@@ -196,7 +199,11 @@ func jsonbAsText(v any) (any, error) {
 	case string:
 		return s, nil
 	}
-	return renderJSONB(v)
+	canon, err := renderJSONB(v)
+	if err != nil {
+		return nil, err
+	}
+	return bytdb.FormatJSONB(canon), nil
 }
 
 // jsonbConcatVals implements jsonb ||. Two objects merge with the

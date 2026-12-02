@@ -59,7 +59,10 @@ func ValueOutText(v any, t ColType) string {
 	case float64:
 		return FormatFloat(x)
 	case string:
-		return x // text, varchar, text[], jsonb and bit strings hold their text
+		if t == TJSONB {
+			return FormatJSONB(x) // canonical compact text -> jsonb_out's form (N-098)
+		}
+		return x // text, varchar, text[] and bit strings hold their text
 	case CIText:
 		return string(x)
 	case []byte:

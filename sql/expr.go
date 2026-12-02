@@ -1292,6 +1292,15 @@ func typedText(v any, t bytdb.ColType) string {
 		if x, ok := v.(int64); ok {
 			return bytdb.FormatMoney(x)
 		}
+	case bytdb.TJSONB:
+		// The runtime value is the canonical compact text; its text
+		// form is Postgres's jsonb output, {"a": 1, "bb": 2} (N-098).
+		// This is the one rendering behind jsonb::text, assignment of
+		// a jsonb to a text column, concat/format arguments and array
+		// elements.
+		if x, ok := v.(string); ok {
+			return bytdb.FormatJSONB(x)
+		}
 	}
 	return valText(v)
 }

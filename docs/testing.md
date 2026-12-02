@@ -68,6 +68,7 @@ The 11 fuzz targets, by layer:
 | `FuzzOpenRecord` | no log bytes can panic or corrupt WAL replay |
 | `FuzzOpenEncryptedFile` | malformed encrypted logs fail cleanly, never crash or mis-decrypt |
 | `FuzzJSONBCanon` | jsonb canonicalization is stable and round-trips |
+| `FuzzFormatJSONB` | the single-pass jsonb output renderer agrees with a decode-and-re-encode reference |
 | `FuzzTextArrayCanon` | text[] array-literal canonicalization round-trips |
 | `FuzzTimestampRoundTrip` | timestamp codec round-trips across text/binary/key encodings |
 | `FuzzUUIDRoundTrip` | uuid codec round-trips across text/binary/key encodings |

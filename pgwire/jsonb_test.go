@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestJSONBWire(t *testing.T) {
@@ -32,14 +34,28 @@ func TestJSONBWire(t *testing.T) {
 		t.Fatalf("round-trip = %v, want %v", got, want)
 	}
 
-	// The stored text is canonical regardless of the wire spelling.
-	var raw json.RawMessage
-	err := c.QueryRow(ctx, `select body from docs where id = 1`).Scan(&raw)
+	// The wire carries Postgres's jsonb output text (N-098): spaced,
+	// keys by length then bytes ("n" before "name" and "tags"), whatever
+	// the spelling the document was written with. Binary format (pgx's
+	// default here) and text format (simple protocol) carry the same.
+	for _, mode := range []pgx.QueryExecMode{pgx.QueryExecModeCacheStatement, pgx.QueryExecModeSimpleProtocol} {
+		var raw json.RawMessage
+		err := c.QueryRow(ctx, `select body from docs where id = 1`, mode).Scan(&raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(raw) != `{"n": 3, "name": "grace", "tags": ["a", "b"]}` {
+			t.Fatalf("%v: wire text = %s", mode, raw)
+		}
+	}
+	// Key order is jsonb's, not lexical; numbers print as numeric.
+	var text string
+	err := c.QueryRow(ctx, `select '{"bb": 1, "a": [1e3, -0], "ccc": "x"}'::jsonb::text`).Scan(&text)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(raw) != `{"n":3,"name":"grace","tags":["a","b"]}` {
-		t.Fatalf("canonical text = %s", raw)
+	if text != `{"a": [1000, 0], "bb": 1, "ccc": "x"}` {
+		t.Fatalf("jsonb::text = %s", text)
 	}
 
 	// Text-literal path: a non-canonical literal canonicalizes on

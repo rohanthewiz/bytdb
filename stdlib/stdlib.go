@@ -1065,6 +1065,14 @@ func convert(v any, t bytdb.ColType) (driver.Value, error) {
 		if n, ok := v.(int64); ok {
 			return bytdb.FormatMoney(n), nil
 		}
+	case bytdb.TJSONB:
+		// A jsonb arrives as Postgres prints it ({"a": 1, "bb": 2}), as
+		// it does from pgx's and lib/pq's drivers, not as the compact
+		// canonical text it is stored as (N-098). A caller unmarshalling
+		// it sees no difference; one comparing text sees Postgres's.
+		if s, ok := v.(string); ok {
+			return bytdb.FormatJSONB(s), nil
+		}
 	}
 	// A numeric (N-048) arrives as its exact text ("19.99"), as it does
 	// from pgx's and lib/pq's drivers: driver.Value has no decimal kind,

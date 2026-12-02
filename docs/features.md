@@ -23,7 +23,7 @@ Sixteen storage types, with the Postgres aliases you'd expect
 | `DATE` | `int64` days since epoch | timestamp text is accepted as in Postgres: the date as written, time and zone dropped (`'2024-01-02 23:30:00-05'` is 2024-01-02); so a `time.Time` binds to a date column as its UTC day. Also `'2024-2-9'`, `'20240229'` and the special words above |
 | `INTERVAL`, with optional fields (`INTERVAL DAY TO SECOND`, `INTERVAL MINUTE`) and `(p)` | `bytdb.Interval`: months, days, µs | Postgres's interval: the three fields stay apart (a month moves a timestamp by a calendar month, a day by a calendar day), and values compare by span, a month counting 30 days and a day 24 hours, so `'1 mon' = '30 days'` (one key in a unique index) while each reads back as written. Every Postgres input form (`'1 day 02:00'`, `'1.5 hours'`, `'@ 3 days ago'`, `'1-6'`, ISO 8601 `'P1DT2H'` and `'P0001-02-03T04:05:06'`) and all four output styles (`SET intervalstyle` to `postgres`, the default, `postgres_verbose` (`@ 1 day 2 hours ago`), `sql_standard` (`1 2:00:00`) or `iso_8601` (`P1DT2H`), for text results and casts to text; reported in the startup ParameterStatus. Under `sql_standard`, input reads as Postgres reads it in that style: a leading `-` with no other sign covers every field, so `'-1 2:03:04'` is -1 day -02:03:04 and the style's output reads back unchanged, in literals, casts, column values and text-format parameters; the engine's Go API and stored defaults read the default way); a field qualifier truncates and reads a bare number in its last unit (`interval '5' minute` is 5 minutes), `(p)` rounds the seconds. `timestamp ± interval` follows the calendar (Jan 31 + 1 mon = Feb 29), `date ± interval` is a timestamp, `timestamp - timestamp` an interval of days and time, `interval * / number`, `sum`/`avg`/`min`/`max`, and `justify_days/hours/interval`, `make_interval` (with `days => 7` named arguments), `age`, `date_part`/`EXTRACT`, `date_trunc`, `to_char` (the clock, `YYYY`/`MM`/`DD`/`DDD` and `Q` patterns; names and AM/PM are refused as in Postgres) and `isfinite` over intervals. Postgres 17's `'infinity'` and `'-infinity'` intervals are supported (`bytdb.IntervalInfinity`, `IntervalNegInfinity`): they sort above and below every finite interval, store and index like any other value, and follow Postgres 17's arithmetic — `timestamp ± infinity` is an infinite timestamp, `timestamp - timestamp` and `age` with an infinite side are infinite intervals, `sum`/`avg` with an infinity are that infinity, `extract` gives ±Infinity for the units that grow with it and NULL for the cyclic ones, `to_char` gives NULL, and every ∞ − ∞ form (`'infinity' + '-infinity'`, `'infinity' * 0`) is 22008. Interval input otherwise reads as Postgres 17 reads it too: a unit word needs a number (`'hours 1 day'` is refused), `ago` must come last, `at`/`on` are skipped, `mm` means minutes. Bad text is 22007, a field overflow 22015, an out-of-range result 22008. OID 1186 in both wire formats; the `database/sql` driver returns the text (`"1 day 02:00:00"`), the Go API an `Interval` (`Row.Interval`, which also takes a `time.Duration` on insert) |
 | `UUID` | 16 bytes | dashed, braced (`{…}`) or 32-hex input; lowercase dashed output; `gen_random_uuid()` |
-| `JSONB` (`JSON` is an alias) | canonical document text | compact, keys sorted — one spelling per document, so `=` is document equality |
+| `JSONB` (`JSON` is an alias) | canonical document text | stored compact, keys sorted — one spelling per document, so `=` is document equality; printed as Postgres prints jsonb (`{"a": 1, "bb": 2}`) on the wire and as text |
 | `TEXT[]` (`VARCHAR[]`) | canonical Postgres array-literal text | one-dimensional; OID 1009 in both wire formats |
 
 Timestamp, date, and uuid values order chronologically/bytewise in keys and
@@ -790,14 +790,20 @@ SELECT * FROM docs WHERE body <@ '{"name":"bo","tags":[],"extra":true}'
 SELECT * FROM docs WHERE body ? 'addr'   -- key exists (?| any, ?& all)
 UPDATE docs SET body = body || '{"seen": true}' WHERE id = 2      -- merge (right wins)
 SELECT body - 'addr' - 'n'               -- delete key; body - -1 deletes by index
-SELECT '{"b":1,"a":2}'::jsonb            -- canonicalizes: {"a":2,"b":1}
+SELECT '{"b":1,"a":2}'::jsonb            -- prints {"a": 2, "b": 1}, as Postgres does
 ```
 
 - Accessors return NULL on any miss (absent key, out-of-range index, wrong
   container kind) while deletion from the wrong kind is an error — Postgres's
   split exactly.
 - Documents canonicalize on write (compact, keys sorted), so `=` is document
-  equality and a jsonb column works in GROUP BY and DISTINCT.
+  equality and a jsonb column works in GROUP BY and DISTINCT. Numbers compare
+  as written, though: `'1.0'::jsonb = '1'::jsonb` is false (N-099).
+- Output is Postgres's jsonb text, not the stored form: a space after `:`
+  and `,`, keys by length then bytes, numbers as numeric prints them
+  (`{"bb":1,"a":1e3}` prints `{"a": 1000, "bb": 1}`). That holds on the wire
+  (text and binary), through `::text` and `->>`, and into text columns. The
+  Go API returns the stored text; `bytdb.FormatJSONB` gives the printed one.
 - A malformed document literal fails before any row is read
   (`invalid input syntax for type json`); shared spellings keep their old
   meaning when nothing is jsonb (`'a' || 'b'` is still `ab`, `7 - 2` still `5`).
@@ -1413,7 +1419,7 @@ row contains (2, x, null).` for NOT NULL and CHECK (values as their
 type prints them, each clipped at 64 bytes with `...`), and `Key
 (pid)=(99) is not present in table "p".` or `... is still referenced
 from table "c".` for a foreign key. ADD CHECK over existing rows has
-none, as in Postgres. jsonb values show bytdb's compact text.
+none, as in Postgres. jsonb values print as Postgres prints them.
 
 TLS, SCRAM-SHA-256(-PLUS) authentication, out-of-band query cancellation,
 `statement_timeout`, connection caps, and idle timeouts are covered in

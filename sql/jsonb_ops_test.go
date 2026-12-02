@@ -54,13 +54,18 @@ func TestJSONBAccessors(t *testing.T) {
 		// object, text key against an array.
 		{`select body -> 0 from docs where id = 1`, nil},
 		{`select body -> 'x' from docs where id = 3`, nil},
-		// ->> of a container is its canonical text; of JSON null, SQL NULL.
+		// ->> of a container is its text as jsonb output prints it
+		// (N-098: spaced, keys by length then bytes, numbers as
+		// numeric); of JSON null, SQL NULL. -> keeps the canonical text.
 		{`select body ->> 'geo' -> 'x' from docs where id = 1`, nil},
-		{`select body -> 'addr' ->> 'geo' from docs where id = 1`, `{"lat":30}`},
+		{`select body -> 'addr' ->> 'geo' from docs where id = 1`, `{"lat": 30}`},
+		{`select body ->> 'addr' from docs where id = 1`, `{"geo": {"lat": 30}, "city": "Austin"}`},
+		{`select body -> 'addr' from docs where id = 1`, `{"city":"Austin","geo":{"lat":30}}`},
+		{`select '{"a":1e3}'::jsonb ->> 'a' from docs where id = 3`, `1000`},
 		{`select 'null'::jsonb ->> 0 from docs where id = 3`, nil},
 		// #> / #>> walk text[] paths, mixing keys and array indexes.
 		{`select body #> '{addr,geo,lat}' from docs where id = 1`, `30`},
-		{`select body #>> '{addr,geo}' from docs where id = 1`, `{"lat":30}`},
+		{`select body #>> '{addr,geo}' from docs where id = 1`, `{"lat": 30}`},
 		{`select body #>> '{tags,1}' from docs where id = 1`, `db`},
 		{`select body #> '{addr,nope}' from docs where id = 1`, nil},
 		{`select body #> '{tags,x}' from docs where id = 1`, nil},

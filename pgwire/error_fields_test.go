@@ -166,11 +166,10 @@ func TestIntegrityDetailText(t *testing.T) {
 			`Key (id)=(6) already exists.`},
 		{`insert into u (id, a, b) values (1, 'x', 1) on conflict (id) do update set a = 'x2', b = -5`,
 			`Failing row contains (1, x2, -5, 2024-01-01 10:00:00+00, 1 day, 1.50, ` + z64 + `..., t, \x0102).`},
-		// jsonb is the one value whose text is bytdb's own: its stored
-		// canonical form is compact (Postgres prints {"k": [1, 2]}), the
-		// same text a SELECT returns (see bytdb.CanonJSONB).
+		// jsonb prints as Postgres's jsonb output, not as its stored
+		// compact canonical form, the same text a SELECT returns (N-098).
 		{`insert into arr values (1, '{a,"b c"}', '{"k": [1, 2]}', 5, null)`,
-			`Failing row contains (1, {a,"b c"}, {"k":[1,2]}, $5.00, null).`},
+			`Failing row contains (1, {a,"b c"}, {"k": [1, 2]}, $5.00, null).`},
 		{`insert into k values (repeat('z', 100))`, `Key (a)=(` + strings.Repeat("z", 100) + `) already exists.`},
 	}
 	for _, tc := range cases {

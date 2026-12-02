@@ -253,13 +253,16 @@ func appendValue(dst []byte, v any, format int, t bytdb.ColType) ([]byte, error)
 			return append(dst, enc...), nil
 		}
 	case bytdb.TJSONB:
-		// The stored value IS the JSON text; jsonb's binary format is
-		// just a 1-byte version prefix (always 1) ahead of that text.
+		// The stored value is the canonical compact JSON text; the wire
+		// carries jsonb_out's form of it ({"a": 1, "bb": 2}), rendered
+		// straight into dst (N-098). jsonb's binary format is a 1-byte
+		// version prefix (always 1) ahead of that same text, as
+		// jsonb_send writes it.
 		if x, ok := v.(string); ok {
 			if format == fmtText {
-				return append(dst, x...), nil
+				return bytdb.AppendJSONB(dst, x), nil
 			}
-			return append(append(dst, 1), x...), nil
+			return bytdb.AppendJSONB(append(dst, 1), x), nil
 		}
 	case bytdb.TNumeric:
 		if x, ok := v.(bytdb.Decimal); ok {

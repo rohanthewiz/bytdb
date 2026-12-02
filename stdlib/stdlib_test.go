@@ -197,7 +197,9 @@ func TestValueConversion(t *testing.T) {
 	if uid != "11111111-2222-3333-4444-555555555555" {
 		t.Errorf("uid = %q", uid)
 	}
-	if tags != "{a,b}" || meta != `{"x":1}` {
+	// jsonb arrives in Postgres's output form, as pgx and lib/pq
+	// deliver it (N-098).
+	if tags != "{a,b}" || meta != `{"x": 1}` {
 		t.Errorf("tags = %q, meta = %q", tags, meta)
 	}
 	if string(raw) != "\x01\x02" || !ok || ratio != 1.5 {

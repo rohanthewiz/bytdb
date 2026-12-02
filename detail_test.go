@@ -51,6 +51,8 @@ func TestValueOutText(t *testing.T) {
 		{uuid, TUUID, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"},
 		{dec, TNumeric, "1.50"},
 		{iv, TInterval, "-1 days +02:00:00"},
+		// jsonb prints as jsonb_out does, not as stored (N-098).
+		{`{"a":1,"bb":[1e3]}`, TJSONB, `{"a": 1, "bb": [1000]}`},
 		// A Go type the column type doesn't explain still renders.
 		{int32(5), TString, "5"},
 	} {

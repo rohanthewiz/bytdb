@@ -604,10 +604,11 @@ func CanonTextArray(s string) (string, error) {
 // object key order vanish, the last duplicate key wins.
 //
 // Canonical form is Go's encoding/json compact rendering with object
-// keys sorted lexically. Postgres renders jsonb with spaces and sorts
-// keys length-first, so the two systems' texts differ cosmetically —
-// which no JSON-parsing client can observe; what matters is that this
-// engine has exactly one spelling per document.
+// keys sorted lexically. What matters is that this engine has exactly
+// one spelling per document. Postgres prints jsonb differently (spaces,
+// keys length-first, numbers as numeric), and clients see that form:
+// AppendJSONB renders it at every output boundary (jsonb_out.go, N-098)
+// while the stored, compared and indexed text stays this one.
 
 // CanonJSONB validates JSON text and re-renders it canonically.
 // Numbers pass through as their source text (json.Number), not

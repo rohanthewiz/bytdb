@@ -184,6 +184,18 @@ Deliberate Postgres *divergences* to know about:
 - **`JSON` is an alias for `JSONB`.** Documents canonicalize on write
   (compact, keys sorted) — Postgres's verbatim-text `json` behavior (key
   order, duplicate keys, whitespace) is not preserved.
+- **jsonb is stored compact but printed as Postgres prints it.** The stored
+  value is compact text with keys sorted lexically and numbers kept as
+  written (`{"a":2,"bb":1,"c":1e3}`). Wherever a jsonb becomes text (the
+  wire, `::text`, `->>`/`#>>` of a container, `concat`/`format`, assignment
+  to a text column, the `database/sql` driver, error DETAIL), it is rendered
+  as Postgres's jsonb output: `{"a": 2, "c": 1000, "bb": 1}`, with spaces,
+  keys by length then bytes, and numbers as numeric prints them. The Go
+  API's query results carry the stored compact text; `bytdb.FormatJSONB`
+  renders it. A number with an exponent past ±1000 prints as written
+  rather than expanding to a thousand-odd digits. jsonb *equality* still
+  compares the stored text, so `'1.0'::jsonb = '1'::jsonb` is false here
+  and true in Postgres (N-099).
 - `DISTINCT` inside a window aggregate (`COUNT(DISTINCT x) OVER (...)`)
   **works** here — Postgres rejects it ("DISTINCT is not implemented for
   window functions"); DuckDB supports it the same way.

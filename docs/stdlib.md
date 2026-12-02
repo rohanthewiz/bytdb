@@ -124,7 +124,7 @@ back on the way out:
 | `date` | `time.Time` at midnight UTC of the day, as pgx and lib/pq give it (scanned into a `string`, database/sql formats it as RFC 3339) |
 | `uuid` | its canonical text form |
 | `text[]` | the canonical Postgres array literal |
-| `jsonb` | the canonical (compact, keys-sorted) document |
+| `jsonb` | the document as Postgres prints it (`{"a": 1, "bb": 2}`), as pgx and lib/pq deliver it |
 
 `time.Time` arguments are accepted on the way in and formatted as UTC
 timestamp literals. Beyond what database/sql's converter takes, `[]string`
