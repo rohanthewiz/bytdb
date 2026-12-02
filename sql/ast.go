@@ -66,6 +66,9 @@ type Pred struct {
 	Op    PredOp
 	Val   any         // literal right side; nil for IS [NOT] NULL or when RItem is set
 	RItem *SelectItem // column (in HAVING: aggregate) right side; nil when comparing with Val
+	// Bound marks a Val a placeholder was bound to, as ExLit.Bound
+	// does for an expression leaf (N-080).
+	Bound bool
 }
 
 // Cond is a leaf evaluated by the general expression evaluator: any
@@ -100,6 +103,13 @@ type ExLit struct {
 	Val  any
 	Name string
 	Typ  bytdb.ColType
+	// Bound marks a value a placeholder was bound to ($1), rather than
+	// one written in the SQL. An embedded caller binds a date or
+	// timestamp as its runtime form, an int64 of days or microseconds,
+	// so such an integer still compares with a date or timestamp; an
+	// integer written in the SQL does not, as in Postgres (N-080,
+	// compatible).
+	Bound bool
 }
 
 // ExCol is a column reference.

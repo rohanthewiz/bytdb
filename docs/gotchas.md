@@ -218,9 +218,13 @@ Four semantic notes that surprise people (all Postgres-faithful):
   Pairings Postgres has no operator for are refused the same way:
   `1 = true`, `timestamp + 1` (write `timestamp + interval '1 day'`, or use
   dates: `date + 1` is the next day), and `integer || integer`.
-  Two pairings Postgres refuses are accepted on purpose: an integer against
-  a `date` or `timestamp` (compared as the day or microsecond count), and
-  raw 16-byte `bytea` against a `uuid`.
+  Two pairings Postgres refuses are accepted on purpose: an integer bound
+  to a placeholder against a `date` or `timestamp` (compared as the day or
+  microsecond count, which is how the Go API may bind one; an integer
+  written in the SQL is refused, `now() > 5` is 42883), and raw 16-byte
+  `bytea` against a `uuid`. Any value assigned to a `text` column stores
+  its text output, as Postgres's assignment cast does (`now()` stores the
+  timestamp's text).
 - `LAST_VALUE(v) OVER (ORDER BY k)` returns the current row's last *peer*,
   not the partition's last row — the default frame ends at the current row's
   peer group, exactly as in Postgres. The fix is Postgres' usual one, an

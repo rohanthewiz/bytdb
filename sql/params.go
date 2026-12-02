@@ -527,6 +527,7 @@ func (b *binder) lit(n *ExLit) *ExLit {
 	c := *n
 	if p, ok := n.Val.(Param); ok {
 		c.Val = b.vals[p-1]
+		c.Bound = true // an argument, not SQL text (N-080)
 		if t := b.typ(p); t != "" {
 			c.Typ = t
 		}
@@ -668,6 +669,12 @@ func bindBool(e BoolExpr, b *binder) BoolExpr {
 		return nil
 	case *Pred:
 		c := *n
+		if _, ok := c.Val.(Param); ok {
+			// An argument, not SQL text (N-080). A typed one counts too:
+			// a timestamp argument bound to infinity stays the int64
+			// sentinel (sub), which only this lets meet a timestamp.
+			c.Bound = true
+		}
 		c.Val = b.sub(c.Val)
 		return &c
 	case *Cond:

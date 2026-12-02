@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-098
+**Next ID:** N-099
 
 ## Open
 
@@ -43,17 +43,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
-
-- **N-080** · raised `2026-1201-1933-n078-typed-wire-params` · value low
-  **Timestamp/integer mixes Postgres refuses or allows go the other
-  way.** `select now() > 5` is `true` here, where Postgres refuses it
-  with 42883 `operator does not exist: timestamp with time zone >
-  integer`. In the other direction, a timestamptz value written to a
-  text column (`insert into t (s) values ($1)` with $1 declared
-  timestamptz, or a `time.Time` from the Go API) is refused with
-  XX000 `value does not fit column type`, where Postgres's assignment
-  cast stores the timestamp's text. Both predate N-078 and turned up
-  in its probe.
 
 - **N-081** · raised `2026-1201-2357-n069-interval-infinity-pg17` · value low
   **`server_version` still says 16.** bytdb advertises `16.0 (bytdb)`
@@ -97,6 +86,17 @@ and N-049 are closed.
   pg_type on `p.proargtypes[0]` and fails; the Atlas inspect item
   (Roadmap) needs `indclass[...]` too. `proargtypes` is text here ("23
   25"), so a subscript would need to know the oidvector form.
+
+- **N-098** · raised `2026-1202-1301-n087-n084-n080-names-arrays-ts` · value low
+  **jsonb prints compact; Postgres puts spaces in.** bytdb canonicalizes
+  a jsonb document to compact text (`{"a":1,"b":[1,2]}`) and sends that
+  on the wire, through `::text` and into a text column. Postgres's
+  jsonb output puts a space after each `:` and `,` (`{"a": 1, "b": [1,
+  2]}`). JSON parsers don't care, but clients that compare jsonb text
+  (tests, text-keyed caches, diffs) see a difference. The difftest corpus
+  avoids multi-key documents for this reason, and docs/gotchas.md says
+  documents canonicalize without saying the spacing differs. Found
+  writing `corpus/98_assign_compare.sql` (N-080).
 
 ## Validate
 
@@ -235,6 +235,27 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-080** · raised `2026-1201-1933-n078-typed-wire-params` · closed
+  2026-12-02, `2026-1202-1301-n087-n084-n080-names-arrays-ts`. **Timestamp/integer
+  mixes went the other way from Postgres.** (1) `now() > 5` is now 42883
+  (`operator does not exist: timestamp with time zone > bigint`), and so
+  is any date or timestamp against an integer written in the SQL, an
+  integer expression or a CASE operand. The deliberate allowance for
+  embedded callers, who bind a timestamp as int64 microseconds and a
+  date as int64 days, is kept for values a placeholder was bound to:
+  new `ExLit.Bound` and `Pred.Bound`, set by the binder, and a `bound`
+  parameter on `compatible`. (2) Any value assigned to a text column now
+  stores its text output, as Postgres's assignment cast does. The item
+  was about timestamptz, but every non-text value was refused with
+  "value does not fit column type": `5`, `true`, dates, numerics, uuid,
+  interval, money, arrays. This covers INSERT VALUES and UPDATE SET (an
+  `ExCast` to text for an expression, a constant converted at typing
+  time), INSERT … SELECT (converted per column after the query, beside
+  the money conversion), a `time.Time` argument, and a client-declared
+  timestamptz parameter (checked over the wire with OID 1184).
+  docs/gotchas.md is updated. Tests: `sql/assign_text_test.go`, corpus
+  `98_assign_compare.sql`. Raised N-098 (jsonb spacing) on the way.
 
 - **N-084** · raised `2026-1202-0152-n077-set-returning-functions` · closed
   2026-12-02, `2026-1202-1301-n087-n084-n080-names-arrays-ts`. **ARRAY expressions

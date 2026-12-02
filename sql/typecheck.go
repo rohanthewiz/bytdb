@@ -934,6 +934,9 @@ func (t *typer) value(v any, col bytdb.Column, ts *tscope) (any, error) {
 				return nil, err
 			}
 		}
+		if ct == bytdb.TString && textAssignable(typ) {
+			return &ExCast{E: ex, Type: "text", From: typ}, nil // N-080
+		}
 		return ex, nil
 	case Param:
 		if t.note != nil {
@@ -944,7 +947,33 @@ func (t *typer) value(v any, col bytdb.Column, ts *tscope) (any, error) {
 	if ct == bytdb.TMoney {
 		return moneyAssign(v) // a constant: numbers are whole units
 	}
+	if ct == bytdb.TString {
+		// A typed constant assigned to text is its text output, as
+		// Postgres's assignment cast gives it (N-080): 5 is '5', true
+		// 'true'. A time.Time argument (untyped elsewhere, since it adapts
+		// to its context) is a timestamptz here, rendered in the session
+		// time zone as now()::text is. Converted here, to a constant: an
+		// UPDATE's constant SET values are not evaluated per row.
+		from, cv := litStaticType(v, ""), v
+		if tm, ok := v.(time.Time); ok {
+			from, cv = bytdb.TTimestamp, tm.UnixMicro()
+		}
+		if textAssignable(from) {
+			return castValFrom(&exEnv{d: t.d}, cv, from, "text")
+		}
+	}
 	return t.coerceLit(v, ct)
+}
+
+// textAssignable reports whether a value of static type typ assigned to
+// a text column goes through the assignment cast to text (N-080).
+// Postgres has one from every type, through the type's output function:
+// insert into t (s) values (now()) stores the timestamp's text. bytdb
+// refused every non-text value ("value does not fit column type").
+// Text itself, untyped values (converted as literals) and NULL need
+// none.
+func textAssignable(typ bytdb.ColType) bool {
+	return concrete(typ) && typ != bytdb.TString
 }
 
 // untypedText is a value's text when it is an untyped string literal,
@@ -1133,7 +1162,7 @@ func (t *typer) pred(n *Pred, ts *tscope, having bool) (BoolExpr, error) {
 		c.Val = cv
 		return &c, nil
 	}
-	if err := compatible(opText(n.Op), lt, vt); err != nil {
+	if err := compatible(opText(n.Op), lt, vt, n.Bound); err != nil {
 		return nil, err
 	}
 	return n, nil
@@ -1287,11 +1316,17 @@ func orderingOp(op PredOp) bool {
 // value is its 16 bytes, and that is how pgx's binary format and Go's
 // [16]byte bind one), and jsonb or text[] against text (their runtime
 // value is the canonical text).
-func compatible(op string, l, r bytdb.ColType) error {
+//
+// The integer allowance applies only when bound is set, that is when
+// the integer is a value a placeholder was bound to (ExLit.Bound,
+// Pred.Bound): an embedded caller's day or microsecond count. An integer
+// written in the SQL, or any integer expression, is refused as Postgres
+// refuses it: now() > 5 is 42883 (N-080; it was true).
+func compatible(op string, l, r bytdb.ColType, bound bool) error {
 	if l == r || (numericType(l) && numericType(r)) || (temporalType(l) && temporalType(r)) {
 		return nil
 	}
-	if (l == bytdb.TInt && temporalType(r)) || (r == bytdb.TInt && temporalType(l)) {
+	if bound && ((l == bytdb.TInt && temporalType(r)) || (r == bytdb.TInt && temporalType(l))) {
 		return nil
 	}
 	if (l == bytdb.TUUID && r == bytdb.TBytes) || (l == bytdb.TBytes && r == bytdb.TUUID) {
@@ -1307,6 +1342,13 @@ func compatible(op string, l, r bytdb.ColType) error {
 		return nil
 	}
 	return noOperator(op, l, r)
+}
+
+// boundLit reports whether e is a value a placeholder was bound to
+// (ExLit.Bound).
+func boundLit(e Expr) bool {
+	l, ok := e.(*ExLit)
+	return ok && l.Bound
 }
 
 // cmpPair reconciles the two operands of a comparison: an untyped
@@ -1340,7 +1382,7 @@ func (t *typer) cmpPair(op PredOp, l Expr, lt bytdb.ColType, r Expr, rt bytdb.Co
 	if lt == bytdb.TTimestamp && rt == bytdb.TDate {
 		return l, dateToTimestamp(r), nil
 	}
-	if err := compatible(opText(op), lt, rt); err != nil {
+	if err := compatible(opText(op), lt, rt, boundLit(l) || boundLit(r)); err != nil {
 		return nil, nil, err
 	}
 	return l, r, nil
@@ -1907,7 +1949,7 @@ func (t *typer) caseExpr(n *ExCase, ts *tscope) (Expr, bytdb.ColType, error) {
 					return nil, "", err
 				}
 			} else if concrete(ot) && concrete(wt) {
-				if err := compatible("=", ot, wt); err != nil {
+				if err := compatible("=", ot, wt, boundLit(wh)); err != nil {
 					return nil, "", err
 				}
 			}

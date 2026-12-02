@@ -1253,11 +1253,23 @@ func (d *DB) execInsert(s *Insert) (*Result, error) {
 			}
 			// A query column landing in a money column is converted as
 			// Postgres's assignment cast does (N-053): an integer or
-			// numeric is whole units, the runtime value is cents.
+			// numeric is whole units, the runtime value is cents. One
+			// landing in a text column of another type is its text
+			// output, the assignment cast to text (N-080).
 			for j, qt := range qres.Types {
 				ord := j
 				if ords != nil {
 					ord = ords[j]
+				}
+				if ord < len(desc.Columns) && desc.Columns[ord].Type == bytdb.TString && textAssignable(qt) {
+					for _, row := range rows {
+						if j < len(row) && row[j] != nil {
+							if row[j], err = castValFrom(venv, row[j], qt, "text"); err != nil {
+								return err
+							}
+						}
+					}
+					continue
 				}
 				if ord >= len(desc.Columns) || desc.Columns[ord].Type != bytdb.TMoney || qt == bytdb.TMoney {
 					continue
