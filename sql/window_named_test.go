@@ -79,10 +79,10 @@ func TestFrameOffsetLiteral(t *testing.T) {
 	exec(t, d, `create table fo (id int primary key, v int, ts timestamptz)`)
 	exec(t, d, `insert into fo values (1, 10, '2024-01-01'), (2, 20, '2024-01-02'), (3, 30, '2024-01-04')`)
 	for q, want := range map[string][][]any{
-		`select sum(v) over (order by id rows between '1' preceding and current row) from fo order by id`: {{int64(10)}, {int64(30)}, {int64(50)}},
-		`select sum(v) over (order by v range between '10' preceding and current row) from fo order by id`: {{int64(10)}, {int64(30)}, {int64(50)}},
+		`select sum(v) over (order by id rows between '1' preceding and current row) from fo order by id`:      {{int64(10)}, {int64(30)}, {int64(50)}},
+		`select sum(v) over (order by v range between '10' preceding and current row) from fo order by id`:     {{int64(10)}, {int64(30)}, {int64(50)}},
 		`select sum(v) over (order by ts range between '1 day' preceding and current row) from fo order by id`: {{int64(10)}, {int64(30)}, {int64(30)}},
-		`select sum(v) over (order by id groups between '1' preceding and current row) from fo order by id`: {{int64(10)}, {int64(30)}, {int64(50)}},
+		`select sum(v) over (order by id groups between '1' preceding and current row) from fo order by id`:    {{int64(10)}, {int64(30)}, {int64(50)}},
 	} {
 		res, err := d.Exec(q)
 		if err != nil {
