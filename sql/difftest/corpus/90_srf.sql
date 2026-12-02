@@ -142,9 +142,7 @@ values (generate_series(1, 2));
 update srf set n = generate_series(1, 2);
 -- A FROM function reads an earlier FROM item: implicit LATERAL (N-083).
 select x from (values (1),(2)) v(x), generate_series(1, x) g;
--- Postgres allows these; bytdb refuses them (0A000) rather than
--- expanding them in the wrong place.
--- @bytdb: set functions in an aggregate query's select list are not implemented
+-- An aggregate query's select list and nested calls (N-083; more in
+-- 9e_srf_grouped_nested.sql).
 select count(*), generate_series(1, 2) from srf;
--- @bytdb: nested set functions in the select list are not implemented
 select generate_series(1, generate_series(1, 3));

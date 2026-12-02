@@ -572,8 +572,8 @@ func (d *DB) execSelect(s *Select) (*Result, error) {
 		}
 		// Set-returning calls in the select list or ORDER BY become
 		// placeholders, and each joined row expands into one row per
-		// lock-step step (srf.go). nil, the usual case, leaves the row
-		// path below exactly as it was.
+		// lock-step step, level by level when calls nest (srf.go). nil,
+		// the usual case, leaves the row path below exactly as it was.
 		srf := selectSRFs(exprs)
 		// When the sole table's scan can yield rows already in ORDER BY
 		// order, plan it that way and drop the sort keys: collection then
@@ -639,8 +639,7 @@ func (d *DB) execSelect(s *Select) (*Result, error) {
 			// all kept. An input row whose sets are all empty yields
 			// nothing, as in Postgres.
 			more := true
-			if e := srf.run(&rowEnv, func(cur []any) bool {
-				rowEnv.srf = cur
+			if e := srf.run(&rowEnv, func() bool {
 				row := make([]any, sc.width, sc.width+len(exprs))
 				copy(row, vals[:sc.width])
 				more = project(row)
@@ -649,7 +648,6 @@ func (d *DB) execSelect(s *Select) (*Result, error) {
 				evalErr = e
 				return false
 			}
-			rowEnv.srf = nil
 			return more
 		})
 		if err != nil {

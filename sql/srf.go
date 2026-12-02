@@ -29,22 +29,49 @@ package sql
 // join run: a correlated subquery's FROM function sees the outer row
 // it is running for, which is what psql's catalog queries need
 // (generate_series(0, array_upper(pr.prattrs, 1)) inside a correlated
-// subquery). The arguments may not read the other FROM items of their
-// own level, since bytdb has no LATERAL; the typing pass refuses that.
+// subquery). Arguments that read the FROM items to their left make
+// the function lateral (N-083): it runs per combined row of those items
+// instead (fromFuncScan.streamAt).
 // A multi-argument unnest(a, b) is one unnest call per array, and a
 // scalar function in FROM (SELECT * FROM lower('X')) is a one-row
 // table, both as in Postgres.
 //
-// In the select list, the plain SELECT path (execSelect) rewrites each
-// set-returning call into an exSRFRef placeholder, steps the calls for
-// every joined row, and evaluates the select expressions once per step
-// with the placeholders reading the current elements. Sorting, DISTINCT,
-// OFFSET and LIMIT then see the expanded rows, as in Postgres. The
-// aggregate and window paths sort and limit groups before they project,
-// so a set function in their select lists is refused (0A000) rather
-// than expanded in the wrong place.
+// In the select list, each SELECT path rewrites every set-returning
+// call into an exSRFRef placeholder (srfSet), steps the calls once per
+// row it would otherwise project, and evaluates the select expressions
+// once per step with the placeholders reading the current elements.
+// Sorting, DISTINCT, OFFSET and LIMIT then see the expanded rows, as in
+// Postgres. Where that row comes from depends on the path (N-083):
+//
+//	plain SELECT        each joined row           (execSelect)
+//	aggregate           each group HAVING kept    (execSelectAgg)
+//	window              each row, windows already computed
+//	aggregate + window  each group row, windows already computed
+//
+// which is Postgres's plan shape, ProjectSet above Agg and WindowAgg:
+// select count(*), generate_series(1, 2) from t counts first, then
+// repeats the count twice, and a window sees the unexpanded rows.
+//
+// A set function in GROUP BY runs below the aggregation instead
+// (aggScanGroups): each joined row expands before it is grouped, so
+// select generate_series(1, n) g, count(*) from t group by g counts the
+// expanded rows per g. A select item that is the GROUP BY expression
+// reads the group's key, as any grouped expression does, and does not
+// expand again.
+//
+// A set function in another's arguments is Postgres's stacked
+// ProjectSet: calls are leveled by nesting depth, the innermost level
+// steps first, and each of its rows runs the next level, whose calls
+// read the inner elements through their placeholders. Calls at one
+// depth step together in lock-step, wherever they sit in the list:
+//
+//	select generate_series(1, 2) a, generate_series(1, generate_series(1, 3)) b
+//
+//	level 1  gs(1,2) ‖ gs(1,3)     (1,1) (2,2) (NULL,3)
+//	level 2  gs(1, level-1 value)  b: 1 | 1,2 | 1,2,3   ─▶ six rows
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -148,6 +175,18 @@ func errSRFUnsupported(what string) error {
 	return serr.New("set-returning functions " + what + " are not supported")
 }
 
+// srfLateralHint is the hint Postgres attaches to the refusals of a set
+// function inside an expression that needs one value per row (CASE,
+// COALESCE, an aggregate's or a window's arguments). The advice works
+// here since implicit LATERAL did (N-083).
+const srfLateralHint = "You might be able to move the set-returning function into a LATERAL FROM item."
+
+// errSRFInside refuses a set function under a construct that cannot
+// take a set, with Postgres's hint.
+func errSRFInside(msg string) error {
+	return serr.New(msg, "hint", srfLateralHint)
+}
+
 // notUnique is Postgres's refusal of a call whose untyped arguments fit
 // several overloads equally well (42725): unnest('{1,2}'), which could
 // be any array type.
@@ -167,10 +206,11 @@ func notUnique(name string, types []bytdb.ColType) error {
 //
 //	WHERE, JOIN ... ON, HAVING            not allowed (Postgres's wording)
 //	CASE / COALESCE / aggregate / window  not allowed inside (Postgres's wording)
+//	  arguments, window frame offsets
 //	FROM function arguments               must appear at top level of FROM
-//	select list, ORDER BY                 allowed (plain SELECT only)
-//	GROUP BY, aggregate/window queries,
-//	a set function inside another's args  allowed by Postgres, not here
+//	select list, ORDER BY, GROUP BY,      allowed, in any SELECT shape, and
+//	  another set function's arguments    nested (N-083)
+//	PARTITION BY / ORDER BY of a window   allowed by Postgres, not here
 func checkSRFPlacement(s *Select) error {
 	for _, it := range s.From {
 		if boolHasSRF(it.On) {
@@ -188,35 +228,31 @@ func checkSRFPlacement(s *Select) error {
 	if boolHasSRF(s.Having) {
 		return errSRFNotAllowed("HAVING")
 	}
-	for _, g := range s.GroupBy {
-		if exprHasSRF(g.Ex) {
-			return errSRFUnsupported("in GROUP BY")
-		}
-	}
 	// Every statement passes through here, so an expression without a
 	// set function costs one walk; only one with a call gets the
-	// construct-by-construct check.
-	listed := false
+	// construct-by-construct check. A GROUP BY written as a position or
+	// an output name reaches its select item's expression, which the
+	// select-list loop checks.
+	for _, g := range s.GroupBy {
+		if exprHasSRF(g.Ex) {
+			if err := srfNesting(g.Ex); err != nil {
+				return err
+			}
+		}
+	}
 	for _, it := range s.Items {
-		if !exprHasSRF(it.Ex) {
-			continue
+		if exprHasSRF(it.Ex) {
+			if err := srfNesting(it.Ex); err != nil {
+				return err
+			}
 		}
-		if err := srfNesting(it.Ex); err != nil {
-			return err
-		}
-		listed = true
 	}
 	for _, o := range s.OrderBy {
-		if !exprHasSRF(o.Ex) {
-			continue
+		if exprHasSRF(o.Ex) {
+			if err := srfNesting(o.Ex); err != nil {
+				return err
+			}
 		}
-		if err := srfNesting(o.Ex); err != nil {
-			return err
-		}
-		listed = true
-	}
-	if listed && (s.isAggregate() || hasWindow(s)) {
-		return errSRFUnsupported("in the select list of an aggregate or window query")
 	}
 	return nil
 }
@@ -224,7 +260,9 @@ func checkSRFPlacement(s *Select) error {
 // srfNesting checks the constructs a set function may not sit under
 // within an allowed expression. Each forbidding construct is tested
 // over its whole subtree, so depth does not matter: a set function
-// anywhere below a CASE is "in CASE".
+// anywhere below a CASE is "in CASE". Another set function is not such
+// a construct: generate_series(1, generate_series(1, 3)) is a stacked
+// expansion (srfSet).
 func srfNesting(e Expr) error {
 	var err error
 	walkExpr(e, func(x Expr) bool {
@@ -233,36 +271,53 @@ func srfNesting(e Expr) error {
 		}
 		switch n := x.(type) {
 		case *ExFunc:
-			if isSetFunc(n.Name) {
-				for _, a := range n.Args {
-					if exprHasSRF(a) {
-						err = errSRFUnsupported("nested in another set-returning function's arguments")
-						return false
-					}
-				}
-			} else if n.Name == "coalesce" && exprHasSRF(n) {
-				err = errSRFNotAllowed("COALESCE")
+			if n.Name == "coalesce" && exprHasSRF(n) {
+				err = errSRFInside("set-returning functions are not allowed in COALESCE")
 				return false
 			}
 		case *ExCase:
 			if exprHasSRF(n) {
-				err = errSRFNotAllowed("CASE")
+				err = errSRFInside("set-returning functions are not allowed in CASE")
 				return false
 			}
 		case *ExAgg:
 			if exprHasSRF(n) {
-				err = serr.New("aggregate function calls cannot contain set-returning function calls")
+				err = errSRFInside("aggregate function calls cannot contain set-returning function calls")
 				return false
 			}
 		case *ExWindow:
-			if exprHasSRF(n) {
-				err = serr.New("window function calls cannot contain set-returning function calls")
-				return false
-			}
+			err = windowSRF(n)
+			return err == nil
 		}
 		return true
 	})
 	return err
+}
+
+// windowSRF sorts a set function in a window call by where it sits, as
+// Postgres does: in the call's own arguments it is refused like an
+// aggregate's; in a frame offset it is "not allowed in window
+// definitions"; in PARTITION BY or the window's ORDER BY Postgres
+// expands the rows before the window runs (a ProjectSet below the
+// WindowAgg), which bytdb does not implement.
+func windowSRF(w *ExWindow) error {
+	if exprHasSRF(w.Arg) || exprHasSRF(w.Offset) || exprHasSRF(w.Default) {
+		return errSRFInside("window function calls cannot contain set-returning function calls")
+	}
+	if w.Frame != nil && (exprHasSRF(w.Frame.Start.Offset) || exprHasSRF(w.Frame.End.Offset)) {
+		return errSRFNotAllowed("window definitions")
+	}
+	for _, p := range w.Partition {
+		if exprHasSRF(p) {
+			return errSRFUnsupported("in a window's PARTITION BY or ORDER BY")
+		}
+	}
+	for _, o := range w.OrderBy {
+		if exprHasSRF(o.Ex) {
+			return errSRFUnsupported("in a window's PARTITION BY or ORDER BY")
+		}
+	}
+	return nil
 }
 
 // --- the lock-step runner ---
@@ -357,105 +412,222 @@ func openSet(env *exEnv, ex Expr) (srfIter, error) {
 
 // --- the select list ---
 
-// exSRFRef reads the current element of the select list's idx'th
-// set-returning call from env.srf. execSelect rewrites each call into
-// one (rewriteSRFs); it never comes from the parser.
+// exSRFRef reads the current element of a select list's (or GROUP BY's)
+// idx'th set-returning call from env.srf. selectSRFs rewrites each call
+// into one (srfCollect.rewrite); it never comes from the parser.
 type exSRFRef struct{ idx int }
 
 func (*exSRFRef) expr() {}
 
-// rewriteSRFs returns e with each set-returning call replaced by an
-// exSRFRef, appending the calls to *out in order. Only the paths that
-// lead to a call are copied; a subtree without one is shared. The
-// placement check has already refused calls under CASE, COALESCE, an
-// aggregate or a window, and a subquery is a separate query, so those
-// containers are not entered.
-func rewriteSRFs(e Expr, out *[]*ExFunc) Expr {
+// srfCollect gathers the set-returning calls rewrite takes out of
+// one list of expressions, each with its nesting depth: 1 for a call
+// whose arguments hold no set function, else one more than the deepest
+// call in its arguments. calls[i] is the call exSRFRef{idx: i} reads,
+// with its own arguments already rewritten, so a nested call reads the
+// inner call's element instead of re-running it.
+type srfCollect struct {
+	calls  []Expr
+	depths []int
+}
+
+// rewrite returns e with each set-returning call replaced by an
+// exSRFRef, and the deepest nesting of the calls it replaced (0: none).
+// Calls are appended to c innermost first, so a call's arguments only
+// read slots with smaller indexes. Only the paths that lead to a call
+// are copied; a subtree without one is shared. The placement check has
+// already refused calls under CASE, COALESCE, an aggregate or a window,
+// and a subquery is a separate query, so those containers are not
+// entered.
+func (c *srfCollect) rewrite(e Expr) (Expr, int) {
 	if !exprHasSRF(e) {
-		return e
+		return e, 0
 	}
-	rw := func(x Expr) Expr { return rewriteSRFs(x, out) }
+	depth := 0
+	rw := func(x Expr) Expr {
+		r, d := c.rewrite(x)
+		depth = max(depth, d)
+		return r
+	}
 	switch n := e.(type) {
 	case *ExFunc:
-		if isSetFunc(n.Name) {
-			*out = append(*out, n)
-			return &exSRFRef{idx: len(*out) - 1}
-		}
-		c := &ExFunc{Name: n.Name, Args: make([]Expr, len(n.Args))}
+		cp := &ExFunc{Name: n.Name, Args: make([]Expr, len(n.Args))}
 		for i, a := range n.Args {
-			c.Args[i] = rw(a)
+			cp.Args[i] = rw(a)
 		}
-		return c
+		if isSetFunc(n.Name) {
+			c.calls = append(c.calls, cp)
+			c.depths = append(c.depths, depth+1)
+			return &exSRFRef{idx: len(c.calls) - 1}, depth + 1
+		}
+		return cp, depth
 	case *ExAnd:
-		c := &ExAnd{Exprs: make([]Expr, len(n.Exprs))}
+		cp := &ExAnd{Exprs: make([]Expr, len(n.Exprs))}
 		for i, s := range n.Exprs {
-			c.Exprs[i] = rw(s)
+			cp.Exprs[i] = rw(s)
 		}
-		return c
+		return cp, depth
 	case *ExOr:
-		c := &ExOr{Exprs: make([]Expr, len(n.Exprs))}
+		cp := &ExOr{Exprs: make([]Expr, len(n.Exprs))}
 		for i, s := range n.Exprs {
-			c.Exprs[i] = rw(s)
+			cp.Exprs[i] = rw(s)
 		}
-		return c
+		return cp, depth
 	case *ExNot:
-		return &ExNot{E: rw(n.E)}
+		return &ExNot{E: rw(n.E)}, depth
 	case *ExCmp:
-		return &ExCmp{Op: n.Op, L: rw(n.L), R: rw(n.R)}
+		return &ExCmp{Op: n.Op, L: rw(n.L), R: rw(n.R)}, depth
 	case *ExAny:
-		return &ExAny{Op: n.Op, L: rw(n.L), R: rw(n.R), All: n.All}
+		return &ExAny{Op: n.Op, L: rw(n.L), R: rw(n.R), All: n.All}, depth
 	case *ExIsNull:
-		return &ExIsNull{E: rw(n.E), Not: n.Not}
+		return &ExIsNull{E: rw(n.E), Not: n.Not}, depth
 	case *ExIn:
-		c := &ExIn{E: rw(n.E), Not: n.Not, List: make([]Expr, len(n.List))}
+		cp := &ExIn{E: rw(n.E), Not: n.Not, List: make([]Expr, len(n.List))}
 		for i, s := range n.List {
-			c.List[i] = rw(s)
+			cp.List[i] = rw(s)
 		}
-		return c
+		return cp, depth
 	case *ExCast:
-		return &ExCast{E: rw(n.E), Type: n.Type, From: n.From, Func: n.Func, SignFold: n.SignFold}
+		return &ExCast{E: rw(n.E), Type: n.Type, From: n.From, Func: n.Func, SignFold: n.SignFold}, depth
 	case *ExIndex:
-		return &ExIndex{E: rw(n.E), Idx: rw(n.Idx), Kind: n.Kind, Elem: n.Elem}
+		return &ExIndex{E: rw(n.E), Idx: rw(n.Idx), Kind: n.Kind, Elem: n.Elem}, depth
 	case *ExArray:
 		// Types is the typing pass's record of each element's type;
 		// it must survive the copy, as ExArith.Kind must (N-079).
-		c := &ExArray{Elems: make([]Expr, len(n.Elems)), Types: n.Types}
+		cp := &ExArray{Elems: make([]Expr, len(n.Elems)), Types: n.Types}
 		for i, el := range n.Elems {
-			c.Elems[i] = rw(el)
+			cp.Elems[i] = rw(el)
 		}
-		return c
+		return cp, depth
 	case *ExArith:
 		// Kind (and Elem) carry the typing pass's operator decision;
 		// see rewriteWindows for why they must survive the copy.
-		c := *n
-		c.L, c.R = rw(n.L), rw(n.R)
-		return &c
+		cp := *n
+		cp.L, cp.R = rw(n.L), rw(n.R)
+		return &cp, depth
 	}
 	// A container this rewrite does not know: leave the call in place,
 	// and evaluation reports errSRFContext rather than a wrong answer.
-	return e
+	return e, 0
 }
 
-// selectSRFs rewrites the set-returning calls out of a plain SELECT's
-// per-row expressions (select items and hidden ORDER BY keys, as
-// projectSelect and buildSortKeys collected them), in place. It
-// returns nil when there are none, the common case, at the cost of one
-// walk per expression.
-func selectSRFs(exprs []Expr) *srfRunner {
-	var calls []*ExFunc
+// srfSet is the set-returning calls of one list of per-row expressions
+// (a select list with its hidden ORDER BY keys, or the GROUP BY keys),
+// rewritten out into exSRFRef slots and stacked by nesting depth (see
+// the file comment). levels[d] steps the calls of depth d+1 in
+// lock-step; its runner's i'th expression fills slot idxs[d][i].
+type srfSet struct {
+	width  int // slots: one per call
+	levels []srfRunner
+	idxs   [][]int
+}
+
+// selectSRFs rewrites the set-returning calls out of exprs, in place,
+// and returns the set that steps them. It returns nil when there are
+// none, the common case, at the cost of one walk per expression.
+func selectSRFs(exprs []Expr) *srfSet {
+	var c srfCollect
 	for i, ex := range exprs {
 		if exprHasSRF(ex) {
-			exprs[i] = rewriteSRFs(ex, &calls)
+			exprs[i], _ = c.rewrite(ex)
 		}
 	}
-	if len(calls) == 0 {
+	if len(c.calls) == 0 {
 		return nil
 	}
-	r := &srfRunner{exprs: make([]Expr, len(calls))}
-	for i, c := range calls {
-		r.exprs[i] = c
+	top := slices.Max(c.depths)
+	set := &srfSet{width: len(c.calls), levels: make([]srfRunner, top), idxs: make([][]int, top)}
+	for i, call := range c.calls {
+		d := c.depths[i] - 1
+		set.levels[d].exprs = append(set.levels[d].exprs, call)
+		set.idxs[d] = append(set.idxs[d], i)
 	}
-	return r
+	return set
+}
+
+// srfLevels is the number of stacked ProjectSet levels the set
+// functions in exprs need: 0 with none, 1 unless calls nest. EXPLAIN
+// draws one node per level. The rewrite's copies are discarded.
+func srfLevels(exprs []Expr) int {
+	var c srfCollect
+	top := 0
+	for _, ex := range exprs {
+		_, d := c.rewrite(ex)
+		top = max(top, d)
+	}
+	return top
+}
+
+// run expands one input row, positioned in env by the caller: emit runs
+// once per output row with env.srf holding every call's current
+// element, and returning false stops the expansion (a LIMIT reached, an
+// error the caller recorded). An input whose innermost sets are all
+// empty yields nothing, as in Postgres; so does an inner row whose next
+// level's sets are all empty. env.srf is cleared on return.
+func (s *srfSet) run(env *exEnv, emit func() bool) error {
+	env.srf = make([]any, s.width)
+	_, err := s.runLevel(env, 0, emit)
+	env.srf = nil
+	return err
+}
+
+// runLevel steps level lv's calls for the current elements of the
+// levels below it, recursing per row into the level above; the top
+// level's rows are the output. It reports whether to go on.
+func (s *srfSet) runLevel(env *exEnv, lv int, emit func() bool) (bool, error) {
+	more := true
+	var innerErr error
+	err := s.levels[lv].run(env, func(cur []any) bool {
+		for i, slot := range s.idxs[lv] {
+			env.srf[slot] = cur[i]
+		}
+		if lv+1 == len(s.levels) {
+			more = emit()
+			return more
+		}
+		more, innerErr = s.runLevel(env, lv+1, emit)
+		return more && innerErr == nil
+	})
+	if err == nil {
+		err = innerErr
+	}
+	return more && err == nil, err
+}
+
+// srfExpand runs set over n inputs and collects one row per output.
+// at(i) positions env on input i and returns the columns every output
+// row of it starts with (nil for none: the aggregate paths' rows are
+// their expressions alone); exprs, evaluated against env, follow. The
+// aggregate and window paths expand their finished rows through it,
+// and the collected rows are charged to the row budget, since a short
+// group list can expand without limit.
+func srfExpand(env *exEnv, set *srfSet, n int, at func(i int) []any, exprs []Expr) ([][]any, error) {
+	budget := env.d.budget()
+	var rows [][]any
+	var evalErr error
+	for i := 0; i < n; i++ {
+		lead := at(i)
+		err := set.run(env, func() bool {
+			row := make([]any, len(lead), len(lead)+len(exprs))
+			copy(row, lead)
+			for _, ex := range exprs {
+				var v any
+				if v, evalErr = evalEx(env, ex); evalErr != nil {
+					return false
+				}
+				row = append(row, v)
+			}
+			rows = append(rows, row)
+			evalErr = budget.check(len(rows))
+			return evalErr == nil
+		})
+		if err == nil {
+			err = evalErr
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return rows, nil
 }
 
 // --- FROM ---

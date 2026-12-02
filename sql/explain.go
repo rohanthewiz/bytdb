@@ -202,50 +202,77 @@ func (x *explainer) armNode(s *Select) (*planNode, error) {
 }
 
 // coreNode explains one SELECT core: the FROM tree, wrapped in an
-// aggregation node when the query aggregates rows, or in a ProjectSet
-// when its select list expands set-returning functions (N-077).
+// aggregation node when the query aggregates rows, and in ProjectSet
+// nodes when its select list expands set-returning functions (N-077):
+// one per nesting level, as Postgres stacks them (N-083), and above the
+// aggregation and windows, which run first.
 func (x *explainer) coreNode(s *Select) (*planNode, error) {
-	n, err := x.coreNodeInner(s)
-	if err != nil || !selectHasSRF(s) {
-		return n, err
+	n, levels, err := x.coreNodeInner(s)
+	if err != nil {
+		return nil, err
 	}
-	return &planNode{title: "ProjectSet", children: []*planNode{n}}, nil
+	return projectSetNodes(n, levels), nil
 }
 
-// selectHasSRF reports whether a core's select list or ORDER BY holds
-// a set-returning call, the ones execSelect expands.
-func selectHasSRF(s *Select) bool {
+// projectSetNodes stacks levels ProjectSet nodes over n.
+func projectSetNodes(n *planNode, levels int) *planNode {
+	for range levels {
+		n = &planNode{title: "ProjectSet", children: []*planNode{n}}
+	}
+	return n
+}
+
+// selectSRFLevels is the ProjectSet depth of a non-aggregate core's
+// select list and ORDER BY, the calls execSelect and the window path
+// expand.
+func selectSRFLevels(s *Select) int {
+	var exprs []Expr
 	for _, it := range s.Items {
-		if exprHasSRF(it.Ex) {
-			return true
-		}
+		exprs = append(exprs, it.Ex)
 	}
 	for _, o := range s.OrderBy {
-		if exprHasSRF(o.Ex) {
-			return true
-		}
+		exprs = append(exprs, o.Ex)
 	}
-	return false
+	return srfLevels(exprs)
 }
 
-func (x *explainer) coreNodeInner(s *Select) (*planNode, error) {
+// coreNodeInner explains the core below its select-list expansion, and
+// reports how many ProjectSet levels that expansion needs.
+func (x *explainer) coreNodeInner(s *Select) (*planNode, int, error) {
 	if len(s.From) == 0 {
-		return &planNode{title: "Result"}, nil
+		// A FROM-less aggregate (select generate_series(1, count(*)))
+		// still expands above its one group.
+		levels := selectSRFLevels(s)
+		if s.isAggregate() {
+			levels = 0
+			if q, err := resolveAgg(&scope{}, s, false); err == nil {
+				levels = q.srfLevels()
+			}
+		}
+		return &planNode{title: "Result"}, levels, nil
 	}
 	fp, err := prepareFrom(x.d.lookup(x.tx.TableShared), s.From, s.Where)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	x.step0Plan, x.orderElim = nil, false // reset per core (UNION reuses the explainer)
 	if s.isAggregate() {
 		n, err := x.fromNode(fp)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		q, err := resolveAgg(fp.sc, s, false) // validate as execution would
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
+		// A GROUP BY set function expands the rows below the
+		// aggregation (aggScanGroups), Postgres's ProjectSet under the
+		// Agg; the select list's expand above it.
+		keyExprs := make([]Expr, len(q.keys))
+		for i, k := range q.keys {
+			keyExprs[i] = k.ex
+		}
+		n = projectSetNodes(n, srfLevels(keyExprs))
 		agg := &planNode{title: "Aggregate", children: []*planNode{n}}
 		if len(q.keys) > 0 {
 			agg.title = "HashAggregate"
@@ -261,38 +288,38 @@ func (x *explainer) coreNodeInner(s *Select) (*planNode, error) {
 		// Windows evaluate after grouping, so the WindowAgg node sits
 		// above the aggregation, as in Postgres.
 		if hasWindow(s) {
-			return windowNode(s, agg), nil
+			return windowNode(s, agg), q.srfLevels(), nil
 		}
-		return agg, nil
+		return agg, q.srfLevels(), nil
 	}
 	// Validate the select list as execution would; pres keeps the
 	// output names ORDER BY resolves bare names against (buildSortKeys).
 	pres := &Result{}
 	proj, exprs, err := projectSelect(fp.sc, s, pres)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	// Decide the order-eliminating scan before building the FROM node,
 	// so scanNode can render it (and selectNode can drop the sort).
 	if !hasWindow(s) {
 		keys, _, err := buildSortKeys(fp.sc, s, pres.Cols, proj, exprs)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if p, elim, err := orderedScan(fp, s, keys); err != nil {
-			return nil, err
+			return nil, 0, err
 		} else if elim {
 			x.step0Plan, x.orderElim = p, true
 		}
 	}
 	n, err := x.fromNode(fp)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if hasWindow(s) {
-		return windowNode(s, n), nil
+		return windowNode(s, n), selectSRFLevels(s), nil
 	}
-	return n, nil
+	return n, selectSRFLevels(s), nil
 }
 
 // windowNode wraps a plan node in a WindowAgg listing the query's

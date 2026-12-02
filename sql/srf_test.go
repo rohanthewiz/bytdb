@@ -6,10 +6,12 @@ package sql
 // sql/difftest/corpus/90_srf.sql, which compares them live).
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/rohanthewiz/bytdb"
+	"github.com/rohanthewiz/serr"
 )
 
 // srfText renders a result as its rows' output text ("a b | c d"),
@@ -294,15 +296,117 @@ func TestSRFPlacement(t *testing.T) {
 		{`select * from count(1)`, "aggregate functions are not allowed in functions in FROM"},
 		{`select * from generate_series(1,3) as g(a,b)`, `table "g" has 1 columns available but 2 columns specified`},
 		{`select unnest(array['a'], array['b'])`, "function unnest("},
-		// Postgres allows these; bytdb does not implement them.
-		{`select generate_series(1, generate_series(1,3))`, "nested in another set-returning function's arguments are not supported"},
-		{`select 1 group by generate_series(1,3)`, "set-returning functions in GROUP BY are not supported"},
-		{`select count(*), generate_series(1,2) from p`, "in the select list of an aggregate or window query are not supported"},
-		{`select row_number() over (), generate_series(1,2)`, "in the select list of an aggregate or window query are not supported"},
+		// Under CASE in GROUP BY too (N-083).
+		{`select 1 from p group by case when true then generate_series(1,2) end`, "set-returning functions are not allowed in CASE"},
+		// A window's own arguments, as Postgres refuses them.
+		{`select lag(id, generate_series(1,2)) over () from p`, "window function calls cannot contain set-returning function calls"},
+		// Postgres allows these (a ProjectSet below the WindowAgg);
+		// bytdb does not implement them.
+		{`select row_number() over (order by generate_series(1,2)) from p`, "set-returning functions in a window's PARTITION BY or ORDER BY are not supported"},
+		{`select count(*) over (partition by generate_series(1,2)) from p`, "set-returning functions in a window's PARTITION BY or ORDER BY are not supported"},
 	} {
 		if msg := execErr(t, d, c.q); !strings.Contains(msg, c.want) {
 			t.Errorf("%s: %q, want %q", c.q, msg, c.want)
 		}
+	}
+}
+
+// TestSRFGroupedNested: N-083's placements — the select list and ORDER
+// BY of aggregate and window queries (expanded after grouping, HAVING
+// and windows, before DISTINCT, ORDER BY and LIMIT), GROUP BY (expanded
+// before grouping), and set functions nested in another's arguments
+// (stacked levels, each depth in lock-step). Every expectation is
+// Postgres 17's answer (probed 2026-12-02; also in
+// sql/difftest/corpus/9e_srf_grouped_nested.sql).
+func TestSRFGroupedNested(t *testing.T) {
+	d := openDB(t)
+	exec(t, d, `create table t (id int primary key, x int, n int)`)
+	exec(t, d, `insert into t values (1, 1, 2), (2, 1, 3), (3, 2, 1), (4, 3, 0)`)
+	for _, c := range []struct{ q, want string }{
+		// Aggregate select list: per group, after HAVING.
+		{`select x, generate_series(1, count(*)::int) from t group by x order by x`, "1 1 | 1 2 | 2 1 | 3 1"},
+		{`select unnest(array_agg(x order by x)) from t`, "1 | 1 | 2 | 3"},
+		{`select generate_series(1,3), count(*) from t`, "1 4 | 2 4 | 3 4"},
+		{`select x, generate_series(1,2) from t group by x having count(*) > 1`, "1 1 | 1 2"},
+		{`select x, generate_series(1, 0) from t group by x`, ""},
+		{`select unnest(array_agg(x)) from t where false`, ""},
+		{`select generate_series(1, count(*)::int)`, "1"},
+		{`select unnest(array[1,2]), count(*)`, "1 1 | 2 1"},
+		// ORDER BY, OFFSET and LIMIT see the expanded rows.
+		{`select x, generate_series(1, sum(n)::int) g from t group by x order by g desc, x limit 4`, "1 5 | 1 4 | 1 3 | 1 2"},
+		{`select x, generate_series(1,3) from t group by x order by x limit 4 offset 1`, "1 2 | 1 3 | 2 1 | 2 2"},
+		{`select x from t group by x order by generate_series(1,2), x`, "1 | 2 | 3 | 1 | 2 | 3"},
+		{`select x, generate_series(1,2) g from t group by x order by 2 desc, 1`, "1 2 | 2 2 | 3 2 | 1 1 | 2 1 | 3 1"},
+		{`select distinct generate_series(1, count(*)::int) from t group by x order by 1`, "1 | 2"},
+		{`select distinct x, generate_series(1,2) from t group by x order by 1, 2`, "1 1 | 1 2 | 2 1 | 2 2 | 3 1 | 3 2"},
+		// Windows see the unexpanded rows.
+		{`select x, n, generate_series(1,2) g, count(*) over () c, row_number() over (order by x, n) r from t order by r, g`,
+			"1 2 1 4 1 | 1 2 2 4 1 | 1 3 1 4 2 | 1 3 2 4 2 | 2 1 1 4 3 | 2 1 2 4 3 | 3 0 1 4 4 | 3 0 2 4 4"},
+		{`select x, generate_series(1,2) g, rank() over (order by x) r from t group by x order by x, g`, "1 1 1 | 1 2 1 | 2 1 2 | 2 2 2 | 3 1 3 | 3 2 3"},
+		// GROUP BY: each row expands before it is grouped; the select
+		// item that is the key reads it rather than expanding again.
+		{`select generate_series(1, n) g, count(*) from t group by g order by g`, "1 3 | 2 2 | 3 1"},
+		{`select generate_series(1, n) g, count(*), sum(x) from t group by 1 order by 1`, "1 3 4 | 2 2 2 | 3 1 1"},
+		{`select generate_series(1, n) + 10 g, count(*) from t group by generate_series(1, n) + 10 order by 1`, "11 3 | 12 2 | 13 1"},
+		{`select count(*) from t group by generate_series(1,2)`, "4 | 4"},
+		{`select generate_series(1,2) g from t group by g order by g`, "1 | 2"},
+		{`select generate_series(1,2), count(*) from t where false group by 1`, ""},
+		{`select generate_series(1,2) a, generate_series(1,3) b, count(*) from t group by 1, 2 order by 1, 2`, "1 1 4 | 2 2 4 | <nil> 3 4"},
+		{`select generate_series(1,3) a, count(*) from t group by generate_series(1,3), generate_series(1,2) order by 1`, "1 4 | 2 4 | 3 4"},
+		{`select generate_series(1, n) g, count(*) from t group by g having count(*) > 1 order by g`, "1 3 | 2 2"},
+		{`select generate_series(1, n) g, count(*), rank() over (order by count(*) desc) from t group by g order by g`, "1 3 1 | 2 2 2 | 3 1 3"},
+		// A GROUP BY set function below the aggregation and another
+		// above it.
+		{`select generate_series(1, n) g, generate_series(1,2) h, count(*) from t group by g order by g, h`, "1 1 3 | 1 2 3 | 2 1 2 | 2 2 2 | 3 1 1 | 3 2 1"},
+		{`select generate_series(1,2) g, count(*), generate_series(1, count(*)::int) h from t group by g order by g, h`,
+			"1 4 1 | 1 4 2 | 1 4 3 | 1 4 4 | 2 4 1 | 2 4 2 | 2 4 3 | 2 4 4"},
+		// Nesting: the inner level steps first, each depth in lock-step.
+		{`select generate_series(1, generate_series(1,3))`, "1 | 1 | 2 | 1 | 2 | 3"},
+		{`select generate_series(1,2) a, generate_series(1, generate_series(1,3)) b`, "1 1 | 2 1 | 2 2 | <nil> 1 | <nil> 2 | <nil> 3"},
+		{`select generate_series(1,3) a, unnest(array[generate_series(1,2)]) b`, "1 1 | 2 2 | 3 <nil>"},
+		{`select generate_series(1, generate_series(1, generate_series(1,2)))`, "1 | 1 | 1 | 2"},
+		{`select 1 order by generate_series(1, generate_series(1,2))`, "1 | 1 | 1"},
+		{`select x, generate_series(x, generate_series(1, n)) from t order by 1`, "1 1 | 1 1 | 1 2 | 1 1 | 1 1 | 1 2 | 1 1 | 1 2 | 1 3"},
+		{`select generate_series(1, generate_series(1,3)) limit 4`, "1 | 1 | 2 | 1"},
+		{`select generate_series(1, generate_series(1, count(*)::int)) from t`, "1 | 1 | 2 | 1 | 2 | 3 | 1 | 2 | 3 | 4"},
+		{`select generate_series(1, generate_series(1,2)) g, count(*) from t group by 1 order by 1`, "1 8 | 2 4"},
+		// A correlated subquery that aggregates and expands, per outer row.
+		{`select x, array(select generate_series(1, count(*)::int) from t t2 where t2.x = t.x) from t order by id`, "1 {1,2} | 1 {1,2} | 2 {1} | 3 {1}"},
+		// EXPLAIN: ProjectSet above the aggregation and windows, below
+		// the aggregation for GROUP BY, one per nesting level.
+		{`explain select x, generate_series(1, count(*)::int) from t group by x`, "ProjectSet |   ->  HashAggregate |         Group Key: x |         ->  Seq Scan on t"},
+		{`explain select generate_series(1, n) g, count(*) from t group by g`, "HashAggregate |   Group Key: generate_series(1, n) |   ->  ProjectSet |         ->  Seq Scan on t"},
+		{`explain select generate_series(1, generate_series(1,3))`, "ProjectSet |   ->  ProjectSet |         ->  Result"},
+		{`explain select x, generate_series(1,2) g, count(*) over () c from t`, "ProjectSet |   ->  WindowAgg |         Window: count(*) OVER () |         ->  Seq Scan on t"},
+	} {
+		if got := srfText(exec(t, d, c.q)); got != c.want {
+			t.Errorf("%s\n got %s\nwant %s", c.q, got, c.want)
+		}
+	}
+	// Behind a parameter, and in a view.
+	st, err := d.Prepare(`select x, generate_series(1, $1) from t group by x order by x`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.Exec(int64(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := srfText(res); got != "1 1 | 1 2 | 2 1 | 2 2 | 3 1 | 3 2" {
+		t.Errorf("prepared: %s", got)
+	}
+	exec(t, d, `create view vg as select x, generate_series(1, count(*)::int) g from t group by x`)
+	if got := srfText(exec(t, d, `select * from vg order by x, g`)); got != "1 1 | 1 2 | 2 1 | 3 1" {
+		t.Errorf("view: %s", got)
+	}
+	// The refusals under CASE, COALESCE, an aggregate and a window's
+	// arguments carry Postgres's hint, which LATERAL now makes good.
+	_, err = d.Exec(`select case when count(*) > 0 then generate_series(1,2) end from t`)
+	if err == nil {
+		t.Fatal("srf under CASE: no error")
+	}
+	if flds := serr.SErrFromErr(err).UserFields(); !slices.Contains(flds, srfLateralHint) {
+		t.Errorf("hint missing: %q", flds)
 	}
 }
 
@@ -374,6 +478,9 @@ func TestSRFRowBudget(t *testing.T) {
 	for _, q := range []string{
 		`select generate_series(1, 5000)`,
 		`select count(*) from (values (1)) v(x), generate_series(1, 5000)`,
+		// An aggregate's expansion is a row set of its own (N-083).
+		`select count(*), generate_series(1, 5000) from (values (1)) v(x)`,
+		`select x, row_number() over (), generate_series(1, 5000) from (values (1)) v(x)`,
 	} {
 		if msg := execErr(t, d, q); !strings.Contains(msg, "result row limit") {
 			t.Errorf("%s: %q", q, msg)
@@ -383,6 +490,8 @@ func TestSRFRowBudget(t *testing.T) {
 		{`select count(*) from generate_series(1, 5000)`, "5000"},
 		{`select generate_series(1, 1000000000000) limit 2`, "1 | 2"},
 		{`select * from generate_series(1, 5000) g order by g desc limit 2`, "5000 | 4999"},
+		// A GROUP BY expansion streams into the groups; only they count.
+		{`select generate_series(1, 5000) % 2 as k, count(*) from (values (1)) v(x) group by 1 order by 1`, "0 2500 | 1 2500"},
 	} {
 		if got := srfText(exec(t, d, c.q)); got != c.want {
 			t.Errorf("%s\n got %s\nwant %s", c.q, got, c.want)

@@ -1253,6 +1253,76 @@ func sameAggItem(sc *scope, a, b SelectItem) bool {
 	return sameItemExpr(ea, eb)
 }
 
+// groupSRFs prepares the group phase's expressions for expansion when
+// the select list or ORDER BY holds a set-returning call (N-083): the
+// outputs, then each sort key that is not an output itself, with the
+// calls rewritten out into one srfSet. A sort key resolved to an output
+// (ORDER BY 1, ORDER BY its name) shares the output's expression, so it
+// reads that column rather than stepping a second copy of its calls.
+// set is nil, and exprs unused, when there are no calls.
+func (q *aggQuery) groupSRFs() (exprs []Expr, set *srfSet) {
+	has := false
+	for _, ex := range q.outs {
+		has = has || exprHasSRF(ex)
+	}
+	for _, sk := range q.sorts {
+		has = has || exprHasSRF(sk.ex)
+	}
+	if !has {
+		return nil, nil
+	}
+	exprs = slices.Clone(q.outs)
+	for i := range q.sorts {
+		if q.sortOutput(i) < 0 {
+			exprs = append(exprs, q.sorts[i].ex)
+		}
+	}
+	return exprs, selectSRFs(exprs)
+}
+
+// srfLevels is the ProjectSet depth of the group phase's expansion:
+// the select list's and ORDER BY's set functions, after resolveAgg has
+// turned the ones that are GROUP BY expressions into key reads.
+func (q *aggQuery) srfLevels() int {
+	exprs := slices.Clone(q.outs)
+	for _, sk := range q.sorts {
+		exprs = append(exprs, sk.ex)
+	}
+	return srfLevels(exprs)
+}
+
+// sortOutput is the output column sort key i reads, or -1 when it is
+// an expression of its own. Every Expr is a pointer, so == is identity.
+func (q *aggQuery) sortOutput(i int) int {
+	for j, ex := range q.outs {
+		if ex == q.sorts[i].ex {
+			return j
+		}
+	}
+	return -1
+}
+
+// expandedLayout maps groupSRFs's expression list for sortOffsetProject:
+// the sort keys (an output's column, or the next hidden column) and the
+// projection of the leading output columns.
+func (q *aggQuery) expandedLayout() ([]sortKey, []projEntry) {
+	keys := make([]sortKey, len(q.sorts))
+	hidden := len(q.outs)
+	for i, sk := range q.sorts {
+		ord := q.sortOutput(i)
+		if ord < 0 {
+			ord = hidden
+			hidden++
+		}
+		keys[i] = sortKey{ord: ord, desc: sk.desc, nulls: sk.nulls}
+	}
+	proj := make([]projEntry, len(q.outs))
+	for j := range proj {
+		proj[j] = projEntry{ord: j}
+	}
+	return keys, proj
+}
+
 // group is one group's key values and accumulator states.
 type group struct {
 	keyVals []any
@@ -1275,11 +1345,28 @@ func (q *aggQuery) newGroup(keyVals []any) *group {
 // before any ORDER BY. Without GROUP BY the whole input is one group,
 // present even over zero rows. env.row is left nil for the group
 // phase that follows.
+//
+// A set-returning call in a GROUP BY expression expands each joined row
+// before it is grouped (N-083), Postgres's ProjectSet below the Agg:
+//
+//	joined row ──▶ srfSet steps (GROUP BY's calls) ──▶ key values ──▶ group, accumulate
+//
+// so every step is an input row of its own, and the aggregates see the
+// joined row once per step.
 func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*group, error) {
 	groups := map[string]*group{}
 	if len(q.keys) == 0 {
 		groups[""] = q.newGroup(nil)
 	}
+	// The key expressions as evaluated: the calls of a GROUP BY set
+	// function rewritten out into keySet's placeholders. q.keys keep
+	// the expressions as written, which the group phase matches select
+	// items against and EXPLAIN prints.
+	keyExprs := make([]Expr, len(q.keys))
+	for i, k := range q.keys {
+		keyExprs[i] = k.ex
+	}
+	keySet := selectSRFs(keyExprs)
 	var scanErr error
 	// Groups are what an aggregate query holds in memory — its input
 	// rows stream through the accumulators — so the budget charges
@@ -1287,15 +1374,16 @@ func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*gro
 	// is one group and never trips the cap; GROUP BY a unique column
 	// over the same table does. See rowbudget.go.
 	budget := env.d.budget()
-	err := runJoin(tx, fp, env, func(vals []any) bool {
-		env.row = vals
+	// add groups one input row (a joined row, or one step of its
+	// expansion) and feeds it to the group's accumulators.
+	add := func(vals []any) bool {
 		keyVals := make([]any, len(q.keys))
 		for i, k := range q.keys {
 			if k.ord >= 0 {
 				keyVals[i] = vals[k.ord]
 				continue
 			}
-			if keyVals[i], scanErr = evalEx(env, k.ex); scanErr != nil {
+			if keyVals[i], scanErr = evalEx(env, keyExprs[i]); scanErr != nil {
 				return false
 			}
 		}
@@ -1321,6 +1409,21 @@ func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*gro
 			}
 		}
 		return true
+	}
+	err := runJoin(tx, fp, env, func(vals []any) bool {
+		env.row = vals
+		if keySet == nil {
+			return add(vals)
+		}
+		more := true
+		if err := keySet.run(env, func() bool {
+			more = add(vals)
+			return more
+		}); err != nil {
+			scanErr = err
+			return false
+		}
+		return more
 	})
 	if err != nil {
 		return nil, err
@@ -1377,6 +1480,21 @@ func (d *DB) execSelectAgg(s *Select) (*Result, error) {
 				}
 			}
 			kept = append(kept, g)
+		}
+		// Set functions in the select list or ORDER BY expand each kept
+		// group, and the sort and OFFSET/LIMIT apply to the expanded
+		// rows (N-083): Postgres's ProjectSet sits above the Agg.
+		if exprs, set := q.groupSRFs(); set != nil {
+			rows, err := srfExpand(env, set, len(kept), func(i int) []any {
+				env.grp = kept[i]
+				return nil
+			}, exprs)
+			if err != nil {
+				return err
+			}
+			keys, proj := q.expandedLayout()
+			sortOffsetProject(res, rows, keys, proj, s.Offset, s.Limit)
+			return nil
 		}
 		if len(q.sorts) > 0 {
 			sortVals := make(map[*group][]any, len(kept))

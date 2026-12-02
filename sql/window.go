@@ -293,6 +293,18 @@ func (d *DB) execSelectWindow(s *Select) (*Result, error) {
 		if keys, exprs, err = buildSortKeys(sc, &s2, res.Cols, proj, exprs); err != nil {
 			return err
 		}
+		// Set functions in the select list or ORDER BY expand each row
+		// once its windows are known (N-083): a window sees the
+		// unexpanded rows, as below Postgres's ProjectSet. Each expanded
+		// row is the base columns followed by the expressions, the
+		// combined-row shape proj and keys index.
+		if set := selectSRFs(exprs); set != nil {
+			full, err = srfExpand(env, set, len(base), func(i int) []any {
+				env.row, env.win = base[i], winvals[i]
+				return base[i]
+			}, exprs)
+			return err
+		}
 		full = make([][]any, len(base))
 		for i, row := range base {
 			rowEnv := *env
@@ -447,6 +459,23 @@ func (d *DB) execSelectAggWindow(s *Select) (*Result, error) {
 			if err = computeWindow(env, sc, base, w, wi, winvals); err != nil {
 				return err
 			}
+		}
+
+		// Set functions in the select list or ORDER BY expand each
+		// group row after its windows are known, and the sort and
+		// OFFSET/LIMIT apply to the expanded rows (N-083), as with
+		// Postgres's ProjectSet above the WindowAgg.
+		if exprs, set := q.groupSRFs(); set != nil {
+			rows, err := srfExpand(env, set, len(base), func(i int) []any {
+				env.row, env.win = base[i], winvals[i]
+				return nil
+			}, exprs)
+			if err != nil {
+				return err
+			}
+			keys, proj := q.expandedLayout()
+			sortOffsetProject(res, rows, keys, proj, s.Offset, s.Limit)
+			return nil
 		}
 
 		// ORDER BY, OFFSET/LIMIT, and projection over the group rows,

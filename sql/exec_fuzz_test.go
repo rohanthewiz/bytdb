@@ -129,6 +129,10 @@ func FuzzExec(f *testing.F) {
 		`SELECT * FROM unnest(tags, tags) u(a, b) JOIN generate_series(0.5, 2, 0.5) g ON true`,
 		`SELECT regexp_matches(name, '(a)(x)?', 'g'), generate_series('2024-01-01'::date, '2024-01-03', '1 day')`,
 		`SELECT CASE WHEN true THEN generate_series(1, 2) END FROM t WHERE generate_series(1, 2) > 0`,
+		// N-083: aggregate, window, GROUP BY and nested placements.
+		`SELECT name, generate_series(1, count(*)::int), unnest(array_agg(name)) FROM t GROUP BY name HAVING count(*) > 0 ORDER BY 2 DESC LIMIT 3`,
+		`SELECT generate_series(1, age) g, count(*), rank() OVER (ORDER BY count(*)) FROM t GROUP BY g`,
+		`SELECT DISTINCT generate_series(1, generate_series(1, age)), row_number() OVER () FROM t OFFSET 1`,
 		// array || and the array functions (N-088, N-090): typed element
 		// resolution, untyped arguments by position, typed comparison
 		// variants, and a NULL start.

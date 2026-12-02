@@ -42,9 +42,9 @@ type exEnv struct {
 	// root envs by the statement executors; see subcache.go. Copies of
 	// an env share it (pointer), and subMemo climbs outer to find it.
 	subs *subMemo
-	// srf holds the current elements of the select list's
-	// set-returning calls while execSelect expands a row; exSRFRef
-	// reads them (srf.go).
+	// srf holds the current elements of the set-returning calls while
+	// a SELECT path expands a row (or aggScanGroups a GROUP BY's);
+	// exSRFRef reads them (srfSet.run in srf.go).
 	srf []any
 }
 

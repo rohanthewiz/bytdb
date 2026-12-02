@@ -986,16 +986,28 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
     has run out giving NULL, and an input row whose sets are all empty
     giving none (`SELECT generate_series(1, 3), generate_series(1, 2)` is
     `(1,1) (2,2) (3,NULL)`). `ORDER BY`, `DISTINCT`, `OFFSET` and `LIMIT`
-    apply to the expanded rows. `EXPLAIN` shows `ProjectSet` and
-    `Function Scan` nodes.
+    apply to the expanded rows. In an aggregate or window query the rows
+    expand after grouping, `HAVING` and the windows (`SELECT x,
+    generate_series(1, count(*)) … GROUP BY x`, `SELECT
+    unnest(array_agg(x)) …`), so a window sees the unexpanded rows (N-083).
+    `EXPLAIN` shows `ProjectSet` and `Function Scan` nodes.
+  - In `GROUP BY`, each input row expands before it is grouped: `SELECT
+    generate_series(1, n) g, count(*) FROM t GROUP BY g` counts the
+    expanded rows per `g`, and a select item that is the `GROUP BY`
+    expression reads the group's value rather than expanding again (N-083).
+  - Nested in another set function's arguments, Postgres's stacked
+    `ProjectSet`: the inner calls step first and each of their rows runs
+    the outer ones (`SELECT generate_series(1, generate_series(1, 3))` is
+    `1, 1, 2, 1, 2, 3`); calls at one nesting depth step in lock-step
+    wherever they sit in the list (N-083).
   - Refused as in Postgres (0A000): set functions in `WHERE`, `ON`,
-    `HAVING`, `VALUES`, `UPDATE … SET`, inside `CASE`, `COALESCE`, an
-    aggregate or a window call, and nested in a `FROM` function's
-    arguments. Refused where Postgres allows them: in the select list of
-    an aggregate or window query, in `GROUP BY`, and nested in another
-    set function's arguments (see gotchas)
-  *(verified in `sql/srf_test.go` and `sql/difftest/corpus/90_srf.sql`
-  against Postgres 17)*
+    `HAVING`, `VALUES`, `UPDATE … SET`, a window frame offset, inside
+    `CASE`, `COALESCE`, an aggregate or a window call's arguments (with
+    Postgres's hint to move them into a `LATERAL FROM` item), and nested
+    in a `FROM` function's arguments. Refused where Postgres allows them:
+    in a window's `PARTITION BY` or `ORDER BY` (see gotchas)
+  *(verified in `sql/srf_test.go` and `sql/difftest/corpus/90_srf.sql`,
+  `9b_lateral.sql` and `9e_srf_grouped_nested.sql` against Postgres 17)*
 - `UNION`, `INTERSECT`, `EXCEPT` (each with `ALL`), with `INTERSECT`
   binding tighter and parenthesized operands keeping their own `ORDER BY` /
   `LIMIT`; `VALUES (…), (…)` as a query and as a derived table
