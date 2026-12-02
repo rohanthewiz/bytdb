@@ -62,7 +62,7 @@ func TestDescribe(t *testing.T) {
 			q:       `select city, count(*), avg(age), sum(age) from users group by city having count(*) >= $1`,
 			command: "SELECT",
 			params:  []bytdb.ColType{bytdb.TInt},
-			cols:    []string{"city", "count(*)", "avg(age)", "sum(age)"},
+			cols:    []string{"city", "count", "avg", "sum"},
 			types:   []bytdb.ColType{bytdb.TString, bytdb.TInt, bytdb.TNumeric, bytdb.TInt},
 		},
 		{

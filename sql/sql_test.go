@@ -645,7 +645,7 @@ func TestSQLAggregates(t *testing.T) {
 	seedUsers(t, d)
 
 	res := exec(t, d, `select count(*), min(age), max(age), sum(age), avg(age) from users`)
-	if !reflect.DeepEqual(res.Cols, []string{"count(*)", "min(age)", "max(age)", "sum(age)", "avg(age)"}) {
+	if !reflect.DeepEqual(res.Cols, []string{"count", "min", "max", "sum", "avg"}) {
 		t.Fatalf("cols: %v", res.Cols)
 	}
 	// avg over integers is numeric, as in Postgres (N-048).
@@ -754,7 +754,7 @@ func TestSQLDistinctAggregates(t *testing.T) {
 	// ignored as in any aggregate. Postgres names the column after the
 	// bare function.
 	res := exec(t, d, `select count(distinct v), count(v), count(*) from m`)
-	if !reflect.DeepEqual(res.Cols, []string{"count", "count(v)", "count(*)"}) {
+	if !reflect.DeepEqual(res.Cols, []string{"count", "count", "count"}) {
 		t.Fatalf("cols: %v", res.Cols)
 	}
 	if !reflect.DeepEqual(res.Rows, [][]any{{int64(2), int64(4), int64(7)}}) {
@@ -971,7 +971,7 @@ func TestSQLAggregateExpressions(t *testing.T) {
 
 	// GROUP BY an expression; the matching select item reads the key.
 	res := exec(t, d, `select age / 10 as decade, count(*) from users group by age / 10 order by 1`)
-	if !reflect.DeepEqual(res.Cols, []string{"decade", "count(*)"}) {
+	if !reflect.DeepEqual(res.Cols, []string{"decade", "count"}) {
 		t.Fatalf("cols: %v", res.Cols)
 	}
 	want := [][]any{{int64(2), int64(1)}, {int64(3), int64(2)}, {int64(4), int64(2)}}

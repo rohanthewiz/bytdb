@@ -1166,19 +1166,27 @@ func havingToExpr(b BoolExpr) (Expr, error) {
 }
 
 // resultCols names and types the output columns: group columns keep
-// their name, aggregates over columns render as fn(col), expression
-// items name like their non-aggregate counterparts; [AS] wins.
+// their name, an aggregate item is named after its function alone,
+// expression items name like their non-aggregate counterparts; [AS]
+// wins.
+//
+// The bare function name is Postgres's rule (FigureColname): count(*)
+// is "count", sum(id) is "sum", whatever the argument. It also keeps
+// the three aggregate paths agreeing — an aggregate over an
+// expression (exprName) and a window aggregate (fnName) were already
+// named this way, so sum(id) and sum(id+0) used to come back under
+// different names. Two aggregates of one function share a name
+// (min(a), min(b) -> min, min), as they do in Postgres; [AS] is the
+// way to tell them apart. Until N-075 this rendered fn(arg)
+// ("count(*)", "sum(id)"); callers that read those names now read the
+// bare function name.
 func (q *aggQuery) resultCols(s *Select, res *Result) {
 	for i, it := range s.Items {
 		name := it.As
 		if name == "" {
 			switch {
 			case it.Agg != AggNone:
-				arg := "*"
-				if !it.Star {
-					arg = it.Col.String()
-				}
-				name = it.Agg.name() + "(" + arg + ")"
+				name = it.Agg.name()
 			case it.IsLit:
 				name = it.LitName
 			case it.Ex != nil:

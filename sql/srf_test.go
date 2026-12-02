@@ -63,7 +63,7 @@ func TestSRFFrom(t *testing.T) {
 		{`select g from generate_series(1,3) g where g > 1 order by g desc limit 1`, "g", "3"},
 		{`select * from regexp_matches('a1b2', '\d', 'g') with ordinality`, "regexp_matches ordinality", "{1} 1 | {2} 2"},
 		{`select * from regexp_split_to_table('a,b', ',') as t(x) where x = 'b'`, "x", "b"},
-		{`select count(*) from generate_series(1,100)`, "count(*)", "100"},
+		{`select count(*) from generate_series(1,100)`, "count", "100"},
 		{`select * from generate_series(1, 10, 3) x(n)`, "n", "1 | 4 | 7 | 10"},
 		{`select * from generate_series(10, 1, -4)`, "generate_series", "10 | 6 | 2"},
 	} {

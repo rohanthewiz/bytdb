@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-085
+**Next ID:** N-087
 
 ## Open
 
@@ -43,17 +43,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
-
-- **N-075** · raised `2026-1129-0033-n071-with-values-run-wrap` · value low
-  **Aggregate columns are named `sum(id)`, Postgres says `sum`.** An
-  unaliased aggregate over a column or `*` is named `fn(arg)` here
-  (`aggQuery.resultCols`: `count(*)`, `sum(id)`), where Postgres names
-  it after the function alone (`count`, `sum`). An aggregate over an
-  expression already gets the function's name (exprName). **Question
-  for the user:** switching to Postgres's names matches clients that
-  read columns by name as against Postgres, but breaks embedded callers
-  and scripts that read `count(*)` by name today. Switch, or keep and
-  list it in docs/gotchas.md? Noticed while testing N-071.
 
 - **N-079** · raised `2026-1201-1933-n078-typed-wire-params` · value low
   **`array[…]` over non-text elements renders their runtime values.**
@@ -120,6 +109,36 @@ and N-049 are closed.
   exist`, Postgres: `unnest(text[], text[])`), and `unnestTyp` has to
   accept `""` to take `unnest(array[…])`. Typing both as text[] is the
   fix, minding N-079 (non-text elements). Found while testing N-077.
+
+- **N-085** · raised `2026-1202-0203-n075-pg-aggregate-column-names` · value low
+  **ORDER BY doesn't resolve implicit output names.** ORDER BY matches an
+  output column only by its explicit `AS` alias. Postgres also matches the
+  name a column gets without one. `select upper(city) from users order by
+  upper`, `select age+1 from users order by "?column?"`, `select city,
+  sum(age+0) ... group by city order by sum` and `select count(*) ...
+  order by count` are all `column "…" does not exist` here; PG17 sorts by
+  the output column (checked live in `bytdb-pg17`). This predates N-075,
+  but N-075 makes it easier to hit: `count`/`sum` are now the names a
+  Postgres user would write in ORDER BY. The fix is in
+  `outputSortKeys`'s name lookup (and its aggregate counterpart): an
+  unqualified name matches an output name first, as SQL92 ORDER BY does,
+  before it falls back to an input column. A name shared by two outputs
+  is Postgres's 42702 `ORDER BY "min" is ambiguous`. Found while testing
+  N-075.
+
+- **N-086** · raised `2026-1202-0203-n075-pg-aggregate-column-names` · value low
+  **CREATE VIEW accepts duplicate output column names.** `create view v
+  as select min(age), min(name) from users` succeeds here, and `select
+  min from v` is then ambiguous. Postgres refuses the CREATE VIEW with
+  42701 `column "min" specified more than once` (PG17 live). Derived
+  tables and CTEs already match Postgres: `select *` works and a by-name
+  read is ambiguous. N-075 makes the case easier to reach, since
+  `min(age), min(name)` used to name `min(age)`, `min(name)`. Before
+  N-075, `sum(a+1), sum(b+1)` could already do it. Fix: check
+  `vtabDesc`'s names at CREATE VIEW (and CREATE OR REPLACE) only.
+  Stored views are re-derived from their SQL at query time, so an
+  existing duplicate-named view must keep opening; `WITH x(a, b)` and a
+  view column list are how a caller renames. Found while testing N-075.
 
 ## Validate
 
@@ -258,6 +277,27 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-075** · raised `2026-1129-0033-n071-with-values-run-wrap` · closed
+  2026-12-02, `2026-1202-0203-n075-pg-aggregate-column-names`. **Aggregate columns
+  take Postgres's names.** The user chose to switch (over keeping
+  `fn(arg)` and listing it in gotchas). An unaliased aggregate over a
+  column or `*` is now named after its function alone (`count(*)` ->
+  `count`, `sum(id)` -> `sum`), Postgres's FigureColname rule, in
+  `aggQuery.resultCols` (`sql/agg.go`). The three aggregate paths now
+  agree: over an expression (`exprName`), under DISTINCT, and as a
+  window (`fnName`) were already bare. Before, `sum(id)` and
+  `sum(id+0)` came back under different names. **Breaking for callers
+  that read `count(*)`, `sum(x)` etc. by name**, so this needs a line
+  in the next release notes. A stored view over `count(*)` now exposes
+  `count`; views re-derive their columns at query time, so no
+  migration is needed. Tests: `sql/agg_names_test.go` (each path,
+  executed and Described; derived table, view; two `min`s sharing a
+  name, `select *` works, a by-name read is ambiguous). Five older
+  assertions were moved to the bare names. `/verify` over pgwire (simple
+  and extended protocol, bound `$1` Describe): every case is named as
+  in PG17. Raised N-085 (ORDER BY implicit names) and N-086 (CREATE
+  VIEW duplicate names).
 
 - **N-077** · raised `2026-1201-1155-n073-n074-integrity-detail-regexp-funcs` · closed
   2026-12-02, `2026-1202-0152-n077-set-returning-functions`. **Set-returning functions.** New
