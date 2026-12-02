@@ -113,11 +113,16 @@ afterwards. Without the variable the suite still checks that every corpus
 file parses.
 
 ```sh
-# any disposable Postgres 16 will do, e.g.
-docker run --rm -d -p 55432:5432 -e POSTGRES_PASSWORD=pg postgres:16
+# any disposable Postgres 17 will do, e.g.
+docker run --rm -d -p 55433:5432 -e POSTGRES_PASSWORD=pg postgres:17
 cd sql/difftest
-BYTDB_DIFF_PG_URL='postgres://postgres:pg@127.0.0.1:55432/postgres?sslmode=disable' go test -v
+BYTDB_DIFF_PG_URL='postgres://postgres:pg@127.0.0.1:55433/postgres?sslmode=disable' go test -v
 ```
+
+The corpus targets Postgres 17. It targeted 16 until next-list N-069
+adopted 17's infinite intervals; against a 16 server today,
+`89_interval_infinity.sql` cannot load its setup and
+`81_interval.sql`'s infinite timestamp subtraction differs.
 
 ## Continuous integration
 
@@ -130,7 +135,7 @@ to `main` and every pull request:
 | `lint` | `gofmt -l` (outside `ai_docs/`) and `staticcheck` |
 | `pgwire-no-replace` | `pgwire/go.mod` carries no `replace` (next-list N-031) |
 | `pgwire-released-pin` | `GOWORK=off` build and test of `pgwire/` against the bytdb version it pins; **allowed to fail**, since a pgwire change that needs unreleased root API stays red until the next tag |
-| `difftest` | the Postgres differential corpus against a `postgres:16` service container |
+| `difftest` | the Postgres differential corpus against a `postgres:17` service container |
 | `btypedb-main` | bytdb against btypedb `main` checked out beside it; **allowed to fail**, an early warning for cross-repo breakage |
 | `fuzz` | nightly (and on manual dispatch): every fuzz target for 60 s; a failing input is uploaded as an artifact to commit as a seed |
 

@@ -153,7 +153,6 @@ Parse-time rejections with pointed errors:
 | `regexp_matches` and `regexp_split_to_table` (set-returning); backreferences and lookaround in patterns, and basic-syntax patterns (flag `b`); `citext[]` arrays | `regexp_match` for the first match's groups, `regexp_count` / `regexp_substr(s, p, 1, n)` to walk matches, `regexp_split_to_array` for the pieces; patterns are RE2 syntax |
 | A regex with a non-greedy quantifier and greedy ones (`(.*?)(\d+)(.*)`) | RE2 picks Perl's match (`{abc,01234,xyz}`) where Postgres's mixed-greediness rule gives `{abc,0,""}`; an all-greedy pattern matches as in Postgres |
 | `money` in another locale (`lc_monetary`), and `avg(money)` (Postgres has none either) | money prints as `$1,234.56` (en_US/C); cast to `numeric` for other formats or an average |
-| `'infinity'::interval` (Postgres 17+) | Intervals follow Postgres 16 and are finite |
 | `round(int)`, `ceil(int)`, `trunc(int)`, `sign(int)` result type | bigint here, double precision in Postgres (values agree); `round(int, n)` is numeric in both |
 | Array types other than `TEXT[]`; multi-dimensional arrays; array `@>`/`&&`/`unnest`/subscripts | One-dimensional text arrays with `= ANY(col)`, `array_to_string`, `array_length` |
 | `jsonb_set`, `jsonb_build_*`, `jsonb_agg`, `to_jsonb`, jsonpath (`@?` `@@`), `#-`, jsonb indexes | Read-modify-write with `\|\|` and `-`; the operator family covers reads |

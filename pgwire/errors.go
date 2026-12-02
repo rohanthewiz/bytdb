@@ -166,6 +166,10 @@ func sqlstate(msg string, hasPos bool) string {
 		return "0A000" // feature_not_supported
 	// to_timestamp of a NaN, float8's or (since N-051) numeric's; and
 	// interval and timestamp arithmetic leaving their ranges (N-053).
+	// "cannot subtract infinite timestamps" is Postgres 16's refusal of
+	// timestamp - timestamp with an infinite side; since N-069 bytdb
+	// follows Postgres 17, which returns an infinite interval there, but
+	// a bytdb release from before then still raises it.
 	case msg == "timestamp cannot be NaN",
 		msg == "interval out of range",
 		msg == "timestamp out of range",

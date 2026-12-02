@@ -1,5 +1,5 @@
--- gen.sql: Postgres 16's answers for the interval golden tests
--- (golden_test.go). Run by gen.sh against a PG 16 server in a UTC
+-- gen.sql: Postgres 17's answers for the interval golden tests
+-- (golden_test.go). Run by gen.sh against a PG 17 server in a UTC
 -- session; it prints one tab-separated case per line:
 --
 --   op <TAB> arg1 <TAB> arg2 <TAB> expected
@@ -75,7 +75,30 @@ insert into inputs values
   ('1.5 weeks 2 days'), ('10000000 hours'), ('-10000000 hours'),
   ('1 century 2 decades 3 years'), ('7 days 24:00:00'), ('48:00:00'),
   ('2 hours 30'), ('30 2 hours'), ('1 hour 30 minutes 15 seconds 500 ms'),
-  ('1.5 seconds 500 ms'), ('1 second 500 ms'), ('500 ms 250 us');
+  ('1.5 seconds 500 ms'), ('1 second 500 ms'), ('500 ms 250 us'),
+  -- Postgres 17: the infinities, and where they may appear.
+  ('+infinity'), ('+ infinity'), ('- infinity'), ('INFINITY'), ('Infinity'),
+  ('@ infinity'), (' infinity '), ('infinity ago'), ('infinity at'),
+  ('at infinity'), ('infinity on'), ('1 infinity'), ('infinity 1'),
+  ('1 day infinity'), ('infinity 1 day'), ('01:00 infinity'),
+  ('infinity 01:00'), ('1 week infinity'), ('1 decade infinity'),
+  ('1 century infinity'), ('1 millennium infinity'), ('1 hour infinity'),
+  ('1 year infinity'), ('day infinity'), ('infinity infinity'),
+  ('-infinity infinity'), ('infinityx'), ('infinit'), ('inf'), ('-inf'),
+  ('infinity-'), ('mm infinity'), ('P1D infinity'), ('infinity P1D'),
+  -- Postgres 17: a unit word needs a number, "ago" comes last, and the
+  -- date keywords "at", "on", "mm" and the date-only units.
+  ('hours 1 day'), ('1 hours days'), ('01:00 hours'), ('01:00 dow'),
+  ('1 hour day 2'), ('day 1'), ('1 day hours'), ('1 day on'), ('on 1 day'),
+  ('1 at day'), ('at'), ('at 1 day'), ('1 day at at'), ('1 mm'),
+  ('5 mm 1 day'), ('1.5 mm'), ('1 julian'), ('1 isoyear'), ('1 jd'),
+  ('mm'), ('ago 1 day'), ('1 day ago 2 hours'), ('1 day ago at'),
+  ('1 jan'), ('1 monday'), ('1 pm'), ('1 epoch 1 day'),
+  -- The infinities' exact fields read as the infinities.
+  ('2147483647 months 2147483647 days 9223372036854775807 us'),
+  ('-2147483648 months -2147483648 days -9223372036854775808 us'),
+  ('178956970 years 7 months 2147483647 days 2562047788:00:54.775807'),
+  ('2147483647 months 2147483647 days 9223372036854775806 us');
 
 create temp table typmods (m text);
 insert into typmods values (''), ('year'), ('month'), ('day'), ('hour'),
@@ -89,7 +112,8 @@ insert into tminputs values ('5'), ('1.5'), ('-1.5'), ('1-2'), ('1 2'),
   ('1:30'), ('1:30.7'), ('1 day 02:03:04.5678'), ('-1 day -02:03:04.5678'),
   ('1 year 2 months 3 days 04:05:06.789'), ('25:59:59.999999'),
   ('3 4:05'), ('0.5'), ('99'), ('1 mon'), ('00:00:00.5'), ('-00:00:00.5'),
-  ('00:00:00.15'), ('00:00:00.25'), ('-00:00:00.25'), ('1 week');
+  ('00:00:00.15'), ('00:00:00.25'), ('-00:00:00.25'), ('1 week'),
+  ('infinity'), ('-infinity');
 
 create temp table ivs (v text);
 insert into ivs values ('0'), ('1 day'), ('-1 day'), ('1 mon'), ('30 days'),
@@ -101,7 +125,11 @@ insert into ivs values ('0'), ('1 day'), ('-1 day'), ('1 mon'), ('30 days'),
   ('178956970 years 7 mons'), ('-178956970 years -8 mons'),
   ('2147483647 days'), ('-2147483648 days'), ('2562047788:00:54.775807'),
   ('-2562047788:00:54.775808'), ('1 mon 15 days'), ('15 days 12:00:00'),
-  ('3 days 01:02:03'), ('1 year 6 mons');
+  ('3 days 01:02:03'), ('1 year 6 mons'),
+  -- Postgres 17's infinities, and the finite value whose negation
+  -- would land on +infinity's fields.
+  ('infinity'), ('-infinity'),
+  ('-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807');
 
 create temp table factors (f text);
 insert into factors values ('0'), ('1'), ('-1'), ('2'), ('0.5'), ('1.5'),
@@ -122,7 +150,8 @@ insert into units values ('microseconds'), ('microsecond'), ('us'),
   ('min'), ('hour'), ('hours'), ('h'), ('day'), ('days'), ('week'),
   ('month'), ('mon'), ('quarter'), ('year'), ('years'), ('decade'),
   ('century'), ('millennium'), ('epoch'), ('dow'), ('doy'), ('isodow'),
-  ('timezone'), ('julian'), ('bogus'), ('DAY'), ('Hours');
+  ('timezone'), ('julian'), ('bogus'), ('DAY'), ('Hours'),
+  ('now'), ('ago'), ('infinity'), ('timezone_h'), ('mm');
 
 -- Input, output and type modifiers.
 select 'in', s, '', pg_temp.try(format('select %L::interval::text', s)) from inputs;
@@ -166,4 +195,5 @@ select 'make', a, '', pg_temp.try(format('select make_interval(%s)::text', a)) f
   ('0,0,0,0,0,0,1.0000005'), ('0,0,0,0,0,0,1.0000015'), ('178956970,7,0,0,0,0,0'),
   ('178956971,0,0,0,0,0,0'), ('0,0,306783378,1,0,0,0'), ('0,0,0,0,2147483647,0,0'),
   ('0,0,0,0,0,0,1e300'), ('0,0,0,0,0,0,''nan'''), ('0,0,0,0,0,0,''infinity'''),
-  ('0,0,0,0,0,0,9223372036854.775807'), ('0,0,0,0,0,0,-0.0000005')) t(a);
+  ('0,0,0,0,0,0,9223372036854.775807'), ('0,0,0,0,0,0,-0.0000005'),
+  ('178956970,7,0,2147483647,0,0,0'), ('-178956970,-8,0,-2147483648,0,0,0')) t(a);

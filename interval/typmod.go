@@ -142,9 +142,10 @@ var (
 
 // Adjust applies a type modifier to a value (AdjustIntervalForTypmod):
 // zero the fields right of the qualifier's last field, then round the
-// clock to the precision, half away from zero.
+// clock to the precision, half away from zero. A type modifier has no
+// effect on an infinity ('infinity'::interval year is infinity).
 func Adjust(iv Interval, t int32) (Interval, error) {
-	if t < 0 {
+	if t < 0 || !iv.IsFinite() {
 		return iv, nil
 	}
 	rng, prec := typmodRange(t), typmodPrec(t)

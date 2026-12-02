@@ -1,6 +1,6 @@
 package interval
 
-// golden_test.go replays testdata/golden.tsv: Postgres 16.9's answers
+// golden_test.go replays testdata/golden.tsv: Postgres 17's answers
 // for interval input (with and without type modifiers), output,
 // arithmetic, comparison, justify_*, timestamp ± interval, timestamp −
 // timestamp, age, extract, date_part, date_trunc and make_interval,
@@ -32,8 +32,7 @@ func sqlstate(err error) string {
 			return "0A000"
 		}
 		return "22023"
-	case errors.Is(err, ErrOutOfRange), errors.Is(err, ErrTimestampOutOfRange),
-		errors.Is(err, errInfiniteSub):
+	case errors.Is(err, ErrOutOfRange), errors.Is(err, ErrTimestampOutOfRange):
 		return "22008"
 	case errors.Is(err, ErrDivisionByZero):
 		return "22012"
@@ -158,14 +157,9 @@ var knownDiffs = map[string]string{
 	// 1970: inside Postgres's range (its epoch is 2000), but bytdb keeps
 	// timestamps as microseconds since 1970 and MaxInt64 is 'infinity'.
 	"tsadd|0|2562047788:00:54.775807": "beyond bytdb's timestamp range",
-	// Postgres 16's make_interval does not check for overflow: the
-	// month product wraps around int32, and a huge secs converts to an
-	// int64 by C's undefined float conversion (saturating on arm64).
-	// Postgres 17 raises "interval out of range" for all three (probed
-	// 2026-11-25 on postgres:17), and so does bytdb.
-	"make|178956971,0,0,0,0,0,0|":            "PG16 wraps; PG17 and bytdb refuse",
-	"make|0,0,0,0,0,0,1e300|":                "PG16 saturates; PG17 and bytdb refuse",
-	"make|0,0,0,0,0,0,9223372036854.775807|": "PG16 saturates; PG17 and bytdb refuse",
+	// (Until N-069 the goldens came from Postgres 16, whose
+	// make_interval wrapped or saturated on overflow where bytdb
+	// refused; Postgres 17 refuses too, so those three entries left.)
 }
 
 // runScaleFused is a mul or div case computed with fused multiply-adds.
@@ -191,8 +185,8 @@ func run(t *testing.T, op, a, b, want string) string {
 		return iv.String()
 	}
 	// Interval operands are Postgres output, but not all of it reads
-	// back in Postgres 16 (the most negative clock does not), so a
-	// failed operand parse is the case's answer, as it was Postgres's.
+	// back (the most negative clock does not), so a failed operand
+	// parse is the case's answer, as it was Postgres's.
 	parse := func(srcs ...string) ([]Interval, error) {
 		out := make([]Interval, len(srcs))
 		for i, s := range srcs {
@@ -269,12 +263,18 @@ func run(t *testing.T, op, a, b, want string) string {
 		switch op {
 		case "extract":
 			d, err := x.Extract(a)
+			if errors.Is(err, ErrNoPart) {
+				return "NULL" // a cyclic unit of an infinity
+			}
 			if err != nil {
 				return errText(err)
 			}
 			return d.String()
 		case "part":
 			v, err := x.Part(a)
+			if errors.Is(err, ErrNoPart) {
+				return "NULL"
+			}
 			if err != nil {
 				return errText(err)
 			}

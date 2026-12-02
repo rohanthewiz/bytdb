@@ -140,6 +140,17 @@ type Interval = interval.Interval
 // ParseInterval reads Postgres interval text into an Interval.
 func ParseInterval(s string) (Interval, error) { return interval.Parse(s) }
 
+// IntervalInfinity and IntervalNegInfinity are Postgres 17's 'infinity'
+// and '-infinity' intervals (N-069), the interval counterparts of
+// TimestampInfinity and TimestampNegInfinity. They are ordinary
+// Interval values with every field at its extreme (see package
+// interval), so they store, index and travel over the wire like any
+// other interval; Interval.IsFinite tells them apart.
+var (
+	IntervalInfinity    = interval.Infinity
+	IntervalNegInfinity = interval.NegInfinity
+)
+
 // keyLossy reports whether a type's key encoding drops part of the
 // value — numeric's display scale, interval's split into fields,
 // citext's case — so a

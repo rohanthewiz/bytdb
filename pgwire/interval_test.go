@@ -8,6 +8,7 @@ package pgwire_test
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -258,5 +259,74 @@ func TestToCharIntervalCode(t *testing.T) {
 	var pe *pgconn.PgError
 	if !errors.As(err, &pe) || pe.Code != "22007" {
 		t.Errorf("%v, want 22007", err)
+	}
+}
+
+// TestIntervalInfinityOverWire (N-069): Postgres 17's infinite
+// intervals cross the wire with no new encoding. Binary is the three
+// raw fields, each at its extreme, which is what Postgres 17 sends and
+// what pgx's pgtype.Interval carries; text is "infinity". Both
+// directions, both formats, and the 22008 / 22007 codes.
+func TestIntervalInfinityOverWire(t *testing.T) {
+	ctx := context.Background()
+	c := connect(t, startServer(t))
+	posInf := pgtype.Interval{Months: math.MaxInt32, Days: math.MaxInt32, Microseconds: math.MaxInt64, Valid: true}
+	negInf := pgtype.Interval{Months: math.MinInt32, Days: math.MinInt32, Microseconds: math.MinInt64, Valid: true}
+
+	for _, mode := range []pgx.QueryExecMode{pgx.QueryExecModeDescribeExec, pgx.QueryExecModeExec, pgx.QueryExecModeSimpleProtocol} {
+		// Parameters: binary fields, and text. pgx sends a
+		// pgtype.Interval binary only once the statement is described;
+		// in the other modes it writes its own text, which for +infinity
+		// is the all-max fields ('178956970 year 7 mon 2147483647 day
+		// 2562047788:00:54.775807', read back as infinity by Postgres
+		// 17's dump/reload rule) and for -infinity is text no server
+		// reads (pgx negates MinInt64 µs: '--2562047788:00:-54.-775808'),
+		// so -infinity goes as a string there.
+		var neg any = negInf
+		if mode != pgx.QueryExecModeDescribeExec {
+			neg = "-infinity"
+		}
+		var a, b, cText string
+		if err := c.QueryRow(ctx, `select $1::interval::text, $2::interval::text, $3::interval::text`, mode,
+			posInf, neg, "-infinity").Scan(&a, &b, &cText); err != nil {
+			t.Fatalf("mode %v: %v", mode, err)
+		}
+		if a != "infinity" || b != "-infinity" || cText != "-infinity" {
+			t.Errorf("mode %v: params read as %q %q %q", mode, a, b, cText)
+		}
+		// Results: binary decodes to the extreme fields. Text results
+		// (the other modes) are "infinity", which pgx's pgtype.Interval
+		// text decoder does not read (against Postgres 17 too), so they
+		// are scanned as strings.
+		if mode == pgx.QueryExecModeDescribeExec {
+			var p, n pgtype.Interval
+			if err := c.QueryRow(ctx, `select interval 'infinity', interval '-infinity'`, mode).Scan(&p, &n); err != nil {
+				t.Fatalf("mode %v: %v", mode, err)
+			}
+			if p != posInf || n != negInf {
+				t.Errorf("mode %v: results %+v %+v", mode, p, n)
+			}
+			continue
+		}
+		var p, n string
+		if err := c.QueryRow(ctx, `select interval 'infinity', interval '-infinity'`, mode).Scan(&p, &n); err != nil {
+			t.Fatalf("mode %v: %v", mode, err)
+		}
+		if p != "infinity" || n != "-infinity" {
+			t.Errorf("mode %v: results %q %q", mode, p, n)
+		}
+	}
+
+	for q, code := range map[string]string{
+		`select interval 'infinity' + interval '-infinity'`:      "22008",
+		`select timestamptz 'infinity' - timestamptz 'infinity'`: "22008",
+		`select '1 day infinity'::interval`:                      "22007",
+	} {
+		var s string
+		err := c.QueryRow(ctx, q).Scan(&s)
+		var pe *pgconn.PgError
+		if !errors.As(err, &pe) || pe.Code != code {
+			t.Errorf("%s: %v, want SQLSTATE %s", q, err, code)
+		}
 	}
 }

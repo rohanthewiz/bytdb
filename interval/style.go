@@ -91,7 +91,11 @@ func (iv Interval) itm() itm {
 }
 
 // AppendStyle appends the interval's text in the given IntervalStyle.
+// The infinities print as "infinity" and "-infinity" in every style.
 func (iv Interval) AppendStyle(buf []byte, s Style) []byte {
+	if !iv.IsFinite() {
+		return appendSpecial(buf, iv)
+	}
 	switch s {
 	case StylePostgresVerbose:
 		return iv.appendVerbose(buf)

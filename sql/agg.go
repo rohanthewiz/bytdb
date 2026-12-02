@@ -8,6 +8,7 @@ import (
 
 	"github.com/rohanthewiz/bytdb"
 	"github.com/rohanthewiz/bytdb/decimal"
+	"github.com/rohanthewiz/bytdb/interval"
 	"github.com/rohanthewiz/serr"
 )
 
@@ -72,8 +73,16 @@ type accum struct {
 	// sumIv is an interval argument's running total (N-053), and sawIv
 	// that one arrived: sum(interval) is an interval, avg(interval) that
 	// total / count, as Postgres's interval_avg computes it.
+	//
+	// The infinities (N-069) stay out of sumIv, as Postgres 17's
+	// IntervalAggState keeps them in separate counts: ivPosInf and
+	// ivNegInf record that one arrived, the finite values keep summing
+	// (and overflowing) on their own, and the result is the infinity if
+	// any came. Both signs at once is "interval out of range".
 	sumIv    bytdb.Interval
 	sawIv    bool
+	ivPosInf bool
+	ivNegInf bool
 	min, max any
 
 	// spec holds the call's static parts, shared by pointer: every
@@ -202,11 +211,27 @@ func (a *accum) add(env *exEnv, vals []any) error {
 			}
 			a.hasDec, a.sawDec = true, true
 		case bytdb.Interval:
-			t, err := a.sumIv.Add(n)
-			if err != nil {
-				return err // interval out of range
+			switch {
+			case n.IsInf(1):
+				a.ivPosInf = true
+			case n.IsInf(-1):
+				a.ivNegInf = true
+			default:
+				t, err := a.sumIv.Add(n)
+				if err != nil {
+					return err // interval out of range
+				}
+				a.sumIv = t
 			}
-			a.sumIv, a.sawIv = t, true
+			// Postgres raises this in the final function; here it is
+			// raised as the second sign arrives, which is the same
+			// outcome, since every accumulator's value is taken (a
+			// window's running frame only grows, so the frame that
+			// first holds both signs is one whose value is needed).
+			if a.ivPosInf && a.ivNegInf {
+				return interval.ErrOutOfRange
+			}
+			a.sawIv = true
 		case float64:
 			// intSum is a STATIC property (the argument's declared type is
 			// int), but an expression argument can yield a float at runtime
@@ -407,6 +432,19 @@ func (a *accum) elemText(v any) any {
 	return typedText(v, a.spec.elemType)
 }
 
+// ivInfinity is the infinite result of sum(interval) or avg(interval)
+// when an infinity was among the inputs (ok), which add guarantees is of
+// one sign only.
+func (a *accum) ivInfinity() (bytdb.Interval, bool) {
+	switch {
+	case a.ivPosInf:
+		return interval.Infinity, true
+	case a.ivNegInf:
+		return interval.NegInfinity, true
+	}
+	return bytdb.Interval{}, false
+}
+
 func (a *accum) value() any {
 	switch a.fn {
 	case AggCount:
@@ -422,6 +460,9 @@ func (a *accum) value() any {
 		// narrower total would silently drop those rows.
 		switch {
 		case a.sawIv:
+			if inf, ok := a.ivInfinity(); ok {
+				return inf
+			}
 			return a.sumIv
 		case a.sawFloat:
 			return a.floatTotal()
@@ -436,6 +477,11 @@ func (a *accum) value() any {
 			return nil
 		}
 		if a.sawIv {
+			// An infinity among the inputs is the average (interval_avg);
+			// otherwise every input was finite and count is their number.
+			if inf, ok := a.ivInfinity(); ok {
+				return inf
+			}
 			avg, err := a.sumIv.Div(float64(a.count))
 			if err != nil {
 				return nil // count > 0: Div cannot fail by zero, and a quotient never outgrows its dividend

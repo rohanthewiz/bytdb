@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-081
+**Next ID:** N-083
 
 ## Open
 
@@ -44,32 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-069** · raised `2026-1125-1326-n053-interval-money-citext-bit` · value low
-  **Interval: Postgres 17's infinity, and sql_standard input.** **Done
-  2026-11-29** (`2026-1129-0021-n068-n069-citext-functions-interval-styles`): `SET intervalstyle`
-  takes all four styles. `interval.Style` and `AppendStyle` port
-  EncodeInterval's postgres_verbose, sql_standard and iso_8601
-  branches, checked against the manual's example table and the
-  regression output (`+0-0 -1 +1:00:00`). The session's style shapes
-  pgwire's text-format interval cells and the SQL layer's
-  interval-to-text cast (so `||` too). Binary is unchanged, and
-  IntervalStyle is in the startup ParameterStatus, from a startup
-  parameter too. `to_char(interval, …)` follows interval_to_char's
-  rules (HH24 unbounded, HH mod 12, a negative field one wider, DDD
-  with 30-day months; names and AM/PM are 22007). Still open:
-  **(1) `'infinity'::interval`. Question for the user:** bytdb follows
-  Postgres 16, which refuses it (22007), and the difftest corpus pins
-  PG16. Postgres 17 has it (every field at its extreme, with its own
-  arithmetic). Should bytdb move to Postgres 17's behaviour here? That
-  would also decide which version the corpus targets. **(2) Done
-  2026-12-01** (`2026-1201-1133-n055-n069-n072-sqlstd-interval-input-int-widths`): under sql_standard, a leading `-` with
-  no other sign covers every field (`'-1 2:03:04'` is -1 day
-  -02:03:04), applied per field as Postgres 16's force_negative does
-  (`'-1.5 2:00:00'` is -1 day -14:00:00). `interval.ParseTypmodStyle`
-  takes the style; the typer, casts, frame offsets, UPDATE/upsert SET
-  and pgwire's text parameters pass the session's. string_agg needed
-  nothing: it refuses a non-text argument (42883, as Postgres does),
-  and `string_agg(v::text, …)` goes through the styled cast.
 - **N-075** · raised `2026-1129-0033-n071-with-values-run-wrap` · value low
   **Aggregate columns are named `sum(id)`, Postgres says `sum`.** An
   unaliased aggregate over a column or `*` is named `fn(arg)` here
@@ -115,6 +89,25 @@ and N-049 are closed.
   XX000 `value does not fit column type`, where Postgres's assignment
   cast stores the timestamp's text. Both predate N-078 and turned up
   in its probe.
+
+- **N-081** · raised `2026-1201-2357-n069-interval-infinity-pg17` · value low
+  **`server_version` still says 16.** bytdb advertises `16.0 (bytdb)`
+  / `server_version_num` 160000 (`sql/vars.go`), while the difftest
+  corpus and interval semantics now target Postgres 17 (N-069).
+  **Question for the user:** advertise 17 (`17.0 (bytdb)`, 170000)?
+  For: version-sniffing clients then expect 17's interval infinity,
+  which works now. Against: they may also assume 17-only features
+  bytdb lacks (MERGE … RETURNING, JSON_TABLE, SQL/JSON constructors),
+  and psql/pgAdmin choose catalog queries by version, so 17's queries
+  would hit bytdb's emulated catalog (needs a pass with a psql 17
+  client). `docs/gotchas.md` names the advertised version.
+
+- **N-082** · raised `2026-1201-2357-n069-interval-infinity-pg17` · value low
+  **No named `WINDOW` clause.** `select sum(v) over w from t window w
+  as (order by id)` is 42601 `syntax error at or near "w"`; Postgres
+  has had it since 8.4, including `over (w rows …)` refinement. Every
+  `OVER (…)` must be written inline today. Found writing
+  `corpus/89_interval_infinity.sql`.
 
 ## Validate
 
@@ -250,6 +243,54 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-069** · raised `2026-1125-1326-n053-interval-money-citext-bit` · closed
+  2026-12-01, `2026-1201-2357-n069-interval-infinity-pg17`. **Interval: Postgres
+  17's infinity, and sql_standard input.** (2) and the styles closed
+  earlier (`2026-1129-0021-n068-n069-citext-functions-interval-styles`,
+  `2026-1201-1133-n055-n069-n072-sqlstd-interval-input-int-widths`:
+  `SET intervalstyle` with all four styles, `to_char(interval, …)`,
+  sql_standard's leading-sign input). **(1) The user chose Postgres
+  17:** bytdb now has `'infinity'` / `'-infinity'` intervals, and the
+  difftest corpus targets PG17. Measured first: the whole 26-file
+  corpus already matched a postgres:17 except one entry (infinite
+  timestamp subtraction), so the move cost nothing else. The
+  infinities are 17's own representation (every field at its extreme,
+  `interval.Infinity` / `NegInfinity`, re-exported as
+  `bytdb.IntervalInfinity` / `IntervalNegInfinity`, plus
+  `Interval.IsFinite` / `IsInf`). They are the extreme spans, so keys,
+  order, wire binary and FromSpan needed nothing. Ported from PG17's
+  timestamp.c / datetime.c / formatting.c: interval_in (the
+  infinities, last field only), output in every style, typmod
+  passthrough, `+ - * /` and unary minus with every ∞ − ∞ form 22008
+  and finite results landing on the reserved fields 22008, finite ×
+  ±Inf by span sign, timestamp ± interval, timestamp − timestamp and
+  `age` with infinite sides (16's "cannot subtract infinite
+  timestamps" is gone), timestamp − interval negating checked,
+  justify_* and date_trunc passing infinities through, extract /
+  date_part ±Infinity or NULL (`interval.ErrNoPart`), to_char NULL,
+  isfinite, sum/avg counting infinities apart (mixed signs 22008), and
+  RANGE frames' in_range special case. PG17 also changed interval
+  input beyond infinity, and those changes came along: a unit word needs
+  a number (`'hours 1 day'`, `'1 hours days'` are 22007), `ago` must
+  be last, `at`/`on` are skipped (`'1 day at'` is a day), `mm` is
+  minutes. Evidence: `interval/testdata/golden.tsv` re-captured from
+  postgres:17.11 (11,050 cases, every operation × the infinities,
+  all match; a PG16 re-capture still reproduced the old file byte for
+  byte, and PG17 differed from it in 181 cases, all ported); new
+  `corpus/89_interval_infinity.sql` (103 statements, every `@error`
+  checked against PG17) and the flipped 81_interval entry, whole
+  corpus green against PG17; `interval/infinity_test.go`,
+  `tuple` `TestIntervalInfinityKeys`, `sql/interval_infinity_test.go`,
+  `pgwire` `TestIntervalInfinityOverWire`; /verify over bytdbd with
+  pgx (40 checks incl. restart). CI's difftest service is
+  `postgres:17`; local PG17 is docker `bytdb-pg17` on :55433.
+  pgx's own interval *text* codec cannot read `infinity`, or write
+  -infinity (`--2562047788:00:-54.-775808`); binary is fine. That is
+  the client's limitation, the same against Postgres. The
+  `pgwire-released-pin` CI job stays red until the next release,
+  since the new wire test needs this root. Raised N-081
+  (`server_version`), N-082 (named WINDOW clause).
 
 - **N-076** · raised `2026-1201-1105-btypedb-fuzz-oom-fix` · closed
   2026-12-01, `2026-1201-2317-n076-release-v0.26.0`. **Ship btypedb's

@@ -65,12 +65,12 @@ in	-1 days -02:00:00		-1 days -02:00:00
 in	@ 1 day		1 day
 in	@ 1 day ago		-1 days
 in	1 day ago		-1 days
-in	1 day ago ago		-1 days
+in	1 day ago ago		ERROR 22007
 in	1 ago		ERROR 22007
 in	1 ago day		ERROR 22007
 in	ago		ERROR 22007
 in	day		ERROR 22007
-in	1 day day		1 day
+in	1 day day		ERROR 22007
 in	1 days 1 days		ERROR 22007
 in	01:02		01:02:00
 in	01:02:03		01:02:03
@@ -138,12 +138,12 @@ in	99999999999999999999		ERROR 22015
 in	1e3		ERROR 22007
 in	1 epoch		ERROR 22007
 in	now		ERROR 22007
-in	infinity		ERROR 22007
-in	-infinity		ERROR 22007
+in	infinity		infinity
+in	-infinity		-infinity
 in	today		ERROR 22007
-in	1 day at		ERROR 22007
+in	1 day at		1 day
 in	1 dow		ERROR 22007
-in	5 mm		ERROR 22007
+in	5 mm		00:05:00
 in			ERROR 22007
 in	   		ERROR 22007
 in	 1 day 		1 day
@@ -220,6 +220,71 @@ in	1 hour 30 minutes 15 seconds 500 ms		01:30:15.5
 in	1.5 seconds 500 ms		ERROR 22007
 in	1 second 500 ms		00:00:01.5
 in	500 ms 250 us		00:00:00.50025
+in	+infinity		infinity
+in	+ infinity		infinity
+in	- infinity		-infinity
+in	INFINITY		infinity
+in	Infinity		infinity
+in	@ infinity		infinity
+in	 infinity 		infinity
+in	infinity ago		ERROR 22007
+in	infinity at		ERROR 22007
+in	at infinity		infinity
+in	infinity on		ERROR 22007
+in	1 infinity		ERROR 22007
+in	infinity 1		ERROR 22007
+in	1 day infinity		ERROR 22007
+in	infinity 1 day		ERROR 22007
+in	01:00 infinity		ERROR 22007
+in	infinity 01:00		ERROR 22007
+in	1 week infinity		infinity
+in	1 decade infinity		infinity
+in	1 century infinity		infinity
+in	1 millennium infinity		infinity
+in	1 hour infinity		ERROR 22007
+in	1 year infinity		ERROR 22007
+in	day infinity		ERROR 22007
+in	infinity infinity		ERROR 22007
+in	-infinity infinity		ERROR 22007
+in	infinityx		ERROR 22007
+in	infinit		ERROR 22007
+in	inf		ERROR 22007
+in	-inf		ERROR 22007
+in	infinity-		ERROR 22007
+in	mm infinity		ERROR 22007
+in	P1D infinity		ERROR 22007
+in	infinity P1D		ERROR 22007
+in	hours 1 day		ERROR 22007
+in	1 hours days		ERROR 22007
+in	01:00 hours		01:00:00
+in	01:00 dow		01:00:00
+in	1 hour day 2		ERROR 22007
+in	day 1		ERROR 22007
+in	1 day hours		ERROR 22007
+in	1 day on		1 day
+in	on 1 day		1 day
+in	1 at day		ERROR 22007
+in	at		ERROR 22007
+in	at 1 day		1 day
+in	1 day at at		1 day
+in	1 mm		00:01:00
+in	5 mm 1 day		1 day 00:05:00
+in	1.5 mm		00:01:30
+in	1 julian		ERROR 22007
+in	1 isoyear		ERROR 22007
+in	1 jd		ERROR 22007
+in	mm		ERROR 22007
+in	ago 1 day		ERROR 22007
+in	1 day ago 2 hours		ERROR 22007
+in	1 day ago at		ERROR 22007
+in	1 jan		ERROR 22007
+in	1 monday		ERROR 22007
+in	1 pm		ERROR 22007
+in	1 epoch 1 day		ERROR 22007
+in	2147483647 months 2147483647 days 9223372036854775807 us		infinity
+in	-2147483648 months -2147483648 days -9223372036854775808 us		-infinity
+in	178956970 years 7 months 2147483647 days 2562047788:00:54.775807		infinity
+in	2147483647 months 2147483647 days 9223372036854775806 us		178956970 years 7 mons 2147483647 days 2562047788:00:54.775806
 in	5	year	5 years
 in	5	month	5 mons
 in	5	day	5 days
@@ -619,6 +684,44 @@ in	1 week	(6)	7 days
 in	1 week	second(3)	7 days
 in	1 week	day to second(1)	7 days
 in	1 week	minute to second(0)	7 days
+in	infinity	year	infinity
+in	infinity	month	infinity
+in	infinity	day	infinity
+in	infinity	hour	infinity
+in	infinity	minute	infinity
+in	infinity	second	infinity
+in	infinity	year to month	infinity
+in	infinity	day to hour	infinity
+in	infinity	day to minute	infinity
+in	infinity	day to second	infinity
+in	infinity	hour to minute	infinity
+in	infinity	hour to second	infinity
+in	infinity	minute to second	infinity
+in	infinity	(0)	infinity
+in	infinity	(2)	infinity
+in	infinity	(6)	infinity
+in	infinity	second(3)	infinity
+in	infinity	day to second(1)	infinity
+in	infinity	minute to second(0)	infinity
+in	-infinity	year	-infinity
+in	-infinity	month	-infinity
+in	-infinity	day	-infinity
+in	-infinity	hour	-infinity
+in	-infinity	minute	-infinity
+in	-infinity	second	-infinity
+in	-infinity	year to month	-infinity
+in	-infinity	day to hour	-infinity
+in	-infinity	day to minute	-infinity
+in	-infinity	day to second	-infinity
+in	-infinity	hour to minute	-infinity
+in	-infinity	hour to second	-infinity
+in	-infinity	minute to second	-infinity
+in	-infinity	(0)	-infinity
+in	-infinity	(2)	-infinity
+in	-infinity	(6)	-infinity
+in	-infinity	second(3)	-infinity
+in	-infinity	day to second(1)	-infinity
+in	-infinity	minute to second(0)	-infinity
 add	0	0	00:00:00
 add	0	1 day	1 day
 add	0	-1 day	-1 days
@@ -650,6 +753,9 @@ add	0	1 mon 15 days	1 mon 15 days
 add	0	15 days 12:00:00	15 days 12:00:00
 add	0	3 days 01:02:03	3 days 01:02:03
 add	0	1 year 6 mons	1 year 6 mons
+add	0	infinity	infinity
+add	0	-infinity	-infinity
+add	0	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807
 sub	0	0	00:00:00
 sub	0	1 day	-1 days
 sub	0	-1 day	1 day
@@ -681,6 +787,9 @@ sub	0	1 mon 15 days	-1 mons -15 days
 sub	0	15 days 12:00:00	-15 days -12:00:00
 sub	0	3 days 01:02:03	-3 days -01:02:03
 sub	0	1 year 6 mons	-1 years -6 mons
+sub	0	infinity	-infinity
+sub	0	-infinity	infinity
+sub	0	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	1 day	0	1 day
 add	1 day	1 day	2 days
 add	1 day	-1 day	00:00:00
@@ -712,6 +821,9 @@ add	1 day	1 mon 15 days	1 mon 16 days
 add	1 day	15 days 12:00:00	16 days 12:00:00
 add	1 day	3 days 01:02:03	4 days 01:02:03
 add	1 day	1 year 6 mons	1 year 6 mons 1 day
+add	1 day	infinity	infinity
+add	1 day	-infinity	-infinity
+add	1 day	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483646 days -2562047788:00:54.775807
 sub	1 day	0	1 day
 sub	1 day	1 day	00:00:00
 sub	1 day	-1 day	2 days
@@ -743,6 +855,9 @@ sub	1 day	1 mon 15 days	-1 mons -14 days
 sub	1 day	15 days 12:00:00	-14 days -12:00:00
 sub	1 day	3 days 01:02:03	-2 days -01:02:03
 sub	1 day	1 year 6 mons	-1 years -6 mons +1 day
+sub	1 day	infinity	-infinity
+sub	1 day	-infinity	infinity
+sub	1 day	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	-1 day	0	-1 days
 add	-1 day	1 day	00:00:00
 add	-1 day	-1 day	-2 days
@@ -774,6 +889,9 @@ add	-1 day	1 mon 15 days	1 mon 14 days
 add	-1 day	15 days 12:00:00	14 days 12:00:00
 add	-1 day	3 days 01:02:03	2 days 01:02:03
 add	-1 day	1 year 6 mons	1 year 6 mons -1 days
+add	-1 day	infinity	infinity
+add	-1 day	-infinity	-infinity
+add	-1 day	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483648 days -2562047788:00:54.775807
 sub	-1 day	0	-1 days
 sub	-1 day	1 day	-2 days
 sub	-1 day	-1 day	00:00:00
@@ -805,6 +923,9 @@ sub	-1 day	1 mon 15 days	-1 mons -16 days
 sub	-1 day	15 days 12:00:00	-16 days -12:00:00
 sub	-1 day	3 days 01:02:03	-4 days -01:02:03
 sub	-1 day	1 year 6 mons	-1 years -6 mons -1 days
+sub	-1 day	infinity	-infinity
+sub	-1 day	-infinity	infinity
+sub	-1 day	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	178956970 years 7 mons 2147483646 days 2562047788:00:54.775807
 add	1 mon	0	1 mon
 add	1 mon	1 day	1 mon 1 day
 add	1 mon	-1 day	1 mon -1 days
@@ -836,6 +957,9 @@ add	1 mon	1 mon 15 days	2 mons 15 days
 add	1 mon	15 days 12:00:00	1 mon 15 days 12:00:00
 add	1 mon	3 days 01:02:03	1 mon 3 days 01:02:03
 add	1 mon	1 year 6 mons	1 year 7 mons
+add	1 mon	infinity	infinity
+add	1 mon	-infinity	-infinity
+add	1 mon	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -6 mons -2147483647 days -2562047788:00:54.775807
 sub	1 mon	0	1 mon
 sub	1 mon	1 day	1 mon -1 days
 sub	1 mon	-1 day	1 mon 1 day
@@ -867,6 +991,9 @@ sub	1 mon	1 mon 15 days	-15 days
 sub	1 mon	15 days 12:00:00	1 mon -15 days -12:00:00
 sub	1 mon	3 days 01:02:03	1 mon -3 days -01:02:03
 sub	1 mon	1 year 6 mons	-1 years -5 mons
+sub	1 mon	infinity	-infinity
+sub	1 mon	-infinity	infinity
+sub	1 mon	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	30 days	0	30 days
 add	30 days	1 day	31 days
 add	30 days	-1 day	29 days
@@ -898,6 +1025,9 @@ add	30 days	1 mon 15 days	1 mon 45 days
 add	30 days	15 days 12:00:00	45 days 12:00:00
 add	30 days	3 days 01:02:03	33 days 01:02:03
 add	30 days	1 year 6 mons	1 year 6 mons 30 days
+add	30 days	infinity	infinity
+add	30 days	-infinity	-infinity
+add	30 days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483617 days -2562047788:00:54.775807
 sub	30 days	0	30 days
 sub	30 days	1 day	29 days
 sub	30 days	-1 day	31 days
@@ -929,6 +1059,9 @@ sub	30 days	1 mon 15 days	-1 mons +15 days
 sub	30 days	15 days 12:00:00	15 days -12:00:00
 sub	30 days	3 days 01:02:03	27 days -01:02:03
 sub	30 days	1 year 6 mons	-1 years -6 mons +30 days
+sub	30 days	infinity	-infinity
+sub	30 days	-infinity	infinity
+sub	30 days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	720 hours	0	720:00:00
 add	720 hours	1 day	1 day 720:00:00
 add	720 hours	-1 day	-1 days +720:00:00
@@ -960,6 +1093,9 @@ add	720 hours	1 mon 15 days	1 mon 15 days 720:00:00
 add	720 hours	15 days 12:00:00	15 days 732:00:00
 add	720 hours	3 days 01:02:03	3 days 721:02:03
 add	720 hours	1 year 6 mons	1 year 6 mons 720:00:00
+add	720 hours	infinity	infinity
+add	720 hours	-infinity	-infinity
+add	720 hours	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047068:00:54.775807
 sub	720 hours	0	720:00:00
 sub	720 hours	1 day	-1 days +720:00:00
 sub	720 hours	-1 day	1 day 720:00:00
@@ -991,6 +1127,9 @@ sub	720 hours	1 mon 15 days	-1 mons -15 days +720:00:00
 sub	720 hours	15 days 12:00:00	-15 days +708:00:00
 sub	720 hours	3 days 01:02:03	-3 days +718:57:57
 sub	720 hours	1 year 6 mons	-1 years -6 mons +720:00:00
+sub	720 hours	infinity	-infinity
+sub	720 hours	-infinity	infinity
+sub	720 hours	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	1 year	0	1 year
 add	1 year	1 day	1 year 1 day
 add	1 year	-1 day	1 year -1 days
@@ -1022,6 +1161,9 @@ add	1 year	1 mon 15 days	1 year 1 mon 15 days
 add	1 year	15 days 12:00:00	1 year 15 days 12:00:00
 add	1 year	3 days 01:02:03	1 year 3 days 01:02:03
 add	1 year	1 year 6 mons	2 years 6 mons
+add	1 year	infinity	infinity
+add	1 year	-infinity	-infinity
+add	1 year	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956969 years -7 mons -2147483647 days -2562047788:00:54.775807
 sub	1 year	0	1 year
 sub	1 year	1 day	1 year -1 days
 sub	1 year	-1 day	1 year 1 day
@@ -1053,6 +1195,9 @@ sub	1 year	1 mon 15 days	11 mons -15 days
 sub	1 year	15 days 12:00:00	1 year -15 days -12:00:00
 sub	1 year	3 days 01:02:03	1 year -3 days -01:02:03
 sub	1 year	1 year 6 mons	-6 mons
+sub	1 year	infinity	-infinity
+sub	1 year	-infinity	infinity
+sub	1 year	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	1 mon 1 day 01:00:00	0	1 mon 1 day 01:00:00
 add	1 mon 1 day 01:00:00	1 day	1 mon 2 days 01:00:00
 add	1 mon 1 day 01:00:00	-1 day	1 mon 01:00:00
@@ -1084,6 +1229,9 @@ add	1 mon 1 day 01:00:00	1 mon 15 days	2 mons 16 days 01:00:00
 add	1 mon 1 day 01:00:00	15 days 12:00:00	1 mon 16 days 13:00:00
 add	1 mon 1 day 01:00:00	3 days 01:02:03	1 mon 4 days 02:02:03
 add	1 mon 1 day 01:00:00	1 year 6 mons	1 year 7 mons 1 day 01:00:00
+add	1 mon 1 day 01:00:00	infinity	infinity
+add	1 mon 1 day 01:00:00	-infinity	-infinity
+add	1 mon 1 day 01:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -6 mons -2147483646 days -2562047787:00:54.775807
 sub	1 mon 1 day 01:00:00	0	1 mon 1 day 01:00:00
 sub	1 mon 1 day 01:00:00	1 day	1 mon 01:00:00
 sub	1 mon 1 day 01:00:00	-1 day	1 mon 2 days 01:00:00
@@ -1115,6 +1263,9 @@ sub	1 mon 1 day 01:00:00	1 mon 15 days	-14 days +01:00:00
 sub	1 mon 1 day 01:00:00	15 days 12:00:00	1 mon -14 days -11:00:00
 sub	1 mon 1 day 01:00:00	3 days 01:02:03	1 mon -2 days -00:02:03
 sub	1 mon 1 day 01:00:00	1 year 6 mons	-1 years -5 mons +1 day 01:00:00
+sub	1 mon 1 day 01:00:00	infinity	-infinity
+sub	1 mon 1 day 01:00:00	-infinity	infinity
+sub	1 mon 1 day 01:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	-1 mon +1 day	0	-1 mons +1 day
 add	-1 mon +1 day	1 day	-1 mons +2 days
 add	-1 mon +1 day	-1 day	-1 mons
@@ -1146,6 +1297,9 @@ add	-1 mon +1 day	1 mon 15 days	16 days
 add	-1 mon +1 day	15 days 12:00:00	-1 mons +16 days 12:00:00
 add	-1 mon +1 day	3 days 01:02:03	-1 mons +4 days 01:02:03
 add	-1 mon +1 day	1 year 6 mons	1 year 5 mons 1 day
+add	-1 mon +1 day	infinity	infinity
+add	-1 mon +1 day	-infinity	-infinity
+add	-1 mon +1 day	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -8 mons -2147483646 days -2562047788:00:54.775807
 sub	-1 mon +1 day	0	-1 mons +1 day
 sub	-1 mon +1 day	1 day	-1 mons
 sub	-1 mon +1 day	-1 day	-1 mons +2 days
@@ -1177,6 +1331,9 @@ sub	-1 mon +1 day	1 mon 15 days	-2 mons -14 days
 sub	-1 mon +1 day	15 days 12:00:00	-1 mons -14 days -12:00:00
 sub	-1 mon +1 day	3 days 01:02:03	-1 mons -2 days -01:02:03
 sub	-1 mon +1 day	1 year 6 mons	-1 years -7 mons +1 day
+sub	-1 mon +1 day	infinity	-infinity
+sub	-1 mon +1 day	-infinity	infinity
+sub	-1 mon +1 day	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	1 day -01:00:00	0	1 day -01:00:00
 add	1 day -01:00:00	1 day	2 days -01:00:00
 add	1 day -01:00:00	-1 day	-01:00:00
@@ -1208,6 +1365,9 @@ add	1 day -01:00:00	1 mon 15 days	1 mon 16 days -01:00:00
 add	1 day -01:00:00	15 days 12:00:00	16 days 11:00:00
 add	1 day -01:00:00	3 days 01:02:03	4 days 00:02:03
 add	1 day -01:00:00	1 year 6 mons	1 year 6 mons 1 day -01:00:00
+add	1 day -01:00:00	infinity	infinity
+add	1 day -01:00:00	-infinity	-infinity
+add	1 day -01:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 sub	1 day -01:00:00	0	1 day -01:00:00
 sub	1 day -01:00:00	1 day	-01:00:00
 sub	1 day -01:00:00	-1 day	2 days -01:00:00
@@ -1239,6 +1399,9 @@ sub	1 day -01:00:00	1 mon 15 days	-1 mons -14 days -01:00:00
 sub	1 day -01:00:00	15 days 12:00:00	-14 days -13:00:00
 sub	1 day -01:00:00	3 days 01:02:03	-2 days -02:02:03
 sub	1 day -01:00:00	1 year 6 mons	-1 years -6 mons +1 day -01:00:00
+sub	1 day -01:00:00	infinity	-infinity
+sub	1 day -01:00:00	-infinity	infinity
+sub	1 day -01:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	36:00:00	0	36:00:00
 add	36:00:00	1 day	1 day 36:00:00
 add	36:00:00	-1 day	-1 days +36:00:00
@@ -1270,6 +1433,9 @@ add	36:00:00	1 mon 15 days	1 mon 15 days 36:00:00
 add	36:00:00	15 days 12:00:00	15 days 48:00:00
 add	36:00:00	3 days 01:02:03	3 days 37:02:03
 add	36:00:00	1 year 6 mons	1 year 6 mons 36:00:00
+add	36:00:00	infinity	infinity
+add	36:00:00	-infinity	-infinity
+add	36:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047752:00:54.775807
 sub	36:00:00	0	36:00:00
 sub	36:00:00	1 day	-1 days +36:00:00
 sub	36:00:00	-1 day	1 day 36:00:00
@@ -1301,6 +1467,9 @@ sub	36:00:00	1 mon 15 days	-1 mons -15 days +36:00:00
 sub	36:00:00	15 days 12:00:00	-15 days +24:00:00
 sub	36:00:00	3 days 01:02:03	-3 days +34:57:57
 sub	36:00:00	1 year 6 mons	-1 years -6 mons +36:00:00
+sub	36:00:00	infinity	-infinity
+sub	36:00:00	-infinity	infinity
+sub	36:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	-36:00:00	0	-36:00:00
 add	-36:00:00	1 day	1 day -36:00:00
 add	-36:00:00	-1 day	-1 days -36:00:00
@@ -1332,6 +1501,9 @@ add	-36:00:00	1 mon 15 days	1 mon 15 days -36:00:00
 add	-36:00:00	15 days 12:00:00	15 days -24:00:00
 add	-36:00:00	3 days 01:02:03	3 days -34:57:57
 add	-36:00:00	1 year 6 mons	1 year 6 mons -36:00:00
+add	-36:00:00	infinity	infinity
+add	-36:00:00	-infinity	-infinity
+add	-36:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 sub	-36:00:00	0	-36:00:00
 sub	-36:00:00	1 day	-1 days -36:00:00
 sub	-36:00:00	-1 day	1 day -36:00:00
@@ -1363,6 +1535,9 @@ sub	-36:00:00	1 mon 15 days	-1 mons -15 days -36:00:00
 sub	-36:00:00	15 days 12:00:00	-15 days -48:00:00
 sub	-36:00:00	3 days 01:02:03	-3 days -37:02:03
 sub	-36:00:00	1 year 6 mons	-1 years -6 mons -36:00:00
+sub	-36:00:00	infinity	-infinity
+sub	-36:00:00	-infinity	infinity
+sub	-36:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	178956970 years 7 mons 2147483647 days 2562047752:00:54.775807
 add	1 mon -1 day	0	1 mon -1 days
 add	1 mon -1 day	1 day	1 mon
 add	1 mon -1 day	-1 day	1 mon -2 days
@@ -1394,6 +1569,9 @@ add	1 mon -1 day	1 mon 15 days	2 mons 14 days
 add	1 mon -1 day	15 days 12:00:00	1 mon 14 days 12:00:00
 add	1 mon -1 day	3 days 01:02:03	1 mon 2 days 01:02:03
 add	1 mon -1 day	1 year 6 mons	1 year 7 mons -1 days
+add	1 mon -1 day	infinity	infinity
+add	1 mon -1 day	-infinity	-infinity
+add	1 mon -1 day	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -6 mons -2147483648 days -2562047788:00:54.775807
 sub	1 mon -1 day	0	1 mon -1 days
 sub	1 mon -1 day	1 day	1 mon -2 days
 sub	1 mon -1 day	-1 day	1 mon
@@ -1425,6 +1603,9 @@ sub	1 mon -1 day	1 mon 15 days	-16 days
 sub	1 mon -1 day	15 days 12:00:00	1 mon -16 days -12:00:00
 sub	1 mon -1 day	3 days 01:02:03	1 mon -4 days -01:02:03
 sub	1 mon -1 day	1 year 6 mons	-1 years -5 mons -1 days
+sub	1 mon -1 day	infinity	-infinity
+sub	1 mon -1 day	-infinity	infinity
+sub	1 mon -1 day	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	00:00:00.000001	0	00:00:00.000001
 add	00:00:00.000001	1 day	1 day 00:00:00.000001
 add	00:00:00.000001	-1 day	-1 days +00:00:00.000001
@@ -1456,6 +1637,9 @@ add	00:00:00.000001	1 mon 15 days	1 mon 15 days 00:00:00.000001
 add	00:00:00.000001	15 days 12:00:00	15 days 12:00:00.000001
 add	00:00:00.000001	3 days 01:02:03	3 days 01:02:03.000001
 add	00:00:00.000001	1 year 6 mons	1 year 6 mons 00:00:00.000001
+add	00:00:00.000001	infinity	infinity
+add	00:00:00.000001	-infinity	-infinity
+add	00:00:00.000001	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775806
 sub	00:00:00.000001	0	00:00:00.000001
 sub	00:00:00.000001	1 day	-1 days +00:00:00.000001
 sub	00:00:00.000001	-1 day	1 day 00:00:00.000001
@@ -1487,6 +1671,9 @@ sub	00:00:00.000001	1 mon 15 days	-1 mons -15 days +00:00:00.000001
 sub	00:00:00.000001	15 days 12:00:00	-15 days -11:59:59.999999
 sub	00:00:00.000001	3 days 01:02:03	-3 days -01:02:02.999999
 sub	00:00:00.000001	1 year 6 mons	-1 years -6 mons +00:00:00.000001
+sub	00:00:00.000001	infinity	-infinity
+sub	00:00:00.000001	-infinity	infinity
+sub	00:00:00.000001	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	-00:00:00.000001	0	-00:00:00.000001
 add	-00:00:00.000001	1 day	1 day -00:00:00.000001
 add	-00:00:00.000001	-1 day	-1 days -00:00:00.000001
@@ -1518,6 +1705,9 @@ add	-00:00:00.000001	1 mon 15 days	1 mon 15 days -00:00:00.000001
 add	-00:00:00.000001	15 days 12:00:00	15 days 11:59:59.999999
 add	-00:00:00.000001	3 days 01:02:03	3 days 01:02:02.999999
 add	-00:00:00.000001	1 year 6 mons	1 year 6 mons -00:00:00.000001
+add	-00:00:00.000001	infinity	infinity
+add	-00:00:00.000001	-infinity	-infinity
+add	-00:00:00.000001	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775808
 sub	-00:00:00.000001	0	-00:00:00.000001
 sub	-00:00:00.000001	1 day	-1 days -00:00:00.000001
 sub	-00:00:00.000001	-1 day	1 day -00:00:00.000001
@@ -1549,6 +1739,9 @@ sub	-00:00:00.000001	1 mon 15 days	-1 mons -15 days -00:00:00.000001
 sub	-00:00:00.000001	15 days 12:00:00	-15 days -12:00:00.000001
 sub	-00:00:00.000001	3 days 01:02:03	-3 days -01:02:03.000001
 sub	-00:00:00.000001	1 year 6 mons	-1 years -6 mons -00:00:00.000001
+sub	-00:00:00.000001	infinity	-infinity
+sub	-00:00:00.000001	-infinity	infinity
+sub	-00:00:00.000001	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	178956970 years 7 mons 2147483647 days 2562047788:00:54.775806
 add	1 year 2 mons 3 days 04:05:06.789	0	1 year 2 mons 3 days 04:05:06.789
 add	1 year 2 mons 3 days 04:05:06.789	1 day	1 year 2 mons 4 days 04:05:06.789
 add	1 year 2 mons 3 days 04:05:06.789	-1 day	1 year 2 mons 2 days 04:05:06.789
@@ -1580,6 +1773,9 @@ add	1 year 2 mons 3 days 04:05:06.789	1 mon 15 days	1 year 3 mons 18 days 04:05:
 add	1 year 2 mons 3 days 04:05:06.789	15 days 12:00:00	1 year 2 mons 18 days 16:05:06.789
 add	1 year 2 mons 3 days 04:05:06.789	3 days 01:02:03	1 year 2 mons 6 days 05:07:09.789
 add	1 year 2 mons 3 days 04:05:06.789	1 year 6 mons	2 years 8 mons 3 days 04:05:06.789
+add	1 year 2 mons 3 days 04:05:06.789	infinity	infinity
+add	1 year 2 mons 3 days 04:05:06.789	-infinity	-infinity
+add	1 year 2 mons 3 days 04:05:06.789	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956969 years -5 mons -2147483644 days -2562047783:55:47.986807
 sub	1 year 2 mons 3 days 04:05:06.789	0	1 year 2 mons 3 days 04:05:06.789
 sub	1 year 2 mons 3 days 04:05:06.789	1 day	1 year 2 mons 2 days 04:05:06.789
 sub	1 year 2 mons 3 days 04:05:06.789	-1 day	1 year 2 mons 4 days 04:05:06.789
@@ -1611,6 +1807,9 @@ sub	1 year 2 mons 3 days 04:05:06.789	1 mon 15 days	1 year 1 mon -12 days +04:05
 sub	1 year 2 mons 3 days 04:05:06.789	15 days 12:00:00	1 year 2 mons -12 days -07:54:53.211
 sub	1 year 2 mons 3 days 04:05:06.789	3 days 01:02:03	1 year 2 mons 03:03:03.789
 sub	1 year 2 mons 3 days 04:05:06.789	1 year 6 mons	-4 mons +3 days 04:05:06.789
+sub	1 year 2 mons 3 days 04:05:06.789	infinity	-infinity
+sub	1 year 2 mons 3 days 04:05:06.789	-infinity	infinity
+sub	1 year 2 mons 3 days 04:05:06.789	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	-1 year -2 mons -3 days -04:05:06.789	0	-1 years -2 mons -3 days -04:05:06.789
 add	-1 year -2 mons -3 days -04:05:06.789	1 day	-1 years -2 mons -2 days -04:05:06.789
 add	-1 year -2 mons -3 days -04:05:06.789	-1 day	-1 years -2 mons -4 days -04:05:06.789
@@ -1642,6 +1841,9 @@ add	-1 year -2 mons -3 days -04:05:06.789	1 mon 15 days	-1 years -1 mons +12 day
 add	-1 year -2 mons -3 days -04:05:06.789	15 days 12:00:00	-1 years -2 mons +12 days 07:54:53.211
 add	-1 year -2 mons -3 days -04:05:06.789	3 days 01:02:03	-1 years -2 mons -03:03:03.789
 add	-1 year -2 mons -3 days -04:05:06.789	1 year 6 mons	4 mons -3 days -04:05:06.789
+add	-1 year -2 mons -3 days -04:05:06.789	infinity	infinity
+add	-1 year -2 mons -3 days -04:05:06.789	-infinity	-infinity
+add	-1 year -2 mons -3 days -04:05:06.789	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 sub	-1 year -2 mons -3 days -04:05:06.789	0	-1 years -2 mons -3 days -04:05:06.789
 sub	-1 year -2 mons -3 days -04:05:06.789	1 day	-1 years -2 mons -4 days -04:05:06.789
 sub	-1 year -2 mons -3 days -04:05:06.789	-1 day	-1 years -2 mons -2 days -04:05:06.789
@@ -1673,6 +1875,9 @@ sub	-1 year -2 mons -3 days -04:05:06.789	1 mon 15 days	-1 years -3 mons -18 day
 sub	-1 year -2 mons -3 days -04:05:06.789	15 days 12:00:00	-1 years -2 mons -18 days -16:05:06.789
 sub	-1 year -2 mons -3 days -04:05:06.789	3 days 01:02:03	-1 years -2 mons -6 days -05:07:09.789
 sub	-1 year -2 mons -3 days -04:05:06.789	1 year 6 mons	-2 years -8 mons -3 days -04:05:06.789
+sub	-1 year -2 mons -3 days -04:05:06.789	infinity	-infinity
+sub	-1 year -2 mons -3 days -04:05:06.789	-infinity	infinity
+sub	-1 year -2 mons -3 days -04:05:06.789	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	178956969 years 5 mons 2147483644 days 2562047783:55:47.986807
 add	29 days 23:59:59.999999	0	29 days 23:59:59.999999
 add	29 days 23:59:59.999999	1 day	30 days 23:59:59.999999
 add	29 days 23:59:59.999999	-1 day	28 days 23:59:59.999999
@@ -1704,6 +1909,9 @@ add	29 days 23:59:59.999999	1 mon 15 days	1 mon 44 days 23:59:59.999999
 add	29 days 23:59:59.999999	15 days 12:00:00	44 days 35:59:59.999999
 add	29 days 23:59:59.999999	3 days 01:02:03	32 days 25:02:02.999999
 add	29 days 23:59:59.999999	1 year 6 mons	1 year 6 mons 29 days 23:59:59.999999
+add	29 days 23:59:59.999999	infinity	infinity
+add	29 days 23:59:59.999999	-infinity	-infinity
+add	29 days 23:59:59.999999	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483618 days -2562047764:00:54.775808
 sub	29 days 23:59:59.999999	0	29 days 23:59:59.999999
 sub	29 days 23:59:59.999999	1 day	28 days 23:59:59.999999
 sub	29 days 23:59:59.999999	-1 day	30 days 23:59:59.999999
@@ -1735,6 +1943,9 @@ sub	29 days 23:59:59.999999	1 mon 15 days	-1 mons +14 days 23:59:59.999999
 sub	29 days 23:59:59.999999	15 days 12:00:00	14 days 11:59:59.999999
 sub	29 days 23:59:59.999999	3 days 01:02:03	26 days 22:57:56.999999
 sub	29 days 23:59:59.999999	1 year 6 mons	-1 years -6 mons +29 days 23:59:59.999999
+sub	29 days 23:59:59.999999	infinity	-infinity
+sub	29 days 23:59:59.999999	-infinity	infinity
+sub	29 days 23:59:59.999999	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	59 days	0	59 days
 add	59 days	1 day	60 days
 add	59 days	-1 day	58 days
@@ -1766,6 +1977,9 @@ add	59 days	1 mon 15 days	1 mon 74 days
 add	59 days	15 days 12:00:00	74 days 12:00:00
 add	59 days	3 days 01:02:03	62 days 01:02:03
 add	59 days	1 year 6 mons	1 year 6 mons 59 days
+add	59 days	infinity	infinity
+add	59 days	-infinity	-infinity
+add	59 days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483588 days -2562047788:00:54.775807
 sub	59 days	0	59 days
 sub	59 days	1 day	58 days
 sub	59 days	-1 day	60 days
@@ -1797,6 +2011,9 @@ sub	59 days	1 mon 15 days	-1 mons +44 days
 sub	59 days	15 days 12:00:00	44 days -12:00:00
 sub	59 days	3 days 01:02:03	56 days -01:02:03
 sub	59 days	1 year 6 mons	-1 years -6 mons +59 days
+sub	59 days	infinity	-infinity
+sub	59 days	-infinity	infinity
+sub	59 days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	-59 days 12:00:00	0	-59 days +12:00:00
 add	-59 days 12:00:00	1 day	-58 days +12:00:00
 add	-59 days 12:00:00	-1 day	-60 days +12:00:00
@@ -1828,6 +2045,9 @@ add	-59 days 12:00:00	1 mon 15 days	1 mon -44 days +12:00:00
 add	-59 days 12:00:00	15 days 12:00:00	-44 days +24:00:00
 add	-59 days 12:00:00	3 days 01:02:03	-56 days +13:02:03
 add	-59 days 12:00:00	1 year 6 mons	1 year 6 mons -59 days +12:00:00
+add	-59 days 12:00:00	infinity	infinity
+add	-59 days 12:00:00	-infinity	-infinity
+add	-59 days 12:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 sub	-59 days 12:00:00	0	-59 days +12:00:00
 sub	-59 days 12:00:00	1 day	-60 days +12:00:00
 sub	-59 days 12:00:00	-1 day	-58 days +12:00:00
@@ -1859,6 +2079,9 @@ sub	-59 days 12:00:00	1 mon 15 days	-1 mons -74 days +12:00:00
 sub	-59 days 12:00:00	15 days 12:00:00	-74 days
 sub	-59 days 12:00:00	3 days 01:02:03	-62 days +10:57:57
 sub	-59 days 12:00:00	1 year 6 mons	-1 years -6 mons -59 days +12:00:00
+sub	-59 days 12:00:00	infinity	-infinity
+sub	-59 days 12:00:00	-infinity	infinity
+sub	-59 days 12:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	2 mons -1 day 23:00:00	0	2 mons -1 days +23:00:00
 add	2 mons -1 day 23:00:00	1 day	2 mons 23:00:00
 add	2 mons -1 day 23:00:00	-1 day	2 mons -2 days +23:00:00
@@ -1890,6 +2113,9 @@ add	2 mons -1 day 23:00:00	1 mon 15 days	3 mons 14 days 23:00:00
 add	2 mons -1 day 23:00:00	15 days 12:00:00	2 mons 14 days 35:00:00
 add	2 mons -1 day 23:00:00	3 days 01:02:03	2 mons 2 days 24:02:03
 add	2 mons -1 day 23:00:00	1 year 6 mons	1 year 8 mons -1 days +23:00:00
+add	2 mons -1 day 23:00:00	infinity	infinity
+add	2 mons -1 day 23:00:00	-infinity	-infinity
+add	2 mons -1 day 23:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -5 mons -2147483648 days -2562047765:00:54.775807
 sub	2 mons -1 day 23:00:00	0	2 mons -1 days +23:00:00
 sub	2 mons -1 day 23:00:00	1 day	2 mons -2 days +23:00:00
 sub	2 mons -1 day 23:00:00	-1 day	2 mons 23:00:00
@@ -1921,6 +2147,9 @@ sub	2 mons -1 day 23:00:00	1 mon 15 days	1 mon -16 days +23:00:00
 sub	2 mons -1 day 23:00:00	15 days 12:00:00	2 mons -16 days +11:00:00
 sub	2 mons -1 day 23:00:00	3 days 01:02:03	2 mons -4 days +21:57:57
 sub	2 mons -1 day 23:00:00	1 year 6 mons	-1 years -4 mons -1 days +23:00:00
+sub	2 mons -1 day 23:00:00	infinity	-infinity
+sub	2 mons -1 day 23:00:00	-infinity	infinity
+sub	2 mons -1 day 23:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	178956970 years 7 mons	0	178956970 years 7 mons
 add	178956970 years 7 mons	1 day	178956970 years 7 mons 1 day
 add	178956970 years 7 mons	-1 day	178956970 years 7 mons -1 days
@@ -1952,6 +2181,9 @@ add	178956970 years 7 mons	1 mon 15 days	ERROR 22008
 add	178956970 years 7 mons	15 days 12:00:00	178956970 years 7 mons 15 days 12:00:00
 add	178956970 years 7 mons	3 days 01:02:03	178956970 years 7 mons 3 days 01:02:03
 add	178956970 years 7 mons	1 year 6 mons	ERROR 22008
+add	178956970 years 7 mons	infinity	infinity
+add	178956970 years 7 mons	-infinity	-infinity
+add	178956970 years 7 mons	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2147483647 days -2562047788:00:54.775807
 sub	178956970 years 7 mons	0	178956970 years 7 mons
 sub	178956970 years 7 mons	1 day	178956970 years 7 mons -1 days
 sub	178956970 years 7 mons	-1 day	178956970 years 7 mons 1 day
@@ -1983,6 +2215,9 @@ sub	178956970 years 7 mons	1 mon 15 days	178956970 years 6 mons -15 days
 sub	178956970 years 7 mons	15 days 12:00:00	178956970 years 7 mons -15 days -12:00:00
 sub	178956970 years 7 mons	3 days 01:02:03	178956970 years 7 mons -3 days -01:02:03
 sub	178956970 years 7 mons	1 year 6 mons	178956969 years 1 mon
+sub	178956970 years 7 mons	infinity	-infinity
+sub	178956970 years 7 mons	-infinity	infinity
+sub	178956970 years 7 mons	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	-178956970 years -8 mons	0	-178956970 years -8 mons
 add	-178956970 years -8 mons	1 day	-178956970 years -8 mons +1 day
 add	-178956970 years -8 mons	-1 day	-178956970 years -8 mons -1 days
@@ -2014,6 +2249,9 @@ add	-178956970 years -8 mons	1 mon 15 days	-178956970 years -7 mons +15 days
 add	-178956970 years -8 mons	15 days 12:00:00	-178956970 years -8 mons +15 days 12:00:00
 add	-178956970 years -8 mons	3 days 01:02:03	-178956970 years -8 mons +3 days 01:02:03
 add	-178956970 years -8 mons	1 year 6 mons	-178956969 years -2 mons
+add	-178956970 years -8 mons	infinity	infinity
+add	-178956970 years -8 mons	-infinity	-infinity
+add	-178956970 years -8 mons	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 sub	-178956970 years -8 mons	0	-178956970 years -8 mons
 sub	-178956970 years -8 mons	1 day	-178956970 years -8 mons -1 days
 sub	-178956970 years -8 mons	-1 day	-178956970 years -8 mons +1 day
@@ -2045,6 +2283,9 @@ sub	-178956970 years -8 mons	1 mon 15 days	ERROR 22008
 sub	-178956970 years -8 mons	15 days 12:00:00	-178956970 years -8 mons -15 days -12:00:00
 sub	-178956970 years -8 mons	3 days 01:02:03	-178956970 years -8 mons -3 days -01:02:03
 sub	-178956970 years -8 mons	1 year 6 mons	ERROR 22008
+sub	-178956970 years -8 mons	infinity	-infinity
+sub	-178956970 years -8 mons	-infinity	infinity
+sub	-178956970 years -8 mons	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1 mons +2147483647 days 2562047788:00:54.775807
 add	2147483647 days	0	2147483647 days
 add	2147483647 days	1 day	ERROR 22008
 add	2147483647 days	-1 day	2147483646 days
@@ -2076,6 +2317,9 @@ add	2147483647 days	1 mon 15 days	ERROR 22008
 add	2147483647 days	15 days 12:00:00	ERROR 22008
 add	2147483647 days	3 days 01:02:03	ERROR 22008
 add	2147483647 days	1 year 6 mons	1 year 6 mons 2147483647 days
+add	2147483647 days	infinity	infinity
+add	2147483647 days	-infinity	-infinity
+add	2147483647 days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2562047788:00:54.775807
 sub	2147483647 days	0	2147483647 days
 sub	2147483647 days	1 day	2147483646 days
 sub	2147483647 days	-1 day	ERROR 22008
@@ -2107,6 +2351,9 @@ sub	2147483647 days	1 mon 15 days	-1 mons +2147483632 days
 sub	2147483647 days	15 days 12:00:00	2147483632 days -12:00:00
 sub	2147483647 days	3 days 01:02:03	2147483644 days -01:02:03
 sub	2147483647 days	1 year 6 mons	-1 years -6 mons +2147483647 days
+sub	2147483647 days	infinity	-infinity
+sub	2147483647 days	-infinity	infinity
+sub	2147483647 days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	-2147483648 days	0	-2147483648 days
 add	-2147483648 days	1 day	-2147483647 days
 add	-2147483648 days	-1 day	ERROR 22008
@@ -2138,6 +2385,9 @@ add	-2147483648 days	1 mon 15 days	1 mon -2147483633 days
 add	-2147483648 days	15 days 12:00:00	-2147483633 days +12:00:00
 add	-2147483648 days	3 days 01:02:03	-2147483645 days +01:02:03
 add	-2147483648 days	1 year 6 mons	1 year 6 mons -2147483648 days
+add	-2147483648 days	infinity	infinity
+add	-2147483648 days	-infinity	-infinity
+add	-2147483648 days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 sub	-2147483648 days	0	-2147483648 days
 sub	-2147483648 days	1 day	ERROR 22008
 sub	-2147483648 days	-1 day	-2147483647 days
@@ -2169,6 +2419,9 @@ sub	-2147483648 days	1 mon 15 days	ERROR 22008
 sub	-2147483648 days	15 days 12:00:00	ERROR 22008
 sub	-2147483648 days	3 days 01:02:03	ERROR 22008
 sub	-2147483648 days	1 year 6 mons	-1 years -6 mons -2147483648 days
+sub	-2147483648 days	infinity	-infinity
+sub	-2147483648 days	-infinity	infinity
+sub	-2147483648 days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	178956970 years 7 mons -1 days +2562047788:00:54.775807
 add	2562047788:00:54.775807	0	2562047788:00:54.775807
 add	2562047788:00:54.775807	1 day	1 day 2562047788:00:54.775807
 add	2562047788:00:54.775807	-1 day	-1 days +2562047788:00:54.775807
@@ -2200,6 +2453,9 @@ add	2562047788:00:54.775807	1 mon 15 days	1 mon 15 days 2562047788:00:54.775807
 add	2562047788:00:54.775807	15 days 12:00:00	ERROR 22008
 add	2562047788:00:54.775807	3 days 01:02:03	ERROR 22008
 add	2562047788:00:54.775807	1 year 6 mons	1 year 6 mons 2562047788:00:54.775807
+add	2562047788:00:54.775807	infinity	infinity
+add	2562047788:00:54.775807	-infinity	-infinity
+add	2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days
 sub	2562047788:00:54.775807	0	2562047788:00:54.775807
 sub	2562047788:00:54.775807	1 day	-1 days +2562047788:00:54.775807
 sub	2562047788:00:54.775807	-1 day	1 day 2562047788:00:54.775807
@@ -2231,6 +2487,9 @@ sub	2562047788:00:54.775807	1 mon 15 days	-1 mons -15 days +2562047788:00:54.775
 sub	2562047788:00:54.775807	15 days 12:00:00	-15 days +2562047776:00:54.775807
 sub	2562047788:00:54.775807	3 days 01:02:03	-3 days +2562047786:58:51.775807
 sub	2562047788:00:54.775807	1 year 6 mons	-1 years -6 mons +2562047788:00:54.775807
+sub	2562047788:00:54.775807	infinity	-infinity
+sub	2562047788:00:54.775807	-infinity	infinity
+sub	2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	-2562047788:00:54.775808	0	ERROR 22007
 add	-2562047788:00:54.775808	1 day	ERROR 22007
 add	-2562047788:00:54.775808	-1 day	ERROR 22007
@@ -2262,6 +2521,9 @@ add	-2562047788:00:54.775808	1 mon 15 days	ERROR 22007
 add	-2562047788:00:54.775808	15 days 12:00:00	ERROR 22007
 add	-2562047788:00:54.775808	3 days 01:02:03	ERROR 22007
 add	-2562047788:00:54.775808	1 year 6 mons	ERROR 22007
+add	-2562047788:00:54.775808	infinity	ERROR 22007
+add	-2562047788:00:54.775808	-infinity	ERROR 22007
+add	-2562047788:00:54.775808	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22007
 sub	-2562047788:00:54.775808	0	ERROR 22007
 sub	-2562047788:00:54.775808	1 day	ERROR 22007
 sub	-2562047788:00:54.775808	-1 day	ERROR 22007
@@ -2293,6 +2555,9 @@ sub	-2562047788:00:54.775808	1 mon 15 days	ERROR 22007
 sub	-2562047788:00:54.775808	15 days 12:00:00	ERROR 22007
 sub	-2562047788:00:54.775808	3 days 01:02:03	ERROR 22007
 sub	-2562047788:00:54.775808	1 year 6 mons	ERROR 22007
+sub	-2562047788:00:54.775808	infinity	ERROR 22007
+sub	-2562047788:00:54.775808	-infinity	ERROR 22007
+sub	-2562047788:00:54.775808	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22007
 add	1 mon 15 days	0	1 mon 15 days
 add	1 mon 15 days	1 day	1 mon 16 days
 add	1 mon 15 days	-1 day	1 mon 14 days
@@ -2324,6 +2589,9 @@ add	1 mon 15 days	1 mon 15 days	2 mons 30 days
 add	1 mon 15 days	15 days 12:00:00	1 mon 30 days 12:00:00
 add	1 mon 15 days	3 days 01:02:03	1 mon 18 days 01:02:03
 add	1 mon 15 days	1 year 6 mons	1 year 7 mons 15 days
+add	1 mon 15 days	infinity	infinity
+add	1 mon 15 days	-infinity	-infinity
+add	1 mon 15 days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -6 mons -2147483632 days -2562047788:00:54.775807
 sub	1 mon 15 days	0	1 mon 15 days
 sub	1 mon 15 days	1 day	1 mon 14 days
 sub	1 mon 15 days	-1 day	1 mon 16 days
@@ -2355,6 +2623,9 @@ sub	1 mon 15 days	1 mon 15 days	00:00:00
 sub	1 mon 15 days	15 days 12:00:00	1 mon -12:00:00
 sub	1 mon 15 days	3 days 01:02:03	1 mon 12 days -01:02:03
 sub	1 mon 15 days	1 year 6 mons	-1 years -5 mons +15 days
+sub	1 mon 15 days	infinity	-infinity
+sub	1 mon 15 days	-infinity	infinity
+sub	1 mon 15 days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	15 days 12:00:00	0	15 days 12:00:00
 add	15 days 12:00:00	1 day	16 days 12:00:00
 add	15 days 12:00:00	-1 day	14 days 12:00:00
@@ -2386,6 +2657,9 @@ add	15 days 12:00:00	1 mon 15 days	1 mon 30 days 12:00:00
 add	15 days 12:00:00	15 days 12:00:00	30 days 24:00:00
 add	15 days 12:00:00	3 days 01:02:03	18 days 13:02:03
 add	15 days 12:00:00	1 year 6 mons	1 year 6 mons 15 days 12:00:00
+add	15 days 12:00:00	infinity	infinity
+add	15 days 12:00:00	-infinity	-infinity
+add	15 days 12:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483632 days -2562047776:00:54.775807
 sub	15 days 12:00:00	0	15 days 12:00:00
 sub	15 days 12:00:00	1 day	14 days 12:00:00
 sub	15 days 12:00:00	-1 day	16 days 12:00:00
@@ -2417,6 +2691,9 @@ sub	15 days 12:00:00	1 mon 15 days	-1 mons +12:00:00
 sub	15 days 12:00:00	15 days 12:00:00	00:00:00
 sub	15 days 12:00:00	3 days 01:02:03	12 days 10:57:57
 sub	15 days 12:00:00	1 year 6 mons	-1 years -6 mons +15 days 12:00:00
+sub	15 days 12:00:00	infinity	-infinity
+sub	15 days 12:00:00	-infinity	infinity
+sub	15 days 12:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	3 days 01:02:03	0	3 days 01:02:03
 add	3 days 01:02:03	1 day	4 days 01:02:03
 add	3 days 01:02:03	-1 day	2 days 01:02:03
@@ -2448,6 +2725,9 @@ add	3 days 01:02:03	1 mon 15 days	1 mon 18 days 01:02:03
 add	3 days 01:02:03	15 days 12:00:00	18 days 13:02:03
 add	3 days 01:02:03	3 days 01:02:03	6 days 02:04:06
 add	3 days 01:02:03	1 year 6 mons	1 year 6 mons 3 days 01:02:03
+add	3 days 01:02:03	infinity	infinity
+add	3 days 01:02:03	-infinity	-infinity
+add	3 days 01:02:03	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483644 days -2562047786:58:51.775807
 sub	3 days 01:02:03	0	3 days 01:02:03
 sub	3 days 01:02:03	1 day	2 days 01:02:03
 sub	3 days 01:02:03	-1 day	4 days 01:02:03
@@ -2479,6 +2759,9 @@ sub	3 days 01:02:03	1 mon 15 days	-1 mons -12 days +01:02:03
 sub	3 days 01:02:03	15 days 12:00:00	-12 days -10:57:57
 sub	3 days 01:02:03	3 days 01:02:03	00:00:00
 sub	3 days 01:02:03	1 year 6 mons	-1 years -6 mons +3 days 01:02:03
+sub	3 days 01:02:03	infinity	-infinity
+sub	3 days 01:02:03	-infinity	infinity
+sub	3 days 01:02:03	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 add	1 year 6 mons	0	1 year 6 mons
 add	1 year 6 mons	1 day	1 year 6 mons 1 day
 add	1 year 6 mons	-1 day	1 year 6 mons -1 days
@@ -2510,6 +2793,9 @@ add	1 year 6 mons	1 mon 15 days	1 year 7 mons 15 days
 add	1 year 6 mons	15 days 12:00:00	1 year 6 mons 15 days 12:00:00
 add	1 year 6 mons	3 days 01:02:03	1 year 6 mons 3 days 01:02:03
 add	1 year 6 mons	1 year 6 mons	3 years
+add	1 year 6 mons	infinity	infinity
+add	1 year 6 mons	-infinity	-infinity
+add	1 year 6 mons	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956969 years -1 mons -2147483647 days -2562047788:00:54.775807
 sub	1 year 6 mons	0	1 year 6 mons
 sub	1 year 6 mons	1 day	1 year 6 mons -1 days
 sub	1 year 6 mons	-1 day	1 year 6 mons 1 day
@@ -2541,6 +2827,213 @@ sub	1 year 6 mons	1 mon 15 days	1 year 5 mons -15 days
 sub	1 year 6 mons	15 days 12:00:00	1 year 6 mons -15 days -12:00:00
 sub	1 year 6 mons	3 days 01:02:03	1 year 6 mons -3 days -01:02:03
 sub	1 year 6 mons	1 year 6 mons	00:00:00
+sub	1 year 6 mons	infinity	-infinity
+sub	1 year 6 mons	-infinity	infinity
+sub	1 year 6 mons	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
+add	infinity	0	infinity
+add	infinity	1 day	infinity
+add	infinity	-1 day	infinity
+add	infinity	1 mon	infinity
+add	infinity	30 days	infinity
+add	infinity	720 hours	infinity
+add	infinity	1 year	infinity
+add	infinity	1 mon 1 day 01:00:00	infinity
+add	infinity	-1 mon +1 day	infinity
+add	infinity	1 day -01:00:00	infinity
+add	infinity	36:00:00	infinity
+add	infinity	-36:00:00	infinity
+add	infinity	1 mon -1 day	infinity
+add	infinity	00:00:00.000001	infinity
+add	infinity	-00:00:00.000001	infinity
+add	infinity	1 year 2 mons 3 days 04:05:06.789	infinity
+add	infinity	-1 year -2 mons -3 days -04:05:06.789	infinity
+add	infinity	29 days 23:59:59.999999	infinity
+add	infinity	59 days	infinity
+add	infinity	-59 days 12:00:00	infinity
+add	infinity	2 mons -1 day 23:00:00	infinity
+add	infinity	178956970 years 7 mons	infinity
+add	infinity	-178956970 years -8 mons	infinity
+add	infinity	2147483647 days	infinity
+add	infinity	-2147483648 days	infinity
+add	infinity	2562047788:00:54.775807	infinity
+add	infinity	-2562047788:00:54.775808	ERROR 22007
+add	infinity	1 mon 15 days	infinity
+add	infinity	15 days 12:00:00	infinity
+add	infinity	3 days 01:02:03	infinity
+add	infinity	1 year 6 mons	infinity
+add	infinity	infinity	infinity
+add	infinity	-infinity	ERROR 22008
+add	infinity	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	infinity
+sub	infinity	0	infinity
+sub	infinity	1 day	infinity
+sub	infinity	-1 day	infinity
+sub	infinity	1 mon	infinity
+sub	infinity	30 days	infinity
+sub	infinity	720 hours	infinity
+sub	infinity	1 year	infinity
+sub	infinity	1 mon 1 day 01:00:00	infinity
+sub	infinity	-1 mon +1 day	infinity
+sub	infinity	1 day -01:00:00	infinity
+sub	infinity	36:00:00	infinity
+sub	infinity	-36:00:00	infinity
+sub	infinity	1 mon -1 day	infinity
+sub	infinity	00:00:00.000001	infinity
+sub	infinity	-00:00:00.000001	infinity
+sub	infinity	1 year 2 mons 3 days 04:05:06.789	infinity
+sub	infinity	-1 year -2 mons -3 days -04:05:06.789	infinity
+sub	infinity	29 days 23:59:59.999999	infinity
+sub	infinity	59 days	infinity
+sub	infinity	-59 days 12:00:00	infinity
+sub	infinity	2 mons -1 day 23:00:00	infinity
+sub	infinity	178956970 years 7 mons	infinity
+sub	infinity	-178956970 years -8 mons	infinity
+sub	infinity	2147483647 days	infinity
+sub	infinity	-2147483648 days	infinity
+sub	infinity	2562047788:00:54.775807	infinity
+sub	infinity	-2562047788:00:54.775808	ERROR 22007
+sub	infinity	1 mon 15 days	infinity
+sub	infinity	15 days 12:00:00	infinity
+sub	infinity	3 days 01:02:03	infinity
+sub	infinity	1 year 6 mons	infinity
+sub	infinity	infinity	ERROR 22008
+sub	infinity	-infinity	infinity
+sub	infinity	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	infinity
+add	-infinity	0	-infinity
+add	-infinity	1 day	-infinity
+add	-infinity	-1 day	-infinity
+add	-infinity	1 mon	-infinity
+add	-infinity	30 days	-infinity
+add	-infinity	720 hours	-infinity
+add	-infinity	1 year	-infinity
+add	-infinity	1 mon 1 day 01:00:00	-infinity
+add	-infinity	-1 mon +1 day	-infinity
+add	-infinity	1 day -01:00:00	-infinity
+add	-infinity	36:00:00	-infinity
+add	-infinity	-36:00:00	-infinity
+add	-infinity	1 mon -1 day	-infinity
+add	-infinity	00:00:00.000001	-infinity
+add	-infinity	-00:00:00.000001	-infinity
+add	-infinity	1 year 2 mons 3 days 04:05:06.789	-infinity
+add	-infinity	-1 year -2 mons -3 days -04:05:06.789	-infinity
+add	-infinity	29 days 23:59:59.999999	-infinity
+add	-infinity	59 days	-infinity
+add	-infinity	-59 days 12:00:00	-infinity
+add	-infinity	2 mons -1 day 23:00:00	-infinity
+add	-infinity	178956970 years 7 mons	-infinity
+add	-infinity	-178956970 years -8 mons	-infinity
+add	-infinity	2147483647 days	-infinity
+add	-infinity	-2147483648 days	-infinity
+add	-infinity	2562047788:00:54.775807	-infinity
+add	-infinity	-2562047788:00:54.775808	ERROR 22007
+add	-infinity	1 mon 15 days	-infinity
+add	-infinity	15 days 12:00:00	-infinity
+add	-infinity	3 days 01:02:03	-infinity
+add	-infinity	1 year 6 mons	-infinity
+add	-infinity	infinity	ERROR 22008
+add	-infinity	-infinity	-infinity
+add	-infinity	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-infinity
+sub	-infinity	0	-infinity
+sub	-infinity	1 day	-infinity
+sub	-infinity	-1 day	-infinity
+sub	-infinity	1 mon	-infinity
+sub	-infinity	30 days	-infinity
+sub	-infinity	720 hours	-infinity
+sub	-infinity	1 year	-infinity
+sub	-infinity	1 mon 1 day 01:00:00	-infinity
+sub	-infinity	-1 mon +1 day	-infinity
+sub	-infinity	1 day -01:00:00	-infinity
+sub	-infinity	36:00:00	-infinity
+sub	-infinity	-36:00:00	-infinity
+sub	-infinity	1 mon -1 day	-infinity
+sub	-infinity	00:00:00.000001	-infinity
+sub	-infinity	-00:00:00.000001	-infinity
+sub	-infinity	1 year 2 mons 3 days 04:05:06.789	-infinity
+sub	-infinity	-1 year -2 mons -3 days -04:05:06.789	-infinity
+sub	-infinity	29 days 23:59:59.999999	-infinity
+sub	-infinity	59 days	-infinity
+sub	-infinity	-59 days 12:00:00	-infinity
+sub	-infinity	2 mons -1 day 23:00:00	-infinity
+sub	-infinity	178956970 years 7 mons	-infinity
+sub	-infinity	-178956970 years -8 mons	-infinity
+sub	-infinity	2147483647 days	-infinity
+sub	-infinity	-2147483648 days	-infinity
+sub	-infinity	2562047788:00:54.775807	-infinity
+sub	-infinity	-2562047788:00:54.775808	ERROR 22007
+sub	-infinity	1 mon 15 days	-infinity
+sub	-infinity	15 days 12:00:00	-infinity
+sub	-infinity	3 days 01:02:03	-infinity
+sub	-infinity	1 year 6 mons	-infinity
+sub	-infinity	infinity	-infinity
+sub	-infinity	-infinity	ERROR 22008
+sub	-infinity	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-infinity
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 day	-178956970 years -7 mons -2147483646 days -2562047788:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1 day	-178956970 years -7 mons -2147483648 days -2562047788:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 mon	-178956970 years -6 mons -2147483647 days -2562047788:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	30 days	-178956970 years -7 mons -2147483617 days -2562047788:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	720 hours	-178956970 years -7 mons -2147483647 days -2562047068:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 year	-178956969 years -7 mons -2147483647 days -2562047788:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 mon 1 day 01:00:00	-178956970 years -6 mons -2147483646 days -2562047787:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1 mon +1 day	-178956970 years -8 mons -2147483646 days -2562047788:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 day -01:00:00	ERROR 22008
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	36:00:00	-178956970 years -7 mons -2147483647 days -2562047752:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-36:00:00	ERROR 22008
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 mon -1 day	-178956970 years -6 mons -2147483648 days -2562047788:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	00:00:00.000001	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775806
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-00:00:00.000001	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775808
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 year 2 mons 3 days 04:05:06.789	-178956969 years -5 mons -2147483644 days -2562047783:55:47.986807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1 year -2 mons -3 days -04:05:06.789	ERROR 22008
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	29 days 23:59:59.999999	-178956970 years -7 mons -2147483618 days -2562047764:00:54.775808
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	59 days	-178956970 years -7 mons -2147483588 days -2562047788:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-59 days 12:00:00	ERROR 22008
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	2 mons -1 day 23:00:00	-178956970 years -5 mons -2147483648 days -2562047765:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	178956970 years 7 mons	-2147483647 days -2562047788:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -8 mons	ERROR 22008
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	2147483647 days	-178956970 years -7 mons -2562047788:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2147483648 days	ERROR 22008
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2562047788:00:54.775808	ERROR 22007
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 mon 15 days	-178956970 years -6 mons -2147483632 days -2562047788:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	15 days 12:00:00	-178956970 years -7 mons -2147483632 days -2562047776:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	3 days 01:02:03	-178956970 years -7 mons -2147483644 days -2562047786:58:51.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 year 6 mons	-178956969 years -1 mons -2147483647 days -2562047788:00:54.775807
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	infinity	infinity
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-infinity	-infinity
+add	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 day	-178956970 years -7 mons -2147483648 days -2562047788:00:54.775807
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1 day	-178956970 years -7 mons -2147483646 days -2562047788:00:54.775807
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 mon	-178956970 years -8 mons -2147483647 days -2562047788:00:54.775807
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	30 days	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	720 hours	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 year	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 mon 1 day 01:00:00	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1 mon +1 day	-178956970 years -6 mons -2147483648 days -2562047788:00:54.775807
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 day -01:00:00	-178956970 years -7 mons -2147483648 days -2562047787:00:54.775807
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	36:00:00	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-36:00:00	-178956970 years -7 mons -2147483647 days -2562047752:00:54.775807
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 mon -1 day	-178956970 years -8 mons -2147483646 days -2562047788:00:54.775807
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	00:00:00.000001	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775808
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-00:00:00.000001	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775806
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 year 2 mons 3 days 04:05:06.789	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1 year -2 mons -3 days -04:05:06.789	-178956969 years -5 mons -2147483644 days -2562047783:55:47.986807
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	29 days 23:59:59.999999	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	59 days	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-59 days 12:00:00	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	2 mons -1 day 23:00:00	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	178956970 years 7 mons	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -8 mons	1 mon -2147483647 days -2562047788:00:54.775807
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	2147483647 days	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2147483648 days	-178956970 years -7 mons +1 day -2562047788:00:54.775807
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	2562047788:00:54.775807	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2562047788:00:54.775808	ERROR 22007
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 mon 15 days	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	15 days 12:00:00	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	3 days 01:02:03	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 year 6 mons	ERROR 22008
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	infinity	-infinity
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-infinity	infinity
+sub	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	00:00:00
 cmp	0	0	0
 cmp	0	1 day	-1
 cmp	0	-1 day	1
@@ -2572,6 +3065,9 @@ cmp	0	1 mon 15 days	-1
 cmp	0	15 days 12:00:00	-1
 cmp	0	3 days 01:02:03	-1
 cmp	0	1 year 6 mons	-1
+cmp	0	infinity	-1
+cmp	0	-infinity	1
+cmp	0	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	1 day	0	1
 cmp	1 day	1 day	0
 cmp	1 day	-1 day	1
@@ -2603,6 +3099,9 @@ cmp	1 day	1 mon 15 days	-1
 cmp	1 day	15 days 12:00:00	-1
 cmp	1 day	3 days 01:02:03	-1
 cmp	1 day	1 year 6 mons	-1
+cmp	1 day	infinity	-1
+cmp	1 day	-infinity	1
+cmp	1 day	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	-1 day	0	-1
 cmp	-1 day	1 day	-1
 cmp	-1 day	-1 day	0
@@ -2634,6 +3133,9 @@ cmp	-1 day	1 mon 15 days	-1
 cmp	-1 day	15 days 12:00:00	-1
 cmp	-1 day	3 days 01:02:03	-1
 cmp	-1 day	1 year 6 mons	-1
+cmp	-1 day	infinity	-1
+cmp	-1 day	-infinity	1
+cmp	-1 day	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	1 mon	0	1
 cmp	1 mon	1 day	1
 cmp	1 mon	-1 day	1
@@ -2665,6 +3167,9 @@ cmp	1 mon	1 mon 15 days	-1
 cmp	1 mon	15 days 12:00:00	1
 cmp	1 mon	3 days 01:02:03	1
 cmp	1 mon	1 year 6 mons	-1
+cmp	1 mon	infinity	-1
+cmp	1 mon	-infinity	1
+cmp	1 mon	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	30 days	0	1
 cmp	30 days	1 day	1
 cmp	30 days	-1 day	1
@@ -2696,6 +3201,9 @@ cmp	30 days	1 mon 15 days	-1
 cmp	30 days	15 days 12:00:00	1
 cmp	30 days	3 days 01:02:03	1
 cmp	30 days	1 year 6 mons	-1
+cmp	30 days	infinity	-1
+cmp	30 days	-infinity	1
+cmp	30 days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	720 hours	0	1
 cmp	720 hours	1 day	1
 cmp	720 hours	-1 day	1
@@ -2727,6 +3235,9 @@ cmp	720 hours	1 mon 15 days	-1
 cmp	720 hours	15 days 12:00:00	1
 cmp	720 hours	3 days 01:02:03	1
 cmp	720 hours	1 year 6 mons	-1
+cmp	720 hours	infinity	-1
+cmp	720 hours	-infinity	1
+cmp	720 hours	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	1 year	0	1
 cmp	1 year	1 day	1
 cmp	1 year	-1 day	1
@@ -2758,6 +3269,9 @@ cmp	1 year	1 mon 15 days	1
 cmp	1 year	15 days 12:00:00	1
 cmp	1 year	3 days 01:02:03	1
 cmp	1 year	1 year 6 mons	-1
+cmp	1 year	infinity	-1
+cmp	1 year	-infinity	1
+cmp	1 year	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	1 mon 1 day 01:00:00	0	1
 cmp	1 mon 1 day 01:00:00	1 day	1
 cmp	1 mon 1 day 01:00:00	-1 day	1
@@ -2789,6 +3303,9 @@ cmp	1 mon 1 day 01:00:00	1 mon 15 days	-1
 cmp	1 mon 1 day 01:00:00	15 days 12:00:00	1
 cmp	1 mon 1 day 01:00:00	3 days 01:02:03	1
 cmp	1 mon 1 day 01:00:00	1 year 6 mons	-1
+cmp	1 mon 1 day 01:00:00	infinity	-1
+cmp	1 mon 1 day 01:00:00	-infinity	1
+cmp	1 mon 1 day 01:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	-1 mon +1 day	0	-1
 cmp	-1 mon +1 day	1 day	-1
 cmp	-1 mon +1 day	-1 day	-1
@@ -2820,6 +3337,9 @@ cmp	-1 mon +1 day	1 mon 15 days	-1
 cmp	-1 mon +1 day	15 days 12:00:00	-1
 cmp	-1 mon +1 day	3 days 01:02:03	-1
 cmp	-1 mon +1 day	1 year 6 mons	-1
+cmp	-1 mon +1 day	infinity	-1
+cmp	-1 mon +1 day	-infinity	1
+cmp	-1 mon +1 day	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	1 day -01:00:00	0	1
 cmp	1 day -01:00:00	1 day	-1
 cmp	1 day -01:00:00	-1 day	1
@@ -2851,6 +3371,9 @@ cmp	1 day -01:00:00	1 mon 15 days	-1
 cmp	1 day -01:00:00	15 days 12:00:00	-1
 cmp	1 day -01:00:00	3 days 01:02:03	-1
 cmp	1 day -01:00:00	1 year 6 mons	-1
+cmp	1 day -01:00:00	infinity	-1
+cmp	1 day -01:00:00	-infinity	1
+cmp	1 day -01:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	36:00:00	0	1
 cmp	36:00:00	1 day	1
 cmp	36:00:00	-1 day	1
@@ -2882,6 +3405,9 @@ cmp	36:00:00	1 mon 15 days	-1
 cmp	36:00:00	15 days 12:00:00	-1
 cmp	36:00:00	3 days 01:02:03	-1
 cmp	36:00:00	1 year 6 mons	-1
+cmp	36:00:00	infinity	-1
+cmp	36:00:00	-infinity	1
+cmp	36:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	-36:00:00	0	-1
 cmp	-36:00:00	1 day	-1
 cmp	-36:00:00	-1 day	-1
@@ -2913,6 +3439,9 @@ cmp	-36:00:00	1 mon 15 days	-1
 cmp	-36:00:00	15 days 12:00:00	-1
 cmp	-36:00:00	3 days 01:02:03	-1
 cmp	-36:00:00	1 year 6 mons	-1
+cmp	-36:00:00	infinity	-1
+cmp	-36:00:00	-infinity	1
+cmp	-36:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	1 mon -1 day	0	1
 cmp	1 mon -1 day	1 day	1
 cmp	1 mon -1 day	-1 day	1
@@ -2944,6 +3473,9 @@ cmp	1 mon -1 day	1 mon 15 days	-1
 cmp	1 mon -1 day	15 days 12:00:00	1
 cmp	1 mon -1 day	3 days 01:02:03	1
 cmp	1 mon -1 day	1 year 6 mons	-1
+cmp	1 mon -1 day	infinity	-1
+cmp	1 mon -1 day	-infinity	1
+cmp	1 mon -1 day	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	00:00:00.000001	0	1
 cmp	00:00:00.000001	1 day	-1
 cmp	00:00:00.000001	-1 day	1
@@ -2975,6 +3507,9 @@ cmp	00:00:00.000001	1 mon 15 days	-1
 cmp	00:00:00.000001	15 days 12:00:00	-1
 cmp	00:00:00.000001	3 days 01:02:03	-1
 cmp	00:00:00.000001	1 year 6 mons	-1
+cmp	00:00:00.000001	infinity	-1
+cmp	00:00:00.000001	-infinity	1
+cmp	00:00:00.000001	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	-00:00:00.000001	0	-1
 cmp	-00:00:00.000001	1 day	-1
 cmp	-00:00:00.000001	-1 day	1
@@ -3006,6 +3541,9 @@ cmp	-00:00:00.000001	1 mon 15 days	-1
 cmp	-00:00:00.000001	15 days 12:00:00	-1
 cmp	-00:00:00.000001	3 days 01:02:03	-1
 cmp	-00:00:00.000001	1 year 6 mons	-1
+cmp	-00:00:00.000001	infinity	-1
+cmp	-00:00:00.000001	-infinity	1
+cmp	-00:00:00.000001	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	1 year 2 mons 3 days 04:05:06.789	0	1
 cmp	1 year 2 mons 3 days 04:05:06.789	1 day	1
 cmp	1 year 2 mons 3 days 04:05:06.789	-1 day	1
@@ -3037,6 +3575,9 @@ cmp	1 year 2 mons 3 days 04:05:06.789	1 mon 15 days	1
 cmp	1 year 2 mons 3 days 04:05:06.789	15 days 12:00:00	1
 cmp	1 year 2 mons 3 days 04:05:06.789	3 days 01:02:03	1
 cmp	1 year 2 mons 3 days 04:05:06.789	1 year 6 mons	-1
+cmp	1 year 2 mons 3 days 04:05:06.789	infinity	-1
+cmp	1 year 2 mons 3 days 04:05:06.789	-infinity	1
+cmp	1 year 2 mons 3 days 04:05:06.789	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	-1 year -2 mons -3 days -04:05:06.789	0	-1
 cmp	-1 year -2 mons -3 days -04:05:06.789	1 day	-1
 cmp	-1 year -2 mons -3 days -04:05:06.789	-1 day	-1
@@ -3068,6 +3609,9 @@ cmp	-1 year -2 mons -3 days -04:05:06.789	1 mon 15 days	-1
 cmp	-1 year -2 mons -3 days -04:05:06.789	15 days 12:00:00	-1
 cmp	-1 year -2 mons -3 days -04:05:06.789	3 days 01:02:03	-1
 cmp	-1 year -2 mons -3 days -04:05:06.789	1 year 6 mons	-1
+cmp	-1 year -2 mons -3 days -04:05:06.789	infinity	-1
+cmp	-1 year -2 mons -3 days -04:05:06.789	-infinity	1
+cmp	-1 year -2 mons -3 days -04:05:06.789	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	29 days 23:59:59.999999	0	1
 cmp	29 days 23:59:59.999999	1 day	1
 cmp	29 days 23:59:59.999999	-1 day	1
@@ -3099,6 +3643,9 @@ cmp	29 days 23:59:59.999999	1 mon 15 days	-1
 cmp	29 days 23:59:59.999999	15 days 12:00:00	1
 cmp	29 days 23:59:59.999999	3 days 01:02:03	1
 cmp	29 days 23:59:59.999999	1 year 6 mons	-1
+cmp	29 days 23:59:59.999999	infinity	-1
+cmp	29 days 23:59:59.999999	-infinity	1
+cmp	29 days 23:59:59.999999	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	59 days	0	1
 cmp	59 days	1 day	1
 cmp	59 days	-1 day	1
@@ -3130,6 +3677,9 @@ cmp	59 days	1 mon 15 days	1
 cmp	59 days	15 days 12:00:00	1
 cmp	59 days	3 days 01:02:03	1
 cmp	59 days	1 year 6 mons	-1
+cmp	59 days	infinity	-1
+cmp	59 days	-infinity	1
+cmp	59 days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	-59 days 12:00:00	0	-1
 cmp	-59 days 12:00:00	1 day	-1
 cmp	-59 days 12:00:00	-1 day	-1
@@ -3161,6 +3711,9 @@ cmp	-59 days 12:00:00	1 mon 15 days	-1
 cmp	-59 days 12:00:00	15 days 12:00:00	-1
 cmp	-59 days 12:00:00	3 days 01:02:03	-1
 cmp	-59 days 12:00:00	1 year 6 mons	-1
+cmp	-59 days 12:00:00	infinity	-1
+cmp	-59 days 12:00:00	-infinity	1
+cmp	-59 days 12:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	2 mons -1 day 23:00:00	0	1
 cmp	2 mons -1 day 23:00:00	1 day	1
 cmp	2 mons -1 day 23:00:00	-1 day	1
@@ -3192,6 +3745,9 @@ cmp	2 mons -1 day 23:00:00	1 mon 15 days	1
 cmp	2 mons -1 day 23:00:00	15 days 12:00:00	1
 cmp	2 mons -1 day 23:00:00	3 days 01:02:03	1
 cmp	2 mons -1 day 23:00:00	1 year 6 mons	-1
+cmp	2 mons -1 day 23:00:00	infinity	-1
+cmp	2 mons -1 day 23:00:00	-infinity	1
+cmp	2 mons -1 day 23:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	178956970 years 7 mons	0	1
 cmp	178956970 years 7 mons	1 day	1
 cmp	178956970 years 7 mons	-1 day	1
@@ -3223,6 +3779,9 @@ cmp	178956970 years 7 mons	1 mon 15 days	1
 cmp	178956970 years 7 mons	15 days 12:00:00	1
 cmp	178956970 years 7 mons	3 days 01:02:03	1
 cmp	178956970 years 7 mons	1 year 6 mons	1
+cmp	178956970 years 7 mons	infinity	-1
+cmp	178956970 years 7 mons	-infinity	1
+cmp	178956970 years 7 mons	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	-178956970 years -8 mons	0	-1
 cmp	-178956970 years -8 mons	1 day	-1
 cmp	-178956970 years -8 mons	-1 day	-1
@@ -3254,6 +3813,9 @@ cmp	-178956970 years -8 mons	1 mon 15 days	-1
 cmp	-178956970 years -8 mons	15 days 12:00:00	-1
 cmp	-178956970 years -8 mons	3 days 01:02:03	-1
 cmp	-178956970 years -8 mons	1 year 6 mons	-1
+cmp	-178956970 years -8 mons	infinity	-1
+cmp	-178956970 years -8 mons	-infinity	1
+cmp	-178956970 years -8 mons	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	2147483647 days	0	1
 cmp	2147483647 days	1 day	1
 cmp	2147483647 days	-1 day	1
@@ -3285,6 +3847,9 @@ cmp	2147483647 days	1 mon 15 days	1
 cmp	2147483647 days	15 days 12:00:00	1
 cmp	2147483647 days	3 days 01:02:03	1
 cmp	2147483647 days	1 year 6 mons	1
+cmp	2147483647 days	infinity	-1
+cmp	2147483647 days	-infinity	1
+cmp	2147483647 days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	-2147483648 days	0	-1
 cmp	-2147483648 days	1 day	-1
 cmp	-2147483648 days	-1 day	-1
@@ -3316,6 +3881,9 @@ cmp	-2147483648 days	1 mon 15 days	-1
 cmp	-2147483648 days	15 days 12:00:00	-1
 cmp	-2147483648 days	3 days 01:02:03	-1
 cmp	-2147483648 days	1 year 6 mons	-1
+cmp	-2147483648 days	infinity	-1
+cmp	-2147483648 days	-infinity	1
+cmp	-2147483648 days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	2562047788:00:54.775807	0	1
 cmp	2562047788:00:54.775807	1 day	1
 cmp	2562047788:00:54.775807	-1 day	1
@@ -3347,6 +3915,9 @@ cmp	2562047788:00:54.775807	1 mon 15 days	1
 cmp	2562047788:00:54.775807	15 days 12:00:00	1
 cmp	2562047788:00:54.775807	3 days 01:02:03	1
 cmp	2562047788:00:54.775807	1 year 6 mons	1
+cmp	2562047788:00:54.775807	infinity	-1
+cmp	2562047788:00:54.775807	-infinity	1
+cmp	2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	-2562047788:00:54.775808	0	ERROR 22007
 cmp	-2562047788:00:54.775808	1 day	ERROR 22007
 cmp	-2562047788:00:54.775808	-1 day	ERROR 22007
@@ -3378,6 +3949,9 @@ cmp	-2562047788:00:54.775808	1 mon 15 days	ERROR 22007
 cmp	-2562047788:00:54.775808	15 days 12:00:00	ERROR 22007
 cmp	-2562047788:00:54.775808	3 days 01:02:03	ERROR 22007
 cmp	-2562047788:00:54.775808	1 year 6 mons	ERROR 22007
+cmp	-2562047788:00:54.775808	infinity	ERROR 22007
+cmp	-2562047788:00:54.775808	-infinity	ERROR 22007
+cmp	-2562047788:00:54.775808	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22007
 cmp	1 mon 15 days	0	1
 cmp	1 mon 15 days	1 day	1
 cmp	1 mon 15 days	-1 day	1
@@ -3409,6 +3983,9 @@ cmp	1 mon 15 days	1 mon 15 days	0
 cmp	1 mon 15 days	15 days 12:00:00	1
 cmp	1 mon 15 days	3 days 01:02:03	1
 cmp	1 mon 15 days	1 year 6 mons	-1
+cmp	1 mon 15 days	infinity	-1
+cmp	1 mon 15 days	-infinity	1
+cmp	1 mon 15 days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	15 days 12:00:00	0	1
 cmp	15 days 12:00:00	1 day	1
 cmp	15 days 12:00:00	-1 day	1
@@ -3440,6 +4017,9 @@ cmp	15 days 12:00:00	1 mon 15 days	-1
 cmp	15 days 12:00:00	15 days 12:00:00	0
 cmp	15 days 12:00:00	3 days 01:02:03	1
 cmp	15 days 12:00:00	1 year 6 mons	-1
+cmp	15 days 12:00:00	infinity	-1
+cmp	15 days 12:00:00	-infinity	1
+cmp	15 days 12:00:00	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	3 days 01:02:03	0	1
 cmp	3 days 01:02:03	1 day	1
 cmp	3 days 01:02:03	-1 day	1
@@ -3471,6 +4051,9 @@ cmp	3 days 01:02:03	1 mon 15 days	-1
 cmp	3 days 01:02:03	15 days 12:00:00	-1
 cmp	3 days 01:02:03	3 days 01:02:03	0
 cmp	3 days 01:02:03	1 year 6 mons	-1
+cmp	3 days 01:02:03	infinity	-1
+cmp	3 days 01:02:03	-infinity	1
+cmp	3 days 01:02:03	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
 cmp	1 year 6 mons	0	1
 cmp	1 year 6 mons	1 day	1
 cmp	1 year 6 mons	-1 day	1
@@ -3502,6 +4085,111 @@ cmp	1 year 6 mons	1 mon 15 days	1
 cmp	1 year 6 mons	15 days 12:00:00	1
 cmp	1 year 6 mons	3 days 01:02:03	1
 cmp	1 year 6 mons	1 year 6 mons	0
+cmp	1 year 6 mons	infinity	-1
+cmp	1 year 6 mons	-infinity	1
+cmp	1 year 6 mons	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
+cmp	infinity	0	1
+cmp	infinity	1 day	1
+cmp	infinity	-1 day	1
+cmp	infinity	1 mon	1
+cmp	infinity	30 days	1
+cmp	infinity	720 hours	1
+cmp	infinity	1 year	1
+cmp	infinity	1 mon 1 day 01:00:00	1
+cmp	infinity	-1 mon +1 day	1
+cmp	infinity	1 day -01:00:00	1
+cmp	infinity	36:00:00	1
+cmp	infinity	-36:00:00	1
+cmp	infinity	1 mon -1 day	1
+cmp	infinity	00:00:00.000001	1
+cmp	infinity	-00:00:00.000001	1
+cmp	infinity	1 year 2 mons 3 days 04:05:06.789	1
+cmp	infinity	-1 year -2 mons -3 days -04:05:06.789	1
+cmp	infinity	29 days 23:59:59.999999	1
+cmp	infinity	59 days	1
+cmp	infinity	-59 days 12:00:00	1
+cmp	infinity	2 mons -1 day 23:00:00	1
+cmp	infinity	178956970 years 7 mons	1
+cmp	infinity	-178956970 years -8 mons	1
+cmp	infinity	2147483647 days	1
+cmp	infinity	-2147483648 days	1
+cmp	infinity	2562047788:00:54.775807	1
+cmp	infinity	-2562047788:00:54.775808	ERROR 22007
+cmp	infinity	1 mon 15 days	1
+cmp	infinity	15 days 12:00:00	1
+cmp	infinity	3 days 01:02:03	1
+cmp	infinity	1 year 6 mons	1
+cmp	infinity	infinity	0
+cmp	infinity	-infinity	1
+cmp	infinity	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1
+cmp	-infinity	0	-1
+cmp	-infinity	1 day	-1
+cmp	-infinity	-1 day	-1
+cmp	-infinity	1 mon	-1
+cmp	-infinity	30 days	-1
+cmp	-infinity	720 hours	-1
+cmp	-infinity	1 year	-1
+cmp	-infinity	1 mon 1 day 01:00:00	-1
+cmp	-infinity	-1 mon +1 day	-1
+cmp	-infinity	1 day -01:00:00	-1
+cmp	-infinity	36:00:00	-1
+cmp	-infinity	-36:00:00	-1
+cmp	-infinity	1 mon -1 day	-1
+cmp	-infinity	00:00:00.000001	-1
+cmp	-infinity	-00:00:00.000001	-1
+cmp	-infinity	1 year 2 mons 3 days 04:05:06.789	-1
+cmp	-infinity	-1 year -2 mons -3 days -04:05:06.789	-1
+cmp	-infinity	29 days 23:59:59.999999	-1
+cmp	-infinity	59 days	-1
+cmp	-infinity	-59 days 12:00:00	-1
+cmp	-infinity	2 mons -1 day 23:00:00	-1
+cmp	-infinity	178956970 years 7 mons	-1
+cmp	-infinity	-178956970 years -8 mons	-1
+cmp	-infinity	2147483647 days	-1
+cmp	-infinity	-2147483648 days	-1
+cmp	-infinity	2562047788:00:54.775807	-1
+cmp	-infinity	-2562047788:00:54.775808	ERROR 22007
+cmp	-infinity	1 mon 15 days	-1
+cmp	-infinity	15 days 12:00:00	-1
+cmp	-infinity	3 days 01:02:03	-1
+cmp	-infinity	1 year 6 mons	-1
+cmp	-infinity	infinity	-1
+cmp	-infinity	-infinity	0
+cmp	-infinity	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 day	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1 day	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 mon	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	30 days	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	720 hours	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 year	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 mon 1 day 01:00:00	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1 mon +1 day	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 day -01:00:00	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	36:00:00	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-36:00:00	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 mon -1 day	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	00:00:00.000001	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-00:00:00.000001	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 year 2 mons 3 days 04:05:06.789	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1 year -2 mons -3 days -04:05:06.789	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	29 days 23:59:59.999999	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	59 days	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-59 days 12:00:00	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	2 mons -1 day 23:00:00	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	178956970 years 7 mons	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -8 mons	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	2147483647 days	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2147483648 days	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	2562047788:00:54.775807	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2562047788:00:54.775808	ERROR 22007
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 mon 15 days	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	15 days 12:00:00	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	3 days 01:02:03	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1 year 6 mons	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	infinity	-1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-infinity	1
+cmp	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0
 mul	0	0	00:00:00
 mul	0	1	00:00:00
 mul	0	-1	00:00:00
@@ -3558,8 +4246,8 @@ mul	1 day	2147483647	2147483647 days
 mul	1 day	0.333333333333	08:00:00
 mul	1 day	1.0000001	1 day 00:00:00.00864
 mul	1 day	nan	ERROR 22008
-mul	1 day	infinity	ERROR 22008
-mul	1 day	-infinity	ERROR 22008
+mul	1 day	infinity	infinity
+mul	1 day	-infinity	-infinity
 mul	1 day	86400	86400 days
 mul	1 day	0.04166666666666666	01:00:00
 div	1 day	0	ERROR 22012
@@ -3598,8 +4286,8 @@ mul	-1 day	2147483647	-2147483647 days
 mul	-1 day	0.333333333333	-08:00:00
 mul	-1 day	1.0000001	-1 days -00:00:00.00864
 mul	-1 day	nan	ERROR 22008
-mul	-1 day	infinity	ERROR 22008
-mul	-1 day	-infinity	ERROR 22008
+mul	-1 day	infinity	-infinity
+mul	-1 day	-infinity	infinity
 mul	-1 day	86400	-86400 days
 mul	-1 day	0.04166666666666666	-01:00:00
 div	-1 day	0	ERROR 22012
@@ -3638,8 +4326,8 @@ mul	1 mon	2147483647	178956970 years 7 mons
 mul	1 mon	0.333333333333	10 days
 mul	1 mon	1.0000001	1 mon 00:00:00.2592
 mul	1 mon	nan	ERROR 22008
-mul	1 mon	infinity	ERROR 22008
-mul	1 mon	-infinity	ERROR 22008
+mul	1 mon	infinity	infinity
+mul	1 mon	-infinity	-infinity
 mul	1 mon	86400	7200 years
 mul	1 mon	0.04166666666666666	1 day 06:00:00
 div	1 mon	0	ERROR 22012
@@ -3678,8 +4366,8 @@ mul	30 days	2147483647	ERROR 22008
 mul	30 days	0.333333333333	9 days 23:59:59.999999
 mul	30 days	1.0000001	30 days 00:00:00.2592
 mul	30 days	nan	ERROR 22008
-mul	30 days	infinity	ERROR 22008
-mul	30 days	-infinity	ERROR 22008
+mul	30 days	infinity	infinity
+mul	30 days	-infinity	-infinity
 mul	30 days	86400	2592000 days
 mul	30 days	0.04166666666666666	1 day 06:00:00
 div	30 days	0	ERROR 22012
@@ -3718,8 +4406,8 @@ mul	720 hours	2147483647	ERROR 22008
 mul	720 hours	0.333333333333	239:59:59.999999
 mul	720 hours	1.0000001	720:00:00.2592
 mul	720 hours	nan	ERROR 22008
-mul	720 hours	infinity	ERROR 22008
-mul	720 hours	-infinity	ERROR 22008
+mul	720 hours	infinity	infinity
+mul	720 hours	-infinity	-infinity
 mul	720 hours	86400	62208000:00:00
 mul	720 hours	0.04166666666666666	30:00:00
 div	720 hours	0	ERROR 22012
@@ -3758,8 +4446,8 @@ mul	1 year	2147483647	ERROR 22008
 mul	1 year	0.333333333333	3 mons 30 days
 mul	1 year	1.0000001	1 year 00:00:03.1104
 mul	1 year	nan	ERROR 22008
-mul	1 year	infinity	ERROR 22008
-mul	1 year	-infinity	ERROR 22008
+mul	1 year	infinity	infinity
+mul	1 year	-infinity	-infinity
 mul	1 year	86400	86400 years
 mul	1 year	0.04166666666666666	15 days
 div	1 year	0	ERROR 22012
@@ -3798,8 +4486,8 @@ mul	1 mon 1 day 01:00:00	2147483647	178956970 years 7 mons 2147483647 days 21474
 mul	1 mon 1 day 01:00:00	0.333333333333	10 days 08:20:00
 mul	1 mon 1 day 01:00:00	1.0000001	1 mon 1 day 01:00:00.2682
 mul	1 mon 1 day 01:00:00	nan	ERROR 22008
-mul	1 mon 1 day 01:00:00	infinity	ERROR 22008
-mul	1 mon 1 day 01:00:00	-infinity	ERROR 22008
+mul	1 mon 1 day 01:00:00	infinity	infinity
+mul	1 mon 1 day 01:00:00	-infinity	-infinity
 mul	1 mon 1 day 01:00:00	86400	7200 years 86400 days 86400:00:00
 mul	1 mon 1 day 01:00:00	0.04166666666666666	1 day 07:02:30
 div	1 mon 1 day 01:00:00	0	ERROR 22012
@@ -3838,8 +4526,8 @@ mul	-1 mon +1 day	2147483647	-178956970 years -7 mons +2147483647 days
 mul	-1 mon +1 day	0.333333333333	-10 days +08:00:00
 mul	-1 mon +1 day	1.0000001	-1 mons +1 day -00:00:00.25056
 mul	-1 mon +1 day	nan	ERROR 22008
-mul	-1 mon +1 day	infinity	ERROR 22008
-mul	-1 mon +1 day	-infinity	ERROR 22008
+mul	-1 mon +1 day	infinity	-infinity
+mul	-1 mon +1 day	-infinity	infinity
 mul	-1 mon +1 day	86400	-7200 years +86400 days
 mul	-1 mon +1 day	0.04166666666666666	-1 days -05:00:00
 div	-1 mon +1 day	0	ERROR 22012
@@ -3878,8 +4566,8 @@ mul	1 day -01:00:00	2147483647	2147483647 days -2147483647:00:00
 mul	1 day -01:00:00	0.333333333333	07:40:00
 mul	1 day -01:00:00	1.0000001	1 day -00:59:59.99172
 mul	1 day -01:00:00	nan	ERROR 22008
-mul	1 day -01:00:00	infinity	ERROR 22008
-mul	1 day -01:00:00	-infinity	ERROR 22008
+mul	1 day -01:00:00	infinity	infinity
+mul	1 day -01:00:00	-infinity	-infinity
 mul	1 day -01:00:00	86400	86400 days -86400:00:00
 mul	1 day -01:00:00	0.04166666666666666	00:57:30
 div	1 day -01:00:00	0	ERROR 22012
@@ -3918,8 +4606,8 @@ mul	36:00:00	2147483647	ERROR 22008
 mul	36:00:00	0.333333333333	12:00:00
 mul	36:00:00	1.0000001	36:00:00.01296
 mul	36:00:00	nan	ERROR 22008
-mul	36:00:00	infinity	ERROR 22008
-mul	36:00:00	-infinity	ERROR 22008
+mul	36:00:00	infinity	infinity
+mul	36:00:00	-infinity	-infinity
 mul	36:00:00	86400	3110400:00:00
 mul	36:00:00	0.04166666666666666	01:30:00
 div	36:00:00	0	ERROR 22012
@@ -3958,8 +4646,8 @@ mul	-36:00:00	2147483647	ERROR 22008
 mul	-36:00:00	0.333333333333	-12:00:00
 mul	-36:00:00	1.0000001	-36:00:00.01296
 mul	-36:00:00	nan	ERROR 22008
-mul	-36:00:00	infinity	ERROR 22008
-mul	-36:00:00	-infinity	ERROR 22008
+mul	-36:00:00	infinity	-infinity
+mul	-36:00:00	-infinity	infinity
 mul	-36:00:00	86400	-3110400:00:00
 mul	-36:00:00	0.04166666666666666	-01:30:00
 div	-36:00:00	0	ERROR 22012
@@ -3998,8 +4686,8 @@ mul	1 mon -1 day	2147483647	178956970 years 7 mons -2147483647 days
 mul	1 mon -1 day	0.333333333333	10 days -08:00:00
 mul	1 mon -1 day	1.0000001	1 mon -1 days +00:00:00.25056
 mul	1 mon -1 day	nan	ERROR 22008
-mul	1 mon -1 day	infinity	ERROR 22008
-mul	1 mon -1 day	-infinity	ERROR 22008
+mul	1 mon -1 day	infinity	infinity
+mul	1 mon -1 day	-infinity	-infinity
 mul	1 mon -1 day	86400	7200 years -86400 days
 mul	1 mon -1 day	0.04166666666666666	1 day 05:00:00
 div	1 mon -1 day	0	ERROR 22012
@@ -4038,8 +4726,8 @@ mul	00:00:00.000001	2147483647	00:35:47.483647
 mul	00:00:00.000001	0.333333333333	00:00:00
 mul	00:00:00.000001	1.0000001	00:00:00.000001
 mul	00:00:00.000001	nan	ERROR 22008
-mul	00:00:00.000001	infinity	ERROR 22008
-mul	00:00:00.000001	-infinity	ERROR 22008
+mul	00:00:00.000001	infinity	infinity
+mul	00:00:00.000001	-infinity	-infinity
 mul	00:00:00.000001	86400	00:00:00.0864
 mul	00:00:00.000001	0.04166666666666666	00:00:00
 div	00:00:00.000001	0	ERROR 22012
@@ -4078,8 +4766,8 @@ mul	-00:00:00.000001	2147483647	-00:35:47.483647
 mul	-00:00:00.000001	0.333333333333	00:00:00
 mul	-00:00:00.000001	1.0000001	-00:00:00.000001
 mul	-00:00:00.000001	nan	ERROR 22008
-mul	-00:00:00.000001	infinity	ERROR 22008
-mul	-00:00:00.000001	-infinity	ERROR 22008
+mul	-00:00:00.000001	infinity	-infinity
+mul	-00:00:00.000001	-infinity	infinity
 mul	-00:00:00.000001	86400	-00:00:00.0864
 mul	-00:00:00.000001	0.04166666666666666	00:00:00
 div	-00:00:00.000001	0	ERROR 22012
@@ -4118,8 +4806,8 @@ mul	1 year 2 mons 3 days 04:05:06.789	2147483647	ERROR 22008
 mul	1 year 2 mons 3 days 04:05:06.789	0.333333333333	4 mons 21 days 01:21:42.263
 mul	1 year 2 mons 3 days 04:05:06.789	1.0000001	1 year 2 mons 3 days 04:05:10.445191
 mul	1 year 2 mons 3 days 04:05:06.789	nan	ERROR 22008
-mul	1 year 2 mons 3 days 04:05:06.789	infinity	ERROR 22008
-mul	1 year 2 mons 3 days 04:05:06.789	-infinity	ERROR 22008
+mul	1 year 2 mons 3 days 04:05:06.789	infinity	infinity
+mul	1 year 2 mons 3 days 04:05:06.789	-infinity	-infinity
 mul	1 year 2 mons 3 days 04:05:06.789	86400	100800 years 259200 days 352962:56:09.6
 mul	1 year 2 mons 3 days 04:05:06.789	0.04166666666666666	17 days 15:10:12.782875
 div	1 year 2 mons 3 days 04:05:06.789	0	ERROR 22012
@@ -4158,8 +4846,8 @@ mul	-1 year -2 mons -3 days -04:05:06.789	2147483647	ERROR 22008
 mul	-1 year -2 mons -3 days -04:05:06.789	0.333333333333	-4 mons -21 days -01:21:42.263
 mul	-1 year -2 mons -3 days -04:05:06.789	1.0000001	-1 years -2 mons -3 days -04:05:10.445191
 mul	-1 year -2 mons -3 days -04:05:06.789	nan	ERROR 22008
-mul	-1 year -2 mons -3 days -04:05:06.789	infinity	ERROR 22008
-mul	-1 year -2 mons -3 days -04:05:06.789	-infinity	ERROR 22008
+mul	-1 year -2 mons -3 days -04:05:06.789	infinity	-infinity
+mul	-1 year -2 mons -3 days -04:05:06.789	-infinity	infinity
 mul	-1 year -2 mons -3 days -04:05:06.789	86400	-100800 years -259200 days -352962:56:09.6
 mul	-1 year -2 mons -3 days -04:05:06.789	0.04166666666666666	-17 days -15:10:12.782875
 div	-1 year -2 mons -3 days -04:05:06.789	0	ERROR 22012
@@ -4198,8 +4886,8 @@ mul	29 days 23:59:59.999999	2147483647	ERROR 22008
 mul	29 days 23:59:59.999999	0.333333333333	9 days 23:59:59.999999
 mul	29 days 23:59:59.999999	1.0000001	29 days 24:00:00.259199
 mul	29 days 23:59:59.999999	nan	ERROR 22008
-mul	29 days 23:59:59.999999	infinity	ERROR 22008
-mul	29 days 23:59:59.999999	-infinity	ERROR 22008
+mul	29 days 23:59:59.999999	infinity	infinity
+mul	29 days 23:59:59.999999	-infinity	-infinity
 mul	29 days 23:59:59.999999	86400	2505600 days 2073599:59:59.9136
 mul	29 days 23:59:59.999999	0.04166666666666666	1 day 06:00:00
 div	29 days 23:59:59.999999	0	ERROR 22012
@@ -4238,8 +4926,8 @@ mul	59 days	2147483647	ERROR 22008
 mul	59 days	0.333333333333	19 days 15:59:59.999998
 mul	59 days	1.0000001	59 days 00:00:00.50976
 mul	59 days	nan	ERROR 22008
-mul	59 days	infinity	ERROR 22008
-mul	59 days	-infinity	ERROR 22008
+mul	59 days	infinity	infinity
+mul	59 days	-infinity	-infinity
 mul	59 days	86400	5097600 days
 mul	59 days	0.04166666666666666	2 days 11:00:00
 div	59 days	0	ERROR 22012
@@ -4278,8 +4966,8 @@ mul	-59 days 12:00:00	2147483647	ERROR 22008
 mul	-59 days 12:00:00	0.333333333333	-19 days -11:59:59.999998
 mul	-59 days 12:00:00	1.0000001	-59 days +11:59:59.49456
 mul	-59 days 12:00:00	nan	ERROR 22008
-mul	-59 days 12:00:00	infinity	ERROR 22008
-mul	-59 days 12:00:00	-infinity	ERROR 22008
+mul	-59 days 12:00:00	infinity	-infinity
+mul	-59 days 12:00:00	-infinity	infinity
 mul	-59 days 12:00:00	86400	-5097600 days +1036800:00:00
 mul	-59 days 12:00:00	0.04166666666666666	-2 days -10:30:00
 div	-59 days 12:00:00	0	ERROR 22012
@@ -4318,8 +5006,8 @@ mul	2 mons -1 day 23:00:00	2147483647	ERROR 22008
 mul	2 mons -1 day 23:00:00	0.333333333333	20 days -00:20:00
 mul	2 mons -1 day 23:00:00	1.0000001	2 mons -1 days +23:00:00.51804
 mul	2 mons -1 day 23:00:00	nan	ERROR 22008
-mul	2 mons -1 day 23:00:00	infinity	ERROR 22008
-mul	2 mons -1 day 23:00:00	-infinity	ERROR 22008
+mul	2 mons -1 day 23:00:00	infinity	infinity
+mul	2 mons -1 day 23:00:00	-infinity	-infinity
 mul	2 mons -1 day 23:00:00	86400	14400 years -86400 days +1987200:00:00
 mul	2 mons -1 day 23:00:00	0.04166666666666666	2 days 11:57:30
 div	2 mons -1 day 23:00:00	0	ERROR 22012
@@ -4358,8 +5046,8 @@ mul	178956970 years 7 mons	2147483647	ERROR 22008
 mul	178956970 years 7 mons	0.333333333333	59652323 years 6 mons 9 days 23:29:04.7328
 mul	178956970 years 7 mons	1.0000001	ERROR 22008
 mul	178956970 years 7 mons	nan	ERROR 22008
-mul	178956970 years 7 mons	infinity	ERROR 22008
-mul	178956970 years 7 mons	-infinity	ERROR 22008
+mul	178956970 years 7 mons	infinity	infinity
+mul	178956970 years 7 mons	-infinity	-infinity
 mul	178956970 years 7 mons	86400	ERROR 22008
 mul	178956970 years 7 mons	0.04166666666666666	7456540 years 5 mons 8 days 17:59:59.9136
 div	178956970 years 7 mons	0	ERROR 22012
@@ -4398,8 +5086,8 @@ mul	-178956970 years -8 mons	2147483647	ERROR 22008
 mul	-178956970 years -8 mons	0.333333333333	-59652323 years -6 mons -19 days -23:29:04.7328
 mul	-178956970 years -8 mons	1.0000001	ERROR 22008
 mul	-178956970 years -8 mons	nan	ERROR 22008
-mul	-178956970 years -8 mons	infinity	ERROR 22008
-mul	-178956970 years -8 mons	-infinity	ERROR 22008
+mul	-178956970 years -8 mons	infinity	-infinity
+mul	-178956970 years -8 mons	-infinity	infinity
 mul	-178956970 years -8 mons	86400	ERROR 22008
 mul	-178956970 years -8 mons	0.04166666666666666	-7456540 years -5 mons -9 days -23:59:59.9136
 div	-178956970 years -8 mons	0	ERROR 22012
@@ -4438,8 +5126,8 @@ mul	2147483647 days	2147483647	ERROR 22008
 mul	2147483647 days	0.333333333333	715827882 days 07:58:58.157272
 mul	2147483647 days	1.0000001	ERROR 22008
 mul	2147483647 days	nan	ERROR 22008
-mul	2147483647 days	infinity	ERROR 22008
-mul	2147483647 days	-infinity	ERROR 22008
+mul	2147483647 days	infinity	infinity
+mul	2147483647 days	-infinity	-infinity
 mul	2147483647 days	86400	ERROR 22008
 mul	2147483647 days	0.04166666666666666	89478485 days 06:59:59.998283
 div	2147483647 days	0	ERROR 22012
@@ -4478,8 +5166,8 @@ mul	-2147483648 days	2147483647	ERROR 22008
 mul	-2147483648 days	0.333333333333	-715827882 days -15:58:58.157272
 mul	-2147483648 days	1.0000001	ERROR 22008
 mul	-2147483648 days	nan	ERROR 22008
-mul	-2147483648 days	infinity	ERROR 22008
-mul	-2147483648 days	-infinity	ERROR 22008
+mul	-2147483648 days	infinity	-infinity
+mul	-2147483648 days	-infinity	infinity
 mul	-2147483648 days	86400	ERROR 22008
 mul	-2147483648 days	0.04166666666666666	-89478485 days -07:59:59.998283
 div	-2147483648 days	0	ERROR 22012
@@ -4518,8 +5206,8 @@ mul	2562047788:00:54.775807	2147483647	ERROR 22008
 mul	2562047788:00:54.775807	0.333333333333	854015929:20:15.184384
 mul	2562047788:00:54.775807	1.0000001	ERROR 22008
 mul	2562047788:00:54.775807	nan	ERROR 22008
-mul	2562047788:00:54.775807	infinity	ERROR 22008
-mul	2562047788:00:54.775807	-infinity	ERROR 22008
+mul	2562047788:00:54.775807	infinity	infinity
+mul	2562047788:00:54.775807	-infinity	-infinity
 mul	2562047788:00:54.775807	86400	ERROR 22008
 mul	2562047788:00:54.775807	0.04166666666666666	106751991:10:02.28224
 div	2562047788:00:54.775807	0	ERROR 22012
@@ -4598,8 +5286,8 @@ mul	1 mon 15 days	2147483647	ERROR 22008
 mul	1 mon 15 days	0.333333333333	15 days
 mul	1 mon 15 days	1.0000001	1 mon 15 days 00:00:00.3888
 mul	1 mon 15 days	nan	ERROR 22008
-mul	1 mon 15 days	infinity	ERROR 22008
-mul	1 mon 15 days	-infinity	ERROR 22008
+mul	1 mon 15 days	infinity	infinity
+mul	1 mon 15 days	-infinity	-infinity
 mul	1 mon 15 days	86400	7200 years 1296000 days
 mul	1 mon 15 days	0.04166666666666666	1 day 21:00:00
 div	1 mon 15 days	0	ERROR 22012
@@ -4638,8 +5326,8 @@ mul	15 days 12:00:00	2147483647	ERROR 22008
 mul	15 days 12:00:00	0.333333333333	5 days 04:00:00
 mul	15 days 12:00:00	1.0000001	15 days 12:00:00.13392
 mul	15 days 12:00:00	nan	ERROR 22008
-mul	15 days 12:00:00	infinity	ERROR 22008
-mul	15 days 12:00:00	-infinity	ERROR 22008
+mul	15 days 12:00:00	infinity	infinity
+mul	15 days 12:00:00	-infinity	-infinity
 mul	15 days 12:00:00	86400	1296000 days 1036800:00:00
 mul	15 days 12:00:00	0.04166666666666666	15:30:00
 div	15 days 12:00:00	0	ERROR 22012
@@ -4678,8 +5366,8 @@ mul	3 days 01:02:03	2147483647	ERROR 22008
 mul	3 days 01:02:03	0.333333333333	1 day 00:20:41
 mul	3 days 01:02:03	1.0000001	3 days 01:02:03.026292
 mul	3 days 01:02:03	nan	ERROR 22008
-mul	3 days 01:02:03	infinity	ERROR 22008
-mul	3 days 01:02:03	-infinity	ERROR 22008
+mul	3 days 01:02:03	infinity	infinity
+mul	3 days 01:02:03	-infinity	-infinity
 mul	3 days 01:02:03	86400	259200 days 89352:00:00
 mul	3 days 01:02:03	0.04166666666666666	03:02:35.125
 div	3 days 01:02:03	0	ERROR 22012
@@ -4718,8 +5406,8 @@ mul	1 year 6 mons	2147483647	ERROR 22008
 mul	1 year 6 mons	0.333333333333	5 mons 30 days
 mul	1 year 6 mons	1.0000001	1 year 6 mons 00:00:04.6656
 mul	1 year 6 mons	nan	ERROR 22008
-mul	1 year 6 mons	infinity	ERROR 22008
-mul	1 year 6 mons	-infinity	ERROR 22008
+mul	1 year 6 mons	infinity	infinity
+mul	1 year 6 mons	-infinity	-infinity
 mul	1 year 6 mons	86400	129600 years
 mul	1 year 6 mons	0.04166666666666666	22 days 12:00:00
 div	1 year 6 mons	0	ERROR 22012
@@ -4742,6 +5430,126 @@ div	1 year 6 mons	infinity	00:00:00
 div	1 year 6 mons	-infinity	00:00:00
 div	1 year 6 mons	86400	00:09:00
 div	1 year 6 mons	0.04166666666666666	36 years
+mul	infinity	0	ERROR 22008
+mul	infinity	1	infinity
+mul	infinity	-1	-infinity
+mul	infinity	2	infinity
+mul	infinity	0.5	infinity
+mul	infinity	1.5	infinity
+mul	infinity	-1.5	-infinity
+mul	infinity	3	infinity
+mul	infinity	7	infinity
+mul	infinity	0.1	infinity
+mul	infinity	1e-7	infinity
+mul	infinity	1e9	infinity
+mul	infinity	2147483647	infinity
+mul	infinity	0.333333333333	infinity
+mul	infinity	1.0000001	infinity
+mul	infinity	nan	ERROR 22008
+mul	infinity	infinity	infinity
+mul	infinity	-infinity	-infinity
+mul	infinity	86400	infinity
+mul	infinity	0.04166666666666666	infinity
+div	infinity	0	ERROR 22012
+div	infinity	1	infinity
+div	infinity	-1	-infinity
+div	infinity	2	infinity
+div	infinity	0.5	infinity
+div	infinity	1.5	infinity
+div	infinity	-1.5	-infinity
+div	infinity	3	infinity
+div	infinity	7	infinity
+div	infinity	0.1	infinity
+div	infinity	1e-7	infinity
+div	infinity	1e9	infinity
+div	infinity	2147483647	infinity
+div	infinity	0.333333333333	infinity
+div	infinity	1.0000001	infinity
+div	infinity	nan	ERROR 22008
+div	infinity	infinity	ERROR 22008
+div	infinity	-infinity	ERROR 22008
+div	infinity	86400	infinity
+div	infinity	0.04166666666666666	infinity
+mul	-infinity	0	ERROR 22008
+mul	-infinity	1	-infinity
+mul	-infinity	-1	infinity
+mul	-infinity	2	-infinity
+mul	-infinity	0.5	-infinity
+mul	-infinity	1.5	-infinity
+mul	-infinity	-1.5	infinity
+mul	-infinity	3	-infinity
+mul	-infinity	7	-infinity
+mul	-infinity	0.1	-infinity
+mul	-infinity	1e-7	-infinity
+mul	-infinity	1e9	-infinity
+mul	-infinity	2147483647	-infinity
+mul	-infinity	0.333333333333	-infinity
+mul	-infinity	1.0000001	-infinity
+mul	-infinity	nan	ERROR 22008
+mul	-infinity	infinity	-infinity
+mul	-infinity	-infinity	infinity
+mul	-infinity	86400	-infinity
+mul	-infinity	0.04166666666666666	-infinity
+div	-infinity	0	ERROR 22012
+div	-infinity	1	-infinity
+div	-infinity	-1	infinity
+div	-infinity	2	-infinity
+div	-infinity	0.5	-infinity
+div	-infinity	1.5	-infinity
+div	-infinity	-1.5	infinity
+div	-infinity	3	-infinity
+div	-infinity	7	-infinity
+div	-infinity	0.1	-infinity
+div	-infinity	1e-7	-infinity
+div	-infinity	1e9	-infinity
+div	-infinity	2147483647	-infinity
+div	-infinity	0.333333333333	-infinity
+div	-infinity	1.0000001	-infinity
+div	-infinity	nan	ERROR 22008
+div	-infinity	infinity	ERROR 22008
+div	-infinity	-infinity	ERROR 22008
+div	-infinity	86400	-infinity
+div	-infinity	0.04166666666666666	-infinity
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0	00:00:00
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775808
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1	ERROR 22008
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	2	ERROR 22008
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0.5	-89478485 years -3 mons -1073741838 days -1281023906:00:27.387904
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1.5	ERROR 22008
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1.5	ERROR 22008
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	3	ERROR 22008
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	7	ERROR 22008
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0.1	-17895697 years -214748385 days -256204795:36:05.478656
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1e-7	-17 years -10 mons -237 days -260:59:17.216165
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1e9	ERROR 22008
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	2147483647	ERROR 22008
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0.333333333333	-59652323 years -6 mons -715827892 days -854015936:48:18.074624
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1.0000001	ERROR 22008
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	nan	ERROR 22008
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	infinity	-infinity
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-infinity	infinity
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	86400	ERROR 22008
+mul	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0.04166666666666666	-7456540 years -5 mons -89478494 days -106751992:10:02.194112
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0	ERROR 22012
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775808
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1	ERROR 22008
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	2	-89478485 years -3 mons -1073741838 days -1281023906:00:27.387904
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0.5	ERROR 22008
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1.5	-119304647 years -1431655784 days -1708031874:40:36.696064
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1.5	119304647 years 1431655784 days 1708031874:40:36.696064
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	3	-59652323 years -6 mons -715827892 days -854015937:20:18.348032
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	7	-25565281 years -6 mons -306783382 days -366006837:08:42.085376
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0.1	ERROR 22008
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1e-7	ERROR 22008
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1e9	-2 mons -6 days -16:17:23.536738
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	2147483647	-1 mons -1 days -01:11:34.967298
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0.333333333333	ERROR 22008
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	1.0000001	-178956952 years -8 mons -2147483439 days -2562047551:02:34.522624
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	nan	ERROR 22008
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	infinity	00:00:00
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-infinity	00:00:00
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	86400	-2071 years -3 mons -24859 days -29657:37:28.148101
+div	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0.04166666666666666	ERROR 22008
 neg	0		00:00:00
 jh	0		00:00:00
 jd	0		00:00:00
@@ -4866,6 +5674,18 @@ neg	1 year 6 mons		-1 years -6 mons
 jh	1 year 6 mons		1 year 6 mons
 jd	1 year 6 mons		1 year 6 mons
 ji	1 year 6 mons		1 year 6 mons
+neg	infinity		-infinity
+jh	infinity		infinity
+jd	infinity		infinity
+ji	infinity		infinity
+neg	-infinity		infinity
+jh	-infinity		-infinity
+jd	-infinity		-infinity
+ji	-infinity		-infinity
+neg	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807		ERROR 22008
+jh	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807		ERROR 22008
+jd	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807		ERROR 22008
+ji	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807		ERROR 22008
 tsadd	1706659200000000	0	1706659200000000
 tsadd	1706659200000000	1 day	1706745600000000
 tsadd	1706659200000000	-1 day	1706572800000000
@@ -4897,6 +5717,9 @@ tsadd	1706659200000000	1 mon 15 days	1710460800000000
 tsadd	1706659200000000	15 days 12:00:00	1707998400000000
 tsadd	1706659200000000	3 days 01:02:03	1706922123000000
 tsadd	1706659200000000	1 year 6 mons	1753920000000000
+tsadd	1706659200000000	infinity	infinity
+tsadd	1706659200000000	-infinity	-infinity
+tsadd	1706659200000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tsadd	1709210096789000	0	1709210096789000
 tsadd	1709210096789000	1 day	1709296496789000
 tsadd	1709210096789000	-1 day	1709123696789000
@@ -4928,6 +5751,9 @@ tsadd	1709210096789000	1 mon 15 days	1713011696789000
 tsadd	1709210096789000	15 days 12:00:00	1710549296789000
 tsadd	1709210096789000	3 days 01:02:03	1709473019789000
 tsadd	1709210096789000	1 year 6 mons	1756470896789000
+tsadd	1709210096789000	infinity	infinity
+tsadd	1709210096789000	-infinity	-infinity
+tsadd	1709210096789000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tsadd	1675209599999999	0	1675209599999999
 tsadd	1675209599999999	1 day	1675295999999999
 tsadd	1675209599999999	-1 day	1675123199999999
@@ -4959,6 +5785,9 @@ tsadd	1675209599999999	1 mon 15 days	1678924799999999
 tsadd	1675209599999999	15 days 12:00:00	1676548799999999
 tsadd	1675209599999999	3 days 01:02:03	1675472522999999
 tsadd	1675209599999999	1 year 6 mons	1722470399999999
+tsadd	1675209599999999	infinity	infinity
+tsadd	1675209599999999	-infinity	-infinity
+tsadd	1675209599999999	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tsadd	0	0	0
 tsadd	0	1 day	86400000000
 tsadd	0	-1 day	-86400000000
@@ -4990,6 +5819,9 @@ tsadd	0	1 mon 15 days	3974400000000
 tsadd	0	15 days 12:00:00	1339200000000
 tsadd	0	3 days 01:02:03	262923000000
 tsadd	0	1 year 6 mons	47174400000000
+tsadd	0	infinity	infinity
+tsadd	0	-infinity	-infinity
+tsadd	0	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tsadd	-3600000000	0	-3600000000
 tsadd	-3600000000	1 day	82800000000
 tsadd	-3600000000	-1 day	-90000000000
@@ -5021,6 +5853,9 @@ tsadd	-3600000000	1 mon 15 days	3970800000000
 tsadd	-3600000000	15 days 12:00:00	1335600000000
 tsadd	-3600000000	3 days 01:02:03	259323000000
 tsadd	-3600000000	1 year 6 mons	47170800000000
+tsadd	-3600000000	infinity	infinity
+tsadd	-3600000000	-infinity	-infinity
+tsadd	-3600000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tsadd	954496800000000	0	954496800000000
 tsadd	954496800000000	1 day	954583200000000
 tsadd	954496800000000	-1 day	954410400000000
@@ -5052,6 +5887,9 @@ tsadd	954496800000000	1 mon 15 days	958384800000000
 tsadd	954496800000000	15 days 12:00:00	955836000000000
 tsadd	954496800000000	3 days 01:02:03	954759723000000
 tsadd	954496800000000	1 year 6 mons	1001844000000000
+tsadd	954496800000000	infinity	infinity
+tsadd	954496800000000	-infinity	-infinity
+tsadd	954496800000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tsadd	-2203977600000000	0	-2203977600000000
 tsadd	-2203977600000000	1 day	-2203891200000000
 tsadd	-2203977600000000	-1 day	-2204064000000000
@@ -5083,6 +5921,9 @@ tsadd	-2203977600000000	1 mon 15 days	-2200262400000000
 tsadd	-2203977600000000	15 days 12:00:00	-2202638400000000
 tsadd	-2203977600000000	3 days 01:02:03	-2203714677000000
 tsadd	-2203977600000000	1 year 6 mons	-2156803200000000
+tsadd	-2203977600000000	infinity	infinity
+tsadd	-2203977600000000	-infinity	-infinity
+tsadd	-2203977600000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tsadd	4133980799000000	0	4133980799000000
 tsadd	4133980799000000	1 day	4134067199000000
 tsadd	4133980799000000	-1 day	4133894399000000
@@ -5114,6 +5955,9 @@ tsadd	4133980799000000	1 mon 15 days	4137955199000000
 tsadd	4133980799000000	15 days 12:00:00	4135319999000000
 tsadd	4133980799000000	3 days 01:02:03	4134243722000000
 tsadd	4133980799000000	1 year 6 mons	4181155199000000
+tsadd	4133980799000000	infinity	infinity
+tsadd	4133980799000000	-infinity	-infinity
+tsadd	4133980799000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tsadd	-62135596800000000	0	-62135596800000000
 tsadd	-62135596800000000	1 day	-62135510400000000
 tsadd	-62135596800000000	-1 day	-62135683200000000
@@ -5145,6 +5989,9 @@ tsadd	-62135596800000000	1 mon 15 days	-62131622400000000
 tsadd	-62135596800000000	15 days 12:00:00	-62134257600000000
 tsadd	-62135596800000000	3 days 01:02:03	-62135333877000000
 tsadd	-62135596800000000	1 year 6 mons	-62088422400000000
+tsadd	-62135596800000000	infinity	infinity
+tsadd	-62135596800000000	-infinity	-infinity
+tsadd	-62135596800000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tsadd	-62167219200000000	0	-62167219200000000
 tsadd	-62167219200000000	1 day	-62167132800000000
 tsadd	-62167219200000000	-1 day	-62167305600000000
@@ -5176,6 +6023,9 @@ tsadd	-62167219200000000	1 mon 15 days	-62163244800000000
 tsadd	-62167219200000000	15 days 12:00:00	-62165880000000000
 tsadd	-62167219200000000	3 days 01:02:03	-62166956277000000
 tsadd	-62167219200000000	1 year 6 mons	-62119958400000000
+tsadd	-62167219200000000	infinity	infinity
+tsadd	-62167219200000000	-infinity	-infinity
+tsadd	-62167219200000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tsadd	-210835094400000000	0	-210835094400000000
 tsadd	-210835094400000000	1 day	-210835008000000000
 tsadd	-210835094400000000	-1 day	-210835180800000000
@@ -5207,6 +6057,9 @@ tsadd	-210835094400000000	1 mon 15 days	-210831206400000000
 tsadd	-210835094400000000	15 days 12:00:00	-210833755200000000
 tsadd	-210835094400000000	3 days 01:02:03	-210834831477000000
 tsadd	-210835094400000000	1 year 6 mons	-210787920000000000
+tsadd	-210835094400000000	infinity	infinity
+tsadd	-210835094400000000	-infinity	-infinity
+tsadd	-210835094400000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tsadd	-210866803200000000	0	-210866803200000000
 tsadd	-210866803200000000	1 day	-210866716800000000
 tsadd	-210866803200000000	-1 day	ERROR 22008
@@ -5238,6 +6091,9 @@ tsadd	-210866803200000000	1 mon 15 days	-210862915200000000
 tsadd	-210866803200000000	15 days 12:00:00	-210865464000000000
 tsadd	-210866803200000000	3 days 01:02:03	-210866540277000000
 tsadd	-210866803200000000	1 year 6 mons	-210819542400000000
+tsadd	-210866803200000000	infinity	infinity
+tsadd	-210866803200000000	-infinity	-infinity
+tsadd	-210866803200000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tsadd	infinity	0	infinity
 tsadd	infinity	1 day	infinity
 tsadd	infinity	-1 day	infinity
@@ -5269,6 +6125,9 @@ tsadd	infinity	1 mon 15 days	infinity
 tsadd	infinity	15 days 12:00:00	infinity
 tsadd	infinity	3 days 01:02:03	infinity
 tsadd	infinity	1 year 6 mons	infinity
+tsadd	infinity	infinity	infinity
+tsadd	infinity	-infinity	ERROR 22008
+tsadd	infinity	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	infinity
 tsadd	-infinity	0	-infinity
 tsadd	-infinity	1 day	-infinity
 tsadd	-infinity	-1 day	-infinity
@@ -5300,6 +6159,9 @@ tsadd	-infinity	1 mon 15 days	-infinity
 tsadd	-infinity	15 days 12:00:00	-infinity
 tsadd	-infinity	3 days 01:02:03	-infinity
 tsadd	-infinity	1 year 6 mons	-infinity
+tsadd	-infinity	infinity	ERROR 22008
+tsadd	-infinity	-infinity	-infinity
+tsadd	-infinity	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-infinity
 tsadd	9215576668800000000	0	9215576668800000000
 tsadd	9215576668800000000	1 day	9215576755200000000
 tsadd	9215576668800000000	-1 day	9215576582400000000
@@ -5331,6 +6193,9 @@ tsadd	9215576668800000000	1 mon 15 days	9215580643200000000
 tsadd	9215576668800000000	15 days 12:00:00	9215578008000000000
 tsadd	9215576668800000000	3 days 01:02:03	9215576931723000000
 tsadd	9215576668800000000	1 year 6 mons	9215623929600000000
+tsadd	9215576668800000000	infinity	infinity
+tsadd	9215576668800000000	-infinity	-infinity
+tsadd	9215576668800000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tssub	1706659200000000	0	1706659200000000
 tssub	1706659200000000	1 day	1706572800000000
 tssub	1706659200000000	-1 day	1706745600000000
@@ -5362,6 +6227,9 @@ tssub	1706659200000000	1 mon 15 days	1702684800000000
 tssub	1706659200000000	15 days 12:00:00	1705320000000000
 tssub	1706659200000000	3 days 01:02:03	1706396277000000
 tssub	1706659200000000	1 year 6 mons	1659225600000000
+tssub	1706659200000000	infinity	-infinity
+tssub	1706659200000000	-infinity	infinity
+tssub	1706659200000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tssub	1709210096789000	0	1709210096789000
 tssub	1709210096789000	1 day	1709123696789000
 tssub	1709210096789000	-1 day	1709296496789000
@@ -5393,6 +6261,9 @@ tssub	1709210096789000	1 mon 15 days	1705235696789000
 tssub	1709210096789000	15 days 12:00:00	1707870896789000
 tssub	1709210096789000	3 days 01:02:03	1708947173789000
 tssub	1709210096789000	1 year 6 mons	1661776496789000
+tssub	1709210096789000	infinity	-infinity
+tssub	1709210096789000	-infinity	infinity
+tssub	1709210096789000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tssub	1675209599999999	0	1675209599999999
 tssub	1675209599999999	1 day	1675123199999999
 tssub	1675209599999999	-1 day	1675295999999999
@@ -5424,6 +6295,9 @@ tssub	1675209599999999	1 mon 15 days	1671235199999999
 tssub	1675209599999999	15 days 12:00:00	1673870399999999
 tssub	1675209599999999	3 days 01:02:03	1674946676999999
 tssub	1675209599999999	1 year 6 mons	1627775999999999
+tssub	1675209599999999	infinity	-infinity
+tssub	1675209599999999	-infinity	infinity
+tssub	1675209599999999	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tssub	0	0	0
 tssub	0	1 day	-86400000000
 tssub	0	-1 day	86400000000
@@ -5455,6 +6329,9 @@ tssub	0	1 mon 15 days	-3974400000000
 tssub	0	15 days 12:00:00	-1339200000000
 tssub	0	3 days 01:02:03	-262923000000
 tssub	0	1 year 6 mons	-47433600000000
+tssub	0	infinity	-infinity
+tssub	0	-infinity	infinity
+tssub	0	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tssub	-3600000000	0	-3600000000
 tssub	-3600000000	1 day	-90000000000
 tssub	-3600000000	-1 day	82800000000
@@ -5486,6 +6363,9 @@ tssub	-3600000000	1 mon 15 days	-3978000000000
 tssub	-3600000000	15 days 12:00:00	-1342800000000
 tssub	-3600000000	3 days 01:02:03	-266523000000
 tssub	-3600000000	1 year 6 mons	-47437200000000
+tssub	-3600000000	infinity	-infinity
+tssub	-3600000000	-infinity	infinity
+tssub	-3600000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tssub	954496800000000	0	954496800000000
 tssub	954496800000000	1 day	954410400000000
 tssub	954496800000000	-1 day	954583200000000
@@ -5517,6 +6397,9 @@ tssub	954496800000000	1 mon 15 days	950522400000000
 tssub	954496800000000	15 days 12:00:00	953157600000000
 tssub	954496800000000	3 days 01:02:03	954233877000000
 tssub	954496800000000	1 year 6 mons	907149600000000
+tssub	954496800000000	infinity	-infinity
+tssub	954496800000000	-infinity	infinity
+tssub	954496800000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tssub	-2203977600000000	0	-2203977600000000
 tssub	-2203977600000000	1 day	-2204064000000000
 tssub	-2203977600000000	-1 day	-2203891200000000
@@ -5548,6 +6431,9 @@ tssub	-2203977600000000	1 mon 15 days	-2207952000000000
 tssub	-2203977600000000	15 days 12:00:00	-2205316800000000
 tssub	-2203977600000000	3 days 01:02:03	-2204240523000000
 tssub	-2203977600000000	1 year 6 mons	-2251411200000000
+tssub	-2203977600000000	infinity	-infinity
+tssub	-2203977600000000	-infinity	infinity
+tssub	-2203977600000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tssub	4133980799000000	0	4133980799000000
 tssub	4133980799000000	1 day	4133894399000000
 tssub	4133980799000000	-1 day	4134067199000000
@@ -5579,6 +6465,9 @@ tssub	4133980799000000	1 mon 15 days	4130006399000000
 tssub	4133980799000000	15 days 12:00:00	4132641599000000
 tssub	4133980799000000	3 days 01:02:03	4133717876000000
 tssub	4133980799000000	1 year 6 mons	4086547199000000
+tssub	4133980799000000	infinity	-infinity
+tssub	4133980799000000	-infinity	infinity
+tssub	4133980799000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tssub	-62135596800000000	0	-62135596800000000
 tssub	-62135596800000000	1 day	-62135683200000000
 tssub	-62135596800000000	-1 day	-62135510400000000
@@ -5610,6 +6499,9 @@ tssub	-62135596800000000	1 mon 15 days	-62139571200000000
 tssub	-62135596800000000	15 days 12:00:00	-62136936000000000
 tssub	-62135596800000000	3 days 01:02:03	-62135859723000000
 tssub	-62135596800000000	1 year 6 mons	-62183116800000000
+tssub	-62135596800000000	infinity	-infinity
+tssub	-62135596800000000	-infinity	infinity
+tssub	-62135596800000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tssub	-62167219200000000	0	-62167219200000000
 tssub	-62167219200000000	1 day	-62167305600000000
 tssub	-62167219200000000	-1 day	-62167132800000000
@@ -5641,6 +6533,9 @@ tssub	-62167219200000000	1 mon 15 days	-62171193600000000
 tssub	-62167219200000000	15 days 12:00:00	-62168558400000000
 tssub	-62167219200000000	3 days 01:02:03	-62167482123000000
 tssub	-62167219200000000	1 year 6 mons	-62214652800000000
+tssub	-62167219200000000	infinity	-infinity
+tssub	-62167219200000000	-infinity	infinity
+tssub	-62167219200000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tssub	-210835094400000000	0	-210835094400000000
 tssub	-210835094400000000	1 day	-210835180800000000
 tssub	-210835094400000000	-1 day	-210835008000000000
@@ -5672,6 +6567,9 @@ tssub	-210835094400000000	1 mon 15 days	-210839068800000000
 tssub	-210835094400000000	15 days 12:00:00	-210836433600000000
 tssub	-210835094400000000	3 days 01:02:03	-210835357323000000
 tssub	-210835094400000000	1 year 6 mons	ERROR 22008
+tssub	-210835094400000000	infinity	-infinity
+tssub	-210835094400000000	-infinity	infinity
+tssub	-210835094400000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tssub	-210866803200000000	0	-210866803200000000
 tssub	-210866803200000000	1 day	ERROR 22008
 tssub	-210866803200000000	-1 day	-210866716800000000
@@ -5703,6 +6601,9 @@ tssub	-210866803200000000	1 mon 15 days	ERROR 22008
 tssub	-210866803200000000	15 days 12:00:00	ERROR 22008
 tssub	-210866803200000000	3 days 01:02:03	ERROR 22008
 tssub	-210866803200000000	1 year 6 mons	ERROR 22008
+tssub	-210866803200000000	infinity	-infinity
+tssub	-210866803200000000	-infinity	infinity
+tssub	-210866803200000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tssub	infinity	0	infinity
 tssub	infinity	1 day	infinity
 tssub	infinity	-1 day	infinity
@@ -5725,15 +6626,18 @@ tssub	infinity	59 days	infinity
 tssub	infinity	-59 days 12:00:00	infinity
 tssub	infinity	2 mons -1 day 23:00:00	infinity
 tssub	infinity	178956970 years 7 mons	infinity
-tssub	infinity	-178956970 years -8 mons	infinity
+tssub	infinity	-178956970 years -8 mons	ERROR 22008
 tssub	infinity	2147483647 days	infinity
-tssub	infinity	-2147483648 days	infinity
+tssub	infinity	-2147483648 days	ERROR 22008
 tssub	infinity	2562047788:00:54.775807	infinity
 tssub	infinity	-2562047788:00:54.775808	ERROR 22007
 tssub	infinity	1 mon 15 days	infinity
 tssub	infinity	15 days 12:00:00	infinity
 tssub	infinity	3 days 01:02:03	infinity
 tssub	infinity	1 year 6 mons	infinity
+tssub	infinity	infinity	ERROR 22008
+tssub	infinity	-infinity	infinity
+tssub	infinity	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tssub	-infinity	0	-infinity
 tssub	-infinity	1 day	-infinity
 tssub	-infinity	-1 day	-infinity
@@ -5756,15 +6660,18 @@ tssub	-infinity	59 days	-infinity
 tssub	-infinity	-59 days 12:00:00	-infinity
 tssub	-infinity	2 mons -1 day 23:00:00	-infinity
 tssub	-infinity	178956970 years 7 mons	-infinity
-tssub	-infinity	-178956970 years -8 mons	-infinity
+tssub	-infinity	-178956970 years -8 mons	ERROR 22008
 tssub	-infinity	2147483647 days	-infinity
-tssub	-infinity	-2147483648 days	-infinity
+tssub	-infinity	-2147483648 days	ERROR 22008
 tssub	-infinity	2562047788:00:54.775807	-infinity
 tssub	-infinity	-2562047788:00:54.775808	ERROR 22007
 tssub	-infinity	1 mon 15 days	-infinity
 tssub	-infinity	15 days 12:00:00	-infinity
 tssub	-infinity	3 days 01:02:03	-infinity
 tssub	-infinity	1 year 6 mons	-infinity
+tssub	-infinity	infinity	-infinity
+tssub	-infinity	-infinity	ERROR 22008
+tssub	-infinity	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tssub	9215576668800000000	0	9215576668800000000
 tssub	9215576668800000000	1 day	9215576582400000000
 tssub	9215576668800000000	-1 day	9215576755200000000
@@ -5796,6 +6703,9 @@ tssub	9215576668800000000	1 mon 15 days	9215572694400000000
 tssub	9215576668800000000	15 days 12:00:00	9215575329600000000
 tssub	9215576668800000000	3 days 01:02:03	9215576405877000000
 tssub	9215576668800000000	1 year 6 mons	9215529235200000000
+tssub	9215576668800000000	infinity	-infinity
+tssub	9215576668800000000	-infinity	infinity
+tssub	9215576668800000000	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22008
 tsmi	1706659200000000	1706659200000000	00:00:00
 tsmi	1706659200000000	1709210096789000	-29 days -12:34:56.789
 tsmi	1706659200000000	1675209599999999	364 days 00:00:00.000001
@@ -5808,8 +6718,8 @@ tsmi	1706659200000000	-62135596800000000	738915 days
 tsmi	1706659200000000	-62167219200000000	739281 days
 tsmi	1706659200000000	-210835094400000000	2459974 days
 tsmi	1706659200000000	-210866803200000000	2460341 days
-tsmi	1706659200000000	infinity	ERROR 22008
-tsmi	1706659200000000	-infinity	ERROR 22008
+tsmi	1706659200000000	infinity	-infinity
+tsmi	1706659200000000	-infinity	infinity
 tsmi	1706659200000000	9215576668800000000	-106642014 days
 tsmi	1709210096789000	1706659200000000	29 days 12:34:56.789
 tsmi	1709210096789000	1709210096789000	00:00:00
@@ -5823,8 +6733,8 @@ tsmi	1709210096789000	-62135596800000000	738944 days 12:34:56.789
 tsmi	1709210096789000	-62167219200000000	739310 days 12:34:56.789
 tsmi	1709210096789000	-210835094400000000	2460003 days 12:34:56.789
 tsmi	1709210096789000	-210866803200000000	2460370 days 12:34:56.789
-tsmi	1709210096789000	infinity	ERROR 22008
-tsmi	1709210096789000	-infinity	ERROR 22008
+tsmi	1709210096789000	infinity	-infinity
+tsmi	1709210096789000	-infinity	infinity
 tsmi	1709210096789000	9215576668800000000	-106641984 days -11:25:03.211
 tsmi	1675209599999999	1706659200000000	-364 days -00:00:00.000001
 tsmi	1675209599999999	1709210096789000	-393 days -12:34:56.789001
@@ -5838,8 +6748,8 @@ tsmi	1675209599999999	-62135596800000000	738550 days 23:59:59.999999
 tsmi	1675209599999999	-62167219200000000	738916 days 23:59:59.999999
 tsmi	1675209599999999	-210835094400000000	2459609 days 23:59:59.999999
 tsmi	1675209599999999	-210866803200000000	2459976 days 23:59:59.999999
-tsmi	1675209599999999	infinity	ERROR 22008
-tsmi	1675209599999999	-infinity	ERROR 22008
+tsmi	1675209599999999	infinity	-infinity
+tsmi	1675209599999999	-infinity	infinity
 tsmi	1675209599999999	9215576668800000000	-106642378 days -00:00:00.000001
 tsmi	0	1706659200000000	-19753 days
 tsmi	0	1709210096789000	-19782 days -12:34:56.789
@@ -5853,8 +6763,8 @@ tsmi	0	-62135596800000000	719162 days
 tsmi	0	-62167219200000000	719528 days
 tsmi	0	-210835094400000000	2440221 days
 tsmi	0	-210866803200000000	2440588 days
-tsmi	0	infinity	ERROR 22008
-tsmi	0	-infinity	ERROR 22008
+tsmi	0	infinity	-infinity
+tsmi	0	-infinity	infinity
 tsmi	0	9215576668800000000	-106661767 days
 tsmi	-3600000000	1706659200000000	-19753 days -01:00:00
 tsmi	-3600000000	1709210096789000	-19782 days -13:34:56.789
@@ -5868,8 +6778,8 @@ tsmi	-3600000000	-62135596800000000	719161 days 23:00:00
 tsmi	-3600000000	-62167219200000000	719527 days 23:00:00
 tsmi	-3600000000	-210835094400000000	2440220 days 23:00:00
 tsmi	-3600000000	-210866803200000000	2440587 days 23:00:00
-tsmi	-3600000000	infinity	ERROR 22008
-tsmi	-3600000000	-infinity	ERROR 22008
+tsmi	-3600000000	infinity	-infinity
+tsmi	-3600000000	-infinity	infinity
 tsmi	-3600000000	9215576668800000000	-106661767 days -01:00:00
 tsmi	954496800000000	1706659200000000	-8705 days -14:00:00
 tsmi	954496800000000	1709210096789000	-8735 days -02:34:56.789
@@ -5883,8 +6793,8 @@ tsmi	954496800000000	-62135596800000000	730209 days 10:00:00
 tsmi	954496800000000	-62167219200000000	730575 days 10:00:00
 tsmi	954496800000000	-210835094400000000	2451268 days 10:00:00
 tsmi	954496800000000	-210866803200000000	2451635 days 10:00:00
-tsmi	954496800000000	infinity	ERROR 22008
-tsmi	954496800000000	-infinity	ERROR 22008
+tsmi	954496800000000	infinity	-infinity
+tsmi	954496800000000	-infinity	infinity
 tsmi	954496800000000	9215576668800000000	-106650719 days -14:00:00
 tsmi	-2203977600000000	1706659200000000	-45262 days
 tsmi	-2203977600000000	1709210096789000	-45291 days -12:34:56.789
@@ -5898,8 +6808,8 @@ tsmi	-2203977600000000	-62135596800000000	693653 days
 tsmi	-2203977600000000	-62167219200000000	694019 days
 tsmi	-2203977600000000	-210835094400000000	2414712 days
 tsmi	-2203977600000000	-210866803200000000	2415079 days
-tsmi	-2203977600000000	infinity	ERROR 22008
-tsmi	-2203977600000000	-infinity	ERROR 22008
+tsmi	-2203977600000000	infinity	-infinity
+tsmi	-2203977600000000	-infinity	infinity
 tsmi	-2203977600000000	9215576668800000000	-106687276 days
 tsmi	4133980799000000	1706659200000000	28093 days 23:59:59
 tsmi	4133980799000000	1709210096789000	28064 days 11:25:02.211
@@ -5913,8 +6823,8 @@ tsmi	4133980799000000	-62135596800000000	767008 days 23:59:59
 tsmi	4133980799000000	-62167219200000000	767374 days 23:59:59
 tsmi	4133980799000000	-210835094400000000	2488067 days 23:59:59
 tsmi	4133980799000000	-210866803200000000	2488434 days 23:59:59
-tsmi	4133980799000000	infinity	ERROR 22008
-tsmi	4133980799000000	-infinity	ERROR 22008
+tsmi	4133980799000000	infinity	-infinity
+tsmi	4133980799000000	-infinity	infinity
 tsmi	4133980799000000	9215576668800000000	-106613920 days -00:00:01
 tsmi	-62135596800000000	1706659200000000	-738915 days
 tsmi	-62135596800000000	1709210096789000	-738944 days -12:34:56.789
@@ -5928,8 +6838,8 @@ tsmi	-62135596800000000	-62135596800000000	00:00:00
 tsmi	-62135596800000000	-62167219200000000	366 days
 tsmi	-62135596800000000	-210835094400000000	1721059 days
 tsmi	-62135596800000000	-210866803200000000	1721426 days
-tsmi	-62135596800000000	infinity	ERROR 22008
-tsmi	-62135596800000000	-infinity	ERROR 22008
+tsmi	-62135596800000000	infinity	-infinity
+tsmi	-62135596800000000	-infinity	infinity
 tsmi	-62135596800000000	9215576668800000000	ERROR 22008
 tsmi	-62167219200000000	1706659200000000	-739281 days
 tsmi	-62167219200000000	1709210096789000	-739310 days -12:34:56.789
@@ -5943,8 +6853,8 @@ tsmi	-62167219200000000	-62135596800000000	-366 days
 tsmi	-62167219200000000	-62167219200000000	00:00:00
 tsmi	-62167219200000000	-210835094400000000	1720693 days
 tsmi	-62167219200000000	-210866803200000000	1721060 days
-tsmi	-62167219200000000	infinity	ERROR 22008
-tsmi	-62167219200000000	-infinity	ERROR 22008
+tsmi	-62167219200000000	infinity	-infinity
+tsmi	-62167219200000000	-infinity	infinity
 tsmi	-62167219200000000	9215576668800000000	ERROR 22008
 tsmi	-210835094400000000	1706659200000000	-2459974 days
 tsmi	-210835094400000000	1709210096789000	-2460003 days -12:34:56.789
@@ -5958,8 +6868,8 @@ tsmi	-210835094400000000	-62135596800000000	-1721059 days
 tsmi	-210835094400000000	-62167219200000000	-1720693 days
 tsmi	-210835094400000000	-210835094400000000	00:00:00
 tsmi	-210835094400000000	-210866803200000000	367 days
-tsmi	-210835094400000000	infinity	ERROR 22008
-tsmi	-210835094400000000	-infinity	ERROR 22008
+tsmi	-210835094400000000	infinity	-infinity
+tsmi	-210835094400000000	-infinity	infinity
 tsmi	-210835094400000000	9215576668800000000	ERROR 22008
 tsmi	-210866803200000000	1706659200000000	-2460341 days
 tsmi	-210866803200000000	1709210096789000	-2460370 days -12:34:56.789
@@ -5973,39 +6883,39 @@ tsmi	-210866803200000000	-62135596800000000	-1721426 days
 tsmi	-210866803200000000	-62167219200000000	-1721060 days
 tsmi	-210866803200000000	-210835094400000000	-367 days
 tsmi	-210866803200000000	-210866803200000000	00:00:00
-tsmi	-210866803200000000	infinity	ERROR 22008
-tsmi	-210866803200000000	-infinity	ERROR 22008
+tsmi	-210866803200000000	infinity	-infinity
+tsmi	-210866803200000000	-infinity	infinity
 tsmi	-210866803200000000	9215576668800000000	ERROR 22008
-tsmi	infinity	1706659200000000	ERROR 22008
-tsmi	infinity	1709210096789000	ERROR 22008
-tsmi	infinity	1675209599999999	ERROR 22008
-tsmi	infinity	0	ERROR 22008
-tsmi	infinity	-3600000000	ERROR 22008
-tsmi	infinity	954496800000000	ERROR 22008
-tsmi	infinity	-2203977600000000	ERROR 22008
-tsmi	infinity	4133980799000000	ERROR 22008
-tsmi	infinity	-62135596800000000	ERROR 22008
-tsmi	infinity	-62167219200000000	ERROR 22008
-tsmi	infinity	-210835094400000000	ERROR 22008
-tsmi	infinity	-210866803200000000	ERROR 22008
+tsmi	infinity	1706659200000000	infinity
+tsmi	infinity	1709210096789000	infinity
+tsmi	infinity	1675209599999999	infinity
+tsmi	infinity	0	infinity
+tsmi	infinity	-3600000000	infinity
+tsmi	infinity	954496800000000	infinity
+tsmi	infinity	-2203977600000000	infinity
+tsmi	infinity	4133980799000000	infinity
+tsmi	infinity	-62135596800000000	infinity
+tsmi	infinity	-62167219200000000	infinity
+tsmi	infinity	-210835094400000000	infinity
+tsmi	infinity	-210866803200000000	infinity
 tsmi	infinity	infinity	ERROR 22008
-tsmi	infinity	-infinity	ERROR 22008
-tsmi	infinity	9215576668800000000	ERROR 22008
-tsmi	-infinity	1706659200000000	ERROR 22008
-tsmi	-infinity	1709210096789000	ERROR 22008
-tsmi	-infinity	1675209599999999	ERROR 22008
-tsmi	-infinity	0	ERROR 22008
-tsmi	-infinity	-3600000000	ERROR 22008
-tsmi	-infinity	954496800000000	ERROR 22008
-tsmi	-infinity	-2203977600000000	ERROR 22008
-tsmi	-infinity	4133980799000000	ERROR 22008
-tsmi	-infinity	-62135596800000000	ERROR 22008
-tsmi	-infinity	-62167219200000000	ERROR 22008
-tsmi	-infinity	-210835094400000000	ERROR 22008
-tsmi	-infinity	-210866803200000000	ERROR 22008
-tsmi	-infinity	infinity	ERROR 22008
+tsmi	infinity	-infinity	infinity
+tsmi	infinity	9215576668800000000	infinity
+tsmi	-infinity	1706659200000000	-infinity
+tsmi	-infinity	1709210096789000	-infinity
+tsmi	-infinity	1675209599999999	-infinity
+tsmi	-infinity	0	-infinity
+tsmi	-infinity	-3600000000	-infinity
+tsmi	-infinity	954496800000000	-infinity
+tsmi	-infinity	-2203977600000000	-infinity
+tsmi	-infinity	4133980799000000	-infinity
+tsmi	-infinity	-62135596800000000	-infinity
+tsmi	-infinity	-62167219200000000	-infinity
+tsmi	-infinity	-210835094400000000	-infinity
+tsmi	-infinity	-210866803200000000	-infinity
+tsmi	-infinity	infinity	-infinity
 tsmi	-infinity	-infinity	ERROR 22008
-tsmi	-infinity	9215576668800000000	ERROR 22008
+tsmi	-infinity	9215576668800000000	-infinity
 tsmi	9215576668800000000	1706659200000000	106642014 days
 tsmi	9215576668800000000	1709210096789000	106641984 days 11:25:03.211
 tsmi	9215576668800000000	1675209599999999	106642378 days 00:00:00.000001
@@ -6018,8 +6928,8 @@ tsmi	9215576668800000000	-62135596800000000	ERROR 22008
 tsmi	9215576668800000000	-62167219200000000	ERROR 22008
 tsmi	9215576668800000000	-210835094400000000	ERROR 22008
 tsmi	9215576668800000000	-210866803200000000	ERROR 22008
-tsmi	9215576668800000000	infinity	ERROR 22008
-tsmi	9215576668800000000	-infinity	ERROR 22008
+tsmi	9215576668800000000	infinity	-infinity
+tsmi	9215576668800000000	-infinity	infinity
 tsmi	9215576668800000000	9215576668800000000	00:00:00
 age	1706659200000000	1706659200000000	00:00:00
 age	1706659200000000	1709210096789000	-29 days -12:34:56.789
@@ -6033,8 +6943,8 @@ age	1706659200000000	-62135596800000000	2023 years 30 days
 age	1706659200000000	-62167219200000000	2024 years 30 days
 age	1706659200000000	-210835094400000000	6735 years 2 mons 6 days
 age	1706659200000000	-210866803200000000	6736 years 2 mons 7 days
-age	1706659200000000	infinity	-292252 years -11 mons -9 days -04:00:54.775807
-age	1706659200000000	-infinity	ERROR 22008
+age	1706659200000000	infinity	-infinity
+age	1706659200000000	-infinity	infinity
 age	1706659200000000	9215576668800000000	-291975 years -11 mons -1 days
 age	1709210096789000	1706659200000000	29 days 12:34:56.789
 age	1709210096789000	1709210096789000	00:00:00
@@ -6048,8 +6958,8 @@ age	1709210096789000	-62135596800000000	2023 years 1 mon 28 days 12:34:56.789
 age	1709210096789000	-62167219200000000	2024 years 1 mon 28 days 12:34:56.789
 age	1709210096789000	-210835094400000000	6735 years 3 mons 4 days 12:34:56.789
 age	1709210096789000	-210866803200000000	6736 years 3 mons 5 days 12:34:56.789
-age	1709210096789000	infinity	-292252 years -10 mons -8 days -15:25:57.986807
-age	1709210096789000	-infinity	ERROR 22008
+age	1709210096789000	infinity	-infinity
+age	1709210096789000	-infinity	infinity
 age	1709210096789000	9215576668800000000	-291975 years -10 mons -11:25:03.211
 age	1675209599999999	1706659200000000	-11 mons -30 days -00:00:00.000001
 age	1675209599999999	1709210096789000	-1 years -28 days -12:34:56.789001
@@ -6063,8 +6973,8 @@ age	1675209599999999	-62135596800000000	2022 years 30 days 23:59:59.999999
 age	1675209599999999	-62167219200000000	2023 years 30 days 23:59:59.999999
 age	1675209599999999	-210835094400000000	6734 years 2 mons 6 days 23:59:59.999999
 age	1675209599999999	-210866803200000000	6735 years 2 mons 7 days 23:59:59.999999
-age	1675209599999999	infinity	-292253 years -11 mons -8 days -04:00:54.775808
-age	1675209599999999	-infinity	ERROR 22008
+age	1675209599999999	infinity	-infinity
+age	1675209599999999	-infinity	infinity
 age	1675209599999999	9215576668800000000	-291976 years -11 mons -00:00:00.000001
 age	0	1706659200000000	-54 years -30 days
 age	0	1709210096789000	-54 years -1 mons -28 days -12:34:56.789
@@ -6078,8 +6988,8 @@ age	0	-62135596800000000	1969 years
 age	0	-62167219200000000	1970 years
 age	0	-210835094400000000	6681 years 1 mon 6 days
 age	0	-210866803200000000	6682 years 1 mon 7 days
-age	0	infinity	-292307 years -8 days -04:00:54.775807
-age	0	-infinity	ERROR 22008
+age	0	infinity	-infinity
+age	0	-infinity	infinity
 age	0	9215576668800000000	-292030 years
 age	-3600000000	1706659200000000	-54 years -30 days -01:00:00
 age	-3600000000	1709210096789000	-54 years -1 mons -28 days -13:34:56.789
@@ -6093,8 +7003,8 @@ age	-3600000000	-62135596800000000	1968 years 11 mons 30 days 23:00:00
 age	-3600000000	-62167219200000000	1969 years 11 mons 30 days 23:00:00
 age	-3600000000	-210835094400000000	6681 years 1 mon 6 days 23:00:00
 age	-3600000000	-210866803200000000	6682 years 1 mon 7 days 23:00:00
-age	-3600000000	infinity	-292307 years -8 days -05:00:54.775807
-age	-3600000000	-infinity	ERROR 22008
+age	-3600000000	infinity	-infinity
+age	-3600000000	-infinity	infinity
 age	-3600000000	9215576668800000000	-292030 years -01:00:00
 age	954496800000000	1706659200000000	-23 years -9 mons -30 days -14:00:00
 age	954496800000000	1709210096789000	-23 years -10 mons -29 days -02:34:56.789
@@ -6108,8 +7018,8 @@ age	954496800000000	-62135596800000000	1999 years 2 mons 30 days 10:00:00
 age	954496800000000	-62167219200000000	2000 years 2 mons 30 days 10:00:00
 age	954496800000000	-210835094400000000	6711 years 4 mons 6 days 10:00:00
 age	954496800000000	-210866803200000000	6712 years 4 mons 7 days 10:00:00
-age	954496800000000	infinity	-292276 years -9 mons -8 days -18:00:54.775807
-age	954496800000000	-infinity	ERROR 22008
+age	954496800000000	infinity	-infinity
+age	954496800000000	-infinity	infinity
 age	954496800000000	9215576668800000000	-291999 years -9 mons -14:00:00
 age	-2203977600000000	1706659200000000	-123 years -11 mons -3 days
 age	-2203977600000000	1709210096789000	-124 years -1 days -12:34:56.789
@@ -6123,8 +7033,8 @@ age	-2203977600000000	-62135596800000000	1899 years 1 mon 27 days
 age	-2203977600000000	-62167219200000000	1900 years 1 mon 27 days
 age	-2203977600000000	-210835094400000000	6611 years 3 mons 3 days
 age	-2203977600000000	-210866803200000000	6612 years 3 mons 4 days
-age	-2203977600000000	infinity	-292376 years -10 mons -9 days -04:00:54.775807
-age	-2203977600000000	-infinity	ERROR 22008
+age	-2203977600000000	infinity	-infinity
+age	-2203977600000000	-infinity	infinity
 age	-2203977600000000	9215576668800000000	-292099 years -10 mons -1 days
 age	4133980799000000	1706659200000000	76 years 11 mons 23:59:59
 age	4133980799000000	1709210096789000	76 years 10 mons 2 days 11:25:02.211
@@ -6138,8 +7048,8 @@ age	4133980799000000	-62135596800000000	2099 years 11 mons 30 days 23:59:59
 age	4133980799000000	-62167219200000000	2100 years 11 mons 30 days 23:59:59
 age	4133980799000000	-210835094400000000	6812 years 1 mon 6 days 23:59:59
 age	4133980799000000	-210866803200000000	6813 years 1 mon 7 days 23:59:59
-age	4133980799000000	infinity	-292176 years -8 days -04:00:55.775807
-age	4133980799000000	-infinity	ERROR 22008
+age	4133980799000000	infinity	-infinity
+age	4133980799000000	-infinity	infinity
 age	4133980799000000	9215576668800000000	-291899 years -00:00:01
 age	-62135596800000000	1706659200000000	-2023 years -30 days
 age	-62135596800000000	1709210096789000	-2023 years -1 mons -28 days -12:34:56.789
@@ -6153,8 +7063,8 @@ age	-62135596800000000	-62135596800000000	00:00:00
 age	-62135596800000000	-62167219200000000	1 year
 age	-62135596800000000	-210835094400000000	4712 years 1 mon 6 days
 age	-62135596800000000	-210866803200000000	4713 years 1 mon 7 days
-age	-62135596800000000	infinity	-294276 years -8 days -04:00:54.775807
-age	-62135596800000000	-infinity	ERROR 22008
+age	-62135596800000000	infinity	-infinity
+age	-62135596800000000	-infinity	infinity
 age	-62135596800000000	9215576668800000000	-293999 years
 age	-62167219200000000	1706659200000000	-2024 years -30 days
 age	-62167219200000000	1709210096789000	-2024 years -1 mons -28 days -12:34:56.789
@@ -6168,8 +7078,8 @@ age	-62167219200000000	-62135596800000000	-1 years
 age	-62167219200000000	-62167219200000000	00:00:00
 age	-62167219200000000	-210835094400000000	4711 years 1 mon 6 days
 age	-62167219200000000	-210866803200000000	4712 years 1 mon 7 days
-age	-62167219200000000	infinity	-294277 years -8 days -04:00:54.775807
-age	-62167219200000000	-infinity	ERROR 22008
+age	-62167219200000000	infinity	-infinity
+age	-62167219200000000	-infinity	infinity
 age	-62167219200000000	9215576668800000000	-294000 years
 age	-210835094400000000	1706659200000000	-6735 years -2 mons -6 days
 age	-210835094400000000	1709210096789000	-6735 years -3 mons -4 days -12:34:56.789
@@ -6183,8 +7093,8 @@ age	-210835094400000000	-62135596800000000	-4712 years -1 mons -6 days
 age	-210835094400000000	-62167219200000000	-4711 years -1 mons -6 days
 age	-210835094400000000	-210835094400000000	00:00:00
 age	-210835094400000000	-210866803200000000	1 year 1 day
-age	-210835094400000000	infinity	-298988 years -1 mons -14 days -04:00:54.775807
-age	-210835094400000000	-infinity	ERROR 22008
+age	-210835094400000000	infinity	-infinity
+age	-210835094400000000	-infinity	infinity
 age	-210835094400000000	9215576668800000000	-298711 years -1 mons -6 days
 age	-210866803200000000	1706659200000000	-6736 years -2 mons -7 days
 age	-210866803200000000	1709210096789000	-6736 years -3 mons -5 days -12:34:56.789
@@ -6198,39 +7108,39 @@ age	-210866803200000000	-62135596800000000	-4713 years -1 mons -7 days
 age	-210866803200000000	-62167219200000000	-4712 years -1 mons -7 days
 age	-210866803200000000	-210835094400000000	-1 years -1 days
 age	-210866803200000000	-210866803200000000	00:00:00
-age	-210866803200000000	infinity	-298989 years -1 mons -15 days -04:00:54.775807
-age	-210866803200000000	-infinity	ERROR 22008
+age	-210866803200000000	infinity	-infinity
+age	-210866803200000000	-infinity	infinity
 age	-210866803200000000	9215576668800000000	-298712 years -1 mons -7 days
-age	infinity	1706659200000000	292252 years 11 mons 9 days 04:00:54.775807
-age	infinity	1709210096789000	292252 years 10 mons 8 days 15:25:57.986807
-age	infinity	1675209599999999	292253 years 11 mons 8 days 04:00:54.775808
-age	infinity	0	292307 years 8 days 04:00:54.775807
-age	infinity	-3600000000	292307 years 8 days 05:00:54.775807
-age	infinity	954496800000000	292276 years 9 mons 8 days 18:00:54.775807
-age	infinity	-2203977600000000	292376 years 10 mons 9 days 04:00:54.775807
-age	infinity	4133980799000000	292176 years 8 days 04:00:55.775807
-age	infinity	-62135596800000000	294276 years 8 days 04:00:54.775807
-age	infinity	-62167219200000000	294277 years 8 days 04:00:54.775807
-age	infinity	-210835094400000000	298988 years 1 mon 14 days 04:00:54.775807
-age	infinity	-210866803200000000	298989 years 1 mon 15 days 04:00:54.775807
-age	infinity	infinity	00:00:00
-age	infinity	-infinity	ERROR 22008
-age	infinity	9215576668800000000	277 years 8 days 04:00:54.775807
-age	-infinity	1706659200000000	ERROR 22008
-age	-infinity	1709210096789000	ERROR 22008
-age	-infinity	1675209599999999	ERROR 22008
-age	-infinity	0	ERROR 22008
-age	-infinity	-3600000000	ERROR 22008
-age	-infinity	954496800000000	ERROR 22008
-age	-infinity	-2203977600000000	ERROR 22008
-age	-infinity	4133980799000000	ERROR 22008
-age	-infinity	-62135596800000000	ERROR 22008
-age	-infinity	-62167219200000000	ERROR 22008
-age	-infinity	-210835094400000000	ERROR 22008
-age	-infinity	-210866803200000000	ERROR 22008
-age	-infinity	infinity	ERROR 22008
+age	infinity	1706659200000000	infinity
+age	infinity	1709210096789000	infinity
+age	infinity	1675209599999999	infinity
+age	infinity	0	infinity
+age	infinity	-3600000000	infinity
+age	infinity	954496800000000	infinity
+age	infinity	-2203977600000000	infinity
+age	infinity	4133980799000000	infinity
+age	infinity	-62135596800000000	infinity
+age	infinity	-62167219200000000	infinity
+age	infinity	-210835094400000000	infinity
+age	infinity	-210866803200000000	infinity
+age	infinity	infinity	ERROR 22008
+age	infinity	-infinity	infinity
+age	infinity	9215576668800000000	infinity
+age	-infinity	1706659200000000	-infinity
+age	-infinity	1709210096789000	-infinity
+age	-infinity	1675209599999999	-infinity
+age	-infinity	0	-infinity
+age	-infinity	-3600000000	-infinity
+age	-infinity	954496800000000	-infinity
+age	-infinity	-2203977600000000	-infinity
+age	-infinity	4133980799000000	-infinity
+age	-infinity	-62135596800000000	-infinity
+age	-infinity	-62167219200000000	-infinity
+age	-infinity	-210835094400000000	-infinity
+age	-infinity	-210866803200000000	-infinity
+age	-infinity	infinity	-infinity
 age	-infinity	-infinity	ERROR 22008
-age	-infinity	9215576668800000000	ERROR 22008
+age	-infinity	9215576668800000000	-infinity
 age	9215576668800000000	1706659200000000	291975 years 11 mons 1 day
 age	9215576668800000000	1709210096789000	291975 years 10 mons 11:25:03.211
 age	9215576668800000000	1675209599999999	291976 years 11 mons 00:00:00.000001
@@ -6243,8 +7153,8 @@ age	9215576668800000000	-62135596800000000	293999 years
 age	9215576668800000000	-62167219200000000	294000 years
 age	9215576668800000000	-210835094400000000	298711 years 1 mon 6 days
 age	9215576668800000000	-210866803200000000	298712 years 1 mon 7 days
-age	9215576668800000000	infinity	-277 years -8 days -04:00:54.775807
-age	9215576668800000000	-infinity	ERROR 22008
+age	9215576668800000000	infinity	-infinity
+age	9215576668800000000	-infinity	infinity
 age	9215576668800000000	9215576668800000000	00:00:00
 extract	microseconds	0	0
 extract	microseconds	1 day	0
@@ -6277,6 +7187,9 @@ extract	microseconds	1 mon 15 days	0
 extract	microseconds	15 days 12:00:00	0
 extract	microseconds	3 days 01:02:03	3000000
 extract	microseconds	1 year 6 mons	0
+extract	microseconds	infinity	NULL
+extract	microseconds	-infinity	NULL
+extract	microseconds	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54775807
 extract	microsecond	0	0
 extract	microsecond	1 day	0
 extract	microsecond	-1 day	0
@@ -6308,6 +7221,9 @@ extract	microsecond	1 mon 15 days	0
 extract	microsecond	15 days 12:00:00	0
 extract	microsecond	3 days 01:02:03	3000000
 extract	microsecond	1 year 6 mons	0
+extract	microsecond	infinity	NULL
+extract	microsecond	-infinity	NULL
+extract	microsecond	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54775807
 extract	us	0	0
 extract	us	1 day	0
 extract	us	-1 day	0
@@ -6339,6 +7255,9 @@ extract	us	1 mon 15 days	0
 extract	us	15 days 12:00:00	0
 extract	us	3 days 01:02:03	3000000
 extract	us	1 year 6 mons	0
+extract	us	infinity	NULL
+extract	us	-infinity	NULL
+extract	us	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54775807
 extract	milliseconds	0	0.000
 extract	milliseconds	1 day	0.000
 extract	milliseconds	-1 day	0.000
@@ -6370,6 +7289,9 @@ extract	milliseconds	1 mon 15 days	0.000
 extract	milliseconds	15 days 12:00:00	0.000
 extract	milliseconds	3 days 01:02:03	3000.000
 extract	milliseconds	1 year 6 mons	0.000
+extract	milliseconds	infinity	NULL
+extract	milliseconds	-infinity	NULL
+extract	milliseconds	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54775.807
 extract	ms	0	0.000
 extract	ms	1 day	0.000
 extract	ms	-1 day	0.000
@@ -6401,6 +7323,9 @@ extract	ms	1 mon 15 days	0.000
 extract	ms	15 days 12:00:00	0.000
 extract	ms	3 days 01:02:03	3000.000
 extract	ms	1 year 6 mons	0.000
+extract	ms	infinity	NULL
+extract	ms	-infinity	NULL
+extract	ms	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54775.807
 extract	second	0	0.000000
 extract	second	1 day	0.000000
 extract	second	-1 day	0.000000
@@ -6432,6 +7357,9 @@ extract	second	1 mon 15 days	0.000000
 extract	second	15 days 12:00:00	0.000000
 extract	second	3 days 01:02:03	3.000000
 extract	second	1 year 6 mons	0.000000
+extract	second	infinity	NULL
+extract	second	-infinity	NULL
+extract	second	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54.775807
 extract	seconds	0	0.000000
 extract	seconds	1 day	0.000000
 extract	seconds	-1 day	0.000000
@@ -6463,6 +7391,9 @@ extract	seconds	1 mon 15 days	0.000000
 extract	seconds	15 days 12:00:00	0.000000
 extract	seconds	3 days 01:02:03	3.000000
 extract	seconds	1 year 6 mons	0.000000
+extract	seconds	infinity	NULL
+extract	seconds	-infinity	NULL
+extract	seconds	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54.775807
 extract	s	0	0.000000
 extract	s	1 day	0.000000
 extract	s	-1 day	0.000000
@@ -6494,6 +7425,9 @@ extract	s	1 mon 15 days	0.000000
 extract	s	15 days 12:00:00	0.000000
 extract	s	3 days 01:02:03	3.000000
 extract	s	1 year 6 mons	0.000000
+extract	s	infinity	NULL
+extract	s	-infinity	NULL
+extract	s	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54.775807
 extract	minute	0	0
 extract	minute	1 day	0
 extract	minute	-1 day	0
@@ -6525,6 +7459,9 @@ extract	minute	1 mon 15 days	0
 extract	minute	15 days 12:00:00	0
 extract	minute	3 days 01:02:03	2
 extract	minute	1 year 6 mons	0
+extract	minute	infinity	NULL
+extract	minute	-infinity	NULL
+extract	minute	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0
 extract	min	0	0
 extract	min	1 day	0
 extract	min	-1 day	0
@@ -6556,6 +7493,9 @@ extract	min	1 mon 15 days	0
 extract	min	15 days 12:00:00	0
 extract	min	3 days 01:02:03	2
 extract	min	1 year 6 mons	0
+extract	min	infinity	NULL
+extract	min	-infinity	NULL
+extract	min	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0
 extract	hour	0	0
 extract	hour	1 day	0
 extract	hour	-1 day	0
@@ -6587,6 +7527,9 @@ extract	hour	1 mon 15 days	0
 extract	hour	15 days 12:00:00	12
 extract	hour	3 days 01:02:03	1
 extract	hour	1 year 6 mons	0
+extract	hour	infinity	Infinity
+extract	hour	-infinity	-Infinity
+extract	hour	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2562047788
 extract	hours	0	0
 extract	hours	1 day	0
 extract	hours	-1 day	0
@@ -6618,6 +7561,9 @@ extract	hours	1 mon 15 days	0
 extract	hours	15 days 12:00:00	12
 extract	hours	3 days 01:02:03	1
 extract	hours	1 year 6 mons	0
+extract	hours	infinity	Infinity
+extract	hours	-infinity	-Infinity
+extract	hours	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2562047788
 extract	h	0	0
 extract	h	1 day	0
 extract	h	-1 day	0
@@ -6649,6 +7595,9 @@ extract	h	1 mon 15 days	0
 extract	h	15 days 12:00:00	12
 extract	h	3 days 01:02:03	1
 extract	h	1 year 6 mons	0
+extract	h	infinity	Infinity
+extract	h	-infinity	-Infinity
+extract	h	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2562047788
 extract	day	0	0
 extract	day	1 day	1
 extract	day	-1 day	-1
@@ -6680,6 +7629,9 @@ extract	day	1 mon 15 days	15
 extract	day	15 days 12:00:00	15
 extract	day	3 days 01:02:03	3
 extract	day	1 year 6 mons	0
+extract	day	infinity	Infinity
+extract	day	-infinity	-Infinity
+extract	day	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2147483647
 extract	days	0	0
 extract	days	1 day	1
 extract	days	-1 day	-1
@@ -6711,6 +7663,9 @@ extract	days	1 mon 15 days	15
 extract	days	15 days 12:00:00	15
 extract	days	3 days 01:02:03	3
 extract	days	1 year 6 mons	0
+extract	days	infinity	Infinity
+extract	days	-infinity	-Infinity
+extract	days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2147483647
 extract	week	0	ERROR 0A000
 extract	week	1 day	ERROR 0A000
 extract	week	-1 day	ERROR 0A000
@@ -6742,6 +7697,9 @@ extract	week	1 mon 15 days	ERROR 0A000
 extract	week	15 days 12:00:00	ERROR 0A000
 extract	week	3 days 01:02:03	ERROR 0A000
 extract	week	1 year 6 mons	ERROR 0A000
+extract	week	infinity	ERROR 0A000
+extract	week	-infinity	ERROR 0A000
+extract	week	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
 extract	month	0	0
 extract	month	1 day	0
 extract	month	-1 day	0
@@ -6773,6 +7731,9 @@ extract	month	1 mon 15 days	1
 extract	month	15 days 12:00:00	0
 extract	month	3 days 01:02:03	0
 extract	month	1 year 6 mons	6
+extract	month	infinity	NULL
+extract	month	-infinity	NULL
+extract	month	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-7
 extract	mon	0	0
 extract	mon	1 day	0
 extract	mon	-1 day	0
@@ -6804,6 +7765,9 @@ extract	mon	1 mon 15 days	1
 extract	mon	15 days 12:00:00	0
 extract	mon	3 days 01:02:03	0
 extract	mon	1 year 6 mons	6
+extract	mon	infinity	NULL
+extract	mon	-infinity	NULL
+extract	mon	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-7
 extract	quarter	0	1
 extract	quarter	1 day	1
 extract	quarter	-1 day	1
@@ -6835,6 +7799,9 @@ extract	quarter	1 mon 15 days	1
 extract	quarter	15 days 12:00:00	1
 extract	quarter	3 days 01:02:03	1
 extract	quarter	1 year 6 mons	3
+extract	quarter	infinity	NULL
+extract	quarter	-infinity	NULL
+extract	quarter	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1
 extract	year	0	0
 extract	year	1 day	0
 extract	year	-1 day	0
@@ -6866,6 +7833,9 @@ extract	year	1 mon 15 days	0
 extract	year	15 days 12:00:00	0
 extract	year	3 days 01:02:03	0
 extract	year	1 year 6 mons	1
+extract	year	infinity	Infinity
+extract	year	-infinity	-Infinity
+extract	year	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970
 extract	years	0	0
 extract	years	1 day	0
 extract	years	-1 day	0
@@ -6897,6 +7867,9 @@ extract	years	1 mon 15 days	0
 extract	years	15 days 12:00:00	0
 extract	years	3 days 01:02:03	0
 extract	years	1 year 6 mons	1
+extract	years	infinity	Infinity
+extract	years	-infinity	-Infinity
+extract	years	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970
 extract	decade	0	0
 extract	decade	1 day	0
 extract	decade	-1 day	0
@@ -6928,6 +7901,9 @@ extract	decade	1 mon 15 days	0
 extract	decade	15 days 12:00:00	0
 extract	decade	3 days 01:02:03	0
 extract	decade	1 year 6 mons	0
+extract	decade	infinity	Infinity
+extract	decade	-infinity	-Infinity
+extract	decade	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-17895697
 extract	century	0	0
 extract	century	1 day	0
 extract	century	-1 day	0
@@ -6959,6 +7935,9 @@ extract	century	1 mon 15 days	0
 extract	century	15 days 12:00:00	0
 extract	century	3 days 01:02:03	0
 extract	century	1 year 6 mons	0
+extract	century	infinity	Infinity
+extract	century	-infinity	-Infinity
+extract	century	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1789569
 extract	millennium	0	0
 extract	millennium	1 day	0
 extract	millennium	-1 day	0
@@ -6990,6 +7969,9 @@ extract	millennium	1 mon 15 days	0
 extract	millennium	15 days 12:00:00	0
 extract	millennium	3 days 01:02:03	0
 extract	millennium	1 year 6 mons	0
+extract	millennium	infinity	Infinity
+extract	millennium	-infinity	-Infinity
+extract	millennium	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956
 extract	epoch	0	0.000000
 extract	epoch	1 day	86400.000000
 extract	epoch	-1 day	-86400.000000
@@ -7021,6 +8003,9 @@ extract	epoch	1 mon 15 days	3888000.000000
 extract	epoch	15 days 12:00:00	1339200.000000
 extract	epoch	3 days 01:02:03	262923.000000
 extract	epoch	1 year 6 mons	47109600.000000
+extract	epoch	infinity	Infinity
+extract	epoch	-infinity	-Infinity
+extract	epoch	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-5842218453753654.775807
 extract	dow	0	ERROR 0A000
 extract	dow	1 day	ERROR 0A000
 extract	dow	-1 day	ERROR 0A000
@@ -7052,6 +8037,9 @@ extract	dow	1 mon 15 days	ERROR 0A000
 extract	dow	15 days 12:00:00	ERROR 0A000
 extract	dow	3 days 01:02:03	ERROR 0A000
 extract	dow	1 year 6 mons	ERROR 0A000
+extract	dow	infinity	ERROR 0A000
+extract	dow	-infinity	ERROR 0A000
+extract	dow	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
 extract	doy	0	ERROR 0A000
 extract	doy	1 day	ERROR 0A000
 extract	doy	-1 day	ERROR 0A000
@@ -7083,6 +8071,9 @@ extract	doy	1 mon 15 days	ERROR 0A000
 extract	doy	15 days 12:00:00	ERROR 0A000
 extract	doy	3 days 01:02:03	ERROR 0A000
 extract	doy	1 year 6 mons	ERROR 0A000
+extract	doy	infinity	ERROR 0A000
+extract	doy	-infinity	ERROR 0A000
+extract	doy	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
 extract	isodow	0	ERROR 0A000
 extract	isodow	1 day	ERROR 0A000
 extract	isodow	-1 day	ERROR 0A000
@@ -7114,6 +8105,9 @@ extract	isodow	1 mon 15 days	ERROR 0A000
 extract	isodow	15 days 12:00:00	ERROR 0A000
 extract	isodow	3 days 01:02:03	ERROR 0A000
 extract	isodow	1 year 6 mons	ERROR 0A000
+extract	isodow	infinity	ERROR 0A000
+extract	isodow	-infinity	ERROR 0A000
+extract	isodow	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
 extract	timezone	0	ERROR 0A000
 extract	timezone	1 day	ERROR 0A000
 extract	timezone	-1 day	ERROR 0A000
@@ -7145,6 +8139,9 @@ extract	timezone	1 mon 15 days	ERROR 0A000
 extract	timezone	15 days 12:00:00	ERROR 0A000
 extract	timezone	3 days 01:02:03	ERROR 0A000
 extract	timezone	1 year 6 mons	ERROR 0A000
+extract	timezone	infinity	ERROR 0A000
+extract	timezone	-infinity	ERROR 0A000
+extract	timezone	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
 extract	julian	0	ERROR 0A000
 extract	julian	1 day	ERROR 0A000
 extract	julian	-1 day	ERROR 0A000
@@ -7176,6 +8173,9 @@ extract	julian	1 mon 15 days	ERROR 0A000
 extract	julian	15 days 12:00:00	ERROR 0A000
 extract	julian	3 days 01:02:03	ERROR 0A000
 extract	julian	1 year 6 mons	ERROR 0A000
+extract	julian	infinity	ERROR 0A000
+extract	julian	-infinity	ERROR 0A000
+extract	julian	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
 extract	bogus	0	ERROR 22023
 extract	bogus	1 day	ERROR 22023
 extract	bogus	-1 day	ERROR 22023
@@ -7207,6 +8207,9 @@ extract	bogus	1 mon 15 days	ERROR 22023
 extract	bogus	15 days 12:00:00	ERROR 22023
 extract	bogus	3 days 01:02:03	ERROR 22023
 extract	bogus	1 year 6 mons	ERROR 22023
+extract	bogus	infinity	ERROR 22023
+extract	bogus	-infinity	ERROR 22023
+extract	bogus	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
 extract	DAY	0	0
 extract	DAY	1 day	1
 extract	DAY	-1 day	-1
@@ -7238,6 +8241,9 @@ extract	DAY	1 mon 15 days	15
 extract	DAY	15 days 12:00:00	15
 extract	DAY	3 days 01:02:03	3
 extract	DAY	1 year 6 mons	0
+extract	DAY	infinity	Infinity
+extract	DAY	-infinity	-Infinity
+extract	DAY	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2147483647
 extract	Hours	0	0
 extract	Hours	1 day	0
 extract	Hours	-1 day	0
@@ -7269,6 +8275,179 @@ extract	Hours	1 mon 15 days	0
 extract	Hours	15 days 12:00:00	12
 extract	Hours	3 days 01:02:03	1
 extract	Hours	1 year 6 mons	0
+extract	Hours	infinity	Infinity
+extract	Hours	-infinity	-Infinity
+extract	Hours	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2562047788
+extract	now	0	ERROR 22023
+extract	now	1 day	ERROR 22023
+extract	now	-1 day	ERROR 22023
+extract	now	1 mon	ERROR 22023
+extract	now	30 days	ERROR 22023
+extract	now	720 hours	ERROR 22023
+extract	now	1 year	ERROR 22023
+extract	now	1 mon 1 day 01:00:00	ERROR 22023
+extract	now	-1 mon +1 day	ERROR 22023
+extract	now	1 day -01:00:00	ERROR 22023
+extract	now	36:00:00	ERROR 22023
+extract	now	-36:00:00	ERROR 22023
+extract	now	1 mon -1 day	ERROR 22023
+extract	now	00:00:00.000001	ERROR 22023
+extract	now	-00:00:00.000001	ERROR 22023
+extract	now	1 year 2 mons 3 days 04:05:06.789	ERROR 22023
+extract	now	-1 year -2 mons -3 days -04:05:06.789	ERROR 22023
+extract	now	29 days 23:59:59.999999	ERROR 22023
+extract	now	59 days	ERROR 22023
+extract	now	-59 days 12:00:00	ERROR 22023
+extract	now	2 mons -1 day 23:00:00	ERROR 22023
+extract	now	178956970 years 7 mons	ERROR 22023
+extract	now	-178956970 years -8 mons	ERROR 22023
+extract	now	2147483647 days	ERROR 22023
+extract	now	-2147483648 days	ERROR 22023
+extract	now	2562047788:00:54.775807	ERROR 22023
+extract	now	-2562047788:00:54.775808	ERROR 22007
+extract	now	1 mon 15 days	ERROR 22023
+extract	now	15 days 12:00:00	ERROR 22023
+extract	now	3 days 01:02:03	ERROR 22023
+extract	now	1 year 6 mons	ERROR 22023
+extract	now	infinity	ERROR 0A000
+extract	now	-infinity	ERROR 0A000
+extract	now	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
+extract	ago	0	ERROR 22023
+extract	ago	1 day	ERROR 22023
+extract	ago	-1 day	ERROR 22023
+extract	ago	1 mon	ERROR 22023
+extract	ago	30 days	ERROR 22023
+extract	ago	720 hours	ERROR 22023
+extract	ago	1 year	ERROR 22023
+extract	ago	1 mon 1 day 01:00:00	ERROR 22023
+extract	ago	-1 mon +1 day	ERROR 22023
+extract	ago	1 day -01:00:00	ERROR 22023
+extract	ago	36:00:00	ERROR 22023
+extract	ago	-36:00:00	ERROR 22023
+extract	ago	1 mon -1 day	ERROR 22023
+extract	ago	00:00:00.000001	ERROR 22023
+extract	ago	-00:00:00.000001	ERROR 22023
+extract	ago	1 year 2 mons 3 days 04:05:06.789	ERROR 22023
+extract	ago	-1 year -2 mons -3 days -04:05:06.789	ERROR 22023
+extract	ago	29 days 23:59:59.999999	ERROR 22023
+extract	ago	59 days	ERROR 22023
+extract	ago	-59 days 12:00:00	ERROR 22023
+extract	ago	2 mons -1 day 23:00:00	ERROR 22023
+extract	ago	178956970 years 7 mons	ERROR 22023
+extract	ago	-178956970 years -8 mons	ERROR 22023
+extract	ago	2147483647 days	ERROR 22023
+extract	ago	-2147483648 days	ERROR 22023
+extract	ago	2562047788:00:54.775807	ERROR 22023
+extract	ago	-2562047788:00:54.775808	ERROR 22007
+extract	ago	1 mon 15 days	ERROR 22023
+extract	ago	15 days 12:00:00	ERROR 22023
+extract	ago	3 days 01:02:03	ERROR 22023
+extract	ago	1 year 6 mons	ERROR 22023
+extract	ago	infinity	ERROR 22023
+extract	ago	-infinity	ERROR 22023
+extract	ago	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
+extract	infinity	0	ERROR 22023
+extract	infinity	1 day	ERROR 22023
+extract	infinity	-1 day	ERROR 22023
+extract	infinity	1 mon	ERROR 22023
+extract	infinity	30 days	ERROR 22023
+extract	infinity	720 hours	ERROR 22023
+extract	infinity	1 year	ERROR 22023
+extract	infinity	1 mon 1 day 01:00:00	ERROR 22023
+extract	infinity	-1 mon +1 day	ERROR 22023
+extract	infinity	1 day -01:00:00	ERROR 22023
+extract	infinity	36:00:00	ERROR 22023
+extract	infinity	-36:00:00	ERROR 22023
+extract	infinity	1 mon -1 day	ERROR 22023
+extract	infinity	00:00:00.000001	ERROR 22023
+extract	infinity	-00:00:00.000001	ERROR 22023
+extract	infinity	1 year 2 mons 3 days 04:05:06.789	ERROR 22023
+extract	infinity	-1 year -2 mons -3 days -04:05:06.789	ERROR 22023
+extract	infinity	29 days 23:59:59.999999	ERROR 22023
+extract	infinity	59 days	ERROR 22023
+extract	infinity	-59 days 12:00:00	ERROR 22023
+extract	infinity	2 mons -1 day 23:00:00	ERROR 22023
+extract	infinity	178956970 years 7 mons	ERROR 22023
+extract	infinity	-178956970 years -8 mons	ERROR 22023
+extract	infinity	2147483647 days	ERROR 22023
+extract	infinity	-2147483648 days	ERROR 22023
+extract	infinity	2562047788:00:54.775807	ERROR 22023
+extract	infinity	-2562047788:00:54.775808	ERROR 22007
+extract	infinity	1 mon 15 days	ERROR 22023
+extract	infinity	15 days 12:00:00	ERROR 22023
+extract	infinity	3 days 01:02:03	ERROR 22023
+extract	infinity	1 year 6 mons	ERROR 22023
+extract	infinity	infinity	ERROR 0A000
+extract	infinity	-infinity	ERROR 0A000
+extract	infinity	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
+extract	timezone_h	0	ERROR 0A000
+extract	timezone_h	1 day	ERROR 0A000
+extract	timezone_h	-1 day	ERROR 0A000
+extract	timezone_h	1 mon	ERROR 0A000
+extract	timezone_h	30 days	ERROR 0A000
+extract	timezone_h	720 hours	ERROR 0A000
+extract	timezone_h	1 year	ERROR 0A000
+extract	timezone_h	1 mon 1 day 01:00:00	ERROR 0A000
+extract	timezone_h	-1 mon +1 day	ERROR 0A000
+extract	timezone_h	1 day -01:00:00	ERROR 0A000
+extract	timezone_h	36:00:00	ERROR 0A000
+extract	timezone_h	-36:00:00	ERROR 0A000
+extract	timezone_h	1 mon -1 day	ERROR 0A000
+extract	timezone_h	00:00:00.000001	ERROR 0A000
+extract	timezone_h	-00:00:00.000001	ERROR 0A000
+extract	timezone_h	1 year 2 mons 3 days 04:05:06.789	ERROR 0A000
+extract	timezone_h	-1 year -2 mons -3 days -04:05:06.789	ERROR 0A000
+extract	timezone_h	29 days 23:59:59.999999	ERROR 0A000
+extract	timezone_h	59 days	ERROR 0A000
+extract	timezone_h	-59 days 12:00:00	ERROR 0A000
+extract	timezone_h	2 mons -1 day 23:00:00	ERROR 0A000
+extract	timezone_h	178956970 years 7 mons	ERROR 0A000
+extract	timezone_h	-178956970 years -8 mons	ERROR 0A000
+extract	timezone_h	2147483647 days	ERROR 0A000
+extract	timezone_h	-2147483648 days	ERROR 0A000
+extract	timezone_h	2562047788:00:54.775807	ERROR 0A000
+extract	timezone_h	-2562047788:00:54.775808	ERROR 22007
+extract	timezone_h	1 mon 15 days	ERROR 0A000
+extract	timezone_h	15 days 12:00:00	ERROR 0A000
+extract	timezone_h	3 days 01:02:03	ERROR 0A000
+extract	timezone_h	1 year 6 mons	ERROR 0A000
+extract	timezone_h	infinity	ERROR 0A000
+extract	timezone_h	-infinity	ERROR 0A000
+extract	timezone_h	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
+extract	mm	0	0
+extract	mm	1 day	0
+extract	mm	-1 day	0
+extract	mm	1 mon	0
+extract	mm	30 days	0
+extract	mm	720 hours	0
+extract	mm	1 year	0
+extract	mm	1 mon 1 day 01:00:00	0
+extract	mm	-1 mon +1 day	0
+extract	mm	1 day -01:00:00	0
+extract	mm	36:00:00	0
+extract	mm	-36:00:00	0
+extract	mm	1 mon -1 day	0
+extract	mm	00:00:00.000001	0
+extract	mm	-00:00:00.000001	0
+extract	mm	1 year 2 mons 3 days 04:05:06.789	5
+extract	mm	-1 year -2 mons -3 days -04:05:06.789	-5
+extract	mm	29 days 23:59:59.999999	59
+extract	mm	59 days	0
+extract	mm	-59 days 12:00:00	0
+extract	mm	2 mons -1 day 23:00:00	0
+extract	mm	178956970 years 7 mons	0
+extract	mm	-178956970 years -8 mons	0
+extract	mm	2147483647 days	0
+extract	mm	-2147483648 days	0
+extract	mm	2562047788:00:54.775807	0
+extract	mm	-2562047788:00:54.775808	ERROR 22007
+extract	mm	1 mon 15 days	0
+extract	mm	15 days 12:00:00	0
+extract	mm	3 days 01:02:03	2
+extract	mm	1 year 6 mons	0
+extract	mm	infinity	NULL
+extract	mm	-infinity	NULL
+extract	mm	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0
 part	microseconds	0	0
 part	microseconds	1 day	0
 part	microseconds	-1 day	0
@@ -7300,6 +8479,9 @@ part	microseconds	1 mon 15 days	0
 part	microseconds	15 days 12:00:00	0
 part	microseconds	3 days 01:02:03	3000000
 part	microseconds	1 year 6 mons	0
+part	microseconds	infinity	NULL
+part	microseconds	-infinity	NULL
+part	microseconds	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54775807
 part	microsecond	0	0
 part	microsecond	1 day	0
 part	microsecond	-1 day	0
@@ -7331,6 +8513,9 @@ part	microsecond	1 mon 15 days	0
 part	microsecond	15 days 12:00:00	0
 part	microsecond	3 days 01:02:03	3000000
 part	microsecond	1 year 6 mons	0
+part	microsecond	infinity	NULL
+part	microsecond	-infinity	NULL
+part	microsecond	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54775807
 part	us	0	0
 part	us	1 day	0
 part	us	-1 day	0
@@ -7362,6 +8547,9 @@ part	us	1 mon 15 days	0
 part	us	15 days 12:00:00	0
 part	us	3 days 01:02:03	3000000
 part	us	1 year 6 mons	0
+part	us	infinity	NULL
+part	us	-infinity	NULL
+part	us	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54775807
 part	milliseconds	0	0
 part	milliseconds	1 day	0
 part	milliseconds	-1 day	0
@@ -7393,6 +8581,9 @@ part	milliseconds	1 mon 15 days	0
 part	milliseconds	15 days 12:00:00	0
 part	milliseconds	3 days 01:02:03	3000
 part	milliseconds	1 year 6 mons	0
+part	milliseconds	infinity	NULL
+part	milliseconds	-infinity	NULL
+part	milliseconds	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54775.807
 part	ms	0	0
 part	ms	1 day	0
 part	ms	-1 day	0
@@ -7424,6 +8615,9 @@ part	ms	1 mon 15 days	0
 part	ms	15 days 12:00:00	0
 part	ms	3 days 01:02:03	3000
 part	ms	1 year 6 mons	0
+part	ms	infinity	NULL
+part	ms	-infinity	NULL
+part	ms	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54775.807
 part	second	0	0
 part	second	1 day	0
 part	second	-1 day	0
@@ -7455,6 +8649,9 @@ part	second	1 mon 15 days	0
 part	second	15 days 12:00:00	0
 part	second	3 days 01:02:03	3
 part	second	1 year 6 mons	0
+part	second	infinity	NULL
+part	second	-infinity	NULL
+part	second	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54.775807
 part	seconds	0	0
 part	seconds	1 day	0
 part	seconds	-1 day	0
@@ -7486,6 +8683,9 @@ part	seconds	1 mon 15 days	0
 part	seconds	15 days 12:00:00	0
 part	seconds	3 days 01:02:03	3
 part	seconds	1 year 6 mons	0
+part	seconds	infinity	NULL
+part	seconds	-infinity	NULL
+part	seconds	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54.775807
 part	s	0	0
 part	s	1 day	0
 part	s	-1 day	0
@@ -7517,6 +8717,9 @@ part	s	1 mon 15 days	0
 part	s	15 days 12:00:00	0
 part	s	3 days 01:02:03	3
 part	s	1 year 6 mons	0
+part	s	infinity	NULL
+part	s	-infinity	NULL
+part	s	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-54.775807
 part	minute	0	0
 part	minute	1 day	0
 part	minute	-1 day	0
@@ -7548,6 +8751,9 @@ part	minute	1 mon 15 days	0
 part	minute	15 days 12:00:00	0
 part	minute	3 days 01:02:03	2
 part	minute	1 year 6 mons	0
+part	minute	infinity	NULL
+part	minute	-infinity	NULL
+part	minute	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0
 part	min	0	0
 part	min	1 day	0
 part	min	-1 day	0
@@ -7579,6 +8785,9 @@ part	min	1 mon 15 days	0
 part	min	15 days 12:00:00	0
 part	min	3 days 01:02:03	2
 part	min	1 year 6 mons	0
+part	min	infinity	NULL
+part	min	-infinity	NULL
+part	min	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0
 part	hour	0	0
 part	hour	1 day	0
 part	hour	-1 day	0
@@ -7610,6 +8819,9 @@ part	hour	1 mon 15 days	0
 part	hour	15 days 12:00:00	12
 part	hour	3 days 01:02:03	1
 part	hour	1 year 6 mons	0
+part	hour	infinity	Infinity
+part	hour	-infinity	-Infinity
+part	hour	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2562047788
 part	hours	0	0
 part	hours	1 day	0
 part	hours	-1 day	0
@@ -7641,6 +8853,9 @@ part	hours	1 mon 15 days	0
 part	hours	15 days 12:00:00	12
 part	hours	3 days 01:02:03	1
 part	hours	1 year 6 mons	0
+part	hours	infinity	Infinity
+part	hours	-infinity	-Infinity
+part	hours	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2562047788
 part	h	0	0
 part	h	1 day	0
 part	h	-1 day	0
@@ -7672,6 +8887,9 @@ part	h	1 mon 15 days	0
 part	h	15 days 12:00:00	12
 part	h	3 days 01:02:03	1
 part	h	1 year 6 mons	0
+part	h	infinity	Infinity
+part	h	-infinity	-Infinity
+part	h	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2562047788
 part	day	0	0
 part	day	1 day	1
 part	day	-1 day	-1
@@ -7703,6 +8921,9 @@ part	day	1 mon 15 days	15
 part	day	15 days 12:00:00	15
 part	day	3 days 01:02:03	3
 part	day	1 year 6 mons	0
+part	day	infinity	Infinity
+part	day	-infinity	-Infinity
+part	day	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2147483647
 part	days	0	0
 part	days	1 day	1
 part	days	-1 day	-1
@@ -7734,6 +8955,9 @@ part	days	1 mon 15 days	15
 part	days	15 days 12:00:00	15
 part	days	3 days 01:02:03	3
 part	days	1 year 6 mons	0
+part	days	infinity	Infinity
+part	days	-infinity	-Infinity
+part	days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2147483647
 part	week	0	ERROR 0A000
 part	week	1 day	ERROR 0A000
 part	week	-1 day	ERROR 0A000
@@ -7765,6 +8989,9 @@ part	week	1 mon 15 days	ERROR 0A000
 part	week	15 days 12:00:00	ERROR 0A000
 part	week	3 days 01:02:03	ERROR 0A000
 part	week	1 year 6 mons	ERROR 0A000
+part	week	infinity	ERROR 0A000
+part	week	-infinity	ERROR 0A000
+part	week	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
 part	month	0	0
 part	month	1 day	0
 part	month	-1 day	0
@@ -7796,6 +9023,9 @@ part	month	1 mon 15 days	1
 part	month	15 days 12:00:00	0
 part	month	3 days 01:02:03	0
 part	month	1 year 6 mons	6
+part	month	infinity	NULL
+part	month	-infinity	NULL
+part	month	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-7
 part	mon	0	0
 part	mon	1 day	0
 part	mon	-1 day	0
@@ -7827,6 +9057,9 @@ part	mon	1 mon 15 days	1
 part	mon	15 days 12:00:00	0
 part	mon	3 days 01:02:03	0
 part	mon	1 year 6 mons	6
+part	mon	infinity	NULL
+part	mon	-infinity	NULL
+part	mon	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-7
 part	quarter	0	1
 part	quarter	1 day	1
 part	quarter	-1 day	1
@@ -7858,6 +9091,9 @@ part	quarter	1 mon 15 days	1
 part	quarter	15 days 12:00:00	1
 part	quarter	3 days 01:02:03	1
 part	quarter	1 year 6 mons	3
+part	quarter	infinity	NULL
+part	quarter	-infinity	NULL
+part	quarter	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1
 part	year	0	0
 part	year	1 day	0
 part	year	-1 day	0
@@ -7889,6 +9125,9 @@ part	year	1 mon 15 days	0
 part	year	15 days 12:00:00	0
 part	year	3 days 01:02:03	0
 part	year	1 year 6 mons	1
+part	year	infinity	Infinity
+part	year	-infinity	-Infinity
+part	year	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970
 part	years	0	0
 part	years	1 day	0
 part	years	-1 day	0
@@ -7920,6 +9159,9 @@ part	years	1 mon 15 days	0
 part	years	15 days 12:00:00	0
 part	years	3 days 01:02:03	0
 part	years	1 year 6 mons	1
+part	years	infinity	Infinity
+part	years	-infinity	-Infinity
+part	years	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970
 part	decade	0	0
 part	decade	1 day	0
 part	decade	-1 day	0
@@ -7951,6 +9193,9 @@ part	decade	1 mon 15 days	0
 part	decade	15 days 12:00:00	0
 part	decade	3 days 01:02:03	0
 part	decade	1 year 6 mons	0
+part	decade	infinity	Infinity
+part	decade	-infinity	-Infinity
+part	decade	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-17895697
 part	century	0	0
 part	century	1 day	0
 part	century	-1 day	0
@@ -7982,6 +9227,9 @@ part	century	1 mon 15 days	0
 part	century	15 days 12:00:00	0
 part	century	3 days 01:02:03	0
 part	century	1 year 6 mons	0
+part	century	infinity	Infinity
+part	century	-infinity	-Infinity
+part	century	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-1789569
 part	millennium	0	0
 part	millennium	1 day	0
 part	millennium	-1 day	0
@@ -8013,6 +9261,9 @@ part	millennium	1 mon 15 days	0
 part	millennium	15 days 12:00:00	0
 part	millennium	3 days 01:02:03	0
 part	millennium	1 year 6 mons	0
+part	millennium	infinity	Infinity
+part	millennium	-infinity	-Infinity
+part	millennium	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956
 part	epoch	0	0
 part	epoch	1 day	86400
 part	epoch	-1 day	-86400
@@ -8044,6 +9295,9 @@ part	epoch	1 mon 15 days	3888000
 part	epoch	15 days 12:00:00	1339200
 part	epoch	3 days 01:02:03	262923
 part	epoch	1 year 6 mons	47109600
+part	epoch	infinity	Infinity
+part	epoch	-infinity	-Infinity
+part	epoch	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-5.842218453753655e+15
 part	dow	0	ERROR 0A000
 part	dow	1 day	ERROR 0A000
 part	dow	-1 day	ERROR 0A000
@@ -8075,6 +9329,9 @@ part	dow	1 mon 15 days	ERROR 0A000
 part	dow	15 days 12:00:00	ERROR 0A000
 part	dow	3 days 01:02:03	ERROR 0A000
 part	dow	1 year 6 mons	ERROR 0A000
+part	dow	infinity	ERROR 0A000
+part	dow	-infinity	ERROR 0A000
+part	dow	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
 part	doy	0	ERROR 0A000
 part	doy	1 day	ERROR 0A000
 part	doy	-1 day	ERROR 0A000
@@ -8106,6 +9363,9 @@ part	doy	1 mon 15 days	ERROR 0A000
 part	doy	15 days 12:00:00	ERROR 0A000
 part	doy	3 days 01:02:03	ERROR 0A000
 part	doy	1 year 6 mons	ERROR 0A000
+part	doy	infinity	ERROR 0A000
+part	doy	-infinity	ERROR 0A000
+part	doy	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
 part	isodow	0	ERROR 0A000
 part	isodow	1 day	ERROR 0A000
 part	isodow	-1 day	ERROR 0A000
@@ -8137,6 +9397,9 @@ part	isodow	1 mon 15 days	ERROR 0A000
 part	isodow	15 days 12:00:00	ERROR 0A000
 part	isodow	3 days 01:02:03	ERROR 0A000
 part	isodow	1 year 6 mons	ERROR 0A000
+part	isodow	infinity	ERROR 0A000
+part	isodow	-infinity	ERROR 0A000
+part	isodow	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
 part	timezone	0	ERROR 0A000
 part	timezone	1 day	ERROR 0A000
 part	timezone	-1 day	ERROR 0A000
@@ -8168,6 +9431,9 @@ part	timezone	1 mon 15 days	ERROR 0A000
 part	timezone	15 days 12:00:00	ERROR 0A000
 part	timezone	3 days 01:02:03	ERROR 0A000
 part	timezone	1 year 6 mons	ERROR 0A000
+part	timezone	infinity	ERROR 0A000
+part	timezone	-infinity	ERROR 0A000
+part	timezone	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
 part	julian	0	ERROR 0A000
 part	julian	1 day	ERROR 0A000
 part	julian	-1 day	ERROR 0A000
@@ -8199,6 +9465,9 @@ part	julian	1 mon 15 days	ERROR 0A000
 part	julian	15 days 12:00:00	ERROR 0A000
 part	julian	3 days 01:02:03	ERROR 0A000
 part	julian	1 year 6 mons	ERROR 0A000
+part	julian	infinity	ERROR 0A000
+part	julian	-infinity	ERROR 0A000
+part	julian	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
 part	bogus	0	ERROR 22023
 part	bogus	1 day	ERROR 22023
 part	bogus	-1 day	ERROR 22023
@@ -8230,6 +9499,9 @@ part	bogus	1 mon 15 days	ERROR 22023
 part	bogus	15 days 12:00:00	ERROR 22023
 part	bogus	3 days 01:02:03	ERROR 22023
 part	bogus	1 year 6 mons	ERROR 22023
+part	bogus	infinity	ERROR 22023
+part	bogus	-infinity	ERROR 22023
+part	bogus	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
 part	DAY	0	0
 part	DAY	1 day	1
 part	DAY	-1 day	-1
@@ -8261,6 +9533,9 @@ part	DAY	1 mon 15 days	15
 part	DAY	15 days 12:00:00	15
 part	DAY	3 days 01:02:03	3
 part	DAY	1 year 6 mons	0
+part	DAY	infinity	Infinity
+part	DAY	-infinity	-Infinity
+part	DAY	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2147483647
 part	Hours	0	0
 part	Hours	1 day	0
 part	Hours	-1 day	0
@@ -8292,6 +9567,179 @@ part	Hours	1 mon 15 days	0
 part	Hours	15 days 12:00:00	12
 part	Hours	3 days 01:02:03	1
 part	Hours	1 year 6 mons	0
+part	Hours	infinity	Infinity
+part	Hours	-infinity	-Infinity
+part	Hours	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-2562047788
+part	now	0	ERROR 22023
+part	now	1 day	ERROR 22023
+part	now	-1 day	ERROR 22023
+part	now	1 mon	ERROR 22023
+part	now	30 days	ERROR 22023
+part	now	720 hours	ERROR 22023
+part	now	1 year	ERROR 22023
+part	now	1 mon 1 day 01:00:00	ERROR 22023
+part	now	-1 mon +1 day	ERROR 22023
+part	now	1 day -01:00:00	ERROR 22023
+part	now	36:00:00	ERROR 22023
+part	now	-36:00:00	ERROR 22023
+part	now	1 mon -1 day	ERROR 22023
+part	now	00:00:00.000001	ERROR 22023
+part	now	-00:00:00.000001	ERROR 22023
+part	now	1 year 2 mons 3 days 04:05:06.789	ERROR 22023
+part	now	-1 year -2 mons -3 days -04:05:06.789	ERROR 22023
+part	now	29 days 23:59:59.999999	ERROR 22023
+part	now	59 days	ERROR 22023
+part	now	-59 days 12:00:00	ERROR 22023
+part	now	2 mons -1 day 23:00:00	ERROR 22023
+part	now	178956970 years 7 mons	ERROR 22023
+part	now	-178956970 years -8 mons	ERROR 22023
+part	now	2147483647 days	ERROR 22023
+part	now	-2147483648 days	ERROR 22023
+part	now	2562047788:00:54.775807	ERROR 22023
+part	now	-2562047788:00:54.775808	ERROR 22007
+part	now	1 mon 15 days	ERROR 22023
+part	now	15 days 12:00:00	ERROR 22023
+part	now	3 days 01:02:03	ERROR 22023
+part	now	1 year 6 mons	ERROR 22023
+part	now	infinity	ERROR 0A000
+part	now	-infinity	ERROR 0A000
+part	now	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
+part	ago	0	ERROR 22023
+part	ago	1 day	ERROR 22023
+part	ago	-1 day	ERROR 22023
+part	ago	1 mon	ERROR 22023
+part	ago	30 days	ERROR 22023
+part	ago	720 hours	ERROR 22023
+part	ago	1 year	ERROR 22023
+part	ago	1 mon 1 day 01:00:00	ERROR 22023
+part	ago	-1 mon +1 day	ERROR 22023
+part	ago	1 day -01:00:00	ERROR 22023
+part	ago	36:00:00	ERROR 22023
+part	ago	-36:00:00	ERROR 22023
+part	ago	1 mon -1 day	ERROR 22023
+part	ago	00:00:00.000001	ERROR 22023
+part	ago	-00:00:00.000001	ERROR 22023
+part	ago	1 year 2 mons 3 days 04:05:06.789	ERROR 22023
+part	ago	-1 year -2 mons -3 days -04:05:06.789	ERROR 22023
+part	ago	29 days 23:59:59.999999	ERROR 22023
+part	ago	59 days	ERROR 22023
+part	ago	-59 days 12:00:00	ERROR 22023
+part	ago	2 mons -1 day 23:00:00	ERROR 22023
+part	ago	178956970 years 7 mons	ERROR 22023
+part	ago	-178956970 years -8 mons	ERROR 22023
+part	ago	2147483647 days	ERROR 22023
+part	ago	-2147483648 days	ERROR 22023
+part	ago	2562047788:00:54.775807	ERROR 22023
+part	ago	-2562047788:00:54.775808	ERROR 22007
+part	ago	1 mon 15 days	ERROR 22023
+part	ago	15 days 12:00:00	ERROR 22023
+part	ago	3 days 01:02:03	ERROR 22023
+part	ago	1 year 6 mons	ERROR 22023
+part	ago	infinity	ERROR 22023
+part	ago	-infinity	ERROR 22023
+part	ago	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
+part	infinity	0	ERROR 22023
+part	infinity	1 day	ERROR 22023
+part	infinity	-1 day	ERROR 22023
+part	infinity	1 mon	ERROR 22023
+part	infinity	30 days	ERROR 22023
+part	infinity	720 hours	ERROR 22023
+part	infinity	1 year	ERROR 22023
+part	infinity	1 mon 1 day 01:00:00	ERROR 22023
+part	infinity	-1 mon +1 day	ERROR 22023
+part	infinity	1 day -01:00:00	ERROR 22023
+part	infinity	36:00:00	ERROR 22023
+part	infinity	-36:00:00	ERROR 22023
+part	infinity	1 mon -1 day	ERROR 22023
+part	infinity	00:00:00.000001	ERROR 22023
+part	infinity	-00:00:00.000001	ERROR 22023
+part	infinity	1 year 2 mons 3 days 04:05:06.789	ERROR 22023
+part	infinity	-1 year -2 mons -3 days -04:05:06.789	ERROR 22023
+part	infinity	29 days 23:59:59.999999	ERROR 22023
+part	infinity	59 days	ERROR 22023
+part	infinity	-59 days 12:00:00	ERROR 22023
+part	infinity	2 mons -1 day 23:00:00	ERROR 22023
+part	infinity	178956970 years 7 mons	ERROR 22023
+part	infinity	-178956970 years -8 mons	ERROR 22023
+part	infinity	2147483647 days	ERROR 22023
+part	infinity	-2147483648 days	ERROR 22023
+part	infinity	2562047788:00:54.775807	ERROR 22023
+part	infinity	-2562047788:00:54.775808	ERROR 22007
+part	infinity	1 mon 15 days	ERROR 22023
+part	infinity	15 days 12:00:00	ERROR 22023
+part	infinity	3 days 01:02:03	ERROR 22023
+part	infinity	1 year 6 mons	ERROR 22023
+part	infinity	infinity	ERROR 0A000
+part	infinity	-infinity	ERROR 0A000
+part	infinity	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
+part	timezone_h	0	ERROR 0A000
+part	timezone_h	1 day	ERROR 0A000
+part	timezone_h	-1 day	ERROR 0A000
+part	timezone_h	1 mon	ERROR 0A000
+part	timezone_h	30 days	ERROR 0A000
+part	timezone_h	720 hours	ERROR 0A000
+part	timezone_h	1 year	ERROR 0A000
+part	timezone_h	1 mon 1 day 01:00:00	ERROR 0A000
+part	timezone_h	-1 mon +1 day	ERROR 0A000
+part	timezone_h	1 day -01:00:00	ERROR 0A000
+part	timezone_h	36:00:00	ERROR 0A000
+part	timezone_h	-36:00:00	ERROR 0A000
+part	timezone_h	1 mon -1 day	ERROR 0A000
+part	timezone_h	00:00:00.000001	ERROR 0A000
+part	timezone_h	-00:00:00.000001	ERROR 0A000
+part	timezone_h	1 year 2 mons 3 days 04:05:06.789	ERROR 0A000
+part	timezone_h	-1 year -2 mons -3 days -04:05:06.789	ERROR 0A000
+part	timezone_h	29 days 23:59:59.999999	ERROR 0A000
+part	timezone_h	59 days	ERROR 0A000
+part	timezone_h	-59 days 12:00:00	ERROR 0A000
+part	timezone_h	2 mons -1 day 23:00:00	ERROR 0A000
+part	timezone_h	178956970 years 7 mons	ERROR 0A000
+part	timezone_h	-178956970 years -8 mons	ERROR 0A000
+part	timezone_h	2147483647 days	ERROR 0A000
+part	timezone_h	-2147483648 days	ERROR 0A000
+part	timezone_h	2562047788:00:54.775807	ERROR 0A000
+part	timezone_h	-2562047788:00:54.775808	ERROR 22007
+part	timezone_h	1 mon 15 days	ERROR 0A000
+part	timezone_h	15 days 12:00:00	ERROR 0A000
+part	timezone_h	3 days 01:02:03	ERROR 0A000
+part	timezone_h	1 year 6 mons	ERROR 0A000
+part	timezone_h	infinity	ERROR 0A000
+part	timezone_h	-infinity	ERROR 0A000
+part	timezone_h	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
+part	mm	0	0
+part	mm	1 day	0
+part	mm	-1 day	0
+part	mm	1 mon	0
+part	mm	30 days	0
+part	mm	720 hours	0
+part	mm	1 year	0
+part	mm	1 mon 1 day 01:00:00	0
+part	mm	-1 mon +1 day	0
+part	mm	1 day -01:00:00	0
+part	mm	36:00:00	0
+part	mm	-36:00:00	0
+part	mm	1 mon -1 day	0
+part	mm	00:00:00.000001	0
+part	mm	-00:00:00.000001	0
+part	mm	1 year 2 mons 3 days 04:05:06.789	5
+part	mm	-1 year -2 mons -3 days -04:05:06.789	-5
+part	mm	29 days 23:59:59.999999	59
+part	mm	59 days	0
+part	mm	-59 days 12:00:00	0
+part	mm	2 mons -1 day 23:00:00	0
+part	mm	178956970 years 7 mons	0
+part	mm	-178956970 years -8 mons	0
+part	mm	2147483647 days	0
+part	mm	-2147483648 days	0
+part	mm	2562047788:00:54.775807	0
+part	mm	-2562047788:00:54.775808	ERROR 22007
+part	mm	1 mon 15 days	0
+part	mm	15 days 12:00:00	0
+part	mm	3 days 01:02:03	2
+part	mm	1 year 6 mons	0
+part	mm	infinity	NULL
+part	mm	-infinity	NULL
+part	mm	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	0
 trunc	microseconds	0	00:00:00
 trunc	microseconds	1 day	1 day
 trunc	microseconds	-1 day	-1 days
@@ -8323,6 +9771,9 @@ trunc	microseconds	1 mon 15 days	1 mon 15 days
 trunc	microseconds	15 days 12:00:00	15 days 12:00:00
 trunc	microseconds	3 days 01:02:03	3 days 01:02:03
 trunc	microseconds	1 year 6 mons	1 year 6 mons
+trunc	microseconds	infinity	infinity
+trunc	microseconds	-infinity	-infinity
+trunc	microseconds	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807
 trunc	microsecond	0	00:00:00
 trunc	microsecond	1 day	1 day
 trunc	microsecond	-1 day	-1 days
@@ -8354,6 +9805,9 @@ trunc	microsecond	1 mon 15 days	1 mon 15 days
 trunc	microsecond	15 days 12:00:00	15 days 12:00:00
 trunc	microsecond	3 days 01:02:03	3 days 01:02:03
 trunc	microsecond	1 year 6 mons	1 year 6 mons
+trunc	microsecond	infinity	infinity
+trunc	microsecond	-infinity	-infinity
+trunc	microsecond	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807
 trunc	us	0	00:00:00
 trunc	us	1 day	1 day
 trunc	us	-1 day	-1 days
@@ -8385,6 +9839,9 @@ trunc	us	1 mon 15 days	1 mon 15 days
 trunc	us	15 days 12:00:00	15 days 12:00:00
 trunc	us	3 days 01:02:03	3 days 01:02:03
 trunc	us	1 year 6 mons	1 year 6 mons
+trunc	us	infinity	infinity
+trunc	us	-infinity	-infinity
+trunc	us	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807
 trunc	milliseconds	0	00:00:00
 trunc	milliseconds	1 day	1 day
 trunc	milliseconds	-1 day	-1 days
@@ -8416,6 +9873,9 @@ trunc	milliseconds	1 mon 15 days	1 mon 15 days
 trunc	milliseconds	15 days 12:00:00	15 days 12:00:00
 trunc	milliseconds	3 days 01:02:03	3 days 01:02:03
 trunc	milliseconds	1 year 6 mons	1 year 6 mons
+trunc	milliseconds	infinity	infinity
+trunc	milliseconds	-infinity	-infinity
+trunc	milliseconds	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775
 trunc	ms	0	00:00:00
 trunc	ms	1 day	1 day
 trunc	ms	-1 day	-1 days
@@ -8447,6 +9907,9 @@ trunc	ms	1 mon 15 days	1 mon 15 days
 trunc	ms	15 days 12:00:00	15 days 12:00:00
 trunc	ms	3 days 01:02:03	3 days 01:02:03
 trunc	ms	1 year 6 mons	1 year 6 mons
+trunc	ms	infinity	infinity
+trunc	ms	-infinity	-infinity
+trunc	ms	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775
 trunc	second	0	00:00:00
 trunc	second	1 day	1 day
 trunc	second	-1 day	-1 days
@@ -8478,6 +9941,9 @@ trunc	second	1 mon 15 days	1 mon 15 days
 trunc	second	15 days 12:00:00	15 days 12:00:00
 trunc	second	3 days 01:02:03	3 days 01:02:03
 trunc	second	1 year 6 mons	1 year 6 mons
+trunc	second	infinity	infinity
+trunc	second	-infinity	-infinity
+trunc	second	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54
 trunc	seconds	0	00:00:00
 trunc	seconds	1 day	1 day
 trunc	seconds	-1 day	-1 days
@@ -8509,6 +9975,9 @@ trunc	seconds	1 mon 15 days	1 mon 15 days
 trunc	seconds	15 days 12:00:00	15 days 12:00:00
 trunc	seconds	3 days 01:02:03	3 days 01:02:03
 trunc	seconds	1 year 6 mons	1 year 6 mons
+trunc	seconds	infinity	infinity
+trunc	seconds	-infinity	-infinity
+trunc	seconds	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54
 trunc	s	0	00:00:00
 trunc	s	1 day	1 day
 trunc	s	-1 day	-1 days
@@ -8540,6 +10009,9 @@ trunc	s	1 mon 15 days	1 mon 15 days
 trunc	s	15 days 12:00:00	15 days 12:00:00
 trunc	s	3 days 01:02:03	3 days 01:02:03
 trunc	s	1 year 6 mons	1 year 6 mons
+trunc	s	infinity	infinity
+trunc	s	-infinity	-infinity
+trunc	s	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:54
 trunc	minute	0	00:00:00
 trunc	minute	1 day	1 day
 trunc	minute	-1 day	-1 days
@@ -8571,6 +10043,9 @@ trunc	minute	1 mon 15 days	1 mon 15 days
 trunc	minute	15 days 12:00:00	15 days 12:00:00
 trunc	minute	3 days 01:02:03	3 days 01:02:00
 trunc	minute	1 year 6 mons	1 year 6 mons
+trunc	minute	infinity	infinity
+trunc	minute	-infinity	-infinity
+trunc	minute	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:00
 trunc	min	0	00:00:00
 trunc	min	1 day	1 day
 trunc	min	-1 day	-1 days
@@ -8602,6 +10077,9 @@ trunc	min	1 mon 15 days	1 mon 15 days
 trunc	min	15 days 12:00:00	15 days 12:00:00
 trunc	min	3 days 01:02:03	3 days 01:02:00
 trunc	min	1 year 6 mons	1 year 6 mons
+trunc	min	infinity	infinity
+trunc	min	-infinity	-infinity
+trunc	min	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:00
 trunc	hour	0	00:00:00
 trunc	hour	1 day	1 day
 trunc	hour	-1 day	-1 days
@@ -8633,6 +10111,9 @@ trunc	hour	1 mon 15 days	1 mon 15 days
 trunc	hour	15 days 12:00:00	15 days 12:00:00
 trunc	hour	3 days 01:02:03	3 days 01:00:00
 trunc	hour	1 year 6 mons	1 year 6 mons
+trunc	hour	infinity	infinity
+trunc	hour	-infinity	-infinity
+trunc	hour	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:00
 trunc	hours	0	00:00:00
 trunc	hours	1 day	1 day
 trunc	hours	-1 day	-1 days
@@ -8664,6 +10145,9 @@ trunc	hours	1 mon 15 days	1 mon 15 days
 trunc	hours	15 days 12:00:00	15 days 12:00:00
 trunc	hours	3 days 01:02:03	3 days 01:00:00
 trunc	hours	1 year 6 mons	1 year 6 mons
+trunc	hours	infinity	infinity
+trunc	hours	-infinity	-infinity
+trunc	hours	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:00
 trunc	h	0	00:00:00
 trunc	h	1 day	1 day
 trunc	h	-1 day	-1 days
@@ -8695,6 +10179,9 @@ trunc	h	1 mon 15 days	1 mon 15 days
 trunc	h	15 days 12:00:00	15 days 12:00:00
 trunc	h	3 days 01:02:03	3 days 01:00:00
 trunc	h	1 year 6 mons	1 year 6 mons
+trunc	h	infinity	infinity
+trunc	h	-infinity	-infinity
+trunc	h	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:00
 trunc	day	0	00:00:00
 trunc	day	1 day	1 day
 trunc	day	-1 day	-1 days
@@ -8726,6 +10213,9 @@ trunc	day	1 mon 15 days	1 mon 15 days
 trunc	day	15 days 12:00:00	15 days
 trunc	day	3 days 01:02:03	3 days
 trunc	day	1 year 6 mons	1 year 6 mons
+trunc	day	infinity	infinity
+trunc	day	-infinity	-infinity
+trunc	day	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days
 trunc	days	0	00:00:00
 trunc	days	1 day	1 day
 trunc	days	-1 day	-1 days
@@ -8757,6 +10247,9 @@ trunc	days	1 mon 15 days	1 mon 15 days
 trunc	days	15 days 12:00:00	15 days
 trunc	days	3 days 01:02:03	3 days
 trunc	days	1 year 6 mons	1 year 6 mons
+trunc	days	infinity	infinity
+trunc	days	-infinity	-infinity
+trunc	days	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days
 trunc	week	0	ERROR 0A000
 trunc	week	1 day	ERROR 0A000
 trunc	week	-1 day	ERROR 0A000
@@ -8788,6 +10281,9 @@ trunc	week	1 mon 15 days	ERROR 0A000
 trunc	week	15 days 12:00:00	ERROR 0A000
 trunc	week	3 days 01:02:03	ERROR 0A000
 trunc	week	1 year 6 mons	ERROR 0A000
+trunc	week	infinity	infinity
+trunc	week	-infinity	-infinity
+trunc	week	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
 trunc	month	0	00:00:00
 trunc	month	1 day	00:00:00
 trunc	month	-1 day	00:00:00
@@ -8819,6 +10315,9 @@ trunc	month	1 mon 15 days	1 mon
 trunc	month	15 days 12:00:00	00:00:00
 trunc	month	3 days 01:02:03	00:00:00
 trunc	month	1 year 6 mons	1 year 6 mons
+trunc	month	infinity	infinity
+trunc	month	-infinity	-infinity
+trunc	month	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons
 trunc	mon	0	00:00:00
 trunc	mon	1 day	00:00:00
 trunc	mon	-1 day	00:00:00
@@ -8850,6 +10349,9 @@ trunc	mon	1 mon 15 days	1 mon
 trunc	mon	15 days 12:00:00	00:00:00
 trunc	mon	3 days 01:02:03	00:00:00
 trunc	mon	1 year 6 mons	1 year 6 mons
+trunc	mon	infinity	infinity
+trunc	mon	-infinity	-infinity
+trunc	mon	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons
 trunc	quarter	0	00:00:00
 trunc	quarter	1 day	00:00:00
 trunc	quarter	-1 day	00:00:00
@@ -8881,6 +10383,9 @@ trunc	quarter	1 mon 15 days	00:00:00
 trunc	quarter	15 days 12:00:00	00:00:00
 trunc	quarter	3 days 01:02:03	00:00:00
 trunc	quarter	1 year 6 mons	1 year 6 mons
+trunc	quarter	infinity	infinity
+trunc	quarter	-infinity	-infinity
+trunc	quarter	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -6 mons
 trunc	year	0	00:00:00
 trunc	year	1 day	00:00:00
 trunc	year	-1 day	00:00:00
@@ -8912,6 +10417,9 @@ trunc	year	1 mon 15 days	00:00:00
 trunc	year	15 days 12:00:00	00:00:00
 trunc	year	3 days 01:02:03	00:00:00
 trunc	year	1 year 6 mons	1 year
+trunc	year	infinity	infinity
+trunc	year	-infinity	-infinity
+trunc	year	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years
 trunc	years	0	00:00:00
 trunc	years	1 day	00:00:00
 trunc	years	-1 day	00:00:00
@@ -8943,6 +10451,9 @@ trunc	years	1 mon 15 days	00:00:00
 trunc	years	15 days 12:00:00	00:00:00
 trunc	years	3 days 01:02:03	00:00:00
 trunc	years	1 year 6 mons	1 year
+trunc	years	infinity	infinity
+trunc	years	-infinity	-infinity
+trunc	years	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years
 trunc	decade	0	00:00:00
 trunc	decade	1 day	00:00:00
 trunc	decade	-1 day	00:00:00
@@ -8974,6 +10485,9 @@ trunc	decade	1 mon 15 days	00:00:00
 trunc	decade	15 days 12:00:00	00:00:00
 trunc	decade	3 days 01:02:03	00:00:00
 trunc	decade	1 year 6 mons	00:00:00
+trunc	decade	infinity	infinity
+trunc	decade	-infinity	-infinity
+trunc	decade	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years
 trunc	century	0	00:00:00
 trunc	century	1 day	00:00:00
 trunc	century	-1 day	00:00:00
@@ -9005,6 +10519,9 @@ trunc	century	1 mon 15 days	00:00:00
 trunc	century	15 days 12:00:00	00:00:00
 trunc	century	3 days 01:02:03	00:00:00
 trunc	century	1 year 6 mons	00:00:00
+trunc	century	infinity	infinity
+trunc	century	-infinity	-infinity
+trunc	century	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956900 years
 trunc	millennium	0	00:00:00
 trunc	millennium	1 day	00:00:00
 trunc	millennium	-1 day	00:00:00
@@ -9036,6 +10553,9 @@ trunc	millennium	1 mon 15 days	00:00:00
 trunc	millennium	15 days 12:00:00	00:00:00
 trunc	millennium	3 days 01:02:03	00:00:00
 trunc	millennium	1 year 6 mons	00:00:00
+trunc	millennium	infinity	infinity
+trunc	millennium	-infinity	-infinity
+trunc	millennium	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956000 years
 trunc	epoch	0	ERROR 22023
 trunc	epoch	1 day	ERROR 22023
 trunc	epoch	-1 day	ERROR 22023
@@ -9067,6 +10587,9 @@ trunc	epoch	1 mon 15 days	ERROR 22023
 trunc	epoch	15 days 12:00:00	ERROR 22023
 trunc	epoch	3 days 01:02:03	ERROR 22023
 trunc	epoch	1 year 6 mons	ERROR 22023
+trunc	epoch	infinity	infinity
+trunc	epoch	-infinity	-infinity
+trunc	epoch	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
 trunc	dow	0	ERROR 22023
 trunc	dow	1 day	ERROR 22023
 trunc	dow	-1 day	ERROR 22023
@@ -9098,6 +10621,9 @@ trunc	dow	1 mon 15 days	ERROR 22023
 trunc	dow	15 days 12:00:00	ERROR 22023
 trunc	dow	3 days 01:02:03	ERROR 22023
 trunc	dow	1 year 6 mons	ERROR 22023
+trunc	dow	infinity	infinity
+trunc	dow	-infinity	-infinity
+trunc	dow	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
 trunc	doy	0	ERROR 22023
 trunc	doy	1 day	ERROR 22023
 trunc	doy	-1 day	ERROR 22023
@@ -9129,6 +10655,9 @@ trunc	doy	1 mon 15 days	ERROR 22023
 trunc	doy	15 days 12:00:00	ERROR 22023
 trunc	doy	3 days 01:02:03	ERROR 22023
 trunc	doy	1 year 6 mons	ERROR 22023
+trunc	doy	infinity	infinity
+trunc	doy	-infinity	-infinity
+trunc	doy	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
 trunc	isodow	0	ERROR 22023
 trunc	isodow	1 day	ERROR 22023
 trunc	isodow	-1 day	ERROR 22023
@@ -9160,6 +10689,9 @@ trunc	isodow	1 mon 15 days	ERROR 22023
 trunc	isodow	15 days 12:00:00	ERROR 22023
 trunc	isodow	3 days 01:02:03	ERROR 22023
 trunc	isodow	1 year 6 mons	ERROR 22023
+trunc	isodow	infinity	infinity
+trunc	isodow	-infinity	-infinity
+trunc	isodow	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
 trunc	timezone	0	ERROR 0A000
 trunc	timezone	1 day	ERROR 0A000
 trunc	timezone	-1 day	ERROR 0A000
@@ -9191,6 +10723,9 @@ trunc	timezone	1 mon 15 days	ERROR 0A000
 trunc	timezone	15 days 12:00:00	ERROR 0A000
 trunc	timezone	3 days 01:02:03	ERROR 0A000
 trunc	timezone	1 year 6 mons	ERROR 0A000
+trunc	timezone	infinity	infinity
+trunc	timezone	-infinity	-infinity
+trunc	timezone	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
 trunc	julian	0	ERROR 22023
 trunc	julian	1 day	ERROR 22023
 trunc	julian	-1 day	ERROR 22023
@@ -9222,6 +10757,9 @@ trunc	julian	1 mon 15 days	ERROR 22023
 trunc	julian	15 days 12:00:00	ERROR 22023
 trunc	julian	3 days 01:02:03	ERROR 22023
 trunc	julian	1 year 6 mons	ERROR 22023
+trunc	julian	infinity	infinity
+trunc	julian	-infinity	-infinity
+trunc	julian	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
 trunc	bogus	0	ERROR 22023
 trunc	bogus	1 day	ERROR 22023
 trunc	bogus	-1 day	ERROR 22023
@@ -9253,6 +10791,9 @@ trunc	bogus	1 mon 15 days	ERROR 22023
 trunc	bogus	15 days 12:00:00	ERROR 22023
 trunc	bogus	3 days 01:02:03	ERROR 22023
 trunc	bogus	1 year 6 mons	ERROR 22023
+trunc	bogus	infinity	infinity
+trunc	bogus	-infinity	-infinity
+trunc	bogus	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
 trunc	DAY	0	00:00:00
 trunc	DAY	1 day	1 day
 trunc	DAY	-1 day	-1 days
@@ -9284,6 +10825,9 @@ trunc	DAY	1 mon 15 days	1 mon 15 days
 trunc	DAY	15 days 12:00:00	15 days
 trunc	DAY	3 days 01:02:03	3 days
 trunc	DAY	1 year 6 mons	1 year 6 mons
+trunc	DAY	infinity	infinity
+trunc	DAY	-infinity	-infinity
+trunc	DAY	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days
 trunc	Hours	0	00:00:00
 trunc	Hours	1 day	1 day
 trunc	Hours	-1 day	-1 days
@@ -9315,17 +10859,192 @@ trunc	Hours	1 mon 15 days	1 mon 15 days
 trunc	Hours	15 days 12:00:00	15 days 12:00:00
 trunc	Hours	3 days 01:02:03	3 days 01:00:00
 trunc	Hours	1 year 6 mons	1 year 6 mons
+trunc	Hours	infinity	infinity
+trunc	Hours	-infinity	-infinity
+trunc	Hours	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	-178956970 years -7 mons -2147483647 days -2562047788:00:00
+trunc	now	0	ERROR 22023
+trunc	now	1 day	ERROR 22023
+trunc	now	-1 day	ERROR 22023
+trunc	now	1 mon	ERROR 22023
+trunc	now	30 days	ERROR 22023
+trunc	now	720 hours	ERROR 22023
+trunc	now	1 year	ERROR 22023
+trunc	now	1 mon 1 day 01:00:00	ERROR 22023
+trunc	now	-1 mon +1 day	ERROR 22023
+trunc	now	1 day -01:00:00	ERROR 22023
+trunc	now	36:00:00	ERROR 22023
+trunc	now	-36:00:00	ERROR 22023
+trunc	now	1 mon -1 day	ERROR 22023
+trunc	now	00:00:00.000001	ERROR 22023
+trunc	now	-00:00:00.000001	ERROR 22023
+trunc	now	1 year 2 mons 3 days 04:05:06.789	ERROR 22023
+trunc	now	-1 year -2 mons -3 days -04:05:06.789	ERROR 22023
+trunc	now	29 days 23:59:59.999999	ERROR 22023
+trunc	now	59 days	ERROR 22023
+trunc	now	-59 days 12:00:00	ERROR 22023
+trunc	now	2 mons -1 day 23:00:00	ERROR 22023
+trunc	now	178956970 years 7 mons	ERROR 22023
+trunc	now	-178956970 years -8 mons	ERROR 22023
+trunc	now	2147483647 days	ERROR 22023
+trunc	now	-2147483648 days	ERROR 22023
+trunc	now	2562047788:00:54.775807	ERROR 22023
+trunc	now	-2562047788:00:54.775808	ERROR 22007
+trunc	now	1 mon 15 days	ERROR 22023
+trunc	now	15 days 12:00:00	ERROR 22023
+trunc	now	3 days 01:02:03	ERROR 22023
+trunc	now	1 year 6 mons	ERROR 22023
+trunc	now	infinity	infinity
+trunc	now	-infinity	-infinity
+trunc	now	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
+trunc	ago	0	ERROR 22023
+trunc	ago	1 day	ERROR 22023
+trunc	ago	-1 day	ERROR 22023
+trunc	ago	1 mon	ERROR 22023
+trunc	ago	30 days	ERROR 22023
+trunc	ago	720 hours	ERROR 22023
+trunc	ago	1 year	ERROR 22023
+trunc	ago	1 mon 1 day 01:00:00	ERROR 22023
+trunc	ago	-1 mon +1 day	ERROR 22023
+trunc	ago	1 day -01:00:00	ERROR 22023
+trunc	ago	36:00:00	ERROR 22023
+trunc	ago	-36:00:00	ERROR 22023
+trunc	ago	1 mon -1 day	ERROR 22023
+trunc	ago	00:00:00.000001	ERROR 22023
+trunc	ago	-00:00:00.000001	ERROR 22023
+trunc	ago	1 year 2 mons 3 days 04:05:06.789	ERROR 22023
+trunc	ago	-1 year -2 mons -3 days -04:05:06.789	ERROR 22023
+trunc	ago	29 days 23:59:59.999999	ERROR 22023
+trunc	ago	59 days	ERROR 22023
+trunc	ago	-59 days 12:00:00	ERROR 22023
+trunc	ago	2 mons -1 day 23:00:00	ERROR 22023
+trunc	ago	178956970 years 7 mons	ERROR 22023
+trunc	ago	-178956970 years -8 mons	ERROR 22023
+trunc	ago	2147483647 days	ERROR 22023
+trunc	ago	-2147483648 days	ERROR 22023
+trunc	ago	2562047788:00:54.775807	ERROR 22023
+trunc	ago	-2562047788:00:54.775808	ERROR 22007
+trunc	ago	1 mon 15 days	ERROR 22023
+trunc	ago	15 days 12:00:00	ERROR 22023
+trunc	ago	3 days 01:02:03	ERROR 22023
+trunc	ago	1 year 6 mons	ERROR 22023
+trunc	ago	infinity	infinity
+trunc	ago	-infinity	-infinity
+trunc	ago	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
+trunc	infinity	0	ERROR 22023
+trunc	infinity	1 day	ERROR 22023
+trunc	infinity	-1 day	ERROR 22023
+trunc	infinity	1 mon	ERROR 22023
+trunc	infinity	30 days	ERROR 22023
+trunc	infinity	720 hours	ERROR 22023
+trunc	infinity	1 year	ERROR 22023
+trunc	infinity	1 mon 1 day 01:00:00	ERROR 22023
+trunc	infinity	-1 mon +1 day	ERROR 22023
+trunc	infinity	1 day -01:00:00	ERROR 22023
+trunc	infinity	36:00:00	ERROR 22023
+trunc	infinity	-36:00:00	ERROR 22023
+trunc	infinity	1 mon -1 day	ERROR 22023
+trunc	infinity	00:00:00.000001	ERROR 22023
+trunc	infinity	-00:00:00.000001	ERROR 22023
+trunc	infinity	1 year 2 mons 3 days 04:05:06.789	ERROR 22023
+trunc	infinity	-1 year -2 mons -3 days -04:05:06.789	ERROR 22023
+trunc	infinity	29 days 23:59:59.999999	ERROR 22023
+trunc	infinity	59 days	ERROR 22023
+trunc	infinity	-59 days 12:00:00	ERROR 22023
+trunc	infinity	2 mons -1 day 23:00:00	ERROR 22023
+trunc	infinity	178956970 years 7 mons	ERROR 22023
+trunc	infinity	-178956970 years -8 mons	ERROR 22023
+trunc	infinity	2147483647 days	ERROR 22023
+trunc	infinity	-2147483648 days	ERROR 22023
+trunc	infinity	2562047788:00:54.775807	ERROR 22023
+trunc	infinity	-2562047788:00:54.775808	ERROR 22007
+trunc	infinity	1 mon 15 days	ERROR 22023
+trunc	infinity	15 days 12:00:00	ERROR 22023
+trunc	infinity	3 days 01:02:03	ERROR 22023
+trunc	infinity	1 year 6 mons	ERROR 22023
+trunc	infinity	infinity	infinity
+trunc	infinity	-infinity	-infinity
+trunc	infinity	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
+trunc	timezone_h	0	ERROR 0A000
+trunc	timezone_h	1 day	ERROR 0A000
+trunc	timezone_h	-1 day	ERROR 0A000
+trunc	timezone_h	1 mon	ERROR 0A000
+trunc	timezone_h	30 days	ERROR 0A000
+trunc	timezone_h	720 hours	ERROR 0A000
+trunc	timezone_h	1 year	ERROR 0A000
+trunc	timezone_h	1 mon 1 day 01:00:00	ERROR 0A000
+trunc	timezone_h	-1 mon +1 day	ERROR 0A000
+trunc	timezone_h	1 day -01:00:00	ERROR 0A000
+trunc	timezone_h	36:00:00	ERROR 0A000
+trunc	timezone_h	-36:00:00	ERROR 0A000
+trunc	timezone_h	1 mon -1 day	ERROR 0A000
+trunc	timezone_h	00:00:00.000001	ERROR 0A000
+trunc	timezone_h	-00:00:00.000001	ERROR 0A000
+trunc	timezone_h	1 year 2 mons 3 days 04:05:06.789	ERROR 0A000
+trunc	timezone_h	-1 year -2 mons -3 days -04:05:06.789	ERROR 0A000
+trunc	timezone_h	29 days 23:59:59.999999	ERROR 0A000
+trunc	timezone_h	59 days	ERROR 0A000
+trunc	timezone_h	-59 days 12:00:00	ERROR 0A000
+trunc	timezone_h	2 mons -1 day 23:00:00	ERROR 0A000
+trunc	timezone_h	178956970 years 7 mons	ERROR 0A000
+trunc	timezone_h	-178956970 years -8 mons	ERROR 0A000
+trunc	timezone_h	2147483647 days	ERROR 0A000
+trunc	timezone_h	-2147483648 days	ERROR 0A000
+trunc	timezone_h	2562047788:00:54.775807	ERROR 0A000
+trunc	timezone_h	-2562047788:00:54.775808	ERROR 22007
+trunc	timezone_h	1 mon 15 days	ERROR 0A000
+trunc	timezone_h	15 days 12:00:00	ERROR 0A000
+trunc	timezone_h	3 days 01:02:03	ERROR 0A000
+trunc	timezone_h	1 year 6 mons	ERROR 0A000
+trunc	timezone_h	infinity	infinity
+trunc	timezone_h	-infinity	-infinity
+trunc	timezone_h	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 0A000
+trunc	mm	0	ERROR 22023
+trunc	mm	1 day	ERROR 22023
+trunc	mm	-1 day	ERROR 22023
+trunc	mm	1 mon	ERROR 22023
+trunc	mm	30 days	ERROR 22023
+trunc	mm	720 hours	ERROR 22023
+trunc	mm	1 year	ERROR 22023
+trunc	mm	1 mon 1 day 01:00:00	ERROR 22023
+trunc	mm	-1 mon +1 day	ERROR 22023
+trunc	mm	1 day -01:00:00	ERROR 22023
+trunc	mm	36:00:00	ERROR 22023
+trunc	mm	-36:00:00	ERROR 22023
+trunc	mm	1 mon -1 day	ERROR 22023
+trunc	mm	00:00:00.000001	ERROR 22023
+trunc	mm	-00:00:00.000001	ERROR 22023
+trunc	mm	1 year 2 mons 3 days 04:05:06.789	ERROR 22023
+trunc	mm	-1 year -2 mons -3 days -04:05:06.789	ERROR 22023
+trunc	mm	29 days 23:59:59.999999	ERROR 22023
+trunc	mm	59 days	ERROR 22023
+trunc	mm	-59 days 12:00:00	ERROR 22023
+trunc	mm	2 mons -1 day 23:00:00	ERROR 22023
+trunc	mm	178956970 years 7 mons	ERROR 22023
+trunc	mm	-178956970 years -8 mons	ERROR 22023
+trunc	mm	2147483647 days	ERROR 22023
+trunc	mm	-2147483648 days	ERROR 22023
+trunc	mm	2562047788:00:54.775807	ERROR 22023
+trunc	mm	-2562047788:00:54.775808	ERROR 22007
+trunc	mm	1 mon 15 days	ERROR 22023
+trunc	mm	15 days 12:00:00	ERROR 22023
+trunc	mm	3 days 01:02:03	ERROR 22023
+trunc	mm	1 year 6 mons	ERROR 22023
+trunc	mm	infinity	infinity
+trunc	mm	-infinity	-infinity
+trunc	mm	-178956970 years -7 mons -2147483647 days -2562047788:00:54.775807	ERROR 22023
 make	0,0,0,0,0,0,0		00:00:00
 make	1,2,3,4,5,6,7.5		1 year 2 mons 25 days 05:06:07.5
 make	-1,-2,-3,-4,-5,-6,-7.5		-1 years -2 mons -25 days -05:06:07.5
 make	0,0,0,0,0,0,1.0000005		00:00:01.000001
 make	0,0,0,0,0,0,1.0000015		00:00:01.000002
 make	178956970,7,0,0,0,0,0		178956970 years 7 mons
-make	178956971,0,0,0,0,0,0		-178956970 years -4 mons
+make	178956971,0,0,0,0,0,0		ERROR 22008
 make	0,0,306783378,1,0,0,0		2147483647 days
 make	0,0,0,0,2147483647,0,0		2147483647:00:00
-make	0,0,0,0,0,0,1e300		2562047788:00:54.775807
+make	0,0,0,0,0,0,1e300		ERROR 22008
 make	0,0,0,0,0,0,'nan'		ERROR 22008
 make	0,0,0,0,0,0,'infinity'		ERROR 22008
-make	0,0,0,0,0,0,9223372036854.775807		2562047788:00:54.775807
+make	0,0,0,0,0,0,9223372036854.775807		ERROR 22008
 make	0,0,0,0,0,0,-0.0000005		00:00:00
+make	178956970,7,0,2147483647,0,0,0		178956970 years 7 mons 2147483647 days
+make	-178956970,-8,0,-2147483648,0,0,0		-178956970 years -8 mons -2147483648 days

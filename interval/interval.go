@@ -31,14 +31,36 @@
 // that leaves the timestamp range with ErrTimestampOutOfRange. Bad input
 // text fails with an *InputError carrying Postgres's message.
 //
-// The rules follow Postgres 16's src/backend/utils/adt/timestamp.c and
+// The rules follow Postgres 17's src/backend/utils/adt/timestamp.c and
 // datetime.c, including the floating-point steps of interval * float8
 // and interval / float8, so results match digit for digit (checked
-// against PG 16.9 by the golden tests in this package).
+// against PG 17 by the golden tests in this package). bytdb followed
+// Postgres 16 until N-069 moved it to 17; the visible differences are
+// the infinities below and three stricter or looser input rules (see
+// decode in parse.go).
 //
-// Interval infinity ('infinity'::interval) arrived in Postgres 17 and
-// is not modelled: Postgres 16 refuses it as bad input, and so does
-// Parse.
+// # Infinity
+//
+// Postgres 17 has 'infinity' and '-infinity' intervals, and keeps them
+// in the ordinary three fields, every field at its type's extreme:
+//
+//	+infinity   Months MaxInt32, Days MaxInt32, Micros MaxInt64
+//	-infinity   Months MinInt32, Days MinInt32, Micros MinInt64
+//
+// so no new representation, wire format, or key encoding is needed:
+// those two values are the largest and smallest spans there are, and
+// Cmp, Span and FromSpan order and rebuild them without special cases.
+// The cost is that the two finite values that used to sit there are
+// gone. Input that spells one out exactly reads as the infinity
+// (Postgres does the same, for dump/reload of pre-17 data), and
+// arithmetic whose finite result would land on one fails with
+// ErrOutOfRange instead.
+//
+// Arithmetic on infinities follows the extended reals, with every
+// "infinity − infinity" form (∞ + −∞, ∞ − ∞, ∞ × 0, ∞ / ∞) an
+// ErrOutOfRange, since an interval has nothing like NaN. Timestamp
+// arithmetic treats the timestamp and interval infinities as one family
+// (an infinite timestamp minus a finite one is an infinite interval).
 package interval
 
 import (
@@ -80,6 +102,57 @@ var ErrTimestampOutOfRange = errors.New("timestamp out of range")
 // FromMicros is the interval of a plain microsecond count, with no
 // calendar part.
 func FromMicros(us int64) Interval { return Interval{Micros: us} }
+
+// Infinity and NegInfinity are Postgres 17's 'infinity' and
+// '-infinity' intervals (INTERVAL_NOEND and INTERVAL_NOBEGIN): every
+// field at its maximum, or at its minimum. They are values to compare
+// against and return, not to modify.
+var (
+	Infinity    = Interval{Months: math.MaxInt32, Days: math.MaxInt32, Micros: math.MaxInt64}
+	NegInfinity = Interval{Months: math.MinInt32, Days: math.MinInt32, Micros: math.MinInt64}
+)
+
+// IsFinite reports whether the interval is neither infinity
+// (isfinite(interval), INTERVAL_NOT_FINITE negated). Only the exact
+// all-fields-extreme values are infinite: '2147483647 days' alone is an
+// ordinary interval.
+func (iv Interval) IsFinite() bool { return iv != Infinity && iv != NegInfinity }
+
+// IsInf reports whether the interval is an infinity: +infinity for
+// sign > 0, -infinity for sign < 0, either for sign 0 (the same shape
+// as decimal.Decimal.IsInf and math.IsInf).
+func (iv Interval) IsInf(sign int) bool {
+	switch {
+	case sign > 0:
+		return iv == Infinity
+	case sign < 0:
+		return iv == NegInfinity
+	}
+	return !iv.IsFinite()
+}
+
+// infOf is the infinity with the given sign (+1 or -1).
+func infOf(sign int) Interval {
+	if sign < 0 {
+		return NegInfinity
+	}
+	return Infinity
+}
+
+// sign is interval_sign: the sign of the span, so '1 mon -1 day' is
+// positive and '1 mon -30 days' is zero. The infinities are ±1.
+func (iv Interval) sign() int { return iv.Cmp(Interval{}) }
+
+// finite is the check Postgres 17 adds after every finite computation
+// (INTERVAL_NOT_FINITE(result) → "interval out of range"): a result
+// that happens to equal an infinity's fields is not one, it is an
+// overflow into the reserved values.
+func finite(iv Interval) (Interval, error) {
+	if !iv.IsFinite() {
+		return Interval{}, ErrOutOfRange
+	}
+	return iv, nil
+}
 
 // Span is the interval's position on the comparison line, as a 128-bit
 // two's-complement integer hi:lo: (Months*30 + Days) days in
@@ -158,6 +231,11 @@ func (iv Interval) Cmp(o Interval) int {
 // whose limits are one larger for a negative span (int32 and int64
 // reach -2^31 and -2^63 but only +2^31-1 and +2^63-1), so the most
 // negative interval rebuilds exactly too.
+//
+// The two extreme spans belong to the infinities alone (no other field
+// combination reaches them), and the saturation above rebuilds every
+// field at its limit, so an infinite key decodes back to Infinity or
+// NegInfinity field for field.
 func FromSpan(hi int64, lo uint64) Interval {
 	neg := hi < 0
 	uh, ul := uint64(hi), lo
@@ -205,35 +283,80 @@ func ValidSpan(hi int64, lo uint64) bool {
 	return le(nh, nl, hi, lo) && le(hi, lo, mh, ml)
 }
 
-// Neg is unary minus (interval_um). Negating a field holding its type's
-// minimum overflows.
+// Neg is unary minus (interval_um_internal). The infinities swap.
+// Negating a finite field holding its type's minimum overflows, and so
+// does the one finite value whose negation is +infinity's fields
+// (-2147483647 months -2147483647 days -9223372036854775807 µs).
 func (iv Interval) Neg() (Interval, error) {
+	switch iv {
+	case Infinity:
+		return NegInfinity, nil
+	case NegInfinity:
+		return Infinity, nil
+	}
 	if iv.Months == math.MinInt32 || iv.Days == math.MinInt32 || iv.Micros == math.MinInt64 {
 		return Interval{}, ErrOutOfRange
 	}
-	return Interval{Months: -iv.Months, Days: -iv.Days, Micros: -iv.Micros}, nil
+	return finite(Interval{Months: -iv.Months, Days: -iv.Days, Micros: -iv.Micros})
 }
 
 // Add is field-wise addition (interval_pl); any field overflowing fails.
+// With an infinity, the infinity wins, and ∞ + −∞ fails:
+//
+//	         -inf   finite   +inf
+//	-inf     -inf   -inf     error
+//	finite   -inf   sum      +inf
+//	+inf     error  +inf     +inf
 func (iv Interval) Add(o Interval) (Interval, error) {
+	switch {
+	case iv == NegInfinity:
+		if o == Infinity {
+			return Interval{}, ErrOutOfRange
+		}
+		return NegInfinity, nil
+	case iv == Infinity:
+		if o == NegInfinity {
+			return Interval{}, ErrOutOfRange
+		}
+		return Infinity, nil
+	case !o.IsFinite():
+		return o, nil
+	}
 	m, ok1 := add32(iv.Months, o.Months)
 	d, ok2 := add32(iv.Days, o.Days)
 	us, ok3 := add64(iv.Micros, o.Micros)
 	if !ok1 || !ok2 || !ok3 {
 		return Interval{}, ErrOutOfRange
 	}
-	return Interval{Months: m, Days: d, Micros: us}, nil
+	return finite(Interval{Months: m, Days: d, Micros: us})
 }
 
-// Sub is field-wise subtraction (interval_mi).
+// Sub is field-wise subtraction (interval_mi). Subtracting an infinity
+// gives the opposite infinity, and ∞ − ∞ (either sign) fails.
 func (iv Interval) Sub(o Interval) (Interval, error) {
+	switch {
+	case iv == NegInfinity:
+		if o == NegInfinity {
+			return Interval{}, ErrOutOfRange
+		}
+		return NegInfinity, nil
+	case iv == Infinity:
+		if o == Infinity {
+			return Interval{}, ErrOutOfRange
+		}
+		return Infinity, nil
+	case o == NegInfinity:
+		return Infinity, nil
+	case o == Infinity:
+		return NegInfinity, nil
+	}
 	m, ok1 := sub32(iv.Months, o.Months)
 	d, ok2 := sub32(iv.Days, o.Days)
 	us, ok3 := sub64(iv.Micros, o.Micros)
 	if !ok1 || !ok2 || !ok3 {
 		return Interval{}, ErrOutOfRange
 	}
-	return Interval{Months: m, Days: d, Micros: us}, nil
+	return finite(Interval{Months: m, Days: d, Micros: us})
 }
 
 func add32(a, b int32) (int32, bool) {
@@ -285,15 +408,65 @@ func tsround(x float64) float64 { return math.RoundToEven(float64(x*1e6)) / 1e6 
 // Every float step mirrors timestamp.c's, in the same order, with an
 // explicit float64() around each product so the compiler cannot fuse a
 // multiply-add (Go may on arm64) and round differently from Postgres.
+//
+// The special operands are settled first, in interval_mul's order:
+//
+//	NaN factor                  error (nothing NaN-like to return)
+//	±infinity × 0               error
+//	±infinity × f               the infinity, flipped when f < 0
+//	finite × ±Inf               the infinity of sign(span) × sign(f);
+//	                            a zero-span interval × ±Inf is an error
+//
+// Before Postgres 17 a finite interval times an infinite float failed
+// in the field products; now it is an infinity whose sign is the
+// interval's span sign, so '-1 mon +1 day' × Infinity is -infinity.
 func (iv Interval) Mul(factor float64) (Interval, error) {
+	if math.IsNaN(factor) {
+		return Interval{}, ErrOutOfRange
+	}
+	if !iv.IsFinite() {
+		if factor == 0 {
+			return Interval{}, ErrOutOfRange
+		}
+		if factor < 0 {
+			return iv.Neg()
+		}
+		return iv, nil
+	}
+	if math.IsInf(factor, 0) {
+		s := iv.sign()
+		if s == 0 {
+			return Interval{}, ErrOutOfRange
+		}
+		if factor < 0 {
+			s = -s
+		}
+		return infOf(s), nil
+	}
 	return iv.scale(factor, false, false)
 }
 
 // Div is interval / float8 (interval_div): the same cascade as Mul with
-// division, and division by zero refused.
+// division, and division by zero refused (before anything else, so
+// infinity / 0 is division by zero too). An infinity divided by a
+// finite divisor stays infinite (flipped by a negative one) and
+// ∞ / ±Inf fails; a finite interval over ±Inf goes through the
+// ordinary cascade, whose every field comes out zero.
 func (iv Interval) Div(divisor float64) (Interval, error) {
 	if divisor == 0 {
 		return Interval{}, ErrDivisionByZero
+	}
+	if math.IsNaN(divisor) {
+		return Interval{}, ErrOutOfRange
+	}
+	if !iv.IsFinite() {
+		if math.IsInf(divisor, 0) {
+			return Interval{}, ErrOutOfRange
+		}
+		if divisor < 0 {
+			return iv.Neg()
+		}
+		return iv, nil
 	}
 	return iv.scale(divisor, true, false)
 }
@@ -376,7 +549,9 @@ func (iv Interval) scale(f float64, div, fused bool) (Interval, error) {
 		return Interval{}, ErrOutOfRange
 	}
 	out.Micros = int64(t)
-	return out, nil
+	// A finite product that lands on an infinity's fields overflowed
+	// into the reserved values (interval_mul's last check).
+	return finite(out)
 }
 
 // tmodulo is TMODULO: whole units of u split off t, truncating toward
@@ -387,8 +562,12 @@ func tmodulo(t, u int64) (rest, whole int64) {
 }
 
 // JustifyHours folds whole 24-hour runs of the clock part into days,
-// leaving days and time with one sign (justify_hours).
+// leaving days and time with one sign (justify_hours). An infinity is
+// returned as it is, by all three justify functions.
 func (iv Interval) JustifyHours() (Interval, error) {
+	if !iv.IsFinite() {
+		return iv, nil
+	}
 	out := iv
 	rest, whole := tmodulo(out.Micros, MicrosPerDay)
 	out.Micros = rest
@@ -410,6 +589,9 @@ func (iv Interval) JustifyHours() (Interval, error) {
 // JustifyDays folds whole 30-day runs of days into months, leaving
 // months and days with one sign (justify_days).
 func (iv Interval) JustifyDays() (Interval, error) {
+	if !iv.IsFinite() {
+		return iv, nil
+	}
 	out := iv
 	whole := out.Days / DaysPerMonth
 	out.Days -= whole * DaysPerMonth
@@ -431,6 +613,9 @@ func (iv Interval) JustifyDays() (Interval, error) {
 // JustifyInterval is justify_days and justify_hours together, with every
 // field ending up with one sign (justify_interval).
 func (iv Interval) JustifyInterval() (Interval, error) {
+	if !iv.IsFinite() {
+		return iv, nil
+	}
 	out := iv
 	// Pre-justify days when that keeps the day sum below from
 	// overflowing (same-signed days and time).
@@ -511,5 +696,7 @@ func Make(years, months, weeks, days, hours, mins int64, secs float64) (Interval
 		return Interval{}, ErrOutOfRange
 	}
 	out.Micros = us
-	return out, nil
+	// make_interval never builds an infinity: arguments that add up to
+	// an infinity's fields are out of range (Postgres 17).
+	return finite(out)
 }

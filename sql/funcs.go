@@ -28,6 +28,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -1129,7 +1130,7 @@ func init() {
 			// stays so here: it is the float form callers who want one
 			// can ask for. EXTRACT has its own entry below (N-065).
 			if iv, ok := a[1].(bytdb.Interval); ok {
-				return iv.Part(str(a[0]))
+				return nullIfNoPart(iv.Part(str(a[0])))
 			}
 			micros, ok := a[1].(int64)
 			if !ok {
@@ -1174,7 +1175,7 @@ func init() {
 			return bytdb.TNumeric, nil
 		}, eval: func(a []any) (any, error) {
 			if iv, ok := a[1].(bytdb.Interval); ok {
-				return iv.Extract(str(a[0]))
+				return nullIfNoPart(iv.Extract(str(a[0])))
 			}
 			micros, ok := a[1].(int64)
 			if !ok {
@@ -1225,6 +1226,11 @@ func init() {
 			return bytdb.TString, temporalArg(f, 0)
 		}, eval: func(a []any) (any, error) {
 			if iv, ok := a[0].(bytdb.Interval); ok {
+				// interval_to_char returns NULL for an infinity (Postgres
+				// 17): no template field has a value there.
+				if !iv.IsFinite() {
+					return nil, nil
+				}
 				return toCharInterval(iv, str(a[1]))
 			}
 			micros, ok := a[0].(int64)
@@ -1347,8 +1353,8 @@ func init() {
 			}
 			return interval.Age(t1, t2)
 		}},
-		// isfinite: every Postgres 16 interval is finite; a timestamp or
-		// date is unless it is ±infinity.
+		// isfinite: a timestamp or date is finite unless it is
+		// ±infinity, and since Postgres 17 (N-069) so is an interval.
 		"isfinite": {min: 1, max: 1, typ: func(f *funcCall) (bytdb.ColType, error) {
 			if f.types[0] == bytdb.TInterval {
 				return bytdb.TBool, nil
@@ -1357,6 +1363,9 @@ func init() {
 		}, eval: func(a []any) (any, error) {
 			if us, ok := a[0].(int64); ok {
 				return us != bytdb.TimestampInfinity && us != bytdb.TimestampNegInfinity, nil
+			}
+			if iv, ok := a[0].(bytdb.Interval); ok {
+				return iv.IsFinite(), nil
 			}
 			return true, nil
 		}},
@@ -1518,6 +1527,21 @@ func textOf(v any) string {
 		return `\x` + hex.EncodeToString(x)
 	}
 	return fmt.Sprint(v)
+}
+
+// nullIfNoPart turns interval.ErrNoPart, extract's and date_part's
+// answer for a cyclic unit (minute, month, …) of an infinite interval,
+// into SQL NULL, as Postgres 17 returns there. Any other result passes
+// through. It is generic over the two result types (numeric for
+// EXTRACT, float8 for date_part).
+func nullIfNoPart[T any](v T, err error) (any, error) {
+	if errors.Is(err, interval.ErrNoPart) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return v, nil
 }
 
 // zoneLocation reads AT TIME ZONE's zone: UTC/GMT/Z, an IANA name, or a

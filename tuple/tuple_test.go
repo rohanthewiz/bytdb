@@ -617,6 +617,48 @@ func TestIntervalForms(t *testing.T) {
 	}
 }
 
+// TestIntervalInfinityKeys pins N-069: the infinite intervals need no
+// key form of their own. Their spans are the two extremes, so their keys
+// sort below and above every finite interval (and the other way round
+// in a DESC index), and a key decodes back to the infinity field for
+// field — an index entry's primary key is decoded and re-encoded to
+// find its row, so anything else would lose the row.
+func TestIntervalInfinityKeys(t *testing.T) {
+	ordered := []interval.Interval{
+		interval.NegInfinity,
+		{Months: math.MinInt32, Days: math.MinInt32, Micros: math.MinInt64 + 1}, // the most negative finite interval
+		{Days: -1}, {}, {Months: 1},
+		{Months: math.MaxInt32, Days: math.MaxInt32, Micros: math.MaxInt64 - 1}, // the largest finite one
+		interval.Infinity,
+	}
+	for i := 1; i < len(ordered); i++ {
+		a, _ := Encode(ordered[i-1])
+		b, _ := Encode(ordered[i])
+		if bytes.Compare(a, b) >= 0 {
+			t.Errorf("key of %#v does not sort before %#v", ordered[i-1], ordered[i])
+		}
+		da, _ := AppendDesc(nil, ordered[i-1])
+		db, _ := AppendDesc(nil, ordered[i])
+		if bytes.Compare(da, db) <= 0 {
+			t.Errorf("desc key of %#v does not sort after %#v", ordered[i-1], ordered[i])
+		}
+	}
+	for _, inf := range []interval.Interval{interval.Infinity, interval.NegInfinity} {
+		k, err := Encode(inf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(k)
+		if err != nil || got[0] != inf {
+			t.Errorf("key round trip of %v: %#v %v", inf, got, err)
+		}
+		v, _ := AppendValue(nil, inf)
+		if got, err = Decode(v); err != nil || got[0] != inf {
+			t.Errorf("stored round trip of %v: %#v %v", inf, got, err)
+		}
+	}
+}
+
 // TestCITextForms pins N-053's citext forms: a key holds the lowercase
 // text, so values equal ignoring case are one key and keys order as the
 // values compare; a stored value keeps the case; both decode to

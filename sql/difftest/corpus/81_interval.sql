@@ -143,7 +143,9 @@ select interval '1 day' / 0;
 select interval '1 day' + 1;
 -- @error 42883
 select interval '1 day' * interval '1 day';
--- @error 22008
+-- Postgres 17 (N-069): an infinite timestamp minus a finite one is an
+-- infinite interval (16 refused, 22008). 89_interval_infinity.sql has
+-- the rest of the infinities.
 select timestamptz 'infinity' - timestamptz '2024-01-01 00:00+00';
 -- @error 0A000
 select date_part('dow', interval '1 day');

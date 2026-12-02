@@ -24,6 +24,9 @@ func (iv Interval) String() string { return string(iv.AppendText(nil)) }
 
 // AppendText appends the interval's text to buf.
 func (iv Interval) AppendText(buf []byte) []byte {
+	if !iv.IsFinite() {
+		return appendSpecial(buf, iv)
+	}
 	// interval2itm: years and months from the month count, the clock
 	// split into hours, minutes, seconds and microseconds, every part
 	// truncated toward zero so each keeps the field's sign.
@@ -107,4 +110,14 @@ func appendFraction(buf []byte, us uint64) []byte {
 	}
 	buf = append(buf, '.')
 	return append(buf, d[:n]...)
+}
+
+// appendSpecial is EncodeSpecialInterval: an infinity prints as
+// "infinity" or "-infinity" whatever the IntervalStyle (interval_out
+// checks for one before choosing a style).
+func appendSpecial(buf []byte, iv Interval) []byte {
+	if iv == NegInfinity {
+		return append(buf, "-infinity"...)
+	}
+	return append(buf, "infinity"...)
 }

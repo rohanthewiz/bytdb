@@ -26,6 +26,7 @@ package interval
 // is why the fields are kept apart.
 
 import (
+	"errors"
 	"math"
 	"math/big"
 	"strings"
@@ -121,8 +122,29 @@ func daysIn(y int64, m int) int {
 	return monthDays[0][m-1]
 }
 
-// AddTo is timestamp + interval. Infinite timestamps stay infinite.
+// AddTo is timestamp + interval (timestamp_pl_interval). An infinite
+// interval makes the result the timestamp infinity of its sign, except
+// that it cannot cancel the opposite timestamp infinity:
+//
+//	          -inf iv   finite iv   +inf iv
+//	-inf ts   -inf      -inf        error
+//	finite    -inf      ts + iv     +inf
+//	+inf ts   error     +inf        +inf
+//
+// The error is "timestamp out of range", as in Postgres.
 func AddTo(ts int64, iv Interval) (int64, error) {
+	switch iv {
+	case NegInfinity:
+		if ts == tsInfinity {
+			return 0, ErrTimestampOutOfRange
+		}
+		return tsNegInfinity, nil
+	case Infinity:
+		if ts == tsNegInfinity {
+			return 0, ErrTimestampOutOfRange
+		}
+		return tsInfinity, nil
+	}
 	if !finiteTS(ts) {
 		return ts, nil
 	}
@@ -166,11 +188,18 @@ func AddTo(ts int64, iv Interval) (int64, error) {
 }
 
 // SubFrom is timestamp - interval: the timestamp plus the negated
-// fields (timestamp_mi_interval). The negation is unchecked, as in
-// Postgres 16: a field at its minimum stays there (two's-complement
-// wrap), and an infinite timestamp is returned before it matters.
+// interval (timestamp_mi_interval). Postgres 17 negates with
+// interval_um_internal, which is checked, so an interval with a finite
+// field at its minimum ('-2147483648 days') is "interval out of range"
+// even against an infinite timestamp, where Postgres 16 negated
+// unchecked and returned the infinity. The infinities negate to each
+// other first, so ts - infinity is ts + -infinity.
 func SubFrom(ts int64, iv Interval) (int64, error) {
-	return AddTo(ts, Interval{Months: -iv.Months, Days: -iv.Days, Micros: -iv.Micros})
+	neg, err := iv.Neg()
+	if err != nil {
+		return 0, err
+	}
+	return AddTo(ts, neg)
 }
 
 // fromCivil builds a timestamp from a date and a time of day, failing
@@ -188,10 +217,19 @@ func fromCivil(y int64, m, d int, tod int64) (int64, bool) {
 
 // Between is timestamp - timestamp (timestamp_mi): the difference as
 // days and clock time (justify_hours), never months, since the
-// difference's month count is not well defined. Infinite operands fail.
+// difference's month count is not well defined.
+//
+// An infinite operand gives an infinite interval (Postgres 17; 16
+// refused with "cannot subtract infinite timestamps"), and the two
+// cases that amount to ∞ − ∞ are "interval out of range":
+//
+//	t1 \ t2   -inf    finite   +inf
+//	-inf      error   -inf     -inf
+//	finite    +inf    t1-t2    -inf
+//	+inf      +inf    +inf     error
 func Between(t1, t2 int64) (Interval, error) {
-	if !finiteTS(t1) || !finiteTS(t2) {
-		return Interval{}, errInfiniteSub
+	if inf, ok, err := infiniteDiff(t1, t2); ok {
+		return inf, err
 	}
 	d, ok := sub64(t1, t2)
 	if !ok {
@@ -200,13 +238,29 @@ func Between(t1, t2 int64) (Interval, error) {
 	return Interval{Micros: d}.JustifyHours()
 }
 
-// errInfiniteSub is Postgres's wording for timestamp - timestamp with
-// an infinite side (22008).
-var errInfiniteSub = errorString("cannot subtract infinite timestamps")
-
-type errorString string
-
-func (e errorString) Error() string { return string(e) }
+// infiniteDiff is the infinity table timestamp_mi and timestamp_age
+// share: when either timestamp is infinite (ok), the interval t1 - t2
+// is, or the pair is ∞ − ∞ and the result is ErrOutOfRange. A finite
+// pair reports !ok and leaves the arithmetic to the caller.
+func infiniteDiff(t1, t2 int64) (iv Interval, ok bool, err error) {
+	switch {
+	case t1 == tsNegInfinity:
+		if t2 == tsNegInfinity {
+			return Interval{}, true, ErrOutOfRange
+		}
+		return NegInfinity, true, nil
+	case t1 == tsInfinity:
+		if t2 == tsInfinity {
+			return Interval{}, true, ErrOutOfRange
+		}
+		return Infinity, true, nil
+	case t2 == tsNegInfinity:
+		return Infinity, true, nil
+	case t2 == tsInfinity:
+		return NegInfinity, true, nil
+	}
+	return Interval{}, false, nil
+}
 
 // tm is a broken-down timestamp (pg_tm plus fsec).
 type tm struct {
@@ -216,20 +270,12 @@ type tm struct {
 	usec           int64
 }
 
-// pgEpochDays is the days from 1970-01-01 to 2000-01-01, Postgres's
-// timestamp epoch.
-const pgEpochDays = 10957
-
+// breakDown is timestamp2tm for a finite timestamp. (Postgres 16's
+// age() also broke 'infinity' down, as the raw int64 it stores; since
+// Postgres 17 age() settles the infinities before breaking anything
+// down, and so does Age.)
 func breakDown(ts int64) tm {
 	days, tod := splitTS(ts)
-	if ts == tsInfinity {
-		// Postgres 16's age() breaks 'infinity' down as the raw int64 it
-		// stores, MaxInt64 microseconds after 2000-01-01 (a date in
-		// 294277 AD), rather than refusing it. bytdb's sentinel is
-		// MaxInt64 after 1970, so reinterpret it on Postgres's epoch.
-		days, tod = splitTS(ts)
-		days += pgEpochDays
-	}
 	y, m, d := civil(days)
 	return tm{
 		year: y, mon: m, mday: d,
@@ -243,13 +289,12 @@ func breakDown(ts int64) tm {
 // Age is age(t1, t2): the difference as years, months, days and clock,
 // field by field like a hand subtraction with borrows, so
 // age('2024-03-31', '2024-02-29') is '1 mon 2 days' rather than a day
-// count (timestamp_age). -infinity is out of range; +infinity is read
-// the way Postgres 16 reads it (see breakDown).
+// count (timestamp_age). Infinite timestamps give infinite intervals
+// by the same table as Between (Postgres 17; 16 refused -infinity and
+// read +infinity as a date in 294277 AD).
 func Age(t1, t2 int64) (Interval, error) {
-	// -infinity has no broken-down form in Postgres (its Julian day is
-	// negative); +infinity does, see breakDown.
-	if t1 == tsNegInfinity || t2 == tsNegInfinity {
-		return Interval{}, ErrTimestampOutOfRange
+	if inf, ok, err := infiniteDiff(t1, t2); ok {
+		return inf, err
 	}
 	a, b := breakDown(t1), breakDown(t2)
 	usec := a.usec - b.usec
@@ -295,13 +340,14 @@ func Age(t1, t2 int64) (Interval, error) {
 	if flip {
 		usec, sec, min, hour, mday, mon, year = -usec, -sec, -min, -hour, -mday, -mon, -year
 	}
-	// itm2interval
+	// itm2interval, which since Postgres 17 also refuses a result that
+	// lands on an infinity's fields.
 	months := year*MonthsPerYear + mon
 	if months > math.MaxInt32 || months < math.MinInt32 || mday > math.MaxInt32 || mday < math.MinInt32 {
 		return Interval{}, ErrOutOfRange
 	}
 	us := usec + sec*MicrosPerSecond + min*MicrosPerMinute + hour*MicrosPerHour
-	return Interval{Months: int32(months), Days: int32(mday), Micros: us}, nil
+	return finite(Interval{Months: int32(months), Days: int32(mday), Micros: us})
 }
 
 // canonUnit maps a units word to its canonical name the way Postgres
@@ -404,10 +450,74 @@ func (iv Interval) parts() (year, mon, mday, hour, min, sec, usec int64) {
 	return
 }
 
+// ErrNoPart is Extract's and Part's answer for a unit an infinite
+// interval has no value in: the units that cycle (microseconds through
+// minutes, month, quarter) cannot say where infinity falls in their
+// cycle. SQL renders it as NULL, as Postgres 17 returns NULL there.
+var ErrNoPart = errors.New("interval unit has no value for an infinite interval")
+
+// reservedWords are DecodeSpecial's RESERV entries, other than epoch:
+// words that are no unit for a finite interval ("not recognized"), but
+// that Postgres 17's NonFiniteIntervalPart, which accepts any RESERV
+// word as a unit kind, refuses as "not supported" instead.
+var reservedWords = map[string]bool{
+	"-infinity": true, "+infinity": true, "infinity": true, "allballs": true,
+	"now": true, "today": true, "tomorrow": true, "yesterday": true,
+}
+
+// infinitePart is NonFiniteIntervalPart: extract's and date_part's
+// answer for an infinite interval (Postgres 17). It returns the sign of
+// the result, ±1 for a unit that grows without bound with the interval
+// (hours, days, years and up, epoch), 0 when the unit cycles (the
+// result is NULL), or the unit's refusal.
+//
+//	unit                                        +infinity   -infinity
+//	hour day year decade century millennium     +Infinity   -Infinity
+//	  epoch
+//	microseconds milliseconds second minute     NULL        NULL
+//	  month quarter
+//	week, timezone, dow, doy, …                 0A000 "not supported"
+//	unknown word                                22023 "not recognized"
+func (iv Interval) infinitePart(unitText string) (int, error) {
+	lower := strings.ToLower(unitText)
+	u := canonUnit(unitText, true)
+	switch u {
+	case "microseconds", "milliseconds", "second", "minute", "month", "quarter":
+		return 0, nil
+	case "hour", "day", "year", "decade", "century", "millennium", "epoch":
+		if iv == NegInfinity {
+			return -1, nil
+		}
+		return 1, nil
+	case "":
+		w := lower
+		if len(w) > tokMaxLen {
+			w = w[:tokMaxLen]
+		}
+		if reservedWords[w] {
+			return 0, &UnitError{Unit: lower, Supported: true}
+		}
+		return 0, &UnitError{Unit: lower}
+	}
+	return 0, &UnitError{Unit: lower, Supported: true}
+}
+
 // Extract is EXTRACT(unit FROM interval) — Postgres 14+'s numeric
 // result. The fields come from the interval as stored (no
-// justification): extract(hour from '36 hours') is 36.
+// justification): extract(hour from '36 hours') is 36. An infinite
+// interval gives ±Infinity for the units that grow with it and
+// ErrNoPart (NULL) for those that cycle; see infinitePart.
 func (iv Interval) Extract(unitText string) (decimal.Decimal, error) {
+	if !iv.IsFinite() {
+		s, err := iv.infinitePart(unitText)
+		if err != nil {
+			return decimal.Decimal{}, err
+		}
+		if s == 0 {
+			return decimal.Decimal{}, ErrNoPart
+		}
+		return decimal.Inf(s), nil
+	}
 	u := canonUnit(unitText, true)
 	year, mon, mday, hour, min, sec, usec := iv.parts()
 	switch u {
@@ -460,8 +570,19 @@ func decN(coef int64, scale int32) decimal.Decimal {
 
 // Part is date_part(unit, interval): Extract's value as a float8, with
 // Postgres's own float formulas (they can differ from the numeric
-// result in the last bit).
+// result in the last bit). An infinite interval gives ±Inf or
+// ErrNoPart, as Extract does.
 func (iv Interval) Part(unitText string) (float64, error) {
+	if !iv.IsFinite() {
+		s, err := iv.infinitePart(unitText)
+		if err != nil {
+			return 0, err
+		}
+		if s == 0 {
+			return 0, ErrNoPart
+		}
+		return math.Inf(s), nil
+	}
 	u := canonUnit(unitText, true)
 	_, _, _, _, _, sec, usec := iv.parts()
 	switch u {
@@ -486,8 +607,14 @@ func (iv Interval) Part(unitText string) (float64, error) {
 }
 
 // Trunc is date_trunc(unit, interval): every field below the unit
-// zeroed, from the stored fields (interval_trunc).
+// zeroed, from the stored fields (interval_trunc). An infinity is
+// returned as it is, before the unit is even read, so
+// date_trunc('bogus', 'infinity'::interval) is infinity, not an error
+// (Postgres 17's order).
 func (iv Interval) Trunc(unitText string) (Interval, error) {
+	if !iv.IsFinite() {
+		return iv, nil
+	}
 	u := canonUnit(unitText, false)
 	year, mon, mday, hour, min, sec, usec := iv.parts()
 	switch u {
@@ -532,12 +659,13 @@ func (iv Interval) Trunc(unitText string) (Interval, error) {
 		}
 		return Interval{}, e
 	}
+	// itm2interval, with Postgres 17's refusal of an infinity's fields.
 	months := year*MonthsPerYear + mon
 	if months > math.MaxInt32 || months < math.MinInt32 {
 		return Interval{}, ErrOutOfRange
 	}
-	return Interval{
+	return finite(Interval{
 		Months: int32(months), Days: int32(mday),
 		Micros: usec + sec*MicrosPerSecond + min*MicrosPerMinute + hour*MicrosPerHour,
-	}, nil
+	})
 }

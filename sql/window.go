@@ -1191,9 +1191,39 @@ func newRangeTest(base, off any, sub, less bool) rangeTest {
 			}
 		}
 		return rt
+	case bytdb.Interval:
+		// Postgres 17's in_range_timestamp_interval and
+		// in_range_interval_interval: +infinity PRECEDING from a
+		// +infinity key, or FOLLOWING from a -infinity key, would be
+		// ∞ − ∞ (an error in the arithmetic), so like the float case it
+		// takes in every key. (A -infinity offset never gets here:
+		// rangeOffset refuses a negative size.)
+		if o.IsInf(1) && infiniteKey(base, sub) {
+			rt.kind = rtAllIn
+			return rt
+		}
 	}
 	rt.kind, rt.t = rtPlain, rangeThreshold(base, off, sub)
 	return rt
+}
+
+// infiniteKey reports whether a timestamp, date or interval key is the
+// infinity an infinite offset cannot move away from: +infinity when the
+// offset is subtracted (sub), -infinity when it is added.
+func infiniteKey(base any, sub bool) bool {
+	switch b := base.(type) {
+	case int64: // a timestamp or date, as microseconds
+		if sub {
+			return b == bytdb.TimestampInfinity
+		}
+		return b == bytdb.TimestampNegInfinity
+	case bytdb.Interval:
+		if sub {
+			return b.IsInf(1)
+		}
+		return b.IsInf(-1)
+	}
+	return false
 }
 
 // in reports whether key (non-NULL) passes the test.
@@ -1341,10 +1371,16 @@ func rangeThreshold(v, off any, sub bool) any {
 // a timestamp key moves on the calendar (timestamp ± interval), an
 // interval key by interval arithmetic. A threshold that leaves its
 // type's range lies past every key, and saturates to the extreme on
-// that side (±Inf against a timestamp's int64, the extreme interval
+// that side (±Inf against a timestamp's int64, the interval infinity
 // against an interval), as the integer path does; Postgres raises
 // "out of range" there instead. An infinite timestamp key stays
 // infinite, so it is within any distance of its own infinity.
+//
+// Infinite offsets and keys (N-069) go through the same arithmetic,
+// which follows Postgres 17: a finite key ± infinity is that infinity,
+// and an infinite key keeps its sign. The one ∞ − ∞ case that
+// arithmetic refuses, Postgres answers "every key", and newRangeTest
+// catches it before this runs.
 func intervalThreshold(v any, off bytdb.Interval, sub bool) any {
 	switch x := v.(type) {
 	case int64:
@@ -1372,9 +1408,9 @@ func intervalThreshold(v any, off bytdb.Interval, sub bool) any {
 		}
 		if err != nil {
 			if sub {
-				return bytdb.Interval{Months: math.MinInt32, Days: math.MinInt32, Micros: math.MinInt64}
+				return interval.NegInfinity
 			}
-			return bytdb.Interval{Months: math.MaxInt32, Days: math.MaxInt32, Micros: math.MaxInt64}
+			return interval.Infinity
 		}
 		return t
 	}

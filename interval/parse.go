@@ -1,6 +1,6 @@
 package interval
 
-// parse.go: interval input, Postgres 16's interval_in.
+// parse.go: interval input, Postgres 17's interval_in.
 //
 // Postgres reads an interval in two passes, and so does Parse:
 //
@@ -30,11 +30,16 @@ package interval
 // Anything that tokenizes but does not decode is retried as ISO 8601
 // ('P1Y2M3DT4H5M6S', or the alternative 'P0001-02-03T04:05:06').
 //
-// The quirks are Postgres's and are kept: "ago" negates everything and
-// may repeat, a clock field overwrites (rather than adds to) clock time
-// that a fractional day put there ('01:00 1.5 days' is 1 day 01:00:00),
-// and unit names are matched on their first 10 characters
-// ('2 millisecondsxx' is 2 ms).
+// The quirks are Postgres's and are kept: "ago" (only as the last
+// field) negates everything, a clock field overwrites (rather than adds
+// to) clock time that a fractional day put there ('01:00 1.5 days' is
+// 1 day 01:00:00), and unit names are matched on their first 10
+// characters ('2 millisecondsxx' is 2 ms).
+//
+// 'infinity', '+infinity' and '-infinity' (any case, '@' or spaces
+// around them) are the infinite intervals (Postgres 17). They must be
+// the last field, and nothing that claims a date or clock field may
+// come before them, which in practice makes them the whole input.
 
 import (
 	"errors"
@@ -89,10 +94,12 @@ func ParseTypmodStyle(s string, typmod int32, st Style) (Interval, error) {
 	}
 	var itm itmIn
 	err := errBadFormat
+	dtype := 0 // DecodeInterval's dtype: 0 a finite delta, ±1 an infinity
 	if fields, ok := tokenize(s); ok {
-		err = decode(fields, rng, st == StyleSQLStandard && leadingSignOnly(fields), &itm)
+		dtype, err = decode(fields, rng, st == StyleSQLStandard && leadingSignOnly(fields), &itm)
 	}
 	if err == errBadFormat {
+		dtype = 0
 		itm = itmIn{}
 		err = decodeISO8601(s, &itm)
 	}
@@ -103,6 +110,15 @@ func ParseTypmodStyle(s string, typmod int32, st Style) (Interval, error) {
 	default:
 		return Interval{}, &InputError{Kind: ErrSyntax, Input: s}
 	}
+	if dtype != 0 {
+		// DTK_LATE / DTK_EARLY: the infinity itself, which no type
+		// modifier changes.
+		return infOf(dtype), nil
+	}
+	// itmin2interval. Fields that spell out an infinity's exact values
+	// ('2147483647 months 2147483647 days 9223372036854775807 us') are
+	// that infinity, not an error: Postgres 17 accepts them so that
+	// dumps from 16, where those were finite, still load.
 	iv, ok := itm.interval()
 	if !ok {
 		return Interval{}, ErrOutOfRange
@@ -373,6 +389,11 @@ const (
 	uMillennium
 	uQuarter  // a unit for extract and date_trunc, not for interval input
 	uTimezone // likewise ("timezone", "timezone_h", "timezone_m"): never valid for interval
+	// uDateField is a date-only unit word from the date keyword table
+	// (dow, doy, isodow, isoyear, julian, j, jd), which Postgres 17's
+	// DecodeInterval accepts as a unit kind (DecodeSpecial) and then
+	// cannot apply to any number.
+	uDateField
 )
 
 // Field mask bits, Postgres's DTK_M(field) values.
@@ -391,6 +412,7 @@ const (
 	mMillennium  = 1 << 27
 	mAllSecs     = mSecond | mMillisecond | mMicrosecond
 	mTime        = mHour | mMinute | mAllSecs
+	mDate        = mYear | mMonth | mDay // DTK_DATE_M; week, decade, century and millennium are not in it
 )
 
 // unitWords is Postgres's deltatktbl, the words DecodeInterval knows.
@@ -422,6 +444,43 @@ func lookupUnit(w string) (unit, bool) {
 	return u, ok
 }
 
+// specialKind is what a word that is no interval unit means to Postgres
+// 17's DecodeInterval, which looks it up in the date keyword table
+// (DecodeSpecial) before giving up on it. Postgres 16 gave up at once.
+type specialKind uint8
+
+const (
+	spNone        specialKind = iota // not a keyword, or one with no interval meaning: bad format
+	spIgnore                         // IGNORE_DTF ("at", "on"): skipped
+	spUnit                           // UNITS: a unit kind (only "mm", minutes, applies to a number)
+	spInfinity                       // RESERV DTK_LATE: "infinity", "+infinity"
+	spNegInfinity                    // RESERV DTK_EARLY: "-infinity"
+)
+
+// lookupSpecial is DecodeSpecial restricted to the entries that matter
+// to interval input. The date keyword table's other words (month and
+// day names, am/pm, ad/bc, now, today, epoch, allballs …) are bad
+// format there, as they are here. Words resolve on their first 10
+// characters, as units do.
+func lookupSpecial(w string) (unit, specialKind) {
+	if len(w) > tokMaxLen {
+		w = w[:tokMaxLen]
+	}
+	switch w {
+	case "at", "on":
+		return uNone, spIgnore
+	case "mm":
+		return uMinute, spUnit
+	case "dow", "doy", "isodow", "isoyear", "j", "jd", "julian":
+		return uDateField, spUnit
+	case "infinity", "+infinity":
+		return uNone, spInfinity
+	case "-infinity":
+		return uNone, spNegInfinity
+	}
+	return uNone, spNone
+}
+
 // leadingSignOnly is DecodeInterval's force_negative test for the
 // sql_standard style: the first field starts with '-' and no later
 // field carries a sign of its own. Postgres looks only at each field's
@@ -440,7 +499,20 @@ func leadingSignOnly(fields []field) bool {
 }
 
 // decode is DecodeInterval: fields right to left, each number scaled
-// by the unit to its right.
+// by the unit to its right. It returns dtype, 0 for an ordinary
+// interval (in itm) or ±1 for 'infinity' / '-infinity'.
+//
+// Postgres 17 changed three things about the words, all ported:
+//
+//   - A unit word must be used by a number or clock to its left before
+//     the next word, and the leftmost word must be used too: '1 hours
+//     days' and 'hours 1 day' are bad format (Postgres 16 let a later
+//     word replace an unused one, and ignored a dangling one).
+//   - "ago" must be the last field: '1 day ago ago' and '1 ago day' are
+//     bad format (16 allowed it to repeat).
+//   - A word that is no unit is looked up among the date keywords
+//     (lookupSpecial): "at" and "on" are skipped ('1 day at' is a day),
+//     "mm" means minutes, and the infinities are read.
 //
 // forceNeg is the sql_standard reading (see leadingSignOnly). As in
 // Postgres 15+, it is applied to each field as that field is decoded,
@@ -450,24 +522,32 @@ func leadingSignOnly(fields []field) bool {
 // totals would give -1 day -10:00:00. A clock field overwrites the
 // microseconds (see decodeTimeForInterval), so negating itm.usec right
 // after one negates exactly that field.
-func decode(fields []field, rng int32, forceNeg bool, itm *itmIn) error {
+func decode(fields []field, rng int32, forceNeg bool, itm *itmIn) (dtype int, err error) {
 	isBefore := false
 	fmask := 0
 	typ := uNone
-	for i := len(fields) - 1; i >= 0; i-- {
+	// pendingUnit is Postgres 17's parsing_unit_val: a unit word has
+	// been read and no number or clock to its left has used it yet.
+	pendingUnit := false
+	last := len(fields) - 1
+	for i := last; i >= 0; i-- {
 		f := fields[i]
 		tmask := 0
+	field:
 		switch f.t {
 		case ftTime:
 			m, err := decodeTimeForInterval(f.s, rng, itm)
 			if err != nil {
-				return err
+				return 0, err
 			}
 			if forceNeg && itm.usec > 0 {
 				itm.usec = -itm.usec
 			}
 			tmask = m
 			typ = uDay // a bare number left of a clock is days: '3 04:05'
+			// A clock "uses" a pending unit word without reading it, so
+			// '01:00 hours' is an hour in Postgres 17 as it was in 16.
+			pendingUnit = false
 		case ftTZ, ftDate, ftNumber:
 			if f.t == ftTZ && strings.IndexByte(f.s[1:], ':') >= 0 {
 				// A signed clock ('-02:00'): as ftTime, then the sign.
@@ -475,7 +555,7 @@ func decode(fields []field, rng int32, forceNeg bool, itm *itmIn) error {
 				if m, err := decodeTimeForInterval(f.s[1:], rng, itm); err == nil {
 					if f.s[0] == '-' {
 						if itm.usec == math.MinInt64 {
-							return errFieldOverflow
+							return 0, errFieldOverflow
 						}
 						itm.usec = -itm.usec
 					}
@@ -484,6 +564,7 @@ func decode(fields []field, rng int32, forceNeg bool, itm *itmIn) error {
 					}
 					tmask = m
 					typ = uDay
+					pendingUnit = false
 					break
 				}
 				itm.usec = saved
@@ -493,43 +574,79 @@ func decode(fields []field, rng int32, forceNeg bool, itm *itmIn) error {
 			}
 			m, err := decodeNumber(f.s, &typ, forceNeg, itm)
 			if err != nil {
-				return err
+				return 0, err
 			}
 			tmask = m
+			pendingUnit = false
 		case ftString, ftSpecial:
-			// Postgres 16 keeps no state between unit words: a later
-			// (leftward) word simply replaces an unused one ('1 hours
-			// days' is one hour), and a word with no number is ignored
-			// ('hours 1 day' is one day). Postgres 17 rejects both.
+			// Two unit words in a row: the right one was never used.
+			if pendingUnit {
+				return 0, errBadFormat
+			}
 			u, ok := lookupUnit(f.s)
 			if !ok {
-				return errBadFormat
+				var sp specialKind
+				u, sp = lookupSpecial(f.s)
+				switch sp {
+				case spIgnore:
+					continue // "at", "on": not a field at all
+				case spUnit:
+					// A unit kind like any other; below.
+				case spInfinity, spNegInfinity:
+					// Only as the last field. It claims every date and
+					// clock field, so a number or clock with any of those
+					// units to its left conflicts with it (a week, decade,
+					// century or millennium claims none of them, and so
+					// '1 week infinity' is still infinity, as in
+					// Postgres). typ uAgo makes a bare number to its left
+					// bad format, as Postgres's leftover RESERV type does.
+					if i != last {
+						return 0, errBadFormat
+					}
+					dtype = 1
+					if sp == spNegInfinity {
+						dtype = -1
+					}
+					tmask = mDate | mTime
+					typ = uAgo
+					break field // on to the field-mask check
+				default:
+					return 0, errBadFormat
+				}
 			}
 			if u == uAgo {
+				// "ago" ends the input or the input is bad.
+				if i != last {
+					return 0, errBadFormat
+				}
 				isBefore = true
 				typ = uAgo
 			} else {
 				typ = u
+				pendingUnit = true
 			}
 		default:
-			return errBadFormat
+			return 0, errBadFormat
 		}
 		if tmask&fmask != 0 {
-			return errBadFormat
+			return 0, errBadFormat
 		}
 		fmask |= tmask
 	}
 	if fmask == 0 {
-		return errBadFormat // no number or clock at all: 'day', 'ago'
+		return 0, errBadFormat // no number or clock at all: 'day', 'ago'
+	}
+	if pendingUnit {
+		return 0, errBadFormat // a unit word with nothing to its left: 'hours 1 day'
 	}
 	if isBefore {
 		if itm.usec == math.MinInt64 || itm.mday == math.MinInt32 ||
 			itm.mon == math.MinInt32 || itm.years == math.MinInt32 {
-			return errFieldOverflow
+			return 0, errFieldOverflow
 		}
 		itm.usec, itm.mday, itm.mon, itm.years = -itm.usec, -itm.mday, -itm.mon, -itm.years
 	}
-	return nil
+	return dtype, nil
 }
 
 // rangeUnit is the unit of a bare number when no unit word applies: the

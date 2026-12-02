@@ -129,12 +129,14 @@ jobs:
           go test -count=1 ./...
 
   # Differential tests against a real Postgres (deep-look plan D-02).
+  # The corpus targets Postgres 17 since next-list N-069 (infinite
+  # intervals); it targeted 16 before.
   difftest:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: postgres:17
         env:
           POSTGRES_PASSWORD: postgres
         ports:

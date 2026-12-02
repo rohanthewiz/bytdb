@@ -1,7 +1,8 @@
 package sql
 
 // N-053: interval through the SQL layer, for what the difftest corpus
-// (corpus/81_interval.sql, checked against Postgres 16) does not reach:
+// (corpus/81_interval.sql, checked against Postgres 17 since N-069)
+// does not reach:
 // type modifiers applied to INSERT, UPDATE and DEFAULT text, ALTER
 // COLUMN TYPE with and without USING, Go Interval parameters, EXPLAIN's
 // rendering of an interval bound, result typing, and named-argument
