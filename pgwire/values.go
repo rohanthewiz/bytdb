@@ -92,6 +92,51 @@ func oidForType(t bytdb.ColType) uint32 {
 	return oidText
 }
 
+// typeForOID is the bytdb column type a parameter OID decodes to (see
+// decodeParamStyle), or "" for an OID this server does not type: 0
+// (unspecified) and the OIDs it reads as text, varchar among them. A
+// bound value travels with this type (sql.TypedArg) so that a
+// timestamp, decoded to int64 microseconds, binds as a timestamp and
+// not as the bigint its Go kind says (N-078). Several OIDs share a
+// type, as they share a decoding: int2/int4/int8 are all TInt.
+func typeForOID(oid uint32) bytdb.ColType {
+	switch oid {
+	case oidBool:
+		return bytdb.TBool
+	case oidInt2, oidInt4, oidInt8:
+		return bytdb.TInt
+	case oidFloat4, oidFloat8:
+		return bytdb.TFloat
+	case oidBytea:
+		return bytdb.TBytes
+	case oidText:
+		return bytdb.TString
+	case oidTimestamp, oidTimestamptz:
+		return bytdb.TTimestamp
+	case oidDate:
+		return bytdb.TDate
+	case oidUUID:
+		return bytdb.TUUID
+	case oidTextArray:
+		return bytdb.TTextArray
+	case oidJSON, oidJSONB:
+		return bytdb.TJSONB
+	case oidNumeric:
+		return bytdb.TNumeric
+	case oidInterval:
+		return bytdb.TInterval
+	case oidMoney:
+		return bytdb.TMoney
+	case bytdb.CITextOID:
+		return bytdb.TCIText
+	case oidBit:
+		return bytdb.TBit
+	case oidVarBit:
+		return bytdb.TVarBit
+	}
+	return ""
+}
+
 // typeSize is pg_type.typlen for RowDescription: fixed width in
 // bytes, or -1 for variable.
 func typeSize(t bytdb.ColType) int {

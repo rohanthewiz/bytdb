@@ -6,6 +6,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/rohanthewiz/bytdb"
@@ -159,10 +160,117 @@ func noteExprVals(e Expr, note func(any)) {
 	})
 }
 
+// TypedArg is a statement argument with a declared SQL type, for a
+// value whose Go kind cannot say what it is. The wire protocol decodes
+// a timestamptz parameter to int64 microseconds and a date to int64 days
+// (their runtime forms), and a bare int64 binds as bigint: extract(epoch
+// from $1) then failed with 42883 function extract(unknown, bigint) even
+// though Describe had told the client $1 was a timestamp (N-078). A
+// TypedArg keeps the type with the value, so the placeholder binds as a
+// literal of that type, as Postgres types a parameter by its declaration
+// and never by its value.
+//
+// Val is first normalized as a plain argument is (an int becomes int64,
+// a [16]byte a uuid's []byte), then must be Type's runtime form:
+//
+//	Type                   Val
+//	TInt                   int64
+//	TFloat                 float64
+//	TNumeric               bytdb.Decimal
+//	TBool                  bool
+//	TBytes                 []byte
+//	TUUID                  []byte, 16 bytes
+//	TTimestamp             int64 microseconds since the Unix epoch, or a time.Time
+//	TDate                  int64 days since the Unix epoch, or a time.Time (its UTC day)
+//	TInterval              bytdb.Interval
+//	TCIText                bytdb.CIText
+//	TBit, TVarBit          string of '0'/'1' (bytdb.ParseBits's form)
+//
+// or nil, a NULL of that type. Any other pairing is an error.
+//
+// Text-form types (text, jsonb, money, text[]) and types outside the
+// table do not fix a type: their values are text, which bytdb reads
+// as an untyped literal that adapts to its context, as a quoted string
+// does ('2024-01-01' compared with a date column is a date). That is
+// more lenient than Postgres, which refuses timestamp > text for a
+// parameter declared text, and drivers that declare every string as
+// text or varchar (Npgsql, JDBC's setString) rely on it.
+type TypedArg struct {
+	Val  any
+	Type bytdb.ColType
+}
+
+// fixesType reports whether a declared parameter type t fixes the
+// placeholder's type (see TypedArg). A positive list, so a type added
+// later stays untyped until its runtime form is listed in
+// declaredValue.
+func fixesType(t bytdb.ColType) bool {
+	switch t {
+	case bytdb.TInt, bytdb.TFloat, bytdb.TNumeric, bytdb.TBool, bytdb.TBytes,
+		bytdb.TUUID, bytdb.TTimestamp, bytdb.TDate, bytdb.TInterval,
+		bytdb.TCIText, bytdb.TBit, bytdb.TVarBit:
+		return true
+	}
+	return false
+}
+
+// declaredValue checks a normalized argument v against its declared
+// type t and returns the value with the type it binds as: t when t
+// fixes a type, "" (untyped, as a plain argument) when it does not.
+// A time.Time converts to a timestamp's microseconds or a date's day
+// number, as coerceLit converts one for a column of that type.
+func declaredValue(v any, t bytdb.ColType) (any, bytdb.ColType, error) {
+	if !fixesType(t) {
+		return v, "", nil
+	}
+	if v == nil {
+		return nil, t, nil // a typed NULL: select $1 is still a t column
+	}
+	fits := false
+	switch t {
+	case bytdb.TInt:
+		_, fits = v.(int64)
+	case bytdb.TFloat:
+		_, fits = v.(float64)
+	case bytdb.TNumeric:
+		_, fits = v.(bytdb.Decimal)
+	case bytdb.TBool:
+		_, fits = v.(bool)
+	case bytdb.TBytes:
+		_, fits = v.([]byte)
+	case bytdb.TUUID:
+		b, ok := v.([]byte)
+		fits = ok && len(b) == 16
+	case bytdb.TTimestamp, bytdb.TDate:
+		switch x := v.(type) {
+		case int64:
+			fits = true
+		case time.Time:
+			cv, err := coerceLit(x, t)
+			return cv, t, err
+		}
+	case bytdb.TInterval:
+		_, fits = v.(bytdb.Interval)
+	case bytdb.TCIText:
+		_, fits = v.(bytdb.CIText)
+	case bytdb.TBit, bytdb.TVarBit:
+		s, ok := v.(string)
+		fits = ok && strings.Trim(s, "01") == ""
+	}
+	if !fits {
+		return nil, "", serr.New("parameter value does not fit its declared type",
+			"type", pgTypeName(t), "value", fmt.Sprintf("%T", v))
+	}
+	return v, t, nil
+}
+
 // bindParams replaces every $n placeholder with args[n-1]. It returns
 // a copy and leaves the parsed statement untouched, so a prepared
 // statement re-binds cleanly on every execution; a statement with no
 // placeholders passes through as is.
+//
+// A TypedArg binds its value with its declared type (see binder.lit);
+// any other argument binds untyped, its Go kind being its type.
 func bindParams(st Statement, args []any) (Statement, error) {
 	n := numParams(st)
 	if len(args) != n {
@@ -172,15 +280,61 @@ func bindParams(st Statement, args []any) (Statement, error) {
 	if n == 0 {
 		return st, nil
 	}
-	vals := make([]any, len(args))
+	b := &binder{vals: make([]any, len(args))}
 	for i, a := range args {
-		v, err := bindArg(a)
+		var (
+			v   any
+			t   bytdb.ColType
+			err error
+		)
+		if ta, ok := a.(TypedArg); ok {
+			if v, err = bindArg(ta.Val); err == nil {
+				v, t, err = declaredValue(v, ta.Type)
+			}
+		} else {
+			v, err = bindArg(a)
+		}
 		if err != nil {
 			return nil, serr.Wrap(err, "param", fmt.Sprintf("$%d", i+1))
 		}
-		vals[i] = v
+		b.vals[i] = v
+		if t != "" {
+			// Allocated on the first typed argument only: the embedded
+			// API's plain arguments never pay for it.
+			if b.typs == nil {
+				b.typs = make([]bytdb.ColType, len(args))
+			}
+			b.typs[i] = t
+		}
 	}
-	b := &binder{vals: vals}
+	return b.bind(st)
+}
+
+// declareParams returns st with its placeholders typed by declared
+// types (types[i] is $i+1's; "" or a missing entry leaves it untyped),
+// still as placeholders: Describe types the result so that select $1
+// declared timestamptz describes a timestamptz column, as the bound
+// statement will execute. Only types that fix a type count (fixesType);
+// with none, st comes back as is.
+func declareParams(st Statement, n int, types []bytdb.ColType) (Statement, error) {
+	b := &binder{vals: make([]any, n), keep: true}
+	for i := range n {
+		b.vals[i] = Param(i + 1)
+		if i < len(types) && fixesType(types[i]) {
+			if b.typs == nil {
+				b.typs = make([]bytdb.ColType, n)
+			}
+			b.typs[i] = types[i]
+		}
+	}
+	if b.typs == nil {
+		return st, nil
+	}
+	return b.bind(st)
+}
+
+// bind clones st with its placeholders substituted from b.
+func (b *binder) bind(st Statement) (Statement, error) {
 	// Every arm assigns into out rather than returning, so the one
 	// error check below covers them all: a bad LIMIT/OFFSET value can
 	// surface from any statement shape (a subquery deep inside an
@@ -244,7 +398,7 @@ func bindParams(st Statement, args []any) (Statement, error) {
 	case *Select:
 		out = bindSelect(s, b)
 	case *Explain:
-		inner, err := bindParams(s.Stmt, args)
+		inner, err := b.bind(s.Stmt)
 		if err != nil {
 			return nil, err
 		}
@@ -275,18 +429,105 @@ func bindFromItems(items []FromItem, b *binder) []FromItem {
 // the walk helpers stay error-free; the few value positions that
 // demand a specific shape once bound (LIMIT/OFFSET counts) record
 // their complaint in err, checked once when bindParams finishes.
+//
+// A placeholder lands in one of two kinds of position, and a typed
+// value (typs) binds differently in each:
+//
+//	position                       typed by       typed value binds as
+//	expression leaf (ExLit):       the value      ExLit{Val, Typ: t}
+//	  function argument, operand,
+//	  cast, CASE branch, select-
+//	  list $1 (see litItem)
+//	raw value: a comparison's      its column     the value, a finite
+//	  Val, an INSERT value, a                     timestamp or date as
+//	  SET value                                   the time.Time it denotes
 type binder struct {
 	vals []any
+	// typs[i] is $i+1's declared type when its value has one (a
+	// TypedArg), else ""; nil when no argument is typed.
+	typs []bytdb.ColType
+	// keep marks declareParams' walk, whose values are the placeholders
+	// themselves: LIMIT/OFFSET stay placeholders for Describe to note.
+	keep bool
 	err  error
 }
 
-// sub replaces a Param marker with its bound value; any other value
-// passes through untouched.
-func (b *binder) sub(v any) any {
-	if p, ok := v.(Param); ok {
-		return b.vals[p-1]
+// typ is $p's declared type, or "".
+func (b *binder) typ(p Param) bytdb.ColType {
+	if b.typs == nil {
+		return ""
 	}
-	return v
+	return b.typs[p-1]
+}
+
+// sub replaces a Param marker in a raw value position with its bound
+// value; any other value passes through untouched.
+//
+// A raw position is typed by its column, which reads an int64 as its
+// own kind: as days in a date column, microseconds in a timestamp one.
+// A timestamp bound to a date column (psycopg sends a datetime as
+// timestamptz) stored microseconds as days, the year 4388158669, and a
+// date bound to a timestamp column stored 1970-01-01 00:00:00.019787.
+// So a typed finite timestamp or date becomes the time.Time it denotes,
+// which coerceLit converts for whichever column it meets, as it does
+// for the embedded API's time.Time arguments. The infinities stay
+// sentinels: no time.Time denotes them, and a column of their own type
+// reads them as before.
+func (b *binder) sub(v any) any {
+	p, ok := v.(Param)
+	if !ok {
+		return v
+	}
+	val := b.vals[p-1]
+	switch b.typ(p) {
+	case bytdb.TTimestamp:
+		if us, ok := val.(int64); ok && us != bytdb.TimestampInfinity && us != bytdb.TimestampNegInfinity {
+			return time.UnixMicro(us).UTC()
+		}
+	case bytdb.TDate:
+		if d, ok := val.(int64); ok && d != bytdb.DateInfinity && d != bytdb.DateNegInfinity {
+			return time.Unix(d*86400, 0).UTC()
+		}
+	}
+	return val
+}
+
+// lit binds a literal expression leaf. A placeholder takes its value
+// and, when the value is typed, the type: ExLit.Typ is what the typed
+// bind pass reads in place of the value's Go kind, so extract(epoch
+// from $1) over a bound timestamp resolves against a timestamp rather
+// than a bigint.
+func (b *binder) lit(n *ExLit) *ExLit {
+	c := *n
+	if p, ok := n.Val.(Param); ok {
+		c.Val = b.vals[p-1]
+		if t := b.typ(p); t != "" {
+			c.Typ = t
+		}
+	}
+	return &c
+}
+
+// litItem binds a bare literal select-list (or RETURNING) entry. The
+// parser lowers select $1 to one (lowerItem), which reports its value's
+// Go kind as the column type; a typed placeholder becomes an expression
+// entry instead, as lowerItem keeps a literal that carries its type, so
+// the column is the declared type: a bound timestamp is a timestamptz
+// column, not bigint microseconds.
+func (b *binder) litItem(it SelectItem) SelectItem {
+	p, ok := it.Lit.(Param)
+	if !ok {
+		return it
+	}
+	if b.typ(p) == "" {
+		it.Lit = b.vals[p-1]
+		return it
+	}
+	name := it.LitName
+	if name == "?column?" {
+		name = "" // exprName's default; keep the leaf a plain literal
+	}
+	return SelectItem{Ex: b.lit(&ExLit{Val: p, Name: name}), As: it.As}
 }
 
 // count resolves a LIMIT/OFFSET placeholder. NULL means the clause's
@@ -325,7 +566,7 @@ func bindReturning(r Returning, b *binder) Returning {
 	copy(c.RetItems, r.RetItems)
 	for i := range c.RetItems {
 		if c.RetItems[i].IsLit {
-			c.RetItems[i].Lit = b.sub(c.RetItems[i].Lit)
+			c.RetItems[i] = b.litItem(c.RetItems[i])
 		}
 		c.RetItems[i].Ex = bindExpr(c.RetItems[i].Ex, b)
 	}
@@ -354,7 +595,7 @@ func bindSelect(s *Select, b *binder) *Select {
 	copy(c.Items, s.Items)
 	for i := range c.Items {
 		if c.Items[i].IsLit {
-			c.Items[i].Lit = b.sub(c.Items[i].Lit)
+			c.Items[i] = b.litItem(c.Items[i])
 		}
 		c.Items[i].Ex = bindExpr(c.Items[i].Ex, b)
 	}
@@ -377,7 +618,11 @@ func bindSelect(s *Select, b *binder) *Select {
 	}
 	// LIMIT/OFFSET placeholders resolve into their int64 twins here,
 	// on the per-execution copy — everything downstream (sorting,
-	// slicing, EXPLAIN) keeps reading plain integers.
+	// slicing, EXPLAIN) keeps reading plain integers. declareParams'
+	// walk has no values yet and leaves them for Describe.
+	if b.keep {
+		return &c
+	}
 	if c.LimitParam != 0 {
 		c.Limit = b.count(c.LimitParam, "LIMIT", -1)
 		c.LimitParam = 0
@@ -424,9 +669,7 @@ func bindExpr(e Expr, b *binder) Expr {
 	case nil:
 		return nil
 	case *ExLit:
-		c := *n
-		c.Val = b.sub(c.Val)
-		return &c
+		return b.lit(n)
 	case *ExCol:
 		return e
 	case *ExAgg:

@@ -952,6 +952,21 @@ same rules as literals (non-negative integers), and `Describe` types them as
 int8 so wire drivers encode correctly.
 *(verified in `sql/limit_param_test.go`)*
 
+A Go argument's kind is its type: an `int64` is a bigint, a string or a
+`time.Time` an untyped literal that takes its type from its context (a date
+next to a date column, a timestamp in `extract(epoch from $1)`). To bind a
+value whose kind can't say what it is, wrap it in `sql.TypedArg{Val, Type}`:
+`TypedArg{Val: days, Type: bytdb.TDate}` is a date, so `select $1` is a date
+column and `$1 + 1` the next day. `Stmt.DescribeParams(types)` describes a
+statement under declared parameter types the same way. Text-form types
+(text, jsonb, money, text[]) don't fix the type; their values stay
+adapting literals, which is more lenient than Postgres. The wire server
+binds every parameter with its type (the client's declaration at Parse,
+else what Describe inferred), so a bound timestamp works as a function
+argument, `select $1` returns the declared type, and a timestamp sent for a
+date column is stored as its day (N-078).
+*(verified in `sql/typed_arg_test.go`, `pgwire/typed_param_test.go`)*
+
 ## Transactions
 
 Postgres block semantics via a `Session` (`sql/session.go`):

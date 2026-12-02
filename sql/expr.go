@@ -2626,9 +2626,14 @@ func sumAvgType(fn AggFunc, arg bytdb.ColType) bytdb.ColType {
 func branchType(sc *scope, es []Expr) bytdb.ColType {
 	var out bytdb.ColType
 	for _, e := range es {
+		// Untyped literals take the other branches' type, so they don't
+		// decide it. That includes an untyped placeholder, which is what
+		// Describe sees: coalesce($1, now()) is a timestamptz column, as
+		// the bound statement executes (N-078). Read as text, $1 made the
+		// column text while the rows carried timestamps.
 		if lit, ok := e.(*ExLit); ok && lit.Typ == "" {
 			switch lit.Val.(type) {
-			case nil, string:
+			case nil, string, Param:
 				continue
 			}
 		}

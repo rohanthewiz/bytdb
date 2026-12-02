@@ -153,6 +153,11 @@ type prepared struct {
 	info      *sql.StmtInfo
 	query     string
 	paramOIDs []uint32 // client-declared in Parse; 0 = infer
+	// declTypes is paramOIDs as bytdb types (typeForOID), nil when the
+	// client declared none. Describe types the statement under them, so
+	// select $1 declared timestamptz describes a timestamptz column and
+	// Execute, binding the same types, agrees (N-078).
+	declTypes []bytdb.ColType
 	// catVer is the catalog version info was described under (read
 	// before the Describe). A different version at Execute means DDL
 	// committed since, and info may describe a result the statement no
@@ -185,7 +190,7 @@ func (c *conn) revalidate(p *prepared, adopt bool) error {
 	if v == p.catVer {
 		return nil
 	}
-	info, err := p.stmt.Describe()
+	info, err := p.stmt.DescribeParams(p.declTypes)
 	if err != nil {
 		return err // what executing would report (a dropped table, say)
 	}
@@ -800,7 +805,8 @@ func (c *conn) parse(r *rbuf) {
 	}
 	// The version is read before Describe resolves the catalog: see
 	// bytdb.Engine.CatalogVersion for why that order is the safe one.
-	p := &prepared{query: query, paramOIDs: oids, catVer: c.srv.db.CatalogVersion()}
+	p := &prepared{query: query, paramOIDs: oids, declTypes: declaredTypes(oids),
+		catVer: c.srv.db.CatalogVersion()}
 	// A query of only comments is an empty statement (Execute answers
 	// EmptyQueryResponse), not a syntax error — see splitStatements.
 	if q := strings.TrimRight(strings.TrimSpace(query), "; \t\r\n"); q != "" && !isEmptyQuery(q) {
@@ -815,7 +821,7 @@ func (c *conn) parse(r *rbuf) {
 		if n := st.Notice(); n != "" {
 			c.sendNotice(n)
 		}
-		info, err := st.Describe()
+		info, err := st.DescribeParams(p.declTypes)
 		if err != nil {
 			c.sendError(err, query, 0)
 			return
@@ -824,6 +830,22 @@ func (c *conn) parse(r *rbuf) {
 	}
 	c.stmts[name] = p
 	c.send(msgParseComplete, nil)
+}
+
+// declaredTypes maps Parse's parameter OIDs to bytdb types for
+// DescribeParams; nil when no OID maps (the usual case: pgx and most
+// drivers declare nothing and take Describe's inferences).
+func declaredTypes(oids []uint32) []bytdb.ColType {
+	var out []bytdb.ColType
+	for i, oid := range oids {
+		if t := typeForOID(oid); t != "" {
+			if out == nil {
+				out = make([]bytdb.ColType, len(oids))
+			}
+			out[i] = t
+		}
+	}
+	return out
 }
 
 // bind handles Bind: decode the parameter values against the
@@ -894,15 +916,29 @@ func (c *conn) bind(r *rbuf) {
 	args := make([]any, len(vals))
 	ivStyle := c.sess.IntervalStyle()
 	for i := range vals {
-		if nulls[i] {
-			continue // nil arg = SQL NULL
+		oid := p.paramOID(i)
+		var v any // nil = SQL NULL
+		if !nulls[i] {
+			var err error
+			v, err = decodeParamStyle(vals[i], formatFor(pformats, i), oid, ivStyle)
+			if err != nil {
+				c.sendError(serr.Wrap(err, "param", fmt.Sprintf("$%d", i+1)), "", 0)
+				return
+			}
 		}
-		v, err := decodeParamStyle(vals[i], formatFor(pformats, i), p.paramOID(i), ivStyle)
-		if err != nil {
-			c.sendError(serr.Wrap(err, "param", fmt.Sprintf("$%d", i+1)), "", 0)
-			return
+		// The value keeps the type it was decoded as (the client's
+		// declaration, else what Describe inferred): a timestamp decodes
+		// to int64 microseconds and a date to int64 days, which would
+		// otherwise bind as bigint, so extract(epoch from $1) failed with
+		// 42883 (N-078). A NULL keeps it too, as Postgres's typed
+		// parameter does. sql.TypedArg decides which types fix the
+		// placeholder's; text-form ones (text, jsonb, money) stay
+		// untyped strings that adapt to context, as before.
+		if t := typeForOID(oid); t != "" {
+			args[i] = sql.TypedArg{Val: v, Type: t}
+		} else {
+			args[i] = v
 		}
-		args[i] = v
 	}
 	c.portals[pname] = &portal{prep: p, args: args, formats: formats}
 	c.send(msgBindComplete, nil)

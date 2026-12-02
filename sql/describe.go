@@ -33,14 +33,31 @@ type StmtInfo struct {
 // Describe resolves the prepared statement against the current
 // catalog. It fails where execution would: on tables or columns the
 // statement names that do not exist.
-func (s *Stmt) Describe() (*StmtInfo, error) {
+func (s *Stmt) Describe() (*StmtInfo, error) { return s.DescribeParams(nil) }
+
+// DescribeParams is Describe for a statement whose placeholders have
+// declared types, as the wire protocol's Parse declares them: types[i]
+// is $i+1's, and "" or a missing entry leaves it to inference. A
+// declared type is reported in Params as given, and one that fixes a
+// type (see TypedArg) types the statement as executing it with a
+// TypedArg of that type will: select $1 declared timestamptz describes
+// a timestamptz column, and $1 + interval '1 day' resolves as timestamp
+// arithmetic. A declared text-form type (text, jsonb, money, text[])
+// leaves the placeholder untyped, as its TypedArg binds.
+func (s *Stmt) DescribeParams(types []bytdb.ColType) (*StmtInfo, error) {
 	info := &StmtInfo{Command: command(s.st), Params: make([]bytdb.ColType, s.n)}
+	// Declarations win over inference: note fills only what is still "".
+	copy(info.Params, types)
 	note := func(v any, t bytdb.ColType) {
 		if p, ok := v.(Param); ok && info.Params[p-1] == "" {
 			info.Params[p-1] = t
 		}
 	}
-	if err := s.db.describeInto(s.st, note, info); err != nil {
+	st, err := declareParams(s.st, s.n, types)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.db.describeInto(st, note, info); err != nil {
 		return nil, err
 	}
 	return info, nil
