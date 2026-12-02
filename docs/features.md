@@ -552,7 +552,10 @@ All three ride one virtual-table mechanism:
   view always reflects current base-table data. Views nest (depth-capped to
   break `OR REPLACE`-created cycles), share the relation namespace with
   tables and sequences, and are read-only. `CREATE VIEW` validates by
-  executing the body once.
+  executing the body once, and refuses output columns that repeat a name
+  (`column "min" specified more than once`, 42701, as in Postgres). An
+  unaliased aggregate is named after its function, so `min(a), min(b)`
+  needs `AS`.
 - `Prepare`/`Describe`/`EXPLAIN` resolve all three *without executing them* —
   shapes come from static analysis, so a prepared statement over a view
   doesn't run the view at parse time.

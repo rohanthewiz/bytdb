@@ -425,13 +425,46 @@ func (d *DB) execCreateView(s *CreateView) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := dv.execSelectWith(sel); err != nil {
+	res, err := dv.execSelectWith(sel)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkViewColumnNames(res.Cols); err != nil {
 		return nil, err
 	}
 	if err := d.e.CreateView(s.Name, s.Query, s.OrReplace); err != nil {
 		return nil, err
 	}
 	return &Result{}, nil
+}
+
+// checkViewColumnNames refuses a view whose output columns repeat a
+// name, as Postgres does: a view is a relation, and a relation's
+// column names are unique (42701 `column "min" specified more than
+// once`). Repeats come easily since output columns are named after
+// their function (min(a), min(b) -> min, min; N-075). Even identical
+// expressions (select a, a) are refused, since the rule is about
+// names; AS gives each column its own.
+//
+// It runs at CREATE [OR REPLACE] VIEW only. A view stored before this
+// check (or through Engine.CreateView, which takes text unvalidated)
+// may repeat a name; it keeps opening, because materializeView
+// re-derives the columns at each use and scope lookup reports a
+// by-name reference to the repeated name as ambiguous — the same
+// behaviour a derived table or CTE with repeated names has, which
+// Postgres allows. Postgres words CREATE OR REPLACE over an existing
+// view differently (`column "a" of relation "v" already exists`, from
+// its add-column path), with the same 42701; one wording serves both
+// here.
+func checkViewColumnNames(cols []string) error {
+	seen := make(map[string]bool, len(cols))
+	for _, c := range cols {
+		if seen[c] {
+			return serr.New(`column "`+c+`" specified more than once`, "column", c)
+		}
+		seen[c] = true
+	}
+	return nil
 }
 
 // execDropView runs DROP VIEW [IF EXISTS] v [CASCADE]. Views that read

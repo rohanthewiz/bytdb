@@ -75,13 +75,17 @@ func sqlstate(msg string, hasPos bool) string {
 		return "42703" // undefined_column
 	case strings.Contains(msg, "ambiguous"):
 		return "42702" // ambiguous_column
-	// A column named twice in a key, or a RENAME onto a taken name.
-	// This must precede the 23505 case: "duplicate primary key column"
-	// is a DDL mistake, but it contains "duplicate primary key", the
-	// data-conflict wording, and used to be reported as unique_violation.
+	// A column named twice in a key, a RENAME onto a taken name, or a
+	// view whose output columns repeat a name (N-086; the `column "`
+	// prefix keeps the 42712 `WITH query name "q" specified more than
+	// once` out). This must precede the 23505 case: "duplicate primary
+	// key column" is a DDL mistake, but it contains "duplicate primary
+	// key", the data-conflict wording, and used to be reported as
+	// unique_violation.
 	case strings.Contains(msg, "duplicate primary key column"),
 		strings.Contains(msg, "appears twice in primary key"),
-		strings.HasPrefix(msg, `column "`) && strings.HasSuffix(msg, `" already exists`):
+		strings.HasPrefix(msg, `column "`) && strings.HasSuffix(msg, `" already exists`),
+		strings.HasPrefix(msg, `column "`) && strings.HasSuffix(msg, `" specified more than once`):
 		return "42701" // duplicate_column
 	case strings.Contains(msg, "duplicate primary key"),
 		strings.Contains(msg, "unique index violation"),

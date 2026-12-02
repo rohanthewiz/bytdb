@@ -110,20 +110,6 @@ and N-049 are closed.
   accept `""` to take `unnest(array[…])`. Typing both as text[] is the
   fix, minding N-079 (non-text elements). Found while testing N-077.
 
-- **N-086** · raised `2026-1202-0203-n075-pg-aggregate-column-names` · value low
-  **CREATE VIEW accepts duplicate output column names.** `create view v
-  as select min(age), min(name) from users` succeeds here, and `select
-  min from v` is then ambiguous. Postgres refuses the CREATE VIEW with
-  42701 `column "min" specified more than once` (PG17 live). Derived
-  tables and CTEs already match Postgres: `select *` works and a by-name
-  read is ambiguous. N-075 makes the case easier to reach, since
-  `min(age), min(name)` used to name `min(age)`, `min(name)`. Before
-  N-075, `sum(a+1), sum(b+1)` could already do it. Fix: check
-  `vtabDesc`'s names at CREATE VIEW (and CREATE OR REPLACE) only.
-  Stored views are re-derived from their SQL at query time, so an
-  existing duplicate-named view must keep opening; `WITH x(a, b)` and a
-  view column list are how a caller renames. Found while testing N-075.
-
 - **N-087** · raised `2026-1202-PENDING-n085-n086-output-names` · value low
   **Implicit column names still differ from Postgres in 61 corpus
   statements, and difftest never compares names.** `sql/difftest`
@@ -286,6 +272,25 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-086** · raised `2026-1202-0203-n075-pg-aggregate-column-names` · closed
+  2026-12-02, `2026-1202-PENDING-n085-n086-output-names`. **CREATE VIEW refuses repeated output column
+  names.** `execCreateView` runs `checkViewColumnNames` over the body's
+  result columns: a repeated name is Postgres's 42701 `column "min"
+  specified more than once`, even for identical expressions (`select a,
+  a`) and for `*` over a join, all checked against PG17. This applies
+  to CREATE OR REPLACE too. Postgres words that case `column "a" of
+  relation "v" already exists`, with the same 42701; bytdb uses one
+  wording for both. A refused replace keeps the old view. Correction to
+  the item: bytdb refuses a view column list (`CREATE VIEW v (a, b)`),
+  so `AS` is the way to rename. Stored views are untouched: one with
+  repeated names (stored earlier, or through `Engine.CreateView`) still
+  opens, `select *` reads it and a by-name reference is ambiguous.
+  pgwire maps the new wording to 42701 (the `column "` prefix keeps
+  `WITH query name … specified more than once` out). docs/features.md
+  Views notes the rule. Tests: `sql/view_dup_cols_test.go` and an
+  `errors_state_test.go` row. The root and pgwire suites, difftest,
+  staticcheck and `/verify` (both protocols) pass.
 
 - **N-085** · raised `2026-1202-0203-n075-pg-aggregate-column-names` · closed
   2026-12-02, `2026-1202-PENDING-n085-n086-output-names`. **ORDER BY (and GROUP BY) resolve implicit

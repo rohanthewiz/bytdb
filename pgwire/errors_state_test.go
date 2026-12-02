@@ -142,6 +142,7 @@ func TestSQLStateMapping(t *testing.T) {
 		{"duplicate primary key column", false, "42701"},
 		{`column "a" appears twice in primary key constraint`, false, "42701"},
 		{`column "b" of relation "t" already exists`, false, "42701"},
+		{`column "min" specified more than once`, false, "42701"}, // CREATE VIEW (N-086)
 		// A constraint's "does not exist" stays 42704, not 42703.
 		{`constraint "c" of relation "t" does not exist`, false, "42704"},
 
