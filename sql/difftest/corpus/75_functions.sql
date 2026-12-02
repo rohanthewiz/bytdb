@@ -63,3 +63,13 @@ select '\x01'::bytea || 'a', 'abc' || '\x01'::bytea, '\x01'::bytea || null, '\x0
 select pg_typeof('\x01'::bytea || '\x02'::bytea)::text, pg_typeof('\x01'::bytea || null)::text;
 -- @error 42883
 select '\x01'::bytea || 5;
+-- bytea LIKE matches bytes (N-096); bytea has no ILIKE or regex.
+-- @ordered
+select id, b like '\x01%'::bytea, b not like '%\xff'::bytea, b ~~ '___'::bytea from f order by id;
+select 'abc'::bytea like 'a%', 'abc' like 'a_c'::bytea, '\xff00'::bytea like '__'::bytea;
+-- @error 42883
+select '\x01'::bytea ilike 'a';
+-- @error 42883
+select '\x01'::bytea ~ 'a';
+-- @error 42883
+select '\x01'::bytea like 'a'::text;

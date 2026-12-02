@@ -1084,6 +1084,9 @@ func (t *typer) itemType(it SelectItem, ts *tscope, having bool) bytdb.ColType {
 
 // pred types a lowered comparison leaf.
 func (t *typer) pred(n *Pred, ts *tscope, having bool) (BoolExpr, error) {
+	if patternOp(n.Op) && n.RItem == nil {
+		return t.bytePatternPred(n, ts, having)
+	}
 	if !orderingOp(n.Op) {
 		return n, nil // IS NULL, patterns, jsonb operators: not typed here
 	}
@@ -1188,6 +1191,82 @@ func (t *typer) foldCastPred(ex Expr, ts *tscope) *Pred {
 		return nil
 	}
 	return &Pred{Item: SelectItem{Col: c.Col}, Op: op, Val: v}
+}
+
+// patternOp reports whether op is one of the LIKE or regex operators.
+func patternOp(op PredOp) bool {
+	switch op {
+	case OpLike, OpNotLike, OpILike, OpNotILike, OpRegex, OpNotRegex, OpRegexI, OpNotRegexI:
+		return true
+	}
+	return false
+}
+
+// patternPair types a pattern match with a bytea operand (N-096).
+// Postgres has bytea LIKE and NOT LIKE (bytealike, byteanlike) and no
+// bytea ILIKE or regex operator, so those, and a bytea against a typed
+// non-bytea operand, are refused at prepare time as Postgres refuses
+// them (bytdb failed only once a row reached the match). An untyped
+// literal, NULL or placeholder beside a bytea reads as bytea, so
+// b LIKE '\x01%' matches bytes, not hex text. Other operand types are
+// left alone: text patterns are typed by the evaluator as before.
+func (t *typer) patternPair(op PredOp, l Expr, lt bytdb.ColType, r Expr, rt bytdb.ColType) (Expr, Expr, error) {
+	if lt != bytdb.TBytes && rt != bytdb.TBytes {
+		return l, r, nil
+	}
+	untyped := func(t bytdb.ColType) bool { return t == tyUnknown || t == tyNull }
+	if op != OpLike && op != OpNotLike ||
+		(lt != bytdb.TBytes && !untyped(lt) && concrete(lt)) ||
+		(rt != bytdb.TBytes && !untyped(rt) && concrete(rt)) {
+		return nil, nil, noOperator(opText(op), lt, rt)
+	}
+	var err error
+	if untyped(lt) {
+		if l, err = t.byteaOperand(l); err != nil {
+			return nil, nil, err
+		}
+	}
+	if untyped(rt) {
+		if r, err = t.byteaOperand(r); err != nil {
+			return nil, nil, err
+		}
+	}
+	return l, r, nil
+}
+
+// bytePatternPred is patternPair for a WHERE leaf: a bytea column
+// against a literal or placeholder pattern. The literal is read as
+// bytea input once, here; a placeholder is noted as bytea.
+func (t *typer) bytePatternPred(n *Pred, ts *tscope, having bool) (BoolExpr, error) {
+	lt := t.itemType(n.Item, ts, having)
+	if lt != bytdb.TBytes {
+		return n, nil
+	}
+	vt := tyNull
+	if n.Val != nil {
+		vt = litStaticType(n.Val, "")
+	}
+	if _, isParam := n.Val.(Param); isParam {
+		vt = tyUnknown
+	}
+	if n.Op != OpLike && n.Op != OpNotLike || (vt != tyUnknown && vt != tyNull && vt != bytdb.TBytes) {
+		return nil, noOperator(opText(n.Op), lt, vt)
+	}
+	switch v := n.Val.(type) {
+	case Param:
+		if t.note != nil {
+			t.note(v, bytdb.TBytes)
+		}
+	case string:
+		cv, err := t.coerceLit(v, bytdb.TBytes)
+		if err != nil {
+			return nil, err
+		}
+		c := *n
+		c.Val = cv
+		return &c, nil
+	}
+	return n, nil
 }
 
 // orderingOp reports whether op is one of the six comparisons.
@@ -1407,6 +1486,10 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 		}
 		if orderingOp(n.Op) {
 			if l, r, err = t.cmpPair(n.Op, l, lt, r, rt); err != nil {
+				return nil, "", err
+			}
+		} else if patternOp(n.Op) {
+			if l, r, err = t.patternPair(n.Op, l, lt, r, rt); err != nil {
 				return nil, "", err
 			}
 		}

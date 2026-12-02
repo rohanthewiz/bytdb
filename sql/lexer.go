@@ -485,16 +485,24 @@ func normalizeNumber(text string) (string, error) {
 
 // scanOp recognizes the operator starting at src[i], longest first, or
 // returns "".
+//
+// The LIKE family's operator spellings (N-096) are read whole, as
+// Postgres's lexer reads the longest operator: ~~ is LIKE, !~~ NOT
+// LIKE, ~~* ILIKE, !~~* NOT ILIKE. Read short, '~~' was ~ followed by
+// the bitwise-NOT prefix ~.
 func scanOp(src string, i int) string {
+	if i+3 < len(src) && src[i:i+4] == "!~~*" {
+		return "!~~*"
+	}
 	if i+2 < len(src) {
 		switch three := src[i : i+3]; three {
-		case "!~*", "->>", "#>>":
+		case "!~*", "->>", "#>>", "~~*", "!~~":
 			return three
 		}
 	}
 	if i+1 < len(src) {
 		switch two := src[i : i+2]; two {
-		case "!=", "<>", "<=", ">=", "!~", "~*", "::", "||",
+		case "!=", "<>", "<=", ">=", "!~", "~*", "~~", "::", "||",
 			"->", "#>", "@>", "<@", "?|", "?&",
 			"<<", ">>", // bit shifts (N-053)
 			"=>": // named function arguments: make_interval(days => 7)

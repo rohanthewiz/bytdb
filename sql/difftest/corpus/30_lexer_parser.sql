@@ -53,3 +53,7 @@ select E'café';
 select E'\xff';
 select -0x10;
 select 10 - -0b11;
+-- LIKE's operator spellings are one operator each (N-096).
+select 'a' ~~ 'a', 'abc' !~~ 'a%', 'ABC' ~~* 'a%', 'ABC' !~~* 'a%', 'abc'~~'a_c';
+select 'a' || 'b' ~~ 'ab', 'x' ~~ any (array['a%', 'x%']), 'x' !~~ all (array['a%', 'b%']);
+select null ~~ 'a', 'a' ~~ null;

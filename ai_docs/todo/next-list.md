@@ -131,14 +131,6 @@ and N-049 are closed.
   now resolve in ORDER BY/GROUP BY (N-085), so a wrong name changes what
   `order by interval` means. Found while closing N-085.
 
-- **N-096** · raised `2026-1202-1235-n093-builtin-catalog` · value low
-  **The LIKE operators `~~ !~~ ~~* !~~*` lex as two operators.**
-  `'a' ~~ 'a'` parses as `'a' ~ (~ 'a')` and fails with `invalid input
-  syntax for type int`; `~~*` is a syntax error. Postgres's lexer reads
-  the longest operator, so these are LIKE, NOT LIKE, ILIKE and NOT
-  ILIKE (pg_operator 1209 and its siblings). ORMs and psql emit LIKE,
-  so only hand-written SQL meets it. Found by the N-093 generator.
-
 - **N-097** · raised `2026-1202-1235-n093-builtin-catalog` · value low
   **No array subscripts.** `a[i]` parses and then fails with `array
   subscripts are not supported`, for text[] (1-based) as for the
@@ -285,6 +277,23 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-096** · raised `2026-1202-1235-n093-builtin-catalog` · closed
+  2026-12-02, `2026-1202-1249-n094-n095-n096-sum-bytea-like-ops`. **The LIKE
+  operators `~~ !~~ ~~* !~~*` lexed as two operators.** `scanOp` now
+  reads them whole (longest operator first, as Postgres's lexer does),
+  and `predOpFor` maps them to LIKE, NOT LIKE, ILIKE and NOT ILIKE, so
+  they plan, push down and EXPLAIN as LIKE does. `~ ~5` (spaced) is
+  still two bitwise NOTs. Found on the way, when regenerating let the
+  generator probe `bytea ~~`: **bytea LIKE typed but failed at run
+  time** ("pattern match requires text operands"). It now matches byte
+  by byte (each byte a Latin-1 rune, so `_` is one byte), an untyped or
+  placeholder pattern beside a bytea is bytea, and bytea ILIKE, the
+  regex operators and `bytea LIKE text` are 42883 at prepare time with
+  PG17's message (`patternPair`, `bytePatternPred`). pg_operator gains
+  1207–1210, 1625–1628, 2016 and 2017; psql 17's `\doS ~~` lists them.
+  Tests: `sql/like_ops_test.go`, corpus `30_lexer_parser.sql` and
+  `75_functions.sql`; checked over the wire with pgx.
 
 - **N-095** · raised `2026-1202-1235-n093-builtin-catalog` · closed
   2026-12-02, `2026-1202-1249-n094-n095-n096-sum-bytea-like-ops`. **`bytea ||

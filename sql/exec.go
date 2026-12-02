@@ -239,6 +239,16 @@ func evalBool(e BoolExpr, leaf func(BoolExpr) (tri, error)) (tri, error) {
 	return triUnknown, serr.New("unhandled condition kind")
 }
 
+// latin1 spells bytes as the string whose runes are those byte values
+// (U+0000..U+00FF), for matching bytea against a LIKE pattern.
+func latin1(b []byte) string {
+	r := make([]rune, len(b))
+	for i, c := range b {
+		r[i] = rune(c)
+	}
+	return string(r)
+}
+
 // checkPred applies one predicate to the item's value. IS [NOT] NULL
 // is always definite; a comparison involving NULL or incomparable
 // kinds is unknown — except that a string operand facing a number or
@@ -271,6 +281,16 @@ func checkPred(v any, op PredOp, lit any) (tri, error) {
 		}
 		if c, ok := lit.(bytdb.CIText); ok {
 			lit, ci = string(c), true
+		}
+		// bytea LIKE bytea matches byte by byte (Postgres's bytealike;
+		// it has no bytea ILIKE or regex). Each byte becomes the rune
+		// of the same value, so _ consumes one byte and a byte >= 0x80
+		// is one character rather than part of a UTF-8 sequence; the
+		// pattern's \ escape is byte 0x5c either way.
+		if vb, ok := v.([]byte); ok && (op == OpLike || op == OpNotLike) {
+			if pb, ok := lit.([]byte); ok {
+				v, lit = latin1(vb), latin1(pb)
+			}
 		}
 		s, okS := v.(string)
 		pat, okP := lit.(string)

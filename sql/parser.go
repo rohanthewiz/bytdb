@@ -5529,6 +5529,14 @@ func predOpFor(t token) (PredOp, bool) {
 		return OpRegexI, true
 	case "!~*":
 		return OpNotRegexI, true
+	case "~~": // LIKE's operator spellings (N-096)
+		return OpLike, true
+	case "!~~":
+		return OpNotLike, true
+	case "~~*":
+		return OpILike, true
+	case "!~~*":
+		return OpNotILike, true
 	case "@>":
 		return OpContains, true
 	case "<@":
