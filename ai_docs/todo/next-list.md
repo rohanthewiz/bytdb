@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-100
+**Next ID:** N-101
 
 ## Open
 
@@ -81,22 +81,18 @@ and N-049 are closed.
   hash-joined. `UPDATE … FROM` keeps the refusal. Corpus
   `9b_lateral.sql`.
 
-- **N-099** · raised `2026-1202-1322-n097-n082-n098-subscripts-window-jsonb` · value low
-  **jsonb numbers compare as text.** `'1.0'::jsonb = '1'::jsonb`,
-  `'{"a":1e3}'::jsonb = '{"a":1000}'::jsonb` and `'[1.50]'::jsonb =
-  '[1.5]'::jsonb` are all true in Postgres 17, which compares jsonb
-  numbers as numerics, and all false here. bytdb's jsonb equality is
-  string comparison of the canonical text, which keeps each number's
-  input spelling (`CanonJSONB`). The same goes for anything keyed on
-  that text: a unique index or primary key on a jsonb column, DISTINCT,
-  GROUP BY, and probably `@>` containment of numbers (unchecked).
-  Postgres also keeps the display scale (`1.50` prints as `1.50`), so the
-  canonical text cannot simply normalize numbers without changing output.
-  A fix needs either a comparison and hash that parse numbers, or a
-  separate equality key, plus a decision on persisted rows. N-098 went
-  with output-only rendering (2026-12-02), so the stored text still keeps
-  each number's spelling and output already prints numbers as numeric:
-  `1e3` shows as `1000` but does not equal it. Found checking N-098.
+- **N-100** · raised `2026-1202-1457-n099-jsonb-numeric-equality` · value low
+  **jsonb accepts numbers outside numeric's range.**
+  `'1e999999999'::jsonb` is stored here, and Postgres 17 refuses it with
+  `value overflows numeric format` (22003). Probed on `bytdb-pg17`:
+  `1e131071` is accepted and `1e131072` refused, and `1e-16383` accepted
+  and `1e-16384` refused. `CanonJSONB` keeps each number's text
+  (`json.Number`) and never checks its magnitude. A fix would check each
+  number token's exponent-adjusted magnitude in `CanonJSONB` (input
+  only, since rows already stored can't be re-checked). The key form
+  (`jsonb.Doc.Key`) already copies a number with an exponent of more than
+  9 digits as written, so no stored value breaks equality. Found while
+  doing N-099.
 
 ## Validate
 
@@ -235,6 +231,42 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-099** · raised `2026-1202-1322-n097-n082-n098-subscripts-window-jsonb` · closed
+  2026-12-02, `2026-1202-1457-n099-jsonb-numeric-equality`. **jsonb numbers
+  compared as text.** The user chose the citext approach (a runtime type)
+  over normalizing the stored numbers (which would print `1.50` as `1.5`)
+  and over documenting the gap. A new leaf package `jsonb` holds `Doc`
+  (root alias `bytdb.JSONB`): the canonical text with numbers as written,
+  compared by `Key`, which rewrites only the numbers, one spelling per
+  value. `Key` is a single scan that allocates nothing when the numbers
+  are already in that form. It is fuzzed against `big.Rat` (`FuzzKey`,
+  now in the nightly CI matrix). The tuple encoding keeps `tagString` for
+  both forms: keys hold `Key`, stored values the text. So every jsonb
+  value written before N-099, and every key whose numbers were already in
+  key form, reads back byte for byte. jsonb is key-lossy now (a
+  primary-key jsonb is also written into the row value), and
+  `decodeRowCols` decodes jsonb columns through `tuple.DecodeOneJSONB`,
+  with the same allocations and no measurable cost. **Persisted data:**
+  descriptor versions are now per table (`descVersionFor`). A table with
+  jsonb in a primary key or index is version 2, and Open rewrites such a
+  table's changed keys once (`jsonb_migrate.go`). A collision fails Open
+  and names both rows. Checked against a database written by the released
+  v0.26.0, and v0.26.0 refuses the upgraded file with "upgrade bytdb".
+  Sequences and tables without a jsonb key stay at version 1. **API
+  change:** Go query values for jsonb are `bytdb.JSONB`, no longer
+  `string`. `Row.String`, the stdlib driver and the wire are unchanged.
+  `@>` already compared numbers numerically (`jsonbEqual`), so the
+  item's guess about it was wrong. Also fixed on the way: a jsonb
+  DEFAULT stored as `null` (`renderLit`), a jsonb-to-jsonb ALTER default,
+  and ALTER COLUMN jsonb to text now gives the output form. Tests:
+  `jsonb/jsonb_test.go`, tuple `TestJSONBForms` and fuzz seeds,
+  `jsonb_migrate_test.go` (upgrade, collision, version stamp),
+  `sql/jsonb_equality_test.go` (including bound arguments and foreign
+  keys), and corpus `9d_jsonb_numeric_equality.sql`, which differs on
+  most lines against the old code and passes against PG17, as does the
+  whole corpus. Checked over the wire with pgx. jsonb ordering is still
+  bytewise, now listed in the gotchas. Raised N-100.
 
 - **N-098** · raised `2026-1202-1301-n087-n084-n080-names-arrays-ts` · closed
   2026-12-02, `2026-1202-1417-n098-jsonb-output-form`. **jsonb printed
