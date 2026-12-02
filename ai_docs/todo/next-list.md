@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-088
+**Next ID:** N-089
 
 ## Open
 
@@ -43,17 +43,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
-
-- **N-079** · raised `2026-1201-1933-n078-typed-wire-params` · value low
-  **`array[…]` over non-text elements renders their runtime values.**
-  `select array[now()]` is `{1796174818382303}`, a text[] of the
-  timestamp's microseconds; Postgres answers a timestamptz[] of
-  `{"2024-03-05 10:30:00+00"}`. A date gives its day number, a uuid
-  its bytes. bytdb's only array type is text[], so ARRAY[] of a typed
-  element should at least render each element through its type's text
-  output (as `elem::text` would), or refuse the element type with
-  Postgres's wording. Predates N-078 and needs no parameter; N-078's
-  probe found it (`select array[$1]` over a bound timestamp).
 
 - **N-080** · raised `2026-1201-1933-n078-typed-wire-params` · value low
   **Timestamp/integer mixes Postgres refuses or allows go the other
@@ -109,6 +98,11 @@ and N-049 are closed.
   exist`, Postgres: `unnest(text[], text[])`), and `unnestTyp` has to
   accept `""` to take `unnest(array[…])`. Typing both as text[] is the
   fix, minding N-079 (non-text elements). Found while testing N-077.
+  N-079 (closed 2026-12-02) already resolves ARRAY[…]'s element type in
+  `typer.array` (`sql/arraytype.go`) and records it per element in
+  `ExArray.Types`; `typer.array` still returns `""` for the constructor
+  itself, which is the part left here. Typing it text[] is also what
+  N-088 needs to tell array `||` from text `||` for constructors.
 
 - **N-087** · raised `2026-1202-0216-n085-n086-output-names` · value low
   **Implicit column names still differ from Postgres in 61 corpus
@@ -134,6 +128,20 @@ and N-049 are closed.
   This matters to clients that read columns by name. Implicit names also
   now resolve in ORDER BY/GROUP BY (N-085), so a wrong name changes what
   `order by interval` means. Found while closing N-085.
+
+- **N-088** · raised `2026-1202-0233-n079-array-typed-elements` · value medium
+  **`||` on arrays concatenates their text.** `select tags || tags`
+  over a text[] column is `{a,b}{a,b}`, where Postgres gives
+  `{a,b,a,b}`; `tags || array['c']` is `{a,b}{c}` (Postgres `{a,b,c}`),
+  `tags || 'c'` is `{a,b}c` (Postgres appends: `{a,b,c}`), and
+  `array['a'] || array['b']` is `{a}{b}`. Every case is a wrong answer,
+  not a refusal. `ExArith`'s `||` picks text concatenation unless an
+  operand is jsonb (`arithUndecided` / `staticJSONB`), so it needs an
+  array kind decided in the typing pass from a text[] operand: array ||
+  array is array_cat, array || element array_append, element || array
+  array_prepend, with NULL handling as Postgres's (NULL array || array
+  is the other array). A text[] column is typed already; an ARRAY[…]
+  constructor is not until N-084. Found while closing N-079.
 
 ## Validate
 
@@ -272,6 +280,39 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-079** · raised `2026-1201-1933-n078-typed-wire-params` · closed
+  2026-12-02, `2026-1202-0233-n079-array-typed-elements`. **`array[…]` over non-text elements rendered their
+  runtime values.** Each element now renders through its type's output
+  function, as array_out does: `select array[now()]` is
+  `{"2026-12-02 08:25:31.909809+00"}`, a date `{2024-03-05}`, a uuid
+  its text, money `{$1.50}`, booleans `{t,f}` (array_out's spelling,
+  not `::text`'s). The typed bind pass (`typer.array`,
+  `sql/arraytype.go`) types the elements and resolves one element type
+  by the set-operation rules (setOpTypes, Postgres's
+  select_common_type): an untyped literal or placeholder takes the
+  typed element's type (`array[date '2024-03-05', '2024-3-6']` is two
+  dates, and Describe types `$1` beside a date as date), date widens to
+  timestamp and integer to numeric to float8 by explicit casts, and
+  unrelated types are refused with 42804 `ARRAY types bigint and boolean
+  cannot be matched`. The resulting per-element types go in the new
+  `ExArray.Types`, which the window, SRF and bind copies preserve.
+  Evaluation renders through `arrayElemText` (typedText, IntervalStyle
+  for intervals, a bound `time.Time` as its timestamp).
+  `ARRAY(SELECT …)` renders by the column's type too (`ExSub.Typ`, or
+  the executed result's type). One leniency is kept from the
+  set-operation rules: a real text element beside a typed one is left
+  as it is (`array['x'::text, 1]` is `{x,1}`), where Postgres refuses.
+  The constructor is still described as text, not text[] (N-084). Also
+  fixed: `ARRAY(SELECT c …)` and `EXISTS (SELECT c …)` over a citext
+  column failed with `function array does not exist` (funcExpr's citext
+  cast wrapped the subquery argument), and `array_length` was described
+  as text. Tests: `sql/arraytype_test.go` (mutation-checked: dropping
+  `Types` from the window or SRF copy fails it), corpus
+  `91_array_ctor.sql` (whole difftest corpus green against PG17), and
+  /verify over pgwire (simple and extended protocol, 42804 on the wire).
+  docs/gotchas.md's non-text-array line updated. Raised N-088 (`||` on
+  arrays).
 
 - **N-086** · raised `2026-1202-0203-n075-pg-aggregate-column-names` · closed
   2026-12-02, `2026-1202-0216-n085-n086-output-names`. **CREATE VIEW refuses repeated output column
