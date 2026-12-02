@@ -648,6 +648,11 @@ FROM t
 `sql/window_value_test.go`; running sums like
 `sum(age) OVER (ORDER BY age)` also work)*
 
+A `WINDOW` clause names a window once for several calls, as in Postgres:
+`OVER w` uses it as defined, `OVER (w ROWS 2 PRECEDING)` builds on it (adding
+an `ORDER BY` or a frame, not overriding either), and a definition may build
+on an earlier one: `WINDOW w1 AS (PARTITION BY grp), w2 AS (w1 ORDER BY v)`.
+
 `LAG(v [, offset [, default]])` / `LEAD(...)` follow Postgres: the
 offset defaults to 1, is evaluated per row, may be negative (which
 flips direction), and a NULL offset yields NULL; rows past the

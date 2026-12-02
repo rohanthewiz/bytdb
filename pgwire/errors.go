@@ -369,8 +369,16 @@ func sqlstate(msg string, hasPos bool) string {
 	// Both used to fall through to XX000, and a migration tool that
 	// tolerates 42704 then saw an internal error.
 	case strings.HasPrefix(msg, `index "`) && strings.HasSuffix(msg, `" does not exist`),
-		strings.Contains(msg, "no such index"):
+		strings.Contains(msg, "no such index"),
+		strings.HasPrefix(msg, `window "`) && strings.HasSuffix(msg, `" does not exist`): // OVER w (N-082)
 		return "42704" // undefined_object
+	// Named windows (N-082): a duplicate WINDOW name, and the rules on
+	// what OVER (w ...) may add to the window it names.
+	case strings.HasPrefix(msg, `window "`) && strings.HasSuffix(msg, `" is already defined`),
+		strings.HasPrefix(msg, "cannot override PARTITION BY clause of window"),
+		strings.HasPrefix(msg, "cannot override ORDER BY clause of window"),
+		strings.HasPrefix(msg, "cannot copy window"):
+		return "42P20" // windowing_error
 	case strings.Contains(msg, "prepared statement already exists"):
 		return "42P05" // duplicate_prepared_statement
 	case strings.Contains(msg, "too many prepared statements"),

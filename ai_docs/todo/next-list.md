@@ -56,13 +56,6 @@ and N-049 are closed.
   would hit bytdb's emulated catalog (needs a pass with a psql 17
   client). `docs/gotchas.md` names the advertised version.
 
-- **N-082** · raised `2026-1201-2357-n069-interval-infinity-pg17` · value low
-  **No named `WINDOW` clause.** `select sum(v) over w from t window w
-  as (order by id)` is 42601 `syntax error at or near "w"`; Postgres
-  has had it since 8.4, including `over (w rows …)` refinement. Every
-  `OVER (…)` must be written inline today. Found writing
-  `corpus/89_interval_infinity.sql`.
-
 - **N-083** · raised `2026-1202-0152-n077-set-returning-functions` · value low
   **Set-returning functions where Postgres allows them and bytdb
   refuses (0A000).** N-077 left four placements out: the select list
@@ -226,6 +219,23 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-082** · raised `2026-1201-2357-n069-interval-infinity-pg17` · closed
+  2026-12-02, `2026-1202-1322-n097-n082-n098-subscripts-window-jsonb`. **No named
+  `WINDOW` clause.** It now parses. `selectCore` pre-scans its own depth-0
+  tokens for `WINDOW name AS (…)`, parses the definitions first (later
+  ones may build on earlier ones) into `parser.windows`, and skips the
+  clause when the parse reaches it, so `OVER w` and `OVER (w …)` resolve
+  while the select list parses and the frame is validated against the
+  merged ORDER BY. The named window's expressions are shared with every
+  call that uses it, so nothing downstream changed. PG17's rules and
+  SQLSTATEs apply: an unknown window is 42704; overriding PARTITION BY or
+  ORDER BY, copying a window with a frame through `OVER (w)`, and a
+  duplicate name are 42P20. `selectStmt` and `queryExpr` restore the
+  enclosing query's windows, so a subquery's names don't leak and the
+  core's ORDER BY sees its own. Views and placeholders in a definition
+  work. Tests: `sql/window_named_test.go`, corpus
+  `9a_named_windows.sql`; docs/features.md has a paragraph.
 
 - **N-097** · raised `2026-1202-1235-n093-builtin-catalog` · closed
   2026-12-02, `2026-1202-1322-n097-n082-n098-subscripts-window-jsonb`. **No array

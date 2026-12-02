@@ -157,6 +157,14 @@ type parser struct {
 	// SELECT; nDerived numbers the synthetic names.
 	ctes     []CTE
 	nDerived int
+
+	// windows holds the named windows (WINDOW w AS (...)) of the SELECT
+	// core being parsed, for OVER w and OVER (w ...) to resolve
+	// (N-082). selectCore sets it from a pre-scan of its own clause;
+	// every SELECT entry point (selectStmt, queryExpr) restores the
+	// enclosing query's on return, so a subquery's windows never leak
+	// out and its ORDER BY still sees its core's.
+	windows map[string]*ExWindow
 }
 
 // enter counts one level of expression nesting, rejecting input past
@@ -2720,6 +2728,7 @@ func (p *parser) selectStmt() (Statement, error) {
 		return nil, err
 	}
 	defer p.leave()
+	defer func(w map[string]*ExWindow) { p.windows = w }(p.windows) // N-082
 	s, err := p.selectCore()
 	if err != nil {
 		return nil, err
@@ -2735,6 +2744,7 @@ func (p *parser) queryExpr() (*Select, error) {
 		return nil, err
 	}
 	defer p.leave()
+	defer func(w map[string]*ExWindow) { p.windows = w }(p.windows) // N-082
 	head, closed, err := p.setPrimary()
 	if err != nil {
 		return nil, err
@@ -3030,6 +3040,13 @@ func (p *parser) lockingClause(s *Select) error {
 // belong to the whole statement.
 func (p *parser) selectCore() (*Select, error) {
 	s := &Select{Limit: -1}
+	// The WINDOW clause follows HAVING but names windows the select list
+	// already uses, so it is parsed first, from a pre-scan, and skipped
+	// when the parse reaches it (N-082).
+	winStart, winEnd, err := p.windowClause()
+	if err != nil {
+		return nil, err
+	}
 	// SELECT [ALL | DISTINCT]: ALL is the explicit spelling of the
 	// default. DISTINCT ON (...) — Postgres's keep-first-per-group form
 	// — is a different feature (it needs ORDER BY-driven row choice,
@@ -3056,7 +3073,6 @@ func (p *parser) selectCore() (*Select, error) {
 			}
 		}
 	}
-	var err error
 	if p.acceptKw("from") { // FROM is optional: SELECT 1, SELECT version()
 		if s.From, err = p.fromClause(); err != nil {
 			return nil, err
@@ -3087,7 +3103,95 @@ func (p *parser) selectCore() (*Select, error) {
 			return nil, err
 		}
 	}
+	if winStart >= 0 {
+		if p.i != winStart {
+			return nil, p.unexpected("the end of the query") // something between HAVING and WINDOW
+		}
+		p.i = winEnd // already parsed by windowClause
+	}
 	return s, nil
+}
+
+// windowClause finds this SELECT core's WINDOW clause (N-082) by a
+// pre-scan of the tokens at its own nesting depth, stopping at the
+// first token that ends the core (a set operator, ORDER BY, LIMIT, a
+// closing parenthesis, ';'), and parses its definitions into
+// p.windows. start and end bound the clause's tokens, -1 when there is
+// none. A definition may build on an earlier one, as Postgres allows:
+// WINDOW w1 AS (PARTITION BY a), w2 AS (w1 ORDER BY b).
+func (p *parser) windowClause() (start, end int, err error) {
+	p.windows = nil
+	depth := 0
+	start = -1
+scan:
+	for j := p.i; j < len(p.toks); j++ {
+		t := p.toks[j]
+		switch t.kind {
+		case tEOF:
+			break scan
+		case tOp:
+			switch t.text {
+			case "(", "[":
+				depth++
+			case ")", "]":
+				if depth--; depth < 0 {
+					break scan
+				}
+			case ";":
+				if depth == 0 {
+					break scan
+				}
+			}
+		case tIdent:
+			if depth != 0 {
+				continue
+			}
+			switch t.text {
+			case "union", "intersect", "except", "order", "limit", "offset", "fetch", "for":
+				break scan
+			case "window":
+				if j+2 < len(p.toks) && (p.toks[j+1].kind == tIdent || p.toks[j+1].kind == tQIdent) &&
+					p.toks[j+2].kind == tIdent && p.toks[j+2].text == "as" {
+					start = j
+					break scan
+				}
+			}
+		}
+	}
+	if start < 0 {
+		return -1, -1, nil
+	}
+	save := p.i
+	p.i = start + 1 // past WINDOW
+	defs := map[string]*ExWindow{}
+	for {
+		name, err := p.ident("a window name")
+		if err != nil {
+			return -1, -1, err
+		}
+		if _, dup := defs[name]; dup {
+			return -1, -1, serr.New(`window "` + name + `" is already defined`)
+		}
+		if err := p.expectKw("as"); err != nil {
+			return -1, -1, err
+		}
+		if err := p.expectOp("("); err != nil {
+			return -1, -1, err
+		}
+		p.windows = defs // earlier definitions are visible to later ones
+		w := &ExWindow{}
+		if err := p.windowSpec(w); err != nil {
+			return -1, -1, err
+		}
+		defs[name] = w
+		if !p.acceptOp(",") {
+			break
+		}
+	}
+	end = p.i
+	p.i = save
+	p.windows = defs
+	return start, end, nil
 }
 
 // groupItem parses one GROUP BY key through the expression grammar.
@@ -5245,17 +5349,69 @@ func (p *parser) windowOver(w *ExWindow) (Expr, error) {
 		return nil, serr.New("window function requires an OVER clause", "function", w.fnName())
 	}
 	p.advance() // over
+	// OVER w: the named window as defined, frame included (N-082).
+	if t := p.cur(); t.kind == tIdent || t.kind == tQIdent {
+		name, err := p.ident("a window name")
+		if err != nil {
+			return nil, err
+		}
+		def, err := p.namedWindow(name)
+		if err != nil {
+			return nil, err
+		}
+		w.Partition, w.OrderBy, w.Frame = def.Partition, def.OrderBy, def.Frame
+		return w, nil
+	}
 	if err := p.expectOp("("); err != nil {
 		return nil, err
 	}
+	return w, p.windowSpec(w)
+}
+
+// namedWindow looks up a window the query's WINDOW clause defines.
+func (p *parser) namedWindow(name string) (*ExWindow, error) {
+	if def, ok := p.windows[name]; ok {
+		return def, nil
+	}
+	return nil, serr.New(`window "` + name + `" does not exist`)
+}
+
+// windowSpec parses a window definition after its "(", through the
+// closing ")": [existing_window] [PARTITION BY ...] [ORDER BY ...]
+// [frame]. Naming an existing window (N-082) copies its PARTITION BY
+// and ORDER BY, which the definition may not override (it may add an
+// ORDER BY when the named one has none), and is refused when the named
+// window has a frame, all as Postgres rules (OVER w, without
+// parentheses, copies a frame too: see windowOver).
+func (p *parser) windowSpec(w *ExWindow) error {
+	var ref string
+	if t := p.cur(); t.kind == tQIdent || (t.kind == tIdent && !windowSpecWords[t.text]) {
+		name, err := p.ident("a window name")
+		if err != nil {
+			return err
+		}
+		base, err := p.namedWindow(name)
+		if err != nil {
+			return err
+		}
+		if base.Frame != nil {
+			return serr.New(`cannot copy window "`+name+`" because it has a frame clause`,
+				"hint", "Omit the parentheses in this OVER clause.")
+		}
+		ref = name
+		w.Partition, w.OrderBy = base.Partition, base.OrderBy
+	}
 	if p.acceptKw("partition") {
+		if ref != "" {
+			return serr.New(`cannot override PARTITION BY clause of window "` + ref + `"`)
+		}
 		if err := p.expectKw("by"); err != nil {
-			return nil, err
+			return err
 		}
 		for {
 			e, err := p.expression()
 			if err != nil {
-				return nil, err
+				return err
 			}
 			w.Partition = append(w.Partition, e)
 			if !p.acceptOp(",") {
@@ -5264,13 +5420,16 @@ func (p *parser) windowOver(w *ExWindow) (Expr, error) {
 		}
 	}
 	if p.acceptKw("order") {
+		if ref != "" && len(w.OrderBy) > 0 {
+			return serr.New(`cannot override ORDER BY clause of window "` + ref + `"`)
+		}
 		if err := p.expectKw("by"); err != nil {
-			return nil, err
+			return err
 		}
 		for {
 			e, err := p.expression()
 			if err != nil {
-				return nil, err
+				return err
 			}
 			o := OrderItem{SelectItem: SelectItem{Ex: e}}
 			if p.acceptKw("desc") {
@@ -5279,7 +5438,7 @@ func (p *parser) windowOver(w *ExWindow) (Expr, error) {
 				p.acceptKw("asc")
 			}
 			if o.Nulls, err = p.nullsOrder(); err != nil {
-				return nil, err
+				return err
 			}
 			w.OrderBy = append(w.OrderBy, o)
 			if !p.acceptOp(",") {
@@ -5290,12 +5449,16 @@ func (p *parser) windowOver(w *ExWindow) (Expr, error) {
 	if t := p.cur(); t.kind == tIdent && (t.text == "rows" || t.text == "range" || t.text == "groups") {
 		f, err := p.windowFrame(len(w.OrderBy))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		w.Frame = f
 	}
-	return w, p.expectOp(")")
+	return p.expectOp(")")
 }
+
+// windowSpecWords are the words that open a window definition's
+// clauses; any other identifier first in one names an existing window.
+var windowSpecWords = map[string]bool{"partition": true, "order": true, "rows": true, "range": true, "groups": true}
 
 // windowFrame parses an explicit frame clause; cur is the mode keyword
 // (rows/range/groups). Both forms are accepted — BETWEEN <start> AND
