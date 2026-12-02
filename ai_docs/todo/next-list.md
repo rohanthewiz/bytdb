@@ -249,7 +249,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-063** · raised `2026-1120-1609-n060-multi-column-fk-default-name` · closed
-  2026-12-01, `SESSDOC`. **Identifiers aren't truncated to 63 bytes.** Generated
+  2026-12-01, `2026-1201-1849-n063-identifier-truncation`. **Identifiers aren't truncated to 63 bytes.** Generated
   names were done 2026-11-29 (`bytdb.MakeObjectName`). The user chose
   option (a) for written names: the lexer (`sql/lexer.go`
   `truncateIdent`) clips every identifier, quoted or not, to 63 bytes
@@ -279,7 +279,8 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   (identifiers) and gotchas.md (legacy long names). Tests:
   `ident_test.go`, `sql/ident_trunc_test.go` (lexer, notice paths, a
   legacy battery, a legacy-vs-short differential over 27 query
-  shapes, DDL), and `pgwire/notice_test.go` `TestTruncationNotice`.
+  shapes, DDL), `pgwire/notice_test.go` `TestTruncationNotice`, and
+  `sql/difftest/corpus/87_ident_truncation.sql` (matches PG16 live).
   /verify served a file written by the previous build (70-byte names)
   with the new one: 17 wire checks. Notice text and the 62-byte UTF-8
   cut match PG16 live. pgwire now calls `Stmt.Notice`, so its
