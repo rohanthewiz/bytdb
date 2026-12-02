@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-104
+**Next ID:** N-105
 
 ## Open
 
@@ -69,21 +69,6 @@ and N-049 are closed.
   9 digits as written, so no stored value breaks equality. Found while
   doing N-099.
 
-- **N-101** · raised `2026-1202-1516-n083-srf-grouped-nested` · value low
-  **Set functions in a window's PARTITION BY or ORDER BY.** Postgres 17
-  expands the rows before the window runs (a ProjectSet below the
-  WindowAgg): `select count(*) over (partition by generate_series(1, 2))
-  from t` is 8 rows of 4 over a 4-row table. bytdb refuses it (0A000,
-  "set-returning functions in a window's PARTITION BY or ORDER BY are
-  not supported"; corpus `9e_srf_grouped_nested.sql` carries it as
-  `@bytdb`). A fix would expand the base rows before `computeWindow`,
-  the way `aggScanGroups` expands GROUP BY's calls, with the window
-  definitions' calls read from extra base columns. The catch is
-  matching: a select item identical to a window-definition call must
-  read that column rather than expand again, as Postgres's setrefs does.
-  A frame offset (`rows between generate_series(1,2) preceding …`) stays
-  refused, as in Postgres. Found while doing N-083. No consumer has asked.
-
 - **N-102** · raised `2026-1202-1516-n083-srf-grouped-nested` · value medium
   **A subquery in an aggregate query cannot read a grouped column.**
   `select x, (select count(*) from t t2 where t2.x = t.x) from t group by
@@ -105,6 +90,19 @@ and N-049 are closed.
   outer reference inside one has nowhere to resolve. A fix would run a
   derived table that references an enclosing query per outer row, the way
   a correlated subquery runs. Found while doing N-083.
+
+- **N-104** · raised `2026-1202-1534-n101-srf-window-definition` · value low
+  **Window functions Postgres has and bytdb lacks.** `ntile(n)`,
+  `percent_rank()` and `cume_dist()` fail as a syntax error at "(",
+  which reads like a typo rather than a missing feature; Postgres 17 has
+  all three. Also `array_agg`, `string_agg` and the other aggregates past
+  the classic five are refused as window aggregates ("this aggregate form
+  is not supported as a window function"), which `docs/features.md`
+  documents. A fix for the first three would add them to the ranking
+  family in `assignWindow` (they read the partition size and peer
+  groups, which `peerGroups` already computes); the aggregates would need
+  their accumulators run over each row's frame, as `assignAggFrame` does
+  for the classic five. Found while probing N-101. No consumer has asked.
 
 ## Validate
 
@@ -246,6 +244,39 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-101** · raised `2026-1202-1516-n083-srf-grouped-nested` · closed
+  2026-12-02, `2026-1202-1534-n101-srf-window-definition`. **Set functions in a window's PARTITION BY or
+  ORDER BY.** They now expand the rows before any window runs, as
+  Postgres's ProjectSet below the WindowAgg does, so every window of the
+  query sees the expanded rows. `winSRFInputs` (new `sql/srf_window.go`)
+  collects the distinct definition expressions that hold a set function,
+  appends one column per expression to each expanded row, and rewrites
+  the definitions to read those columns (`exOrd`), so `computeWindow`
+  needed no change. Matching follows Postgres's `split_pathtarget_at_srfs`:
+  a select-list or ORDER BY subexpression equal to a *whole* definition
+  expression reads its column (`generate_series(1, 2) + 1` beside
+  `PARTITION BY generate_series(1, 2)` stays 8 rows over 4), and a call
+  of its own expands again above the windows (beside `PARTITION BY
+  generate_series(1, 2) + x`, a bare `generate_series(1, 2)` item makes
+  16). Matching is by `exprKey`, then structural equality. The
+  aggregate-with-window path expands the group rows HAVING kept, between
+  the Agg and the WindowAgg, and rewrites `q.outs`/`q.sorts` keeping
+  their pointer sharing (`matchWindowInputs`). The placement check no
+  longer counts a set function in a window's definition as sitting
+  under the CASE/COALESCE/aggregate around the window call
+  (`srfOutsideWindows`). The frame-offset refusal stays, as in Postgres.
+  `errSRFUnsupported` lost its last caller and was removed (staticcheck);
+  pgwire still maps its message to 0A000, because the pinned release
+  produces it. EXPLAIN draws the definitions' ProjectSet levels below the
+  WindowAgg and counts the levels above after matching. Tests:
+  `TestSRFWindowDefinition` (34 PG17 answers plus 6 EXPLAIN shapes,
+  a prepared statement run three times, a view, and column names and
+  types), new `TestSRFPlacement` cases (frame offsets, CASE around and
+  inside a definition), `TestSRFRowBudget` (row and group expansions are
+  charged), two FuzzExec seeds (90s clean, 2.7M execs). New corpus
+  `9f_srf_window_definition.sql` (53 statements); `9e`'s `@bytdb` line
+  now passes. The whole corpus passes against PG17. Raised N-104.
 
 - **N-083** · raised `2026-1202-0152-n077-set-returning-functions` · closed
   2026-12-02, `2026-1202-1516-n083-srf-grouped-nested` (implicit LATERAL earlier the same day,
