@@ -110,7 +110,7 @@ and N-049 are closed.
   accept `""` to take `unnest(array[…])`. Typing both as text[] is the
   fix, minding N-079 (non-text elements). Found while testing N-077.
 
-- **N-087** · raised `2026-1202-PENDING-n085-n086-output-names` · value low
+- **N-087** · raised `2026-1202-0216-n085-n086-output-names` · value low
   **Implicit column names still differ from Postgres in 61 corpus
   statements, and difftest never compares names.** `sql/difftest`
   compares rows and type OIDs, not `FieldDescription.Name`, which is why
@@ -274,7 +274,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-086** · raised `2026-1202-0203-n075-pg-aggregate-column-names` · closed
-  2026-12-02, `2026-1202-PENDING-n085-n086-output-names`. **CREATE VIEW refuses repeated output column
+  2026-12-02, `2026-1202-0216-n085-n086-output-names`. **CREATE VIEW refuses repeated output column
   names.** `execCreateView` runs `checkViewColumnNames` over the body's
   result columns: a repeated name is Postgres's 42701 `column "min"
   specified more than once`, even for identical expressions (`select a,
@@ -293,7 +293,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   staticcheck and `/verify` (both protocols) pass.
 
 - **N-085** · raised `2026-1202-0203-n075-pg-aggregate-column-names` · closed
-  2026-12-02, `2026-1202-PENDING-n085-n086-output-names`. **ORDER BY (and GROUP BY) resolve implicit
+  2026-12-02, `2026-1202-0216-n085-n086-output-names`. **ORDER BY (and GROUP BY) resolve implicit
   output names.** The new `outputByName` (`sql/exec.go`) applies
   Postgres's SQL92 rule (findTargetlistEntrySQL92): a bare name matches
   every output column's name, the alias or the name the column was
