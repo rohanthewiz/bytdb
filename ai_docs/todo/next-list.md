@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-089
+**Next ID:** N-091
 
 ## Open
 
@@ -101,8 +101,10 @@ and N-049 are closed.
   N-079 (closed 2026-12-02) already resolves ARRAY[…]'s element type in
   `typer.array` (`sql/arraytype.go`) and records it per element in
   `ExArray.Types`; `typer.array` still returns `""` for the constructor
-  itself, which is the part left here. Typing it text[] is also what
-  N-088 needs to tell array `||` from text `||` for constructors.
+  itself, which is the part left here. N-088 (closed 2026-12-02) tells
+  array `||` from text `||` by recognizing the two constructors by
+  shape (`arrayOperand`, `sql/arrayconcat.go`); typing them text[]
+  would let that shape check go.
 
 - **N-087** · raised `2026-1202-0216-n085-n086-output-names` · value low
   **Implicit column names still differ from Postgres in 61 corpus
@@ -129,19 +131,26 @@ and N-049 are closed.
   now resolve in ORDER BY/GROUP BY (N-085), so a wrong name changes what
   `order by interval` means. Found while closing N-085.
 
-- **N-088** · raised `2026-1202-0233-n079-array-typed-elements` · value medium
-  **`||` on arrays concatenates their text.** `select tags || tags`
-  over a text[] column is `{a,b}{a,b}`, where Postgres gives
-  `{a,b,a,b}`; `tags || array['c']` is `{a,b}{c}` (Postgres `{a,b,c}`),
-  `tags || 'c'` is `{a,b}c` (Postgres appends: `{a,b,c}`), and
-  `array['a'] || array['b']` is `{a}{b}`. Every case is a wrong answer,
-  not a refusal. `ExArith`'s `||` picks text concatenation unless an
-  operand is jsonb (`arithUndecided` / `staticJSONB`), so it needs an
-  array kind decided in the typing pass from a text[] operand: array ||
-  array is array_cat, array || element array_append, element || array
-  array_prepend, with NULL handling as Postgres's (NULL array || array
-  is the other array). A text[] column is typed already; an ARRAY[…]
-  constructor is not until N-084. Found while closing N-079.
+- **N-089** · raised `2026-1202-1024-n088-array-concat` · value medium
+  **psql 17's `\l+`, `\dp` and `\dx` fail on catalog gaps.** Found
+  while verifying N-088 with a real psql 17 client (from the
+  `bytdb-pg17` container) against bytdbd: `\l+` is 42P01 `relation
+  "pg_catalog.pg_tablespace" does not exist`, `\dp` is `column "relacl"
+  of relation "c" does not exist` (pg_class has no relacl), `\dx` is
+  `relation "pg_catalog.pg_extension" does not exist`. `\dt`, `\d`,
+  `\d+` (fixed under N-088), `\l`, `\du`, `\dn`, `\di` and `\dv` work.
+  Unrelated to `||`; each is a missing catalog relation or column.
+  `sql/psql_test.go` pins psql's queries verbatim and would take these
+  three too.
+
+- **N-090** · raised `2026-1202-1024-n088-array-concat` · value low
+  **No array functions beyond `array_to_string` and `array_length`.**
+  `array_cat`, `array_append`, `array_prepend` (the functions behind
+  `||` over arrays, N-088), `array_remove`, `array_position`,
+  `cardinality` are all 42883 `function … does not exist`. The `||`
+  forms cover cat/append/prepend, so nothing is blocked; the three
+  could reuse `arrayConcat`'s evaluation and NULL rules
+  (`sql/arrayconcat.go`). No consumer has asked.
 
 ## Validate
 
@@ -280,6 +289,45 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-088** · raised `2026-1202-0233-n079-array-typed-elements` · closed
+  2026-12-02, `2026-1202-1024-n088-array-concat`. **`||` on arrays concatenated their text.** With an
+  array on either side, `||` is now Postgres's array operator, decided
+  in the typing pass (`typer.arrayConcat`, `sql/arrayconcat.go`) and
+  recorded as three new `ExArith` kinds: array `||` array is array_cat
+  (`tags || tags` is `{a,b,a,b}`), array `||` element array_append
+  (`tags || s` is `{a,b,x}`), element `||` array array_prepend. They
+  are not NULL-strict, as in Postgres: a NULL array yields the other
+  side, `NULL::text[] || NULL::text` is `{NULL}`. An array operand is
+  a text[]-typed expression, an `ARRAY[…]`, or `ARRAY(SELECT …)` (the
+  constructors by shape until N-084). **Correction to the item:**
+  Postgres does not append for `tags || 'c'`; it reads an untyped
+  literal beside an array as an array and fails with 22P02 `malformed
+  array literal: "c"` (checked on PG17), so bytdb does too; `tags ||
+  '{c}'` concatenates, `tags || NULL` is `tags`, and only a typed value
+  appends (`'c'::text`, a text column, CASE/coalesce over literals). An
+  element must share the array's element type after the set-operation
+  widening, otherwise 42883 (`text[] || bigint`); citext counts as
+  text. Non-text constructors work too: `array[1, 2] || 3` is
+  `{1,2,3}`, the element renders through `ExArith.Elem`
+  (`array[true] || false` is `{t,f}`), and a constructor's elements
+  widen to a wider element (`array[1.50] || 2::float8` is `{1.5,2}`).
+  The result is described as text[] (OID 1009; it was text).
+  Rewriters in params/srf/window now copy `ExArith` whole, so `Elem`
+  survives. pgwire maps `malformed array literal` to 22P02 (it was
+  XX000). **Found by verifying:** psql 17's `\d+` sends `c.reloptions
+  || ARRAY(SELECT … unnest(tc.reloptions))`; with `reloptions` typed
+  text, that had only worked because `||` was NULL-strict and skipped
+  the subquery, and it now failed with `function unnest(text) does not
+  exist`. `pg_class.reloptions` is text[] now, as in Postgres
+  (`TestPsqlDescribeTableVerbose`). Tests: `sql/arrayconcat_test.go`,
+  corpus `92_array_concat.sql` (whole difftest corpus green against
+  PG17; mutation-checked: disabling the typing hook fails 30
+  comparisons), /verify over pgwire with pgx in simple, exec and
+  prepared modes (OID 1009, `$1` described as text[], binary decode,
+  22P02/42883 on the wire), and psql 17's `\dt \d \d+ \l \du \dn \di`.
+  docs/features.md (text[] section) and docs/gotchas.md updated. Raised
+  N-089, N-090.
 
 - **N-079** · raised `2026-1201-1933-n078-typed-wire-params` · closed
   2026-12-02, `2026-1202-0233-n079-array-typed-elements`. **`array[…]` over non-text elements rendered their
