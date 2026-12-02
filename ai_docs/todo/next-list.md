@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-079
+**Next ID:** N-081
 
 ## Open
 
@@ -108,23 +108,27 @@ and N-049 are closed.
   LATERAL-free), then select-list expansion with Postgres 10+'s
   lock-step rule. No consumer has asked.
 
-- **N-078** · raised `2026-1201-1911-n065-extract-numeric` · value medium
-  **A timestamp or date parameter over pgwire is typed bigint inside a
-  function call.** pgwire decodes a timestamptz/timestamp parameter
-  (text or binary) to int64 microseconds and a date to int64 days
-  (`pgwire/values.go`). `bindParams` substitutes the value before the
-  typing pass, so the literal is typed by its Go kind, bigint. Next to
-  a column that doesn't matter (`ts > $1` coerces it), but as a
-  function argument it does: `select extract(epoch from $1)` and
-  `select date_part('epoch', $1)` with a bound timestamp fail with
-  42883 `function …(unknown, bigint) does not exist`. Describe had
-  already told the client $1 is a timestamp. The embedded API is fine
-  because it passes `time.Time`, which binds typed. Found by /verify
-  for N-065, and it predates N-065: date_part failed the same way.
-  Possible fixes: (a) pgwire decodes finite timestamps to `time.Time`
-  (the infinities and dates stay a problem), or (b) the bound literal
-  gets `ExLit.Typ` from the statement's described parameter types, so
-  every decoded value keeps its OID's type. (b) is the complete fix.
+- **N-079** · raised `2026-1201-1933-n078-typed-wire-params` · value low
+  **`array[…]` over non-text elements renders their runtime values.**
+  `select array[now()]` is `{1796174818382303}`, a text[] of the
+  timestamp's microseconds; Postgres answers a timestamptz[] of
+  `{"2024-03-05 10:30:00+00"}`. A date gives its day number, a uuid
+  its bytes. bytdb's only array type is text[], so ARRAY[] of a typed
+  element should at least render each element through its type's text
+  output (as `elem::text` would), or refuse the element type with
+  Postgres's wording. Predates N-078 and needs no parameter; N-078's
+  probe found it (`select array[$1]` over a bound timestamp).
+
+- **N-080** · raised `2026-1201-1933-n078-typed-wire-params` · value low
+  **Timestamp/integer mixes Postgres refuses or allows go the other
+  way.** `select now() > 5` is `true` here, where Postgres refuses it
+  with 42883 `operator does not exist: timestamp with time zone >
+  integer`. In the other direction, a timestamptz value written to a
+  text column (`insert into t (s) values ($1)` with $1 declared
+  timestamptz, or a `time.Time` from the Go API) is refused with
+  XX000 `value does not fit column type`, where Postgres's assignment
+  cast stores the timestamp's text. Both predate N-078 and turned up
+  in its probe.
 
 ## Validate
 
@@ -260,6 +264,51 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-078** · raised `2026-1201-1911-n065-extract-numeric` · closed
+  2026-12-01, `2026-1201-1933-n078-typed-wire-params`. **A timestamp or date parameter over pgwire was
+  typed bigint inside a function call.** Option (b), the complete fix.
+  New `sql.TypedArg{Val, Type}` binds a value with a declared type:
+  `binder.lit` sets `ExLit.Typ` on expression leaves, and `litItem`
+  turns a typed bare `select $1` / `RETURNING $1` into an expression
+  item so the column reports the type. In raw positions typed by a
+  column (a Pred's value, INSERT and SET values) a typed finite
+  timestamp or date becomes the `time.Time` it denotes, so coerceLit
+  converts it for the column. Before, a timestamptz parameter stored
+  into a date column became the year 4388158669, a date into a
+  timestamptz column 1970-01-01 00:00:00.019787, and `where d = $1`
+  matched nothing; psycopg sends every datetime as timestamptz. The
+  infinities stay sentinels. Only types whose runtime form isn't text
+  fix the type (`fixesType`): text, jsonb, money and text[] values stay
+  adapting literals, as before and more leniently than Postgres
+  (Npgsql and JDBC declare strings as text/varchar). A value not in its
+  declared type's runtime form is an error. New
+  `Stmt.DescribeParams(types)` types the statement under declared
+  types, so `select $1` declared timestamptz describes OID 1184.
+  `declareParams` reuses the binder with the placeholders as values
+  (`keep`, which leaves LIMIT/OFFSET for Describe). pgwire maps OIDs
+  with `typeForOID`. It describes with the client's Parse
+  declarations (at Parse and in revalidate) and wraps every Bind value,
+  NULL included, in a TypedArg of `paramOID(i)`. Also fixed:
+  `branchType` let an untyped placeholder decide a branch type, so
+  Describe called `coalesce($1, now())` text while execution, now
+  working, sent timestamps (pgx: `cannot scan text (OID 25) into
+  *time.Time`). The uuid's 16 bytes had read as bytea (`$1::text` was
+  `\x550e…`) and are now uuid. Docs: features.md (Parameters).
+  Tests: `sql/typed_arg_test.go` (expressions, select-list and
+  RETURNING types, raw positions with a mutation check that reproduces
+  the year-4388158669 date, EXPLAIN, mismatches, DescribeParams) and
+  `pgwire/typed_param_test.go` (pgx's inferred flow, declared OIDs in
+  both formats, column targets). It fails on the old code with the
+  item's 42883. A probe against PG16 live matched 27 of 30 select
+  shapes. Of the other three, `date - date` is int8 (OID 20) where
+  Postgres says int4, bytdb's one integer type, and `$1 > 5` and
+  `array[$1]` are N-080 and N-079, which predate this item. Of 3
+  column-target inserts, 2 now match; the third (timestamptz into a
+  text column) is N-080.
+  /verify drove pgx's cache, describe, exec and simple modes and raw
+  declared OIDs (timestamptz, date, uuid, text) against a served
+  scratch db: 32 checks.
 
 - **N-065** · raised `2026-1125-1326-n053-interval-money-citext-bit` · closed
   2026-12-01, `2026-1201-1911-n065-extract-numeric`. **EXTRACT is numeric, as in Postgres 14+.** The user
