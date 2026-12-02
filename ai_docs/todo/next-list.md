@@ -80,20 +80,6 @@ and N-049 are closed.
   read columns by name as against Postgres, but breaks embedded callers
   and scripts that read `count(*)` by name today. Switch, or keep and
   list it in docs/gotchas.md? Noticed while testing N-071.
-- **N-076** · raised `2026-1201-1105-btypedb-fuzz-oom-fix` · value medium
-  **Ship btypedb's WAL allocation fix: tag btypedb v0.11.1 and bump
-  the pin.** btypedb `925a1af` (on its main, untagged) stops
-  `readRecord` from allocating a record header's claimed klen+vlen (up
-  to 2 GiB) before the CRC. A corrupt or crafted file could make `Open`
-  allocate gigabytes, and the nightly `FuzzOpenEncryptedFile` OOMed on
-  it. bytdb's root, pgwire, bench and sql/difftest go.mod files still pin btypedb
-  v0.11.0, so bytdb users don't get the fix yet. At the next release
-  (v0.26.0, which N-069's IntervalStyle API already makes a minor
-  bump), tag btypedb v0.11.1 first, as the release skill orders, and
-  bump every pin to it. No API change, so a patch tag is enough.
-  The v0.26.0 notes must also call out N-065's type change: EXTRACT is
-  numeric now, so an embedded caller reading `float64` from it gets a
-  `decimal.Decimal` (`date_part` still returns `float64`).
 
 - **N-077** · raised `2026-1201-1155-n073-n074-integrity-detail-regexp-funcs` · value low
   **Set-returning functions.** Nothing in bytdb returns a set:
@@ -264,6 +250,23 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-076** · raised `2026-1201-1105-btypedb-fuzz-oom-fix` · closed
+  2026-12-01, `2026-1201-2317-n076-release-v0.26.0`. **Ship btypedb's
+  WAL allocation fix: tag btypedb v0.11.1 and bump the pin.** Released
+  with v0.26.0. btypedb `v0.11.1` is an annotated tag on `925a1af`
+  (its tests green locally and in its CI on that commit). The root's
+  pin moved in `ce3d301` (CI green; root tests also passed with
+  `GOWORK=off`, so against the released btypedb), then `v0.26.0` was
+  tagged there. `9487dc4` raised pgwire, bench and sql/difftest to
+  bytdb v0.26.0 and btypedb v0.11.1, and `pgwire/v0.26.0` sits on it.
+  All three build in the workspace and with `GOWORK=off`. pgwire's
+  tests pass both ways, and `go install …/pgwire/cmd/bytdbd@v0.26.0`
+  builds a binary that embeds btypedb v0.11.1. The v0.26.0 tag
+  message names EXTRACT's type change under "Behavior changes"
+  (numeric, so `decimal.Decimal` for an embedded caller; `date_part`
+  stays `float64`), along with the int-width bounds (N-058, N-072), the
+  63-byte identifier truncation and makeObjectName names (N-063).
 
 - **N-078** · raised `2026-1201-1911-n065-extract-numeric` · closed
   2026-12-01, `2026-1201-1933-n078-typed-wire-params`. **A timestamp or date parameter over pgwire was
