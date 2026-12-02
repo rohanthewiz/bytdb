@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-092
+**Next ID:** N-094
 
 ## Open
 
@@ -131,24 +131,27 @@ and N-049 are closed.
   now resolve in ORDER BY/GROUP BY (N-085), so a wrong name changes what
   `order by interval` means. Found while closing N-085.
 
-- **N-091** · raised `2026-1202-1036-n089-psql-catalog-gaps` · value low
-  **More psql 17 meta-commands fail on catalog gaps.** A sweep of psql
-  17's meta-commands against bytdbd (while closing N-089) found these
-  still failing: `\df` (`pg_proc`), `\dT` (`pg_type.typrelid`), `\dD`
-  (`pg_type.typdefault`), `\do` (`pg_operator`), `\dC` (`pg_cast`),
-  `\dc` (`pg_conversion`), `\dL` (`pg_language`), `\dF`
-  (`pg_ts_config`), `\dy` (`pg_event_trigger`), `\dRs`
-  (`pg_subscription`), `\des`/`\dew` (`pg_foreign_server`,
-  `pg_foreign_data_wrapper`), `\drds` (`pg_db_role_setting`), `\dl`
-  (`pg_largeobject_metadata`), `\ddp` (`pg_default_acl`), `\dX`
-  (`pg_statistics_obj_is_visible`), `\dd` (`tableoid` on
-  pg_constraint) and `\dO` (`getdatabaseencoding()`). `\sv` was N-090
-  (closed 2026-12-02).
-  Most list object kinds bytdb doesn't have, so the right answer is an
-  empty list. `\df` and `\dT` are the ones people type. Working:
-  `\dt[+] \d[+] \d <seq> \di[+] \dv[+] \ds+ \dm \dE \dP \dA \dn[+]
-  \du[+] \dg \l[+] \db[+] \dp \z \dx \dRp \dconfig`. `psql -E` prints
-  each command's queries; pin them in `sql/psql_test.go`.
+- **N-092** · raised `2026-1202-1127-n091-psql-catalog-lists` · value low
+  **Text input and output of the `reg*` types other than regclass.**
+  `'integer'::regtype`, `'public'::regnamespace`, `'bytdb'::regrole`,
+  `'now'::regproc` and `'+'::regoper` fail with XX000 `unsupported
+  cast`; only a number casts. Output is the bare oid:
+  `2200::regnamespace::text` is `2200` and `23::regtype::text` is `23`,
+  where Postgres prints `public` and `integer` (regclass does both
+  directions since D-51). psql's `\dX` reads
+  `stxnamespace::regnamespace::text`, empty today. regproc and regoper
+  also need N-093 to have anything to resolve to.
+
+- **N-093** · raised `2026-1202-1127-n091-psql-catalog-lists` · value low
+  **Built-in functions, casts and operators are not catalogued.**
+  `pg_proc`, `pg_cast` and `pg_operator` are empty (N-091), so `\df now`
+  and `\dfS` find nothing, `\dC` lists no casts, and `\sf now` fails at
+  `'now'::regproc` (N-092). Postgres lists its built-ins under
+  pg_catalog; psql's default listings hide them, so only the `S` and
+  pattern forms differ. **Question for the user:** list bytdb's
+  built-ins? It needs an argument and result signature per function
+  (scalarFuncs has typing rules, not signatures) and `pg_get_function_*`
+  renderers; `\sf` would still have no source to show.
 
 ## Validate
 
@@ -287,6 +290,30 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-091** · raised `2026-1202-1036-n089-psql-catalog-gaps` · closed
+  2026-12-02, `2026-1202-1127-n091-psql-catalog-lists`. **More psql 17 meta-commands failed on catalog
+  gaps.** All of them print an empty list now, as on a fresh Postgres
+  database: `\df \da \dT \dD \do \dC \dc \dL \dF \dFd \dFp \dFt \dy \dRs
+  \des \dew \det \deu \drds \dl \lo_list \ddp \dX \dd \dO \dAc \dAf \dAo
+  \dAp` and their `+` forms; `\dTS` and `\dT int*` list bytdb's types.
+  25 empty catalogs (`sql/syscat_psql.go`, Postgres's oids); pg_type
+  gains `typrelid`, `typelem`/`typarray` (text[] ↔ text) and the domain
+  columns; pg_collation gains `\dO`'s columns. `tableoid` is an ordinary
+  last column on pg_class, pg_type, pg_constraint and nine empty
+  catalogs (no hidden columns; it shows in `SELECT *`). New functions:
+  the `*_is_visible` family, `getdatabaseencoding`,
+  `pg_char_to_encoding` (`pg_encoding_to_char` now uses the same
+  table), `pg_get_function_*` (NULL), `pg_options_to_table` (two
+  lock-step calls, `compositeSRFs`). Found on the way: **`format()` did
+  not exist** (added with `quote_literal`/`quote_nullable`, Postgres's
+  errors), **`pg_catalog.`-qualified aggregates and window functions
+  failed** (`pg_catalog.string_agg` in `\dAf`, `pg_catalog.count(*)` a
+  syntax error), and `concat` rendered money as cents. The 55 queries
+  are pinned in `sql/testdata/psql17_catalog_lists.sql` with PG17's
+  headers (`TestPsqlCatalogLists`, Describe checked too); difftest
+  `94_format.sql` matches PG17; psql 17 sweep 88/89 (only `\sf`, now
+  N-092/N-093); /verify over pgx in three modes. Commit `9d10ea4`.
 
 - **N-090** · raised `2026-1202-1024-n088-array-concat` · closed
   2026-12-02, `2026-1202-1059-n090-array-funcs`. **No array functions beyond `array_to_string` and
