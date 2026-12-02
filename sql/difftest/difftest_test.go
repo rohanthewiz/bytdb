@@ -192,6 +192,7 @@ type result struct {
 	err      error
 	sqlstate string
 	oids     []uint32
+	names    []string    // the columns' names, as RowDescription carries them (N-087)
 	rows     [][]*string // text values; nil is SQL NULL
 	affected int64
 	hasRows  bool // the statement returned a row description
@@ -212,6 +213,7 @@ func run(ctx context.Context, c *pgx.Conn, q string) result {
 	r.hasRows = len(fds) > 0
 	for _, fd := range fds {
 		r.oids = append(r.oids, fd.DataTypeOID)
+		r.names = append(r.names, fd.Name)
 	}
 	for rows.Next() {
 		raw := rows.RawValues()
@@ -274,6 +276,14 @@ func compare(b, p result, e entry) string {
 	}
 	if len(b.oids) != len(p.oids) {
 		return fmt.Sprintf("  column count: bytdb %d, postgres %d", len(b.oids), len(p.oids))
+	}
+	// Column names are compared too (N-087): clients read columns by
+	// name, and an implicit name (?column?, a cast's type, a function's)
+	// that drifts from Postgres's changes what they see.
+	for i := range p.names {
+		if b.names[i] != p.names[i] {
+			return fmt.Sprintf("  column %d name: bytdb %q, postgres %q", i+1, b.names[i], p.names[i])
+		}
 	}
 	classes := make([]typeClass, len(p.oids))
 	for i := range p.oids {

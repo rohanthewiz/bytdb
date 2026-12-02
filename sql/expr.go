@@ -2771,37 +2771,8 @@ func castColType(typ string) bytdb.ColType {
 }
 
 // exprName is the output column name an expression carries when no
-// alias is given.
+// alias is given: Postgres's rule, in figureName (colnames.go).
 func exprName(e Expr) string {
-	switch n := e.(type) {
-	case *ExFunc:
-		// A citext version (replace~ci, N-068) or a type overload
-		// (extract~date, N-065) names its column as the call was
-		// written.
-		return funcDisplayName(n.Name)
-	case *ExAgg:
-		return n.Fn.name() // sum(a*b) names its column "sum", as Postgres does
-	case *ExWindow:
-		return n.fnName()
-	case *exWinRef:
-		return n.name
-	case *ExCase:
-		return "case"
-	case *ExCast:
-		if n.Func != "" {
-			return n.Func // int8(x) is named int8, as the call it was written as
-		}
-		return exprName(n.E)
-	case *ExArith:
-		if n.Fn != "" {
-			return n.Fn // array_append(...) typed as || (N-090)
-		}
-	case *ExCol:
-		return n.Col.Name
-	case *ExLit:
-		if n.Name != "" {
-			return n.Name
-		}
-	}
-	return "?column?"
+	name, _ := figureName(e)
+	return name
 }

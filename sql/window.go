@@ -185,7 +185,7 @@ func rewriteWindows(e Expr, sc *scope, out *[]*ExWindow) Expr {
 		}
 		return c
 	case *ExCase:
-		c := &ExCase{Operand: rw(n.Operand), Else: rw(n.Else), Whens: make([]ExWhen, len(n.Whens))}
+		c := &ExCase{Operand: rw(n.Operand), Else: rw(n.Else), Whens: make([]ExWhen, len(n.Whens)), OpLowered: n.OpLowered}
 		for i, w := range n.Whens {
 			c.Whens[i] = ExWhen{When: rw(w.When), Then: rw(w.Then)}
 		}
@@ -197,7 +197,7 @@ func rewriteWindows(e Expr, sc *scope, out *[]*ExWindow) Expr {
 		}
 		return c
 	case *ExCast:
-		return &ExCast{E: rw(n.E), Type: n.Type, From: n.From, Func: n.Func}
+		return &ExCast{E: rw(n.E), Type: n.Type, From: n.From, Func: n.Func, SignFold: n.SignFold}
 	case *ExIndex:
 		return &ExIndex{E: rw(n.E), Idx: rw(n.Idx)}
 	case *ExArray:

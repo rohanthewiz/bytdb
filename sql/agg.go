@@ -258,7 +258,7 @@ func (a *accum) add(env *exEnv, vals []any) error {
 		if c, ok := compareVals(v, a.max); a.max == nil || (ok && c >= 0) {
 			a.max = v
 		}
-	case AggBoolAnd, AggBoolOr:
+	case AggBoolAnd, AggBoolOr, AggEvery:
 		b, ok := v.(bool)
 		if !ok {
 			return serr.New(a.fn.name()+" requires a boolean argument", "got", fmt.Sprintf("%T", v))
@@ -266,7 +266,7 @@ func (a *accum) add(env *exEnv, vals []any) error {
 		switch {
 		case a.count == 1:
 			a.boolVal = b
-		case a.fn == AggBoolAnd:
+		case a.fn == AggBoolAnd || a.fn == AggEvery:
 			a.boolVal = a.boolVal && b
 		default:
 			a.boolVal = a.boolVal || b
@@ -503,7 +503,7 @@ func (a *accum) value() any {
 		return a.min
 	case AggMax:
 		return a.max
-	case AggBoolAnd, AggBoolOr:
+	case AggBoolAnd, AggBoolOr, AggEvery:
 		if a.count == 0 {
 			return nil
 		}
@@ -1084,7 +1084,7 @@ func aggArgCheck(fn AggFunc, arg, sep bytdb.ColType) error {
 		if !textual(arg) || !textual(sep) {
 			return noFunc(fn.name(), []bytdb.ColType{arg, sep})
 		}
-	case AggBoolAnd, AggBoolOr:
+	case AggBoolAnd, AggBoolOr, AggEvery:
 		if concrete(arg) && arg != bytdb.TBool {
 			return noFunc(fn.name(), []bytdb.ColType{arg})
 		}

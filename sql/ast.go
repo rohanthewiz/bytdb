@@ -194,6 +194,10 @@ type ExCase struct {
 	Operand Expr
 	Whens   []ExWhen
 	Else    Expr
+	// OpLowered marks a CASE the parser built for an operator, x IS
+	// [NOT] TRUE/FALSE or a IS [NOT] DISTINCT FROM b: Postgres names
+	// those columns ?column?, not case (N-087, figureName).
+	OpLowered bool
 }
 
 type ExWhen struct{ When, Then Expr }
@@ -223,6 +227,11 @@ type ExCast struct {
 	// (int8(x), date(ts): see funcStyleCast), which Postgres names the
 	// output column after; "" for an x::type or CAST(x AS type) cast.
 	Func string
+	// SignFold marks a cast of a number whose sign the parser folded
+	// into it: -1::int, which runs as (-1)::int. Postgres reads it as
+	// -(1::int), an operator, and names the column ?column? rather than
+	// int4; only the name follows that reading (N-087, figureName).
+	SignFold bool
 }
 
 // ExIndex is E[Idx]; parses, does not evaluate (no arrays).
@@ -445,18 +454,22 @@ const (
 	// deep-look D-53
 	AggStringAgg // string_agg(text, delimiter)
 	AggArrayAgg  // array_agg(x): bytdb's text[] (elements as text)
-	AggBoolAnd   // bool_and(bool), also spelled every
+	AggBoolAnd   // bool_and(bool)
 	AggBoolOr    // bool_or(bool)
+	// AggEvery is bool_and spelled every: it runs as bool_and and keeps
+	// its own name for its output column, as Postgres's every(bool)
+	// does (N-087). Last among the values so the others keep theirs.
 	// N-067: the bitwise aggregates, over integers and bit strings.
 	AggBitAnd // bit_and(x): x & x & ...
 	AggBitOr  // bit_or(x)
 	AggBitXor // bit_xor(x), Postgres 14+
+	AggEvery  // every(bool): bool_and under the SQL-standard name
 )
 
 var aggNames = map[string]AggFunc{
 	"count": AggCount, "sum": AggSum, "avg": AggAvg, "min": AggMin, "max": AggMax,
 	"string_agg": AggStringAgg, "array_agg": AggArrayAgg,
-	"bool_and": AggBoolAnd, "every": AggBoolAnd, "bool_or": AggBoolOr,
+	"bool_and": AggBoolAnd, "every": AggEvery, "bool_or": AggBoolOr,
 	"bit_and": AggBitAnd, "bit_or": AggBitOr, "bit_xor": AggBitXor,
 }
 
@@ -478,6 +491,8 @@ func (f AggFunc) name() string {
 		return "array_agg"
 	case AggBoolAnd:
 		return "bool_and"
+	case AggEvery:
+		return "every"
 	case AggBoolOr:
 		return "bool_or"
 	case AggBitAnd:
@@ -516,7 +531,7 @@ func (f AggFunc) fixedType() (bytdb.ColType, bool) {
 		return bytdb.TString, true
 	case AggArrayAgg:
 		return bytdb.TTextArray, true
-	case AggBoolAnd, AggBoolOr:
+	case AggBoolAnd, AggBoolOr, AggEvery:
 		return bytdb.TBool, true
 	}
 	return "", false

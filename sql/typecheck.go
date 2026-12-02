@@ -1570,7 +1570,7 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 		if sub == n.E && from == n.From {
 			return n, to, nil
 		}
-		return &ExCast{E: sub, Type: n.Type, From: from, Func: n.Func}, to, nil
+		return &ExCast{E: sub, Type: n.Type, From: from, Func: n.Func, SignFold: n.SignFold}, to, nil
 	case *ExArith:
 		return t.arith(n, ts)
 	case *ExSub:
@@ -2102,15 +2102,12 @@ func (t *typer) funcExpr(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error) {
 	case "bit_length", "octet_length":
 		// Over a bit string these count bits and bytes of the bits, not
 		// of the '0'/'1' text that holds them: bit_length is length, and
-		// octet_length is (length + 7) / 8 (N-053). Rewritten here, so no
-		// function needs to know its argument's static type.
+		// octet_length is (length + 7) / 8 (N-053). Resolved here to an
+		// internal variant (bit_length~bit, octet_length~bit), so no
+		// function needs to know its argument's static type and the
+		// column keeps the call's name (N-087).
 		if len(argTypes) == 1 && bitType(argTypes[0]) {
-			length := &ExFunc{Name: "length", Args: []Expr{args[0]}}
-			if n.Name == "bit_length" {
-				return length, bytdb.TInt, nil
-			}
-			return &ExArith{Op: "/", L: &ExArith{Op: "+", L: length, R: &ExLit{Val: int64(7)}, Kind: arithPlain},
-				R: &ExLit{Val: int64(8)}, Kind: arithPlain}, bytdb.TInt, nil
+			return &ExFunc{Name: n.Name + bitSuffix, Args: []Expr{args[0]}}, bytdb.TInt, nil
 		}
 		fallthrough
 	default:
@@ -2185,7 +2182,7 @@ func (t *typer) funcExpr(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error) {
 func citextCall(name string, types []bytdb.ColType) bool {
 	var ciArgs int // the leading positions that are citext in the citext version
 	switch name {
-	case "strpos", "translate":
+	case "strpos", "position", "translate":
 		ciArgs = 2
 	case "replace":
 		ciArgs = 3
@@ -2231,7 +2228,7 @@ func citextRewrite(name string, args []Expr) Expr {
 	lower := func(e Expr) Expr { return &ExFunc{Name: "lower", Args: []Expr{e}} }
 	upper := func(e Expr) Expr { return &ExFunc{Name: "upper", Args: []Expr{e}} }
 	switch name {
-	case "strpos":
+	case "strpos", "position":
 		return &ExFunc{Name: name, Args: []Expr{lower(args[0]), lower(args[1])}}
 	case "translate":
 		inner := &ExFunc{Name: name, Args: []Expr{args[0], lower(args[1]), args[2]}}
@@ -2243,6 +2240,10 @@ func citextRewrite(name string, args []Expr) Expr {
 // ciSuffix marks a citext version's internal function name (N-068).
 // No identifier can contain '~', so a query cannot call one directly.
 const ciSuffix = "~ci"
+
+// bitSuffix marks bit_length's and octet_length's bit-string versions
+// (funcs.go), which the typing pass resolves a call over a bit to.
+const bitSuffix = "~bit"
 
 // staticSuffix marks pg_typeof's internal version over an aggregate or
 // window argument (pg_typeof~static, sessinfo.go): the name is known

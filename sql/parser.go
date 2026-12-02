@@ -4605,7 +4605,12 @@ func (p *parser) exprUnary() (Expr, error) {
 			if err != nil {
 				return nil, err
 			}
-			return p.postfixLoop(&ExLit{Val: v}, 1)
+			e, err := p.postfixLoop(&ExLit{Val: v}, 1)
+			if c, ok := e.(*ExCast); ok && t.text == "-" {
+				// Named as Postgres's -(1::int) is: ?column? (N-087).
+				c.SignFold = true
+			}
+			return e, err
 		}
 		// Any other operand becomes 0 - E (or passes through for unary
 		// +). The operand is itself a unary expression, so signs repeat:
@@ -4778,13 +4783,19 @@ func (p *parser) castType() (string, error) {
 	// timestamp/time WITH|WITHOUT TIME ZONE. bytdb has one timestamp
 	// type, so both spellings name it.
 	if name == "timestamp" || name == "time" {
-		if p.acceptKw("with") || p.acceptKw("without") {
+		with := p.acceptKw("with")
+		if with || p.acceptKw("without") {
 			if err := p.expectKw("time"); err != nil {
 				return "", err
 			}
 			if err := p.expectKw("zone"); err != nil {
 				return "", err
 			}
+		}
+		// timestamp with time zone is timestamptz: the same type here,
+		// but the name its column takes, as in Postgres (N-087).
+		if with && name == "timestamp" {
+			name = "timestamptz"
 		}
 	}
 	if p.acceptOp("[") {
@@ -5749,8 +5760,9 @@ func isTruth(x Expr, want, not bool) Expr {
 		cond = &ExNot{E: x}
 	}
 	return &ExCase{
-		Whens: []ExWhen{{When: cond, Then: &ExLit{Val: !not}}},
-		Else:  &ExLit{Val: not},
+		Whens:     []ExWhen{{When: cond, Then: &ExLit{Val: !not}}},
+		Else:      &ExLit{Val: not},
+		OpLowered: true,
 	}
 }
 
@@ -5770,7 +5782,8 @@ func isDistinct(a, b Expr, not bool) Expr {
 				{When: &ExIsNull{E: a}, Then: &ExIsNull{E: b}},
 				{When: &ExIsNull{E: b}, Then: &ExLit{Val: false}},
 			},
-			Else: &ExCmp{Op: OpEQ, L: a, R: b},
+			Else:      &ExCmp{Op: OpEQ, L: a, R: b},
+			OpLowered: true,
 		}
 	}
 	return &ExCase{
@@ -5778,7 +5791,8 @@ func isDistinct(a, b Expr, not bool) Expr {
 			{When: &ExIsNull{E: a}, Then: &ExIsNull{E: b, Not: true}},
 			{When: &ExIsNull{E: b}, Then: &ExLit{Val: true}},
 		},
-		Else: &ExCmp{Op: OpNE, L: a, R: b},
+		Else:      &ExCmp{Op: OpNE, L: a, R: b},
+		OpLowered: true,
 	}
 }
 
@@ -5815,6 +5829,9 @@ func (p *parser) typedLiteral() (Expr, bool, error) {
 		return nil, false, nil
 	}
 	typ := t.text
+	if n == 4 && p.tokAt(1).text == "with" {
+		typ = "timestamptz" // timestamp with time zone 'x' names its column timestamptz (N-087)
+	}
 	p.i += n
 	s := p.cur().text
 	p.advance()
@@ -5874,7 +5891,7 @@ func (p *parser) nullsOrder() (NullsOrder, error) {
 //
 //	EXTRACT(field FROM x)                         extract('field', x)
 //	SUBSTRING(s FROM a [FOR n]), SUBSTRING(s FOR n) substring(s, a, n)
-//	POSITION(a IN b)                              strpos(b, a)
+//	POSITION(a IN b)                              position(b, a), strpos's alias
 //	TRIM([BOTH|LEADING|TRAILING] [chars] FROM s)  btrim / ltrim / rtrim(s, chars)
 //
 // ok is false, consuming nothing, for a plain call (SUBSTRING(s, 1, 2)
@@ -5918,7 +5935,8 @@ func (p *parser) sqlFuncForm(name string) (Expr, bool, error) {
 		if err != nil {
 			return nil, true, err
 		}
-		return &ExFunc{Name: "strpos", Args: []Expr{s, sub}}, true, p.expectOp(")")
+		// "position" is strpos under the name the column takes (N-087).
+		return &ExFunc{Name: "position", Args: []Expr{s, sub}}, true, p.expectOp(")")
 	case "substring":
 		save := p.i
 		p.advance()

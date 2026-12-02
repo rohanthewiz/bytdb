@@ -106,31 +106,6 @@ and N-049 are closed.
   shape (`arrayOperand`, `sql/arrayconcat.go`); typing them text[]
   would let that shape check go.
 
-- **N-087** · raised `2026-1202-0216-n085-n086-output-names` · value low
-  **Implicit column names still differ from Postgres in 61 corpus
-  statements, and difftest never compares names.** `sql/difftest`
-  compares rows and type OIDs, not `FieldDescription.Name`, which is why
-  N-075 went unseen. A temporary patch that compared names found 61
-  differing statements against PG17 (2026-12-02), in five groups:
-  (1) a cast or typed literal whose operand has no name takes the
-  type's name in Postgres (`1::bool` -> `bool`, `true::int` -> `int4`,
-  `interval '1 day'` -> `interval`, `'x'::text` -> `text`, `money '1'`,
-  `date '…'`, `::numeric(5,2)` -> `numeric`, `::bit(4)`, `::citext`,
-  `(d + interval '1 mon')::timestamptz` -> `timestamptz`); bytdb says
-  `?column?` (`exprName`'s `ExCast` case only passes through). This is
-  most of the 61. (2) A scalar subquery takes its single output's name
-  (`(select count(*) …)` -> `count`, `(select amt …)` -> `amt`); bytdb:
-  `?column?`. (3) An aliased function keeps the name it was written
-  with: `position(…)` (bytdb `strpos`), `every(b)` (bytdb `bool_and`),
-  `octet_length`/`bit_length` (bytdb `?column?`/`length`). (4) CASE
-  takes its ELSE result's name in Postgres (`case when … else n end` ->
-  `n`), and `IS [NOT] DISTINCT FROM`/`IS TRUE` are `?column?`; bytdb
-  says `case` for all of them (they lower to CASE). (5) Once the names
-  agree, difftest should compare them, so naming can't drift again.
-  This matters to clients that read columns by name. Implicit names also
-  now resolve in ORDER BY/GROUP BY (N-085), so a wrong name changes what
-  `order by interval` means. Found while closing N-085.
-
 - **N-097** · raised `2026-1202-1235-n093-builtin-catalog` · value low
   **No array subscripts.** `a[i]` parses and then fails with `array
   subscripts are not supported`, for text[] (1-based) as for the
@@ -277,6 +252,29 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-087** · raised `2026-1202-0216-n085-n086-output-names` · closed
+  2026-12-02, `2026-1202-1301-n087-n084-n080-names-arrays-ts`. **Implicit column
+  names differed from Postgres, and difftest never compared names.**
+  difftest now compares every column's `FieldDescription.Name`. Turned on,
+  it found 85 differing statements, and none remain. `exprName` now
+  follows Postgres's FigureColnameInternal: each rule gives a name and a
+  strength (`figureName`, `sql/colnames.go`). A cast falls back to its
+  type's grammar name (`castName`: int4, float8, bool, numeric, interval,
+  timestamptz, varchar, bpchar, text for text[]) unless its operand has a
+  real name. CASE takes its ELSE's real name, else `case`. A scalar
+  subquery takes its output's name, and `ARRAY[…]` is `array`. The
+  operators that lower to CASE (`IS [NOT] TRUE/FALSE`, `IS [NOT] DISTINCT
+  FROM`, new `ExCase.OpLowered`) are `?column?`, and so is `-1::int`
+  (new `ExCast.SignFold`; Postgres reads it as `-(1::int)`). Functions
+  keep the name they were written with: `POSITION(a IN b)` parses to
+  `position`, an alias of strpos (pg_proc gains position(text, text) and
+  position(bit, bit)), `every` is a new `AggEvery` that runs as bool_and,
+  and bit_length/octet_length over a bit resolve to internal `~bit`
+  variants instead of being rewritten. `::timestamp with time zone` and
+  `timestamp with time zone '…'` now record `timestamptz`. Tests:
+  `sql/colnames_test.go` (Exec and Describe, RETURNING, views, ORDER BY
+  by name), corpus `97_output_names.sql`; checked over the wire.
 
 - **N-096** · raised `2026-1202-1235-n093-builtin-catalog` · closed
   2026-12-02, `2026-1202-1249-n094-n095-n096-sum-bytea-like-ops`. **The LIKE

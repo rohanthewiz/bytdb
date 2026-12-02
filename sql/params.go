@@ -750,7 +750,7 @@ func bindExpr(e Expr, b *binder) Expr {
 		return c
 	case *ExCase:
 		c := &ExCase{Operand: bindExpr(n.Operand, b), Else: bindExpr(n.Else, b),
-			Whens: make([]ExWhen, len(n.Whens))}
+			Whens: make([]ExWhen, len(n.Whens)), OpLowered: n.OpLowered}
 		for i, w := range n.Whens {
 			c.Whens[i] = ExWhen{When: bindExpr(w.When, b), Then: bindExpr(w.Then, b)}
 		}
@@ -762,7 +762,7 @@ func bindExpr(e Expr, b *binder) Expr {
 		}
 		return c
 	case *ExCast:
-		return &ExCast{E: bindExpr(n.E, b), Type: n.Type, From: n.From, Func: n.Func}
+		return &ExCast{E: bindExpr(n.E, b), Type: n.Type, From: n.From, Func: n.Func, SignFold: n.SignFold}
 	case *ExIndex:
 		return &ExIndex{E: bindExpr(n.E, b), Idx: bindExpr(n.Idx, b)}
 	case *ExArray:

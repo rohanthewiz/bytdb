@@ -1483,6 +1483,20 @@ func init() {
 	log10.max = 1
 	scalarFuncs["log10"] = &log10
 	scalarFuncs["substr"] = scalarFuncs["substring"]
+	// position(string, substring) is what POSITION(substring IN string)
+	// parses to, as in Postgres (pg_proc lists both names for textpos).
+	// It is strpos under the name its column takes (N-087).
+	scalarFuncs["position"] = scalarFuncs["strpos"]
+	// bit_length and octet_length over a bit string (the typing pass
+	// resolves them here): the value is its '0'/'1' text, so the bit
+	// count is its length, and the byte count that rounded up to whole
+	// bytes. Internal names; the column keeps the written one (N-087).
+	scalarFuncs["bit_length"+bitSuffix] = &scalarFunc{min: 1, max: 1, ret: bytdb.TInt, eval: func(a []any) (any, error) {
+		return int64(len(str(a[0]))), nil
+	}}
+	scalarFuncs["octet_length"+bitSuffix] = &scalarFunc{min: 1, max: 1, ret: bytdb.TInt, eval: func(a []any) (any, error) {
+		return (int64(len(str(a[0]))) + 7) / 8, nil
+	}}
 	scalarFuncs["json_typeof"] = scalarFuncs["jsonb_typeof"]
 	scalarFuncs["json_array_length"] = scalarFuncs["jsonb_array_length"]
 	registerRegexpFuncs(scalarFuncs)
