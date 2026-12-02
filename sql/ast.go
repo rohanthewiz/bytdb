@@ -238,6 +238,13 @@ type ExArith struct {
 	// arithUndecided (what the parser builds) defers to that runtime
 	// derivation (staticJSONB), for trees the pass did not type.
 	Kind arithKind
+	// Elem, for the array kinds of || (N-088), is the static type of
+	// the result array's elements ("" when the pass could not tell).
+	// Evaluation renders the appended or prepended element through it
+	// (arrayElemText), since its runtime value cannot always say what it
+	// is (a timestamp is an int64); typing reads it back when the result
+	// is itself an operand of ||, as in array[1] || 2 || 3.
+	Elem bytdb.ColType
 }
 
 // arithKind is ExArith.Kind.
@@ -266,7 +273,20 @@ const (
 	// arithBit is & | # ~ << >> on bit strings (N-053), whose runtime
 	// values are '0'/'1' strings — text to the untyped evaluator.
 	arithBit
+	// The array operators || resolves to when an operand is an array
+	// (N-088), Postgres's three functions behind it. An array's runtime
+	// value is its text ("{a,b}"), so without them || joined the two
+	// texts: {a,b}{c}. Unlike every other kind they are not NULL-strict
+	// (see arrayConcat).
+	arithArrayCat     // array || array: array_cat
+	arithArrayAppend  // array || element: array_append
+	arithArrayPrepend // element || array: array_prepend
 )
+
+// arrayKind reports whether k is one of the array || operators.
+func arrayKind(k arithKind) bool {
+	return k == arithArrayCat || k == arithArrayAppend || k == arithArrayPrepend
+}
 
 // ExSub is a scalar subquery, executed lazily per row with the
 // enclosing scopes visible for correlation. Typ is its single output

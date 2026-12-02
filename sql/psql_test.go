@@ -161,6 +161,30 @@ ORDER BY 1`, oid, oid, oid, oid))
 	}
 }
 
+// TestPsqlDescribeTableVerbose: \d+ asks for the relation's options as
+// c.reloptions || ARRAY(SELECT 'toast.' || x FROM unnest(tc.reloptions)
+// x). Once || over arrays became array_cat (N-088), a NULL left side no
+// longer skipped the subquery, and with reloptions typed as text the
+// subquery failed: "function unnest(text) does not exist". reloptions
+// is text[] now, as in Postgres, and the query gets NULL || '{}' = '{}'
+// and an empty options string.
+func TestPsqlDescribeTableVerbose(t *testing.T) {
+	d := openDB(t)
+	seedCatalog(t, d)
+	oid := usersOID(t, d)
+	res := exec(t, d, fmt.Sprintf(`SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, pg_catalog.array_to_string(c.reloptions || array(select 'toast.' || x from pg_catalog.unnest(tc.reloptions) x), ', ')
+, c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname
+FROM pg_catalog.pg_class c
+ LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)
+LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)
+WHERE c.oid = '%d';`, oid))
+	want := [][]any{{int64(0), "r", true, false, false, false, false, false, false,
+		"", int64(0), "", "p", "d", "heap"}}
+	if !reflect.DeepEqual(res.Rows, want) {
+		t.Fatalf("got %v", res.Rows)
+	}
+}
+
 func TestPsqlDescribeIndex(t *testing.T) {
 	d := openDB(t)
 	seedCatalog(t, d)

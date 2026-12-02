@@ -809,21 +809,31 @@ SELECT id FROM sermons WHERE 'hope' = ANY(categories);
 SELECT array_to_string(refs, ', ');                         -- 2-arg skips NULLs
 SELECT array_to_string(refs, ', ', 'n/a');                  -- 3-arg renders them
 SELECT array_length(categories, 1);                         -- NULL for empty, as in PG
+UPDATE sermons SET categories = categories || 'hope'::text;  -- append: {grace,love,hope}
+SELECT title || categories FROM sermons;                     -- prepend a text value
+SELECT categories || '{faith}' || ARRAY['joy'] FROM sermons; -- concatenate arrays
 ```
 *(verified in `sql/like_array_test.go`, `textarray_test.go`,
-`pgwire/textarray_test.go`)*
+`arrayconcat_test.go`, `pgwire/textarray_test.go`)*
 
 One-dimensional, text elements only, riding canonical Postgres array-literal
-text (OID 1009 in both wire formats). No array operators (`@>`, `&&`) or
-subscripting yet; `unnest` expands an array into rows (see set-returning
-functions below).
+text (OID 1009 in both wire formats). `||` with an array on either side is
+Postgres's array operator: array `||` array concatenates, array `||` element
+appends and element `||` array prepends, and a NULL array yields
+the other side (`NULL || '{a}'` is `{a}`). As in Postgres, an untyped literal
+beside an array is read as an array, so append a bare string with a cast:
+`tags || 'c'` is a malformed array literal (22P02), `tags || 'c'::text` is
+`{…,c}`, and `tags || 1` has no operator (42883). No other array operators
+(`@>`, `&&`) or subscripting yet; `unnest` expands an array into rows (see
+set-returning functions below).
 
 ### Expressions
 
 - Comparisons `= != <> < <= > >=`, `IS [NOT] NULL`, `IS [NOT] TRUE |
   FALSE | UNKNOWN`, `IS [NOT] DISTINCT FROM`, regex `~ !~ ~* !~*`; row
   comparisons `(a, b) = (1, 2)`, `<>`, and `(a, b) [NOT] IN ((1, 2), ...)`
-- Three-valued `AND` / `OR` / `NOT`; arithmetic `+ - * / %`; string `||`;
+- Three-valued `AND` / `OR` / `NOT`; arithmetic `+ - * / %`; string `||`
+  (array `||` when an operand is an array, see text[] arrays above);
   bitwise `& | # ~ << >>` on integers and bit strings
 - `CASE WHEN`, `IN` / `NOT IN` (including `IN (SELECT ...)`), `BETWEEN`,
   `op ANY(...)` / `op ALL(...)` with `ARRAY[...]`, subqueries, or `'{...}'`

@@ -506,7 +506,12 @@ var sysTables = map[string]*sysTableDef{
 			sysCol("relrowsecurity", bytdb.TBool), sysCol("relforcerowsecurity", bytdb.TBool),
 			sysCol("relispartition", bytdb.TBool), sysCol("reloftype", bytdb.TInt),
 			sysCol("reltablespace", bytdb.TInt), sysCol("relreplident", bytdb.TString),
-			sysCol("reltoastrelid", bytdb.TInt), sysCol("reloptions", bytdb.TString),
+			// reloptions is text[], as in Postgres (always NULL here). psql's
+			// \d+ concatenates it with ARRAY(SELECT ... unnest(tc.reloptions)),
+			// which as text only worked while || was NULL-strict; with ||
+			// over arrays as array_cat (N-088) the subquery runs, and
+			// unnest(text) does not exist.
+			sysCol("reltoastrelid", bytdb.TInt), sysCol("reloptions", bytdb.TTextArray),
 			sysCol("relnatts", bytdb.TInt)),
 		rows: func(d *DB) [][]any {
 			var rows [][]any

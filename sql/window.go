@@ -213,7 +213,11 @@ func rewriteWindows(e Expr, sc *scope, out *[]*ExWindow) Expr {
 		// interval and money operators whose runtime operands are
 		// ambiguous); dropping it made a windowed SELECT evaluate
 		// timestamp - timestamp as bigint and money * 1.5 as float.
-		return &ExArith{Op: n.Op, L: rw(n.L), R: rw(n.R), Kind: n.Kind}
+		// A struct copy keeps Elem too, the array || operators' element
+		// type (N-088), and whatever the pass records next.
+		c := *n
+		c.L, c.R = rw(n.L), rw(n.R)
+		return &c
 	}
 	return e
 }

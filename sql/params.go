@@ -797,7 +797,11 @@ func bindExpr(e Expr, b *binder) Expr {
 		}
 		return &c
 	case *ExArith:
-		return &ExArith{Op: n.Op, L: bindExpr(n.L, b), R: bindExpr(n.R, b), Kind: n.Kind}
+		// A struct copy, so every typing decision on the node (Kind, and
+		// Elem for the array operators) survives without being listed.
+		c := *n
+		c.L, c.R = bindExpr(n.L, b), bindExpr(n.R, b)
+		return &c
 	case *ExSub:
 		return &ExSub{Sel: bindSelect(n.Sel, b)}
 	}

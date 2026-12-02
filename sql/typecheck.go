@@ -122,7 +122,14 @@ func pgTypeName(t bytdb.ColType) string {
 // noOperator is Postgres's refusal for an operand pairing it has no
 // operator for (SQLSTATE 42883).
 func noOperator(op string, l, r bytdb.ColType) error {
-	return serr.New("operator does not exist: "+pgTypeName(l)+" "+op+" "+pgTypeName(r),
+	return noOperatorNames(op, pgTypeName(l), pgTypeName(r))
+}
+
+// noOperatorNames is noOperator for operand types already spelled out,
+// such as an array's (text[], bigint[]), which has no ColType of its
+// own when it is a constructor over a non-text element type.
+func noOperatorNames(op, l, r string) error {
+	return serr.New("operator does not exist: "+l+" "+op+" "+r,
 		"hint", "no operator matches the given name and argument types; you might need explicit casts")
 }
 
@@ -2159,8 +2166,11 @@ func (t *typer) arith(n *ExArith, ts *tscope) (Expr, bytdb.ColType, error) {
 				return rebuilt(bytdb.TVarBit)
 			}
 		}
-		if lt == bytdb.TTextArray || rt == bytdb.TTextArray {
-			return rebuilt(bytdb.TTextArray)
+		// An array on either side makes || an array operator (N-088):
+		// array_cat, array_append or array_prepend, never text
+		// concatenation of the arrays' text.
+		if arrayOperand(l, lt) || arrayOperand(r, rt) {
+			return t.arrayConcat(n, l, lt, r, rt)
 		}
 		if lt == bytdb.TBytes && rt == bytdb.TBytes {
 			return rebuilt(bytdb.TBytes)

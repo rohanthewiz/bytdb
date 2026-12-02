@@ -425,9 +425,11 @@ func rewriteSRFs(e Expr, out *[]*ExFunc) Expr {
 		}
 		return c
 	case *ExArith:
-		// Kind carries the typing pass's operator decision; see
-		// rewriteWindows for why it must survive the copy.
-		return &ExArith{Op: n.Op, L: rw(n.L), R: rw(n.R), Kind: n.Kind}
+		// Kind (and Elem) carry the typing pass's operator decision;
+		// see rewriteWindows for why they must survive the copy.
+		c := *n
+		c.L, c.R = rw(n.L), rw(n.R)
+		return &c
 	}
 	// A container this rewrite does not know: leave the call in place,
 	// and evaluation reports errSRFContext rather than a wrong answer.

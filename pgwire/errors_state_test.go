@@ -20,6 +20,9 @@ func TestSQLStateMapping(t *testing.T) {
 		hasPos bool
 		want   string
 	}{
+		// Text that is no array (N-088: tags || 'c' reads 'c' as one).
+		{`malformed array literal: "c"`, false, "22P02"},
+		{"malformed array literal", false, "22P02"},
 		// Set-returning functions (N-077), as Postgres 17 codes them.
 		{"function unnest(unknown) is not unique", false, "42725"},
 		{"function generate_series(unknown, unknown) is not unique", false, "42725"},

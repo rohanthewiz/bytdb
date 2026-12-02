@@ -134,6 +134,11 @@ func sqlstate(msg string, hasPos bool) string {
 	// date, timestamp, uuid, json) shares this wording, as in Postgres.
 	case strings.Contains(msg, "invalid input syntax for type"):
 		return "22P02" // invalid_text_representation
+	// array_in's refusal of text that is no array: '{a' cast to text[],
+	// or an untyped literal beside an array under || ('c' in
+	// tags || 'c', which reads as an array, N-088). It was XX000.
+	case strings.HasPrefix(msg, "malformed array literal"):
+		return "22P02" // invalid_text_representation
 	// Arithmetic range and domain errors, numeric's (N-048) and the
 	// integer ones that predate it, which used to fall through to XX000.
 	case msg == "bigint out of range", msg == "integer out of range",

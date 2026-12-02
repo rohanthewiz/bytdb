@@ -268,9 +268,14 @@ func evalEx(env *exEnv, e Expr) (any, error) {
 			return ""
 		}), nil
 	case *ExArith:
-		// Every arithmetic/concat operator is NULL-strict, so a NULL
-		// left operand decides the result without evaluating the right
-		// (psql leans on this: NULL || ARRAY(SELECT ... unnest(...))).
+		// The array || operators (N-088) are the exception to the
+		// strictness below: NULL || array is the array.
+		if arrayKind(n.Kind) {
+			return arrayConcat(env, n)
+		}
+		// Every other arithmetic/concat operator is NULL-strict, so a
+		// NULL left operand decides the result without evaluating the
+		// right.
 		l, err := evalEx(env, n.L)
 		if err != nil {
 			return nil, err
@@ -2541,6 +2546,9 @@ func exprType(sc *scope, e Expr) bytdb.ColType {
 		}
 		switch n.Op {
 		case "||":
+			if arrayKind(n.Kind) {
+				return bytdb.TTextArray // array_cat/append/prepend (N-088)
+			}
 			if lt == bytdb.TJSONB || rt == bytdb.TJSONB {
 				return bytdb.TJSONB
 			}
