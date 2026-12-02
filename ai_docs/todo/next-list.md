@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-094
+**Next ID:** N-098
 
 ## Open
 
@@ -131,19 +131,37 @@ and N-049 are closed.
   now resolve in ORDER BY/GROUP BY (N-085), so a wrong name changes what
   `order by interval` means. Found while closing N-085.
 
-- **N-093** · raised `2026-1202-1127-n091-psql-catalog-lists` · value low
-  **Built-in functions, casts and operators are not catalogued.**
-  `pg_proc`, `pg_cast` and `pg_operator` are empty (N-091), so `\df now`
-  and `\dfS` find nothing, `\dC` lists no casts, and `\sf now` fails
-  with `function "now" does not exist` (42883): since N-092
-  `'now'::regproc` parses and then finds no pg_proc row, and
-  `regproc`/`regprocedure`/`regoper`/`regoperator` input only needs a
-  lookup added once the catalogs have rows. Postgres lists its built-ins under
-  pg_catalog; psql's default listings hide them, so only the `S` and
-  pattern forms differ. **Question for the user:** list bytdb's
-  built-ins? It needs an argument and result signature per function
-  (scalarFuncs has typing rules, not signatures) and `pg_get_function_*`
-  renderers; `\sf` would still have no source to show.
+- **N-094** · raised `2026-1202-1235-n093-builtin-catalog` · value medium
+  **`sum(bigint)` is bigint, not numeric.** `select sum(x)` over an
+  int8 column describes as bigint and raises `bigint out of range` past
+  2^63-1, where Postgres sums int8 into numeric (`sum(9223372036854775807,
+  1)` is 9223372036854775808). sum(int2) and sum(int4) are bigint in both.
+  Found by the N-093 generator, which drops `sum(bigint)` from pg_proc
+  for the result-type mismatch: regenerate after fixing to list it.
+
+- **N-095** · raised `2026-1202-1235-n093-builtin-catalog` · value medium
+  **`bytea || bytea` concatenates the hex text.** `'\x01'::bytea ||
+  '\x02'::bytea` gives `\x01\x02` (the two values' text forms joined)
+  and describes as text; Postgres gives `\x0102`, bytea. pg_typeof says
+  bytea. Found by the N-093 generator (operator 2018 dropped for the
+  text result type): regenerate after fixing.
+
+- **N-096** · raised `2026-1202-1235-n093-builtin-catalog` · value low
+  **The LIKE operators `~~ !~~ ~~* !~~*` lex as two operators.**
+  `'a' ~~ 'a'` parses as `'a' ~ (~ 'a')` and fails with `invalid input
+  syntax for type int`; `~~*` is a syntax error. Postgres's lexer reads
+  the longest operator, so these are LIKE, NOT LIKE, ILIKE and NOT
+  ILIKE (pg_operator 1209 and its siblings). ORMs and psql emit LIKE,
+  so only hand-written SQL meets it. Found by the N-093 generator.
+
+- **N-097** · raised `2026-1202-1235-n093-builtin-catalog` · value low
+  **No array subscripts.** `a[i]` parses and then fails with `array
+  subscripts are not supported`, for text[] (1-based) as for the
+  vector columns (`pg_proc.proargtypes` is an oidvector, 0-based). psql
+  17's `\df <name> <argtype>` (the argument-type pattern form) joins
+  pg_type on `p.proargtypes[0]` and fails; the Atlas inspect item
+  (Roadmap) needs `indclass[...]` too. `proargtypes` is text here ("23
+  25"), so a subscript would need to know the oidvector form.
 
 ## Validate
 
@@ -282,6 +300,48 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-093** · raised `2026-1202-1127-n091-psql-catalog-lists` · closed
+  2026-12-02, `2026-1202-1235-n093-builtin-catalog`. **Built-in functions, casts and operators
+  were not catalogued.** The user chose all three (functions, operators,
+  casts). `pg_proc`, `pg_operator` and `pg_cast` now list Postgres 17's
+  own rows for what bytdb accepts: 456 functions (aggregates and window
+  functions included), 389 operators, 137 casts, in a generated
+  `sql/builtins_gen.go`. `TestGenerateBuiltins`
+  (`BYTDB_GEN_BUILTINS=bytdb-pg17`) reads PG17's candidates through
+  `docker exec psql` (1665 functions, 430 operators, 137 casts over
+  types bytdb's pg_type lists). It probes each one in bytdb (a call on
+  typed NULLs, polymorphic positions bound to text or bigint) and keeps
+  it when it types with the same result type class. A review run with
+  sample values led to 8 hand exclusions (text[] `@>`/`<@` run jsonb
+  containment; the 6 record operators: bytdb has no record values).
+  `TestBuiltinCatalog` re-probes every row on each test run.
+  pg_get_functiondef renders from the row (`functionDef`), and the
+  generator checks that against PG17's text for every function, keeping
+  SQL-standard bodies verbatim. pg_get_function_arguments,
+  _identity_arguments and _result are Postgres's strings. Also:
+  pg_language (internal, c, sql), pg_description (functions',
+  operators' and languages' descriptions; `obj_description` moved into
+  the typed registry so `$1` binds as bigint), pg_type gains the 8 reg*
+  types and 8 pseudo-types, `format_type` prints them and `format_type(0)`
+  is `-`, regproc/regprocedure/regoper/regoperator resolve and print names
+  (ambiguous names 42725; output qualified when overloaded, as in PG17),
+  and pg_get_functiondef of an aggregate raises 42809. Found on the way:
+  **function-style casts** did not exist (`date(ts)`, `int8(x)`,
+  `"numeric"(5)`; a one-argument call named after a pg_type name, column
+  named after the call), nor **quoted function names** (`"int8"(x)`), and
+  **quote_ident skipped the 63 column-name keywords** (`overlay`, `time`,
+  `values` ...), which Postgres quotes. psql 17 against bytdbd: `\sf now`,
+  `\df now`, `\dfS abs`, `\dfS+ now`, `\dLS`, `\doS ?&`, `\dC` match PG17. A
+  67-command sweep passes everything except `\dfS abs bigint` (N-097).
+  `\dfS` (456 rows) and `\doS` (389) are line for line PG17's. `\dC` (137)
+  is too, except the 9 casts whose function applies a typmod
+  (`numeric(numeric, integer)`), which bytdb cannot call: their
+  Function is empty. Tests: `sql/builtins_test.go`,
+  `sql/builtins_gen_test.go`, the psql listing file (new `@row`/`@has`
+  directives), difftest `96_builtin_catalog.sql` (matches PG17), pgx
+  /verify in three modes. Raised N-094 to N-097 from the generator's drops.
+  Commit `5943dcc`.
 
 - **N-092** · raised `2026-1202-1127-n091-psql-catalog-lists` · closed
   2026-12-02, `2026-1202-1152-n092-reg-types-io`. **Text input and output of the `reg*` types other than
