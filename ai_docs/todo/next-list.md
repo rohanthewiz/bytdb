@@ -131,22 +131,14 @@ and N-049 are closed.
   now resolve in ORDER BY/GROUP BY (N-085), so a wrong name changes what
   `order by interval` means. Found while closing N-085.
 
-- **N-092** · raised `2026-1202-1127-n091-psql-catalog-lists` · value low
-  **Text input and output of the `reg*` types other than regclass.**
-  `'integer'::regtype`, `'public'::regnamespace`, `'bytdb'::regrole`,
-  `'now'::regproc` and `'+'::regoper` fail with XX000 `unsupported
-  cast`; only a number casts. Output is the bare oid:
-  `2200::regnamespace::text` is `2200` and `23::regtype::text` is `23`,
-  where Postgres prints `public` and `integer` (regclass does both
-  directions since D-51). psql's `\dX` reads
-  `stxnamespace::regnamespace::text`, empty today. regproc and regoper
-  also need N-093 to have anything to resolve to.
-
 - **N-093** · raised `2026-1202-1127-n091-psql-catalog-lists` · value low
   **Built-in functions, casts and operators are not catalogued.**
   `pg_proc`, `pg_cast` and `pg_operator` are empty (N-091), so `\df now`
-  and `\dfS` find nothing, `\dC` lists no casts, and `\sf now` fails at
-  `'now'::regproc` (N-092). Postgres lists its built-ins under
+  and `\dfS` find nothing, `\dC` lists no casts, and `\sf now` fails
+  with `function "now" does not exist` (42883): since N-092
+  `'now'::regproc` parses and then finds no pg_proc row, and
+  `regproc`/`regprocedure`/`regoper`/`regoperator` input only needs a
+  lookup added once the catalogs have rows. Postgres lists its built-ins under
   pg_catalog; psql's default listings hide them, so only the `S` and
   pattern forms differ. **Question for the user:** list bytdb's
   built-ins? It needs an argument and result signature per function
@@ -290,6 +282,44 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-092** · raised `2026-1202-1127-n091-psql-catalog-lists` · closed
+  2026-12-02, `2026-1202-1152-n092-reg-types-io`. **Text input and output of the `reg*` types other than
+  regclass.** New `sql/regtypes.go`: `regIn` and `regOut` for all eight
+  types, resolved against the rows `pg_type`, `pg_namespace` and
+  `pg_roles` list (built once, so a name resolves exactly when the
+  catalog shows it). regtype input follows Postgres's type grammar,
+  reusing the SQL lexer: pg_type names, SQL's keywords only when
+  unquoted and unqualified (`'"integer"'` and `'pg_catalog.integer'`
+  miss, as in Postgres), `double precision`,
+  `character varying`, `bit varying`, `timestamp [(p)] with[out] time
+  zone`, `float(p)` (real up to 24 bits), `interval <fields>`, typmods
+  dropped, `[]`/`[n]` bounds, `[db.]schema.` qualifiers. regnamespace,
+  regrole, regproc and regoper split names like SplitIdentifierString,
+  and regprocedure/regoperator use parseNameAndArgTypes's rules
+  (parentheses, argument types, NONE, operator arity). pg_proc and
+  pg_operator are empty (N-093), so those four parse and then report
+  the name missing. `-` is oid 0 on input, and oid 0 prints as `-`
+  (`0` for the operator types). That also fixes `0::regclass`, which
+  printed `0`. The top-level output rewrite (`regclassOutputs` ->
+  `regOutputs`) covers every reg* cast and the `to_reg*` calls, so
+  `select to_regclass('t')` prints `t` and no longer an oid. New
+  `to_regtype`, `to_regnamespace`, `to_regrole`, `to_regproc`,
+  `to_regprocedure`, `to_regoper`, `to_regoperator` (`to_regclass` now
+  shares their code): NULL for soft errors, but grammar and
+  too-many-dots errors raise (`errRegHard`), as PG17 does. pgwire maps
+  the new wordings: 42704 type/role, 3F000 schema, 42601, 42602, 22P02,
+  42P02, 54023, 0A000, 22023. Found by /verify: `$1::regtype` (and
+  `$1::regclass` since D-51) described `$1` as bigint, so a bound name
+  failed with 22P02 `bad integer parameter`. A placeholder under a reg*
+  cast is now untyped (OID 0, as in D-25), so drivers send a name or an
+  int in its text form, as they do for Postgres's reg* OIDs. Tests:
+  `sql/regtypes_test.go` (expectations from PG17), the SQLSTATE table,
+  difftest `95_regtypes.sql` (matches PG17), /verify over pgx in simple
+  and extended modes, and psql 17's `\sf now` (now Postgres's 42883),
+  `\dX` and `\dT` against bytdbd. The column name of a cast on a
+  literal (`?column?` vs `regtype`) is N-087's group (1). Commit
+  `d508e3d`.
 
 - **N-091** · raised `2026-1202-1036-n089-psql-catalog-gaps` · closed
   2026-12-02, `2026-1202-1127-n091-psql-catalog-lists`. **More psql 17 meta-commands failed on catalog
