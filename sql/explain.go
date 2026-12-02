@@ -858,6 +858,10 @@ func exprText(e Expr) string {
 	case *ExWindow:
 		return windowText(n)
 	case *ExArith:
+		if n.Fn != "" {
+			// An array function typed as its || (N-090) shows as written.
+			return n.Fn + "(" + exprText(n.L) + ", " + exprText(n.R) + ")"
+		}
 		return "(" + exprText(n.L) + " " + n.Op + " " + exprText(n.R) + ")"
 	case *ExSub:
 		return "(subquery)"

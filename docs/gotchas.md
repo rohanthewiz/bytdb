@@ -156,7 +156,7 @@ Parse-time rejections with pointed errors:
 | A regex with a non-greedy quantifier and greedy ones (`(.*?)(\d+)(.*)`) | RE2 picks Perl's match (`{abc,01234,xyz}`) where Postgres's mixed-greediness rule gives `{abc,0,""}`; an all-greedy pattern matches as in Postgres |
 | `money` in another locale (`lc_monetary`), and `avg(money)` (Postgres has none either) | money prints as `$1,234.56` (en_US/C); cast to `numeric` for other formats or an average |
 | `round(int)`, `ceil(int)`, `trunc(int)`, `sign(int)` result type | bigint here, double precision in Postgres (values agree); `round(int, n)` is numeric in both |
-| Array types other than `TEXT[]`; multi-dimensional arrays; array `@>`/`&&`/subscripts | One-dimensional text arrays with `= ANY(col)`, `\|\|` (concatenate, append, prepend), `array_to_string`, `array_length`, `unnest` |
+| Array types other than `TEXT[]`; multi-dimensional arrays; array `@>`/`&&`/subscripts | One-dimensional text arrays with `= ANY(col)`, `\|\|` (concatenate, append, prepend), `array_cat`/`array_append`/`array_prepend`, `array_remove`, `array_position`, `cardinality`, `array_to_string`, `array_length`, `unnest` |
 | `jsonb_set`, `jsonb_build_*`, `jsonb_agg`, `to_jsonb`, jsonpath (`@?` `@@`), `#-`, jsonb indexes | Read-modify-write with `\|\|` and `-`; the operator family covers reads |
 | Expression column defaults beyond the clock markers | Constants plus `DEFAULT now()` / `current_date` only; `nextval(...)` as DEFAULT → use `SERIAL` or put `nextval('s')` in VALUES |
 | `NULLS FIRST/LAST` in `CREATE INDEX` | NULL placement follows the key encoding: ascending columns put NULLs first, descending last |

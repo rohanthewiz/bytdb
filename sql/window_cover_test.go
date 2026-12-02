@@ -126,7 +126,11 @@ func TestWindowErrors(t *testing.T) {
 		// Errors inside PARTITION BY / ORDER BY evaluation surface.
 		{`select rank() over (partition by age/0 order by age) from users`, "division by zero"},
 		{`select rank() over (order by age/0) from users`, "division by zero"},
-		{`select sum(age) over (order by name/0) from users`, "arithmetic requires numeric operands"},
+		// The window's ORDER BY is typed (since N-090), so text / bigint
+		// is refused before any row is read, with Postgres's 42883,
+		// where evaluation used to say "arithmetic requires numeric
+		// operands".
+		{`select sum(age) over (order by name/0) from users`, "operator does not exist: text / bigint"},
 	} {
 		if _, err := d.Exec(c.q); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: err %v, want containing %q", c.q, err, c.want)

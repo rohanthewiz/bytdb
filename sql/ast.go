@@ -245,6 +245,13 @@ type ExArith struct {
 	// is (a timestamp is an int64); typing reads it back when the result
 	// is itself an operand of ||, as in array[1] || 2 || 3.
 	Elem bytdb.ColType
+	// Fn, for an array kind, is the function the operator was written
+	// as — array_cat, array_append or array_prepend (N-090) — and ""
+	// for ||. The call types and evaluates as the operator does, but
+	// names its output column and shows in EXPLAIN as the call, and
+	// re-typing it applies the function's argument rules, not ||'s
+	// (arrayConcatCall): its untyped second argument is an element.
+	Fn string
 }
 
 // arithKind is ExArith.Kind.

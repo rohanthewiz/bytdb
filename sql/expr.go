@@ -2759,6 +2759,10 @@ func exprName(e Expr) string {
 		return "case"
 	case *ExCast:
 		return exprName(n.E)
+	case *ExArith:
+		if n.Fn != "" {
+			return n.Fn // array_append(...) typed as || (N-090)
+		}
 	case *ExCol:
 		return n.Col.Name
 	case *ExLit:

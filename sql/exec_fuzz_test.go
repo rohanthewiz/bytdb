@@ -129,6 +129,12 @@ func FuzzExec(f *testing.F) {
 		`SELECT * FROM unnest(tags, tags) u(a, b) JOIN generate_series(0.5, 2, 0.5) g ON true`,
 		`SELECT regexp_matches(name, '(a)(x)?', 'g'), generate_series('2024-01-01'::date, '2024-01-03', '1 day')`,
 		`SELECT CASE WHEN true THEN generate_series(1, 2) END FROM t WHERE generate_series(1, 2) > 0`,
+		// array || and the array functions (N-088, N-090): typed element
+		// resolution, untyped arguments by position, typed comparison
+		// variants, and a NULL start.
+		`SELECT tags || name, array_append(tags, NULL), array_cat(NULL, tags), array_prepend(age, ARRAY[1.5])`,
+		`SELECT array_remove(ARRAY[at, born], born), array_position(ARRAY[bal, 2], 1.5, age), cardinality(tags || '{}')`,
+		`SELECT array_position(tags, name, NULL), array_remove(tags, meta->>'role'), cardinality(NULL)`,
 		// malformed / hostile fragments (parse-error boundary)
 		``, `SELECT`, `SELECT * FROM`, `SELECT 1 +`, `SELECT $0`,
 	}

@@ -1575,6 +1575,26 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 		if pc {
 			c.Partition, changed = part, true
 		}
+		// The window's ORDER BY is typed like an aggregate's. It was
+		// left out, so its expressions ran without the pass's decisions:
+		// array_cat(a, b) there failed as an unknown function (found with
+		// N-090), and tags || tags sorted by the arrays' joined text.
+		if len(n.OrderBy) > 0 {
+			order := slices.Clone(n.OrderBy)
+			orderChanged := false
+			for i := range order {
+				e, _, err := t.expr(order[i].Ex, ts)
+				if err != nil {
+					return nil, "", err
+				}
+				if e != order[i].Ex {
+					order[i].Ex, orderChanged = e, true
+				}
+			}
+			if orderChanged {
+				c.OrderBy, changed = order, true
+			}
+		}
 		var typ bytdb.ColType
 		if sc := ts.innermost(); sc != nil {
 			typ = n.resultType(sc)
@@ -1892,6 +1912,12 @@ func (t *typer) funcExpr(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error) {
 			argTypes[i], changed = bytdb.TString, true
 		}
 	}
+	if isArrayFunc(n.Name) {
+		// array_cat, array_append, array_prepend, array_remove,
+		// array_position, cardinality (N-090): polymorphic over the
+		// array and element positions, typed in arrayfuncs.go.
+		return t.arrayFunc(n, args, argTypes)
+	}
 	var typ bytdb.ColType
 	switch n.Name {
 	case "coalesce", "greatest", "least":
@@ -2116,6 +2142,12 @@ func (t *typer) arith(n *ExArith, ts *tscope) (Expr, bytdb.ColType, error) {
 	r, rt, err := t.expr(n.R, ts)
 	if err != nil {
 		return nil, "", err
+	}
+	if n.Fn != "" {
+		// array_cat, array_append or array_prepend, typed before into
+		// this node (N-090): its arguments follow the function's rules,
+		// under which an untyped second argument may be an element.
+		return t.arrayConcatCall(n, l, lt, r, rt)
 	}
 	// The jsonb-or-not decision for || and -, as the evaluator's
 	// staticJSONB would make it per row: jsonb when either operand is

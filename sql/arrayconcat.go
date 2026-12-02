@@ -51,6 +51,11 @@ package sql
 //	NULL array || element   {element}           array_append
 //	array || NULL element   {a,b,NULL}
 //	NULL element || array   {NULL,a,b}          array_prepend
+//
+// The three functions can be called by name too (N-090): arrayfuncs.go
+// types array_cat(a, b), array_append(a, x) and array_prepend(x, a)
+// into the same node, ExArith.Fn naming the call, so they share all of
+// the above except how an untyped argument reads.
 
 import (
 	"fmt"
@@ -118,6 +123,70 @@ func arrayTypeName(elem bytdb.ColType) string {
 	return pgTypeName(elem) + "[]"
 }
 
+// arrayArg is one side of an array concatenation or of an array
+// function's (array, element) pair, as the typing pass sees it.
+type arrayArg struct {
+	e Expr
+	t bytdb.ColType
+	// arr marks an array operand; otherwise the side is an element.
+	arr bool
+	// untyped marks an array read from an untyped literal ('{c}',
+	// NULL, a placeholder): it has no element type of its own and takes
+	// the other side's, as an unknown literal takes its sibling's type.
+	untyped bool
+}
+
+// elem is the element type the side brings to the pair: an array's
+// elements', an element's own type, and "" for an untyped array.
+func (a *arrayArg) elem() bytdb.ColType {
+	switch {
+	case a.untyped:
+		return ""
+	case a.arr:
+		return arrayOperandElem(a.e)
+	}
+	return a.t
+}
+
+// typeName spells the side's type for a refusal: text[] or bigint[]
+// for an array, the element's own type otherwise, and unknown for an
+// untyped literal (NULL included), as Postgres spells them.
+func (a *arrayArg) typeName() string {
+	switch {
+	case a.arr:
+		return arrayTypeName(a.elem())
+	case a.t == tyNull:
+		return "unknown"
+	}
+	return pgTypeName(a.t)
+}
+
+// unifyArrayArgs resolves the element type a and b share and widens
+// both sides to it (see the file comment's "Element types"), reporting
+// false — with neither side touched — when Postgres has no operator or
+// function for the pair.
+func unifyArrayArgs(a, b *arrayArg) (bytdb.ColType, bool) {
+	elem, ok := concatElemType(a.elem(), b.elem())
+	if !ok {
+		return "", false
+	}
+	// An element operand is converted itself; an array operand only
+	// when it is a constructor whose elements can be (see
+	// widenArrayOperand).
+	for _, s := range []*arrayArg{a, b} {
+		if s.arr {
+			s.e = widenArrayOperand(s.e, elem)
+		} else {
+			s.e = widenConcatElem(s.e, s.t, elem)
+		}
+	}
+	return elem, true
+}
+
+// untypedArg reports whether t is the static type of an untyped
+// argument: a quoted literal, NULL or a placeholder.
+func untypedArg(t bytdb.ColType) bool { return t == tyUnknown || t == tyNull }
+
 // arrayConcat types || when at least one operand is an array (see the
 // file comment): it decides array_cat, array_append or array_prepend,
 // resolves the element type, widens the narrower side, and refuses
@@ -125,86 +194,57 @@ func arrayTypeName(elem bytdb.ColType) string {
 // unchanged one is returned as is (the pass is copy-on-write); l and r
 // are its operands as the pass typed them.
 func (t *typer) arrayConcat(n *ExArith, l Expr, lt bytdb.ColType, r Expr, rt bytdb.ColType) (Expr, bytdb.ColType, error) {
-	la, ra := arrayOperand(l, lt), arrayOperand(r, rt)
-	untyped := func(t bytdb.ColType) bool { return t == tyUnknown || t == tyNull }
-	var err error
+	ls := arrayArg{e: l, t: lt, arr: arrayOperand(l, lt)}
+	rs := arrayArg{e: r, t: rt, arr: arrayOperand(r, rt)}
 	// An untyped operand beside an array is an array literal: parsed
 	// (and refused when malformed) here, once, by coerceTo. NULL stays a
 	// NULL literal and a placeholder is noted as text[] for Describe.
-	lUntyped, rUntyped := false, false
-	if la && !ra && untyped(rt) {
-		if r, err = t.coerceTo(r, bytdb.TTextArray); err != nil {
-			return nil, "", err
+	// Its elements stay the text they were written as: ARRAY[1] ||
+	// '{x}' is {1,x}, where Postgres refuses x as an integer — an error
+	// turned into an answer.
+	for _, p := range [][2]*arrayArg{{&ls, &rs}, {&rs, &ls}} {
+		side, other := p[0], p[1]
+		if other.arr && !side.arr && untypedArg(side.t) {
+			var err error
+			if side.e, err = t.coerceTo(side.e, bytdb.TTextArray); err != nil {
+				return nil, "", err
+			}
+			side.t, side.arr, side.untyped = bytdb.TTextArray, true, true
 		}
-		rt, ra, rUntyped = bytdb.TTextArray, true, true
 	}
-	if ra && !la && untyped(lt) {
-		if l, err = t.coerceTo(l, bytdb.TTextArray); err != nil {
-			return nil, "", err
-		}
-		lt, la, lUntyped = bytdb.TTextArray, true, true
-	}
+	return t.concatArrays(n, ls, rs)
+}
 
-	// Each side's element type: an array operand's elements, or an
-	// element operand's own type. An array read from an untyped literal
-	// has the other side's element type, as an unknown literal takes
-	// its sibling's type ("" lets concatElemType adopt it), so
-	// ARRAY[1] || NULL is ARRAY[1]. Its elements stay the text they
-	// were written as: ARRAY[1] || '{x}' is {1,x}, where Postgres
-	// refuses x as an integer — an error turned into an answer.
-	le, re := lt, rt
-	if la {
-		le = arrayOperandElem(l)
-	}
-	if ra {
-		re = arrayOperandElem(r)
-	}
-	if lUntyped {
-		le = ""
-	}
-	if rUntyped {
-		re = ""
-	}
-	elem, ok := concatElemType(le, re)
+// concatArrays finishes typing an array concatenation whose sides are
+// classified (arrayConcat for ||, arrayConcatCall for the functions):
+// the element type both share, the widening, and the kind, which the
+// sides' shapes decide — array and array is array_cat, array and
+// element array_append, element and array array_prepend. A refusal is
+// worded for the spelling n came from: the operator, or the function
+// named in n.Fn.
+func (t *typer) concatArrays(n *ExArith, ls, rs arrayArg) (Expr, bytdb.ColType, error) {
+	lname, rname := ls.typeName(), rs.typeName()
+	elem, ok := unifyArrayArgs(&ls, &rs)
 	if !ok {
-		lname, rname := pgTypeName(lt), pgTypeName(rt)
-		if la {
-			lname = arrayTypeName(le)
-		}
-		if ra {
-			rname = arrayTypeName(re)
+		if n.Fn != "" {
+			return nil, "", noFuncNames(n.Fn, lname, rname)
 		}
 		return nil, "", noOperatorNames("||", lname, rname)
 	}
-
-	// Bring both sides to the resolved element type. An element
-	// operand is converted itself; an array operand only when it is a
-	// constructor whose elements can be (see widenArrayOperand).
-	if la {
-		l = widenArrayOperand(l, elem)
-	} else {
-		l = widenConcatElem(l, le, elem)
-	}
-	if ra {
-		r = widenArrayOperand(r, elem)
-	} else {
-		r = widenConcatElem(r, re, elem)
-	}
-
 	kind := arithArrayCat
 	switch {
-	case la && !ra:
+	case ls.arr && !rs.arr:
 		kind = arithArrayAppend
-	case ra && !la:
+	case rs.arr && !ls.arr:
 		kind = arithArrayPrepend
 	}
-	if l == n.L && r == n.R && kind == n.Kind && elem == n.Elem {
+	if ls.e == n.L && rs.e == n.R && kind == n.Kind && elem == n.Elem {
 		return n, bytdb.TTextArray, nil
 	}
 	// The result is described as text[], bytdb's one array type, even
 	// over a constructor of integers (Postgres: integer[]); the values
 	// are the same text either way.
-	return &ExArith{Op: "||", L: l, R: r, Kind: kind, Elem: elem}, bytdb.TTextArray, nil
+	return &ExArith{Op: "||", L: ls.e, R: rs.e, Kind: kind, Elem: elem, Fn: n.Fn}, bytdb.TTextArray, nil
 }
 
 // concatElemType resolves the element types of ||'s two sides to one,

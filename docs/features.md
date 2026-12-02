@@ -812,9 +812,12 @@ SELECT array_length(categories, 1);                         -- NULL for empty, a
 UPDATE sermons SET categories = categories || 'hope'::text;  -- append: {grace,love,hope}
 SELECT title || categories FROM sermons;                     -- prepend a text value
 SELECT categories || '{faith}' || ARRAY['joy'] FROM sermons; -- concatenate arrays
+UPDATE sermons SET categories = array_append(categories, 'hope');   -- 'hope' is an element here
+UPDATE sermons SET categories = array_remove(categories, 'love');   -- every match goes
+SELECT array_position(categories, 'love'), cardinality(categories) FROM sermons;
 ```
 *(verified in `sql/like_array_test.go`, `textarray_test.go`,
-`arrayconcat_test.go`, `pgwire/textarray_test.go`)*
+`arrayconcat_test.go`, `arrayfuncs_test.go`, `pgwire/textarray_test.go`)*
 
 One-dimensional, text elements only, riding canonical Postgres array-literal
 text (OID 1009 in both wire formats). `||` with an array on either side is
@@ -826,6 +829,19 @@ beside an array is read as an array, so append a bare string with a cast:
 `{…,c}`, and `tags || 1` has no operator (42883). No other array operators
 (`@>`, `&&`) or subscripting yet; `unnest` expands an array into rows (see
 set-returning functions below).
+
+The functions behind `||` are there too (N-090): `array_cat(a, b)`,
+`array_append(a, x)` and `array_prepend(x, a)`, with the same results and
+NULL rules — except that an untyped argument in an element position is an
+element, as in Postgres: `array_append(tags, 'c')` is `{…,c}` and
+`array_append(tags, NULL)` appends a NULL. `array_remove(a, x)` drops every
+element equal to `x`, `array_position(a, x [, start])` is the first
+match's 1-based position at or after `start` (or NULL), and both treat NULL
+as equal to NULL, so `array_remove(a, NULL)` drops the NULLs.
+`cardinality(a)` counts the elements, NULLs included (0 for `{}`, where
+`array_length(a, 1)` is NULL). Over an `ARRAY[...]` of numbers, dates or
+intervals the comparison is the element type's: `array_remove(ARRAY[1.50,
+2], 1.5)` is `{2}`.
 
 ### Expressions
 
@@ -857,7 +873,8 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
 
 - Scalar functions: `coalesce`, `nullif`, `greatest`, `least`, `lower`,
   `upper`, `length` (text or bytea), `array_to_string`, `array_length`,
-  `gen_random_uuid`, the clock functions, plus the Postgres introspection
+  `array_cat`, `array_append`, `array_prepend`, `array_remove`,
+  `array_position`, `cardinality`, `gen_random_uuid`, the clock functions, plus the Postgres introspection
   functions ORMs call (`format_type`, `pg_get_indexdef`,
   `pg_table_is_visible`, ...), and the library (deep-look D-53):
   - math: `abs round trunc ceil ceiling floor sign mod power pow sqrt cbrt

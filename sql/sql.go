@@ -193,9 +193,11 @@
 //
 // text[] is the one array type: values read and write in Postgres's
 // array text form ('{a,"b c"}'), elements test with the ANY/ALL
-// comparisons (tag = ANY(tags)), and array_length(a, 1) and
-// array_to_string(a, delim [, nullstr]) work on them; ARRAY(SELECT
-// ...) renders its rows in the same text form. jsonb stores each
+// comparisons (tag = ANY(tags)), array_length(a, 1),
+// array_to_string(a, delim [, nullstr]), || and its functions
+// array_cat/array_append/array_prepend (arrayconcat.go), and
+// array_remove, array_position and cardinality (arrayfuncs.go) work on
+// them; ARRAY(SELECT ...) renders its rows in the same text form. jsonb stores each
 // document canonicalized on write and compares (=, ordering, keys)
 // by that canonical text. The Postgres operator family works over
 // it: -> and ->> access a field or element, #> and #>> follow a

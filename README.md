@@ -539,7 +539,8 @@ micros / days) and 16-byte values that order chronologically in keys
 and indexes and present natively over the wire; `text[]` is a
 one-dimensional string array riding on canonical Postgres
 array-literal text (OID 1009 both wire formats, with real
-`array_to_string`/`array_length` and `= ANY(col)`); and `jsonb`
+`array_to_string`/`array_length`, `||`, `array_append`/`array_remove`/
+`array_position`/`cardinality` and friends, and `= ANY(col)`); and `jsonb`
 (`json` is an alias) stores documents in a canonical rendering —
 compact, keys sorted, one spelling per document — so plain `=` is
 document equality, with the operator family `->` `->>` `#>` `#>>`

@@ -439,3 +439,25 @@ WHERE d.classid='pg_catalog.pg_class'::pg_catalog.regclass
 		t.Fatalf("got %v", res.Rows)
 	}
 }
+
+// TestPsqlShowView: psql 17's \sv <view>, verbatim (N-090). It strips
+// the check-option entries from c.reloptions with two array_remove
+// calls, and failed with "function array_remove(text[], unknown) does
+// not exist" before bytdb had the function. A view's reloptions are
+// NULL here, so the options and the check option are NULL and psql
+// prints CREATE OR REPLACE VIEW with the stored body.
+func TestPsqlShowView(t *testing.T) {
+	d := openDB(t)
+	seedCatalog(t, d)
+	exec(t, d, `create view adults as select id, name from users where age >= 18`)
+	res := exec(t, d, `SELECT 'adults'::pg_catalog.regclass::pg_catalog.oid`)
+	oid := res.Rows[0][0].(int64)
+	res = exec(t, d, fmt.Sprintf(`SELECT nspname, relname, relkind, pg_catalog.pg_get_viewdef(c.oid, true), pg_catalog.array_remove(pg_catalog.array_remove(c.reloptions,'check_option=local'),'check_option=cascaded') AS reloptions, CASE WHEN 'check_option=local' = ANY (c.reloptions) THEN 'LOCAL'::text WHEN 'check_option=cascaded' = ANY (c.reloptions) THEN 'CASCADED'::text ELSE NULL END AS checkoption FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid WHERE c.oid = %d`, oid))
+	want := [][]any{{"public", "adults", "v", "select id, name from users where age >= 18", nil, nil}}
+	if !reflect.DeepEqual(res.Rows, want) {
+		t.Fatalf("got %#v", res.Rows)
+	}
+	if !reflect.DeepEqual(res.Cols, []string{"nspname", "relname", "relkind", "pg_get_viewdef", "reloptions", "checkoption"}) {
+		t.Fatalf("cols %v", res.Cols)
+	}
+}

@@ -101,6 +101,12 @@ func noFunc(name string, types []bytdb.ColType) error {
 	for i, t := range types {
 		names[i] = pgTypeName(t)
 	}
+	return noFuncNames(name, names...)
+}
+
+// noFuncNames is noFunc for argument types already spelled out, such
+// as an array constructor's (bigint[]), which has no ColType of its own.
+func noFuncNames(name string, names ...string) error {
 	return serr.New("function "+name+"("+strings.Join(names, ", ")+") does not exist",
 		"hint", "No function matches the given name and argument types. You might need to add explicit type casts.")
 }
@@ -1480,6 +1486,7 @@ func init() {
 	scalarFuncs["json_array_length"] = scalarFuncs["jsonb_array_length"]
 	registerRegexpFuncs(scalarFuncs)
 	registerSetFuncs(scalarFuncs)
+	registerArrayFuncs(scalarFuncs)
 	registerSessionFuncs()
 }
 

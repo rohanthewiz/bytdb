@@ -94,8 +94,11 @@ func sqlstate(msg string, hasPos bool) string {
 		return "23505" // unique_violation
 	// "UNION types boolean and bigint cannot be matched": a set
 	// operation's arms with no common type (N-070), Postgres's wording.
+	// "could not determine polymorphic type ...": an anyarray function
+	// given only an untyped literal, cardinality('{a}') (N-090).
 	case strings.Contains(msg, "cannot be cast automatically"),
-		strings.HasSuffix(msg, "cannot be matched"):
+		strings.HasSuffix(msg, "cannot be matched"),
+		strings.HasPrefix(msg, "could not determine polymorphic type"):
 		return "42804" // datatype_mismatch
 	// Every refusal here protects the one-primary-key-per-table
 	// invariant. Postgres itself uses 42P16 for a second key (in CREATE
@@ -139,6 +142,9 @@ func sqlstate(msg string, hasPos bool) string {
 	// tags || 'c', which reads as an array, N-088). It was XX000.
 	case strings.HasPrefix(msg, "malformed array literal"):
 		return "22P02" // invalid_text_representation
+	// array_position(a, x, NULL) (N-090).
+	case strings.HasPrefix(msg, "initial position must not be null"):
+		return "22004" // null_value_not_allowed
 	// Arithmetic range and domain errors, numeric's (N-048) and the
 	// integer ones that predate it, which used to fall through to XX000.
 	case msg == "bigint out of range", msg == "integer out of range",

@@ -23,6 +23,10 @@ func TestSQLStateMapping(t *testing.T) {
 		// Text that is no array (N-088: tags || 'c' reads 'c' as one).
 		{`malformed array literal: "c"`, false, "22P02"},
 		{"malformed array literal", false, "22P02"},
+		// The array functions (N-090).
+		{"could not determine polymorphic type because input has type unknown", false, "42804"},
+		{"initial position must not be null", false, "22004"},
+		{"function array_remove(text[], bigint) does not exist", false, "42883"},
 		// Set-returning functions (N-077), as Postgres 17 codes them.
 		{"function unnest(unknown) is not unique", false, "42725"},
 		{"function generate_series(unknown, unknown) is not unique", false, "42725"},
