@@ -150,11 +150,13 @@ Parse-time rejections with pointed errors:
 | `TRUNCATE ... CASCADE` | Name every referencing table: `TRUNCATE parent, child` (the error's HINT lists them) |
 | `ON CONFLICT ON CONSTRAINT name`, index predicates in the conflict target | Name the columns: `ON CONFLICT (col, ...)` |
 | Time-of-day, `CHAR(n)` | `TIME` → use `TIMESTAMP` |
-| `regexp_matches` and `regexp_split_to_table` (set-returning); backreferences and lookaround in patterns, and basic-syntax patterns (flag `b`); `citext[]` arrays | `regexp_match` for the first match's groups, `regexp_count` / `regexp_substr(s, p, 1, n)` to walk matches, `regexp_split_to_array` for the pieces; patterns are RE2 syntax |
+| Backreferences and lookaround in patterns, and basic-syntax patterns (flag `b`); `citext[]` arrays | Patterns are RE2 syntax |
+| Set-returning functions in the select list of an aggregate or window query (`SELECT x, generate_series(1, count(*)) … GROUP BY x`), in `GROUP BY`, or nested in another's arguments; a `FROM` function reading an earlier `FROM` item (`FROM t, generate_series(1, t.n)`, Postgres's implicit `LATERAL`) | Refused with 0A000 rather than expanded in the wrong place. Aggregate in a CTE and expand outside it (`WITH c AS (SELECT x, count(*) n FROM t GROUP BY x) SELECT x, generate_series(1, n) FROM c`); put the function in the select list instead of `FROM` (`SELECT t.id, generate_series(1, t.n) FROM t`); a correlated subquery may call it in its own `FROM` (`(SELECT count(*) FROM generate_series(1, t.n))`) |
+| `unnest(ARRAY[1, 2])` and other non-text arrays | bytdb's arrays are `text[]`, so `unnest` returns text where Postgres returns the element type; cast the result (`unnest(…)::int`) |
 | A regex with a non-greedy quantifier and greedy ones (`(.*?)(\d+)(.*)`) | RE2 picks Perl's match (`{abc,01234,xyz}`) where Postgres's mixed-greediness rule gives `{abc,0,""}`; an all-greedy pattern matches as in Postgres |
 | `money` in another locale (`lc_monetary`), and `avg(money)` (Postgres has none either) | money prints as `$1,234.56` (en_US/C); cast to `numeric` for other formats or an average |
 | `round(int)`, `ceil(int)`, `trunc(int)`, `sign(int)` result type | bigint here, double precision in Postgres (values agree); `round(int, n)` is numeric in both |
-| Array types other than `TEXT[]`; multi-dimensional arrays; array `@>`/`&&`/`unnest`/subscripts | One-dimensional text arrays with `= ANY(col)`, `array_to_string`, `array_length` |
+| Array types other than `TEXT[]`; multi-dimensional arrays; array `@>`/`&&`/subscripts | One-dimensional text arrays with `= ANY(col)`, `array_to_string`, `array_length`, `unnest` |
 | `jsonb_set`, `jsonb_build_*`, `jsonb_agg`, `to_jsonb`, jsonpath (`@?` `@@`), `#-`, jsonb indexes | Read-modify-write with `\|\|` and `-`; the operator family covers reads |
 | Expression column defaults beyond the clock markers | Constants plus `DEFAULT now()` / `current_date` only; `nextval(...)` as DEFAULT → use `SERIAL` or put `nextval('s')` in VALUES |
 | `NULLS FIRST/LAST` in `CREATE INDEX` | NULL placement follows the key encoding: ascending columns put NULLs first, descending last |

@@ -185,6 +185,14 @@ func selectLocalOnly(sel *Select, sc *scope) bool {
 		if !boolLocalOnly(f.On, sc) {
 			return false
 		}
+		// A FROM function's arguments resolve against no FROM of their
+		// own (no LATERAL), so any column they read belongs to an
+		// enclosing query: generate_series(1, t.n) is correlated.
+		for _, a := range f.FuncArgs {
+			if !exprLocalOnly(a, &scope{}) {
+				return false
+			}
+		}
 	}
 	for _, o := range sel.OrderBy {
 		if !itemLocalOnly(o.SelectItem, sc) {

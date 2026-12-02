@@ -2551,6 +2551,9 @@ func (p *parser) insertValue() (any, error) {
 	if hasWindowExpr(ex) {
 		return nil, serr.New("window functions are not allowed in VALUES")
 	}
+	if exprHasSRF(ex) {
+		return nil, errSRFNotAllowed("VALUES") // Postgres's refusal (N-077)
+	}
 	if lit, ok := ex.(*ExLit); ok {
 		return lit.Val, nil
 	}
@@ -2834,6 +2837,11 @@ func (p *parser) valuesQuery() (*Select, error) {
 		width = len(row)
 		core := &Select{Limit: -1}
 		for i, e := range row {
+			// A VALUES row is one row: the lowering to SELECT would
+			// otherwise expand a set function into several (N-077).
+			if exprHasSRF(e) {
+				return nil, errSRFNotAllowed("VALUES")
+			}
 			it := lowerItem(e)
 			it.As = "column" + strconv.Itoa(i+1)
 			core.Items = append(core.Items, it)
@@ -3708,9 +3716,14 @@ func (p *parser) sysFuncCall() (val, name string, ok bool, err error) {
 // tableRef parses "t", "t alias", "t AS alias", or a derived table
 // "(SELECT ...) [AS] alias" — which lowers to a synthetic CTE (see
 // parser.ctes): the subquery materializes once and joins like any
-// virtual table. A function call in FROM (generate_series(...) s)
-// parses too — psql writes them inside subqueries that never run —
-// but errors if its scan is ever built.
+// virtual table. A function call in FROM parses as
+//
+//	f(args) [WITH ORDINALITY] [[AS] alias [(col, ...)]]
+//
+// and stays a FROM item rather than lowering to a CTE: its arguments
+// may read an enclosing query's row (psql's catalog queries pass a
+// correlated column to generate_series), so its rows are produced each
+// time the scan starts, not once per statement (srf.go, N-077).
 func (p *parser) tableRef() (FromItem, error) {
 	if t := p.cur(); t.kind == tOp && t.text == "(" {
 		p.advance()
@@ -3771,6 +3784,14 @@ func (p *parser) tableRef() (FromItem, error) {
 				return FromItem{}, err
 			}
 		}
+		// WITH ORDINALITY comes before the alias, as in Postgres. No FROM
+		// item can otherwise be followed by WITH, so the keyword pair
+		// cannot be misread.
+		if p.cur().kind == tIdent && p.cur().text == "with" && p.tokAt(1).kind == tIdent && p.tokAt(1).text == "ordinality" {
+			p.advance()
+			p.advance()
+			it.Ordinality = true
+		}
 	}
 	if p.acceptKw("as") {
 		if it.Alias, err = p.ident("an alias"); err != nil {
@@ -3778,6 +3799,14 @@ func (p *parser) tableRef() (FromItem, error) {
 		}
 	} else if t := p.cur(); t.kind == tQIdent || (t.kind == tIdent && !noAlias[t.text]) {
 		it.Alias, _ = p.ident("an alias")
+	}
+	// A function's alias may name its columns: generate_series(1, 3)
+	// AS g(n). Only function items take the list; a table's column
+	// aliases are not supported, and "(" after a table is an error.
+	if it.FuncArgs != nil && it.Alias != "" && p.cur().kind == tOp && p.cur().text == "(" {
+		if it.ColAliases, err = p.identList("a column alias"); err != nil {
+			return FromItem{}, err
+		}
 	}
 	return it, nil
 }

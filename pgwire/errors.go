@@ -232,6 +232,34 @@ func sqlstate(msg string, hasPos bool) string {
 		return "42883" // undefined_function
 	case strings.HasPrefix(msg, "cannot cast type "):
 		return "42846" // cannot_coerce
+	// Set-returning functions (N-077): an overload untyped literals
+	// cannot choose (unnest('{1,2}')), a column alias list longer than
+	// a FROM function's columns, the placements Postgres refuses and
+	// the ones bytdb does not implement, and generate_series's
+	// argument checks.
+	case strings.HasPrefix(msg, "function ") && strings.HasSuffix(msg, " is not unique"):
+		return "42725" // ambiguous_function
+	case strings.HasPrefix(msg, `table "`) && strings.Contains(msg, " columns available but ") &&
+		strings.HasSuffix(msg, " columns specified"),
+		strings.HasPrefix(msg, "invalid reference to FROM-clause entry for table "):
+		return "42P10" // invalid_column_reference
+	case msg == "aggregate functions are not allowed in functions in FROM":
+		return "42803" // grouping_error
+	case strings.HasPrefix(msg, "set-returning functions are not allowed in "),
+		strings.HasPrefix(msg, "set-returning functions ") && strings.HasSuffix(msg, " are not supported"),
+		msg == "set-returning functions must appear at top level of FROM",
+		msg == "set-returning function called in context that cannot accept a set",
+		msg == "aggregate function calls cannot contain set-returning function calls",
+		msg == "window function calls cannot contain set-returning function calls",
+		strings.HasPrefix(msg, "function arguments in FROM cannot reference other FROM items"):
+		return "0A000" // feature_not_supported
+	case msg == "step size cannot equal zero",
+		msg == "step size cannot be infinite",
+		strings.HasSuffix(msg, " cannot be NaN") && (strings.HasPrefix(msg, "start value ") ||
+			strings.HasPrefix(msg, "stop value ") || strings.HasPrefix(msg, "step size ")),
+		strings.HasSuffix(msg, " cannot be infinity") && (strings.HasPrefix(msg, "start value ") ||
+			strings.HasPrefix(msg, "stop value ") || strings.HasPrefix(msg, "step size ")):
+		return "22023" // invalid_parameter_value
 	case strings.Contains(msg, "subquery is not supported"),
 		strings.Contains(msg, "cached plan must not change result type"),
 		strings.HasPrefix(msg, "a primary key index cannot be renamed"):

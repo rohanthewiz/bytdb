@@ -20,6 +20,26 @@ func TestSQLStateMapping(t *testing.T) {
 		hasPos bool
 		want   string
 	}{
+		// Set-returning functions (N-077), as Postgres 17 codes them.
+		{"function unnest(unknown) is not unique", false, "42725"},
+		{"function generate_series(unknown, unknown) is not unique", false, "42725"},
+		{`table "g" has 1 columns available but 2 columns specified`, false, "42P10"},
+		{`invalid reference to FROM-clause entry for table "dst"`, false, "42P10"},
+		{"aggregate functions are not allowed in functions in FROM", false, "42803"},
+		{"set-returning functions are not allowed in WHERE", false, "0A000"},
+		{"set-returning functions are not allowed in CASE", false, "0A000"},
+		{"set-returning functions in GROUP BY are not supported", false, "0A000"},
+		{"set-returning functions must appear at top level of FROM", false, "0A000"},
+		{"set-returning function called in context that cannot accept a set", false, "0A000"},
+		{"aggregate function calls cannot contain set-returning function calls", false, "0A000"},
+		{"window function calls cannot contain set-returning function calls", false, "0A000"},
+		{"function arguments in FROM cannot reference other FROM items: LATERAL is not supported", false, "0A000"},
+		{"step size cannot equal zero", false, "22023"},
+		{"step size cannot be infinite", false, "22023"},
+		{"start value cannot be NaN", false, "22023"},
+		{"stop value cannot be infinity", false, "22023"},
+		{"step size cannot be NaN", false, "22023"},
+		{`regexp_split_to_table() does not support the "global" option`, false, "22023"},
 		// Resource refusals: the engine's result row cap, transaction
 		// write cap and memory ceiling (bytdb.SetMaxResultRows /
 		// ErrTxnTooLarge / ErrOutOfMemory).

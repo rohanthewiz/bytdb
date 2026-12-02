@@ -1178,14 +1178,25 @@ type FromItem struct {
 	Alias    string // "" : referenced by the table name
 	Join     JoinType
 	On       BoolExpr
-	FuncArgs []Expr // non-nil: a set-returning function call in FROM —
-	// parses (psql writes them inside never-evaluated subqueries) but
-	// errors if the scan is ever built
+	FuncArgs []Expr // non-nil: a set-returning function call in FROM
+	// (generate_series(1, 3) g): Table is the function's name and its
+	// rows are produced when the scan starts (N-077, srf.go). The
+	// arguments may reference an enclosing query's row but not the
+	// other FROM items, since bytdb has no LATERAL.
 	// Using is JOIN ... USING (cols): equality of each named column
 	// between this table and the one earlier table that has it, ANDed
 	// into On when the FROM is prepared (prepareFrom), since only then
 	// are the tables' columns known.
 	Using []string
+	// ColAliases is a function's AS alias(c1, c2) column list, and
+	// Ordinality its WITH ORDINALITY: a trailing bigint column counting
+	// the function's rows from 1. Both are set only on function items.
+	ColAliases []string
+	Ordinality bool
+	// fn is the typing pass's verdict on a function item: the typed
+	// calls, one per output column, or the typing error, which is raised
+	// only when the scan is built (srf.go). nil before typing.
+	fn *fromFuncType
 }
 
 // CTE is one WITH entry: a named subquery materialized once, before

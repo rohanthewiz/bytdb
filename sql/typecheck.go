@@ -364,20 +364,56 @@ func (t *typer) sel(s *Select, outer *tscope) (*Select, []bytdb.ColType, error) 
 // list, GROUP BY, HAVING and ORDER BY.
 func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error) {
 	ts := &tscope{outer: outer}
-	if len(s.From) > 0 {
-		sc, err := buildScope(t.lookup, s.From)
-		if err != nil {
-			return s, nil, nil // unknown table and the like: the executor reports it
-		}
-		ts.sc = sc
-	}
 	// Each rebuilt part lands in its own local, and *s is copied only
 	// at the end if one of them differs: see sel for why the copy is
 	// deferred.
 	from, groupBy, orderBy := s.From, s.GroupBy, s.OrderBy
 	changed := false
-
 	fromCopied := false
+
+	// Functions in FROM are typed first, since their result types are
+	// their columns' types. Their arguments see the enclosing queries
+	// only (no LATERAL), so their scope has no FROM of its own. A call
+	// that fails to type keeps its error for the scan to raise if it is
+	// ever built (fromFuncType.err), and the rest of this core goes
+	// untyped, as a core over an unknown table does.
+	for k, it := range s.From {
+		if it.FuncArgs == nil {
+			continue
+		}
+		// Postgres reads a function's arguments with the FROM items to
+		// its left in scope (implicit LATERAL); a name that resolves
+		// there would mean something bytdb cannot evaluate, so it is
+		// refused before typing would misread it as an outer column or
+		// fail on it. Items to its right, and its own columns, are not
+		// in scope in Postgres either, so a name matching only those
+		// reads the outer query.
+		if k > 0 {
+			if left, err := buildScope(t.lookup, from[:k]); err == nil {
+				if err := lateralRef(it.FuncArgs, left); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+		if !fromCopied {
+			from, fromCopied = append([]FromItem(nil), s.From...), true
+		}
+		from[k].fn = t.typeFromFunc(it, &tscope{outer: outer})
+		changed = true
+		if from[k].fn.err != nil {
+			c := *s
+			c.From = from
+			return &c, nil, nil
+		}
+	}
+	if len(s.From) > 0 {
+		sc, err := buildScope(t.lookup, from)
+		if err != nil {
+			return s, nil, nil // unknown table and the like: the executor reports it
+		}
+		ts.sc = sc
+	}
+
 	for k, it := range s.From {
 		if it.On == nil || ts.sc == nil {
 			continue
@@ -468,10 +504,19 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 		}
 	}
 	if !changed {
+		if err := checkSRFPlacement(s); err != nil {
+			return nil, nil, err
+		}
 		return s, types, nil
 	}
 	c := *s
 	c.From, c.Where, c.Items, c.GroupBy, c.Having, c.OrderBy = from, where, items, groupBy, having, orderBy
+	// Set functions are checked on the typed core: typing resolves the
+	// citext versions (regexp_matches~ci), and those are set functions
+	// too.
+	if err := checkSRFPlacement(&c); err != nil {
+		return nil, nil, err
+	}
 	return &c, types, nil
 }
 
@@ -661,19 +706,33 @@ func (t *typer) insert(s *Insert) (Statement, error) {
 }
 
 func (t *typer) update(s *Update) (Statement, error) {
+	// An assignment is one value per row: Postgres refuses a set
+	// function there before any row is read (N-077), where evaluation
+	// would only refuse it if a row matched.
+	for _, ex := range s.SetEx {
+		if exprHasSRF(ex) {
+			return nil, errSRFNotAllowed("UPDATE")
+		}
+	}
 	desc, _ := t.lookup(s.Table)
 	if desc == nil {
 		return s, nil
 	}
+	// Functions in UPDATE ... FROM are typed first: their result types
+	// are their columns' (N-077).
+	from, changed, err := t.typeTargetFuncs(s.Table, s.Alias, s.From)
+	if err != nil {
+		return nil, err
+	}
 	// RETURNING reads the target alone; SET and WHERE also see the FROM
 	// tables of UPDATE ... FROM.
 	retTS := &tscope{sc: tableScope(targetName(s.Table, s.Alias), desc)}
-	ts, err := t.targetScope(s.Table, s.Alias, desc, s.From)
+	ts, err := t.targetScope(s.Table, s.Alias, desc, from)
 	if err != nil {
 		return nil, err
 	}
 	c := *s
-	changed := false
+	c.From = from
 	set, setEx, err := t.assignments(desc, s.Set, s.SetEx, ts)
 	if err != nil {
 		return nil, err
@@ -723,13 +782,18 @@ func (t *typer) delete(s *Delete) (Statement, error) {
 	if desc == nil {
 		return s, nil
 	}
+	// Functions in DELETE ... USING, typed as UPDATE's are.
+	using, changed, err := t.typeTargetFuncs(s.Table, s.Alias, s.Using)
+	if err != nil {
+		return nil, err
+	}
 	retTS := &tscope{sc: tableScope(targetName(s.Table, s.Alias), desc)}
-	ts, err := t.targetScope(s.Table, s.Alias, desc, s.Using)
+	ts, err := t.targetScope(s.Table, s.Alias, desc, using)
 	if err != nil {
 		return nil, err
 	}
 	c := *s
-	changed := false
+	c.Using = using
 	where, err := t.boolx(s.Where, ts, false)
 	if err != nil {
 		return nil, err
@@ -1955,7 +2019,9 @@ func (t *typer) funcExpr(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error) {
 // citext), replace(citext, citext, citext), split_part(citext, citext,
 // int) and translate(citext, citext, text), and (N-074)
 // regexp_match(citext, citext [, text]), regexp_replace(citext, citext,
-// text [, text]) and regexp_split_to_array(citext, citext [, text]).
+// text [, text]) and regexp_split_to_array(citext, citext [, text]),
+// and (N-077) the set-returning regexp_matches and
+// regexp_split_to_table(citext, citext [, text]).
 // regexp_replace's integer-start forms have no citext version, so a
 // call with a fourth argument that is an integer is the text one.
 // Postgres picks the citext
@@ -1970,7 +2036,8 @@ func citextCall(name string, types []bytdb.ColType) bool {
 		ciArgs = 2
 	case "replace":
 		ciArgs = 3
-	case "split_part", "regexp_match", "regexp_split_to_array":
+	case "split_part", "regexp_match", "regexp_split_to_array",
+		"regexp_matches", "regexp_split_to_table": // the last two since N-077
 		ciArgs = 2
 	case "regexp_replace":
 		if len(types) > 4 || (len(types) == 4 && types[3] == bytdb.TInt) {

@@ -45,7 +45,7 @@ func subNeedsExecutor(sel *Select, kind subKind) bool {
 		if it.Agg != AggNone && kind != subScalar {
 			return true
 		}
-		if it.Ex != nil && (findAgg(it.Ex) != AggNone || exprHasWindow(it.Ex)) {
+		if it.Ex != nil && (findAgg(it.Ex) != AggNone || exprHasWindow(it.Ex) || exprHasSRF(it.Ex)) {
 			return true
 		}
 	}

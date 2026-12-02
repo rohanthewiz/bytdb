@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-083
+**Next ID:** N-085
 
 ## Open
 
@@ -54,19 +54,6 @@ and N-049 are closed.
   read columns by name as against Postgres, but breaks embedded callers
   and scripts that read `count(*)` by name today. Switch, or keep and
   list it in docs/gotchas.md? Noticed while testing N-071.
-
-- **N-077** · raised `2026-1201-1155-n073-n074-integrity-detail-regexp-funcs` · value low
-  **Set-returning functions.** Nothing in bytdb returns a set:
-  a function call in FROM parses (psql's catalog queries carry them)
-  but errors if its scan is built, and the select list has no SRF
-  expansion. That leaves out `regexp_matches` and
-  `regexp_split_to_table` (the rest of N-074's regexp_* family is done:
-  `regexp_match`, `regexp_count`, `regexp_substr(s, p, 1, n)` and
-  `regexp_split_to_array` cover most uses), `generate_series` and
-  `unnest`, which N-055's atlas queries need in the select list. A
-  first step would be FROM-clause SRFs (a virtual table per call,
-  LATERAL-free), then select-list expansion with Postgres 10+'s
-  lock-step rule. No consumer has asked.
 
 - **N-079** · raised `2026-1201-1933-n078-typed-wire-params` · value low
   **`array[…]` over non-text elements renders their runtime values.**
@@ -108,6 +95,31 @@ and N-049 are closed.
   has had it since 8.4, including `over (w rows …)` refinement. Every
   `OVER (…)` must be written inline today. Found writing
   `corpus/89_interval_infinity.sql`.
+
+- **N-083** · raised `2026-1202-0152-n077-set-returning-functions` · value low
+  **Set-returning functions where Postgres allows them and bytdb
+  refuses (0A000).** N-077 left four placements out: the select list
+  of an aggregate or window query (`select x, generate_series(1,
+  count(*)) from t group by x`, `select unnest(array_agg(x))`),
+  `GROUP BY` an SRF, an SRF nested in another's arguments
+  (`generate_series(1, generate_series(1, 3))`, Postgres's stacked
+  ProjectSet), and implicit `LATERAL` (`from t, generate_series(1,
+  t.n)`). The aggregate and window paths sort and limit groups before
+  they project (`execSelectAgg`), so expansion has to move ahead of
+  the sort there; LATERAL needs a FROM function's rows per outer row of
+  its own join, which `runJoin` could produce by re-running the step
+  instead of holding it. Workarounds are in docs/gotchas.md. No
+  consumer has asked.
+
+- **N-084** · raised `2026-1202-0152-n077-set-returning-functions` · value low
+  **ARRAY expressions have no static type in the typing pass.**
+  `typer.expr` returns `""` for `ARRAY[…]`, and `ARRAY(SELECT …)` is
+  described as text (OID 25) where Postgres says text[] (1009);
+  `corpus/90_srf.sql` marks it `@notype`. A call with such an argument
+  prints an empty type in its error (`function unnest(, ) does not
+  exist`, Postgres: `unnest(text[], text[])`), and `unnestTyp` has to
+  accept `""` to take `unnest(array[…])`. Typing both as text[] is the
+  fix, minding N-079 (non-text elements). Found while testing N-077.
 
 ## Validate
 
@@ -171,6 +183,9 @@ arrives.
   row-value comparison, int2vector subscripts, `regnamespace`, five more
   catalogs), and no consumer has asked. **Trigger:** someone wants
   `atlas schema inspect` (or a tool built on it) against bytdb.
+  *N-077 (`2026-1202-0152-n077-set-returning-functions`) added set-returning functions in a plain SELECT's
+  select list and in FROM; one in an aggregate query's select list is
+  still refused (N-083). fksQuery not re-probed.*
 
 ## Non-goals
 
@@ -243,6 +258,41 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-077** · raised `2026-1201-1155-n073-n074-integrity-detail-regexp-funcs` · closed
+  2026-12-02, `2026-1202-0152-n077-set-returning-functions`. **Set-returning functions.** New
+  `sql/srf.go`. A set function is a library entry whose `set` field
+  opens an iterator; typing is the ordinary `typ` rule, and evaluating
+  one as a scalar is Postgres's `set-returning function called in
+  context that cannot accept a set`. Added: `generate_series` (bigint,
+  numeric with addition's scale, timestamp + interval; a date bound
+  reads as a timestamp; PG17's errors for a zero, NaN or infinite
+  step), `unnest(text[])`, `regexp_matches` and
+  `regexp_split_to_table` (and their citext versions). One lock-step
+  runner (`srfRunner`, Postgres 10+'s ProjectSet rule) serves both
+  placements. In FROM a call is a virtual table (`scopeTable.fn`):
+  `AS g(c…)`, `WITH ORDINALITY`, multi-array `unnest(a, b)`, a scalar
+  function as a one-row table, `pg_catalog.` qualified; its rows come
+  per join run, streamed in the first step and held (row budget) in a
+  later one, and its arguments read the enclosing query's row (psql's
+  correlated `generate_series(0, array_upper(pr.prattrs, 1))`), so the
+  subquery memo treats them as correlated. A typing error in a FROM
+  function is raised only if the scan is built, which keeps psql's
+  never-run catalog subqueries working. A reference to an earlier FROM
+  item (implicit LATERAL) is refused, 0A000. In a plain SELECT's select
+  list and ORDER BY, calls become `exSRFRef` placeholders and
+  `execSelect` expands each joined row; ORDER BY, DISTINCT, LIMIT and
+  OFFSET see the expanded rows; subqueries with one route to the full
+  executor. Placement errors as Postgres words them (WHERE, JOIN
+  conditions, HAVING, VALUES, UPDATE, CASE, COALESCE, aggregate and
+  window arguments, top level of FROM); the placements Postgres allows
+  and bytdb does not are N-083. EXPLAIN shows `Function Scan` and
+  `ProjectSet`. pgwire maps 42725, 42P10, 42803, 0A000 and 22023 for
+  the new messages. Also: FROM-function arguments are counted, bound,
+  walked for views, sequences and drop dependencies; FuzzExec gained
+  SRF seeds and a 100k row cap (a series' size is one literal away).
+  Tests: `sql/srf_test.go` (~130 statements with PG17's answers),
+  `corpus/90_srf.sql` (96 statements, matching PG17 live).
 
 - **N-069** · raised `2026-1125-1326-n053-interval-money-citext-bit` · closed
   2026-12-01, `2026-1201-2357-n069-interval-infinity-pg17`. **Interval: Postgres

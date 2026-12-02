@@ -136,6 +136,9 @@ func eachSelect(s *Select, fn func(*Select)) {
 	}
 	for _, f := range s.From {
 		inBool(f.On)
+		for _, a := range f.FuncArgs {
+			inExpr(a)
+		}
 	}
 	inBool(s.Where)
 	inBool(s.Having)

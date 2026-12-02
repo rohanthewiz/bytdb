@@ -41,6 +41,10 @@ func FuzzExec(f *testing.F) {
 		f.Fatal(err)
 	}
 	f.Cleanup(func() { e.Close() })
+	// Set-returning functions (N-077) make a result's size a literal
+	// away (generate_series(1, 1e12)): the cap turns such a mutation
+	// into a fast 54000 instead of rows held until the timeout.
+	e.SetMaxResultRows(100_000)
 	db := New(e)
 
 	// One row per table: enough schema to bind names and types across
@@ -116,6 +120,15 @@ func FuzzExec(f *testing.F) {
 		`SELECT name FROM t o WHERE age = (SELECT max(age) FROM t i WHERE i.name = o.name)`,
 		`SELECT count(*), count(u.label) FROM t LEFT JOIN u ON u.tid = t.id AND u.label = 'z'`,
 		`SELECT (-9223372036854775807 - 1) / -1, (-9223372036854775807 - 1) % -1`,
+		// set-returning functions (N-077): FROM items with aliases and
+		// ordinality, lock-step expansion, correlated arguments, and the
+		// placements that must refuse cleanly.
+		`SELECT * FROM generate_series(1, 3) WITH ORDINALITY AS g(n, o) WHERE n > 1`,
+		`SELECT generate_series(1, 3), unnest(tags), regexp_split_to_table(name, '') FROM t ORDER BY 1 DESC LIMIT 2`,
+		`SELECT id, (SELECT count(*) FROM generate_series(1, t.age)) FROM t`,
+		`SELECT * FROM unnest(tags, tags) u(a, b) JOIN generate_series(0.5, 2, 0.5) g ON true`,
+		`SELECT regexp_matches(name, '(a)(x)?', 'g'), generate_series('2024-01-01'::date, '2024-01-03', '1 day')`,
+		`SELECT CASE WHEN true THEN generate_series(1, 2) END FROM t WHERE generate_series(1, 2) > 0`,
 		// malformed / hostile fragments (parse-error boundary)
 		``, `SELECT`, `SELECT * FROM`, `SELECT 1 +`, `SELECT $0`,
 	}

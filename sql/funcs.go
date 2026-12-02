@@ -62,8 +62,14 @@ type scalarFunc struct {
 	eval func(args []any) (any, error)
 	// envEval replaces eval for functions that read the statement's
 	// environment — session state, the catalog, the statement's context
-	// (sessinfo.go). Exactly one of eval and envEval is set.
+	// (sessinfo.go). Exactly one of eval and envEval is set, unless set
+	// is.
 	envEval func(env *exEnv, args []any) (any, error)
+	// set marks a set-returning function (srf.go, N-077) and opens its
+	// rows over the evaluated arguments; eval and envEval are then
+	// unset. Only the select-list and FROM machinery call it: a set
+	// function evaluated for a single value is errSRFContext.
+	set func(args []any) (srfIter, error)
 }
 
 // funcCall is a call being typed: its name, argument expressions and
@@ -1473,6 +1479,7 @@ func init() {
 	scalarFuncs["json_typeof"] = scalarFuncs["jsonb_typeof"]
 	scalarFuncs["json_array_length"] = scalarFuncs["jsonb_array_length"]
 	registerRegexpFuncs(scalarFuncs)
+	registerSetFuncs(scalarFuncs)
 	registerSessionFuncs()
 }
 
@@ -2141,6 +2148,11 @@ func callScalarFunc(env *exEnv, name string, args []any) (v any, ok bool, err er
 	}
 	if len(args) < f.min || (f.max >= 0 && len(args) > f.max) {
 		return nil, true, serr.New("wrong number of arguments", "function", name, "got", strconv.Itoa(len(args)))
+	}
+	if f.set != nil {
+		// A set function reached as a scalar: somewhere the placement
+		// check does not cover (INSERT ... VALUES, UPDATE ... SET).
+		return nil, true, errSRFContext()
 	}
 	if !f.nullSafe {
 		for _, a := range args {

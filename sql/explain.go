@@ -202,8 +202,33 @@ func (x *explainer) armNode(s *Select) (*planNode, error) {
 }
 
 // coreNode explains one SELECT core: the FROM tree, wrapped in an
-// aggregation node when the query aggregates rows.
+// aggregation node when the query aggregates rows, or in a ProjectSet
+// when its select list expands set-returning functions (N-077).
 func (x *explainer) coreNode(s *Select) (*planNode, error) {
+	n, err := x.coreNodeInner(s)
+	if err != nil || !selectHasSRF(s) {
+		return n, err
+	}
+	return &planNode{title: "ProjectSet", children: []*planNode{n}}, nil
+}
+
+// selectHasSRF reports whether a core's select list or ORDER BY holds
+// a set-returning call, the ones execSelect expands.
+func selectHasSRF(s *Select) bool {
+	for _, it := range s.Items {
+		if exprHasSRF(it.Ex) {
+			return true
+		}
+	}
+	for _, o := range s.OrderBy {
+		if exprHasSRF(o.Ex) {
+			return true
+		}
+	}
+	return false
+}
+
+func (x *explainer) coreNodeInner(s *Select) (*planNode, error) {
 	if len(s.From) == 0 {
 		return &planNode{title: "Result"}, nil
 	}
@@ -352,6 +377,9 @@ func (x *explainer) stepScan(fp *fromPlan, step *joinStep, claimed map[BoolExpr]
 	display := step.it.Table
 	if alias := step.st.name; alias != display {
 		display += " " + alias
+	}
+	if step.st.fn != nil { // a function in FROM, Postgres's node name
+		return &planNode{title: "Function Scan on " + display}, nil
 	}
 	if step.st.rows != nil { // a virtual system table materializes
 		return &planNode{title: "Seq Scan on " + display}, nil

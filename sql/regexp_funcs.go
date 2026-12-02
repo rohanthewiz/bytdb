@@ -2,9 +2,10 @@ package sql
 
 // regexp_funcs.go: Postgres's regular-expression functions (N-074):
 // regexp_like, regexp_match, regexp_replace, regexp_split_to_array,
-// regexp_count, regexp_instr and regexp_substr, plus the citext
-// extension's case-insensitive regexp_match, regexp_replace and
-// regexp_split_to_array.
+// regexp_count, regexp_instr and regexp_substr, the set-returning
+// regexp_matches and regexp_split_to_table (N-077, srf.go), plus the
+// citext extension's case-insensitive regexp_match, regexp_matches,
+// regexp_replace, regexp_split_to_array and regexp_split_to_table.
 //
 // Patterns are compiled by Go's RE2, as the ~ operators' are. That
 // covers the ARE features most patterns use (classes, \d \w \s,
@@ -496,8 +497,11 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 		return bytdb.FormatTextArray(elems), nil
 	}
 
-	split := func(a []any, flags string) (any, error) {
-		re, _, err := prepare("regexp_split_to_array", str(a[1]), flags, false)
+	// splitParts is the split functions' shared loop, fn naming the
+	// caller in a flag error: the pieces between the non-degenerate
+	// matches, so an empty string splits to one empty piece.
+	splitParts := func(fn string, a []any, flags string) ([]any, error) {
+		re, _, err := prepare(fn, str(a[1]), flags, false)
 		if err != nil {
 			return nil, err
 		}
@@ -509,7 +513,50 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 			last = m[1]
 		}
 		elems = append(elems, s[last:])
+		return elems, nil
+	}
+	split := func(a []any, flags string) (any, error) {
+		elems, err := splitParts("regexp_split_to_array", a, flags)
+		if err != nil {
+			return nil, err
+		}
 		return bytdb.FormatTextArray(elems), nil
+	}
+	splitTable := func(a []any, flags string) (srfIter, error) {
+		elems, err := splitParts("regexp_split_to_table", a, flags)
+		if err != nil {
+			return nil, err
+		}
+		return sliceIter(elems), nil
+	}
+
+	// matchesSet is regexp_matches (N-077): one text[] row per match,
+	// every match under 'g' and the first otherwise, so no match is no
+	// rows (where regexp_match returns NULL). A row holds the match's
+	// groups, an unmatched group as NULL, or the whole match when the
+	// pattern has none. The match loop is setup_regexp_matches', with
+	// empty matches kept: 'baaac' ~ 'a*' 'g' is four rows.
+	matchesSet := func(a []any, flags string) (srfIter, error) {
+		re, f, err := prepare("regexp_matches", str(a[1]), flags, true)
+		if err != nil {
+			return nil, err
+		}
+		s := str(a[0])
+		var rows []any
+		for _, m := range re.matches(s, 0, f.global, false) {
+			if re.groups == 0 {
+				rows = append(rows, bytdb.FormatTextArray([]any{s[m[0]:m[1]]}))
+				continue
+			}
+			elems := make([]any, re.groups)
+			for g := 1; g <= re.groups; g++ {
+				if m[2*g] >= 0 {
+					elems[g-1] = s[m[2*g]:m[2*g+1]]
+				}
+			}
+			rows = append(rows, bytdb.FormatTextArray(elems))
+		}
+		return sliceIter(rows), nil
 	}
 
 	// replace is regexp_replace in both forms. Without N, the first
@@ -602,6 +649,13 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 	lib["regexp_replace"] = &scalarFunc{min: 3, max: 6, typ: regexpReplaceTyp, eval: func(a []any) (any, error) {
 		return replace(a, optText(a, 3))
 	}}
+	// The set-returning members (N-077, srf.go).
+	lib["regexp_matches"] = &scalarFunc{min: 2, max: 3, typ: regexpTyp(bytdb.TTextArray), set: func(a []any) (srfIter, error) {
+		return matchesSet(a, optText(a, 2))
+	}}
+	lib["regexp_split_to_table"] = &scalarFunc{min: 2, max: 3, typ: regexpTyp(bytdb.TString), set: func(a []any) (srfIter, error) {
+		return splitTable(a, optText(a, 2))
+	}}
 	lib["regexp_count"] = &scalarFunc{min: 2, max: 4, typ: regexpTyp(bytdb.TInt, 2), eval: func(a []any) (any, error) {
 		all, _, _, err := fromStart("regexp_count", a, 2, 3)
 		if err != nil {
@@ -662,6 +716,12 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 	}}
 	lib["regexp_split_to_array"+ciSuffix] = &scalarFunc{min: 2, max: 3, ret: bytdb.TTextArray, eval: func(a []any) (any, error) {
 		return split(a, ciFlags(optText(a, 2)))
+	}}
+	lib["regexp_matches"+ciSuffix] = &scalarFunc{min: 2, max: 3, ret: bytdb.TTextArray, set: func(a []any) (srfIter, error) {
+		return matchesSet(a, ciFlags(optText(a, 2)))
+	}}
+	lib["regexp_split_to_table"+ciSuffix] = &scalarFunc{min: 2, max: 3, ret: bytdb.TString, set: func(a []any) (srfIter, error) {
+		return splitTable(a, ciFlags(optText(a, 2)))
 	}}
 	lib["regexp_replace"+ciSuffix] = &scalarFunc{min: 3, max: 4, ret: bytdb.TString, eval: func(a []any) (any, error) {
 		return replace(a, ciFlags(optText(a, 3)))

@@ -58,12 +58,18 @@ func numParams(st Statement) int {
 		}
 		for _, f := range s.From {
 			notePredVals(f.On, note)
+			for _, a := range f.FuncArgs {
+				noteExprVals(a, note)
+			}
 		}
 		notePredVals(s.Where, note)
 		noteReturningVals(&s.Returning, note)
 	case *Delete:
 		for _, f := range s.Using {
 			notePredVals(f.On, note)
+			for _, a := range f.FuncArgs {
+				noteExprVals(a, note)
+			}
 		}
 		notePredVals(s.Where, note)
 		noteReturningVals(&s.Returning, note)
@@ -83,6 +89,11 @@ func noteSelectVals(s *Select, note func(any)) {
 	}
 	for _, f := range s.From {
 		notePredVals(f.On, note)
+		// A function in FROM takes placeholders like any call:
+		// generate_series(1, $1).
+		for _, a := range f.FuncArgs {
+			noteExprVals(a, note)
+		}
 	}
 	notePredVals(s.Where, note)
 	notePredVals(s.Having, note)
@@ -420,6 +431,21 @@ func bindFromItems(items []FromItem, b *binder) []FromItem {
 	copy(out, items)
 	for i := range out {
 		out[i].On = bindBool(out[i].On, b)
+		out[i].FuncArgs = bindFuncArgs(out[i].FuncArgs, b)
+	}
+	return out
+}
+
+// bindFuncArgs binds a FROM function's arguments into a copy; nil (a
+// table, not a function) stays nil, and an empty list stays empty and
+// non-nil, since non-nil is what marks the item a function.
+func bindFuncArgs(args []Expr, b *binder) []Expr {
+	if args == nil {
+		return nil
+	}
+	out := make([]Expr, len(args))
+	for i, a := range args {
+		out[i] = bindExpr(a, b)
 	}
 	return out
 }
@@ -588,6 +614,7 @@ func bindSelect(s *Select, b *binder) *Select {
 	copy(c.From, s.From)
 	for i := range c.From {
 		c.From[i].On = bindBool(c.From[i].On, b)
+		c.From[i].FuncArgs = bindFuncArgs(c.From[i].FuncArgs, b)
 	}
 	c.Where = bindBool(s.Where, b)
 	c.Having = bindBool(s.Having, b)

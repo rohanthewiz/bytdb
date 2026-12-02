@@ -42,6 +42,10 @@ type exEnv struct {
 	// root envs by the statement executors; see subcache.go. Copies of
 	// an env share it (pointer), and subMemo climbs outer to find it.
 	subs *subMemo
+	// srf holds the current elements of the select list's
+	// set-returning calls while execSelect expands a row; exSRFRef
+	// reads them (srf.go).
+	srf []any
 }
 
 // exGroupRef and exAccRef are the shapes resolveAgg rewrites an
@@ -131,6 +135,11 @@ func evalEx(env *exEnv, e Expr) (any, error) {
 		return n.Val, nil
 	case *ExCol:
 		return env.lookupVal(n.Col)
+	case *exSRFRef:
+		if n.idx >= len(env.srf) {
+			return nil, errSRFContext()
+		}
+		return env.srf[n.idx], nil
 	case *exRow:
 		return nil, errRowConstructor()
 	case *ExAnd:

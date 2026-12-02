@@ -37,29 +37,42 @@ type scopeTable struct {
 	desc *bytdb.TableDesc
 	off  int     // this table's first ordinal in the combined row
 	rows [][]any // materialized rows of a virtual system table; nil for real tables
+	// fn is set for a function in FROM (srf.go). Its rows are produced
+	// per join run (runJoin) rather than held here, so rows is only the
+	// empty, non-nil marker that makes every planner path treat the
+	// table as virtual: no index, no pushdown, no column masks.
+	fn *fromFuncScan
 }
 
 func buildScope(lookup tableLookup, items []FromItem) (*scope, error) {
 	sc := &scope{}
 	seen := map[string]bool{}
 	for _, it := range items {
-		if it.FuncArgs != nil {
-			return nil, serr.New("set-returning functions in FROM are not supported",
-				"function", it.Table)
-		}
-		desc, rows := lookup(it.Table)
-		if desc == nil {
-			return nil, noSuchTable(it.Table)
-		}
 		name := it.Alias
 		if name == "" {
 			// A schema-qualified system table is referenced by its bare
 			// name (pg_catalog.pg_class c aside, ON n.oid = ... uses
-			// pg_class.oid), as in Postgres.
+			// pg_class.oid), as in Postgres. A function item's default
+			// name is the function's (generate_series), qualified or not.
 			name = it.Table
 			if _, bare, ok := strings.Cut(name, "."); ok {
 				name = bare
 			}
+		}
+		var desc *bytdb.TableDesc
+		var rows [][]any
+		var fn *fromFuncScan
+		if it.FuncArgs != nil {
+			// A function in FROM: a virtual table whose rows come later,
+			// per join run (srf.go). The name never consults the catalog,
+			// so a table called generate_series cannot shadow the call.
+			var err error
+			if desc, fn, err = fromFuncTable(it, name); err != nil {
+				return nil, err
+			}
+			rows = [][]any{}
+		} else if desc, rows = lookup(it.Table); desc == nil {
+			return nil, noSuchTable(it.Table)
 		}
 		if seen[name] {
 			return nil, serr.New("table name appears twice in FROM; alias one of them", "name", name)
@@ -78,7 +91,7 @@ func buildScope(lookup tableLookup, items []FromItem) (*scope, error) {
 				}
 			}
 		}
-		sc.tables = append(sc.tables, scopeTable{name: name, desc: desc, off: sc.width, rows: rows})
+		sc.tables = append(sc.tables, scopeTable{name: name, desc: desc, off: sc.width, rows: rows, fn: fn})
 		sc.width += len(desc.Columns)
 	}
 	return sc, nil
@@ -480,6 +493,28 @@ func hashJoinKey(vals []any, ord func(hashEqKey) int, keys []hashEqKey) (string,
 // whole join.
 func runJoin(tx *bytdb.Txn, fp *fromPlan, env *exEnv, yield func([]any) bool) error {
 	j := &joinRun{tx: tx, fp: fp, env: env, yield: yield}
+	// Functions in FROM after the first step produce their rows now,
+	// once for this run: the nested loop reads a later step once per
+	// outer row, so its rows are held. Their arguments read only
+	// constants and the enclosing query's row, which is fixed for the
+	// run (a correlated subquery starts a new run per outer row). A
+	// function in the first step is read exactly once, so rec streams
+	// it instead and never holds the series: SELECT count(*) FROM
+	// generate_series(1, 1e9) costs time, not memory. See srf.go.
+	for k := range fp.steps {
+		fn := fp.steps[k].st.fn
+		if fn == nil || k == 0 {
+			continue
+		}
+		rows, err := fn.rows(env)
+		if err != nil {
+			return err
+		}
+		if j.fnRows == nil {
+			j.fnRows = make([][][]any, len(fp.steps))
+		}
+		j.fnRows[k] = rows
+	}
 	// A lone virtual table's rows reach the WHERE uncopied (see
 	// stepNext), so the ones that pass are copied on their way out.
 	j.borrowed = len(fp.steps) == 1 && fp.steps[0].st.rows != nil
@@ -515,6 +550,19 @@ type joinRun struct {
 	// static conjuncts, filtered lazily the first time each step runs
 	// (see virtualRows). nil until then.
 	vrows [][][]any
+
+	// fnRows are the FROM-function steps' rows for this run, indexed by
+	// step; nil when the FROM has no function (see runJoin).
+	fnRows [][][]any
+}
+
+// stepRows is virtual-table step k's materialized rows: a FROM
+// function's for this run, or the scope table's own.
+func (j *joinRun) stepRows(k int) [][]any {
+	if j.fnRows != nil && j.fnRows[k] != nil {
+		return j.fnRows[k]
+	}
+	return j.fp.steps[k].st.rows
 }
 
 func (j *joinRun) rec(k int, partial []any) {
@@ -556,7 +604,14 @@ func (j *joinRun) rec(k int, partial []any) {
 		next := func(rowVals []any) bool {
 			return j.stepNext(k, partial, rowVals, &matched)
 		}
-		if step.st.rows != nil {
+		if step.st.fn != nil && k == 0 {
+			// A function in the first step, streamed (see runJoin). Its
+			// rows skip the static-conjunct prefilter virtualRows applies,
+			// which only saves work: the WHERE re-checks every conjunct.
+			if err := step.st.fn.stream(j.env, next); err != nil && j.err == nil {
+				j.err = err
+			}
+		} else if step.st.rows != nil {
 			// A virtual table: its materialized rows, narrowed by the
 			// step's static conjuncts; ON and WHERE still filter fully.
 			rows, ok := j.virtualRows(k)
@@ -636,7 +691,7 @@ func (j *joinRun) virtualRows(k int) ([][]any, bool) {
 		// A lone step's rows go straight to the WHERE, uncopied, and the
 		// WHERE holds these same conjuncts: filtering first would only
 		// evaluate them twice.
-		return step.st.rows, true
+		return j.stepRows(k), true
 	}
 	if j.vrows == nil {
 		j.vrows = make([][][]any, len(j.fp.steps))
@@ -645,7 +700,7 @@ func (j *joinRun) virtualRows(k int) ([][]any, bool) {
 		return rows, true
 	}
 	expr := combineStatic(step.static)
-	rows := step.st.rows
+	rows := j.stepRows(k)
 	scratch := make([]any, step.st.off+len(step.st.desc.Columns))
 	// kept stays nil while every row so far has passed, and is
 	// allocated at the first rejection with the passing prefix. A

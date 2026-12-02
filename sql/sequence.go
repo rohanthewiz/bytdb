@@ -249,6 +249,11 @@ func selectWritesSequences(s *Select) bool {
 		if boolWritesSequences(f.On) {
 			return true
 		}
+		for _, a := range f.FuncArgs {
+			if exprWritesSequences(a) {
+				return true
+			}
+		}
 	}
 	for _, u := range s.Union {
 		if selectWritesSequences(u.Sel) {

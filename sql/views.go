@@ -225,10 +225,13 @@ func collectSelTables(s *Select, out map[string]bool) {
 		collectSelTables(c.Sel, out)
 	}
 	for _, f := range s.From {
-		if f.Table != "" {
+		if f.Table != "" && f.FuncArgs == nil {
 			out[f.Table] = true
 		}
 		collectBoolTables(f.On, out)
+		for _, a := range f.FuncArgs {
+			collectExprTables(a, out)
+		}
 	}
 	collectBoolTables(s.Where, out)
 	collectBoolTables(s.Having, out)

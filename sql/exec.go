@@ -531,6 +531,11 @@ func (d *DB) execSelect(s *Select) (*Result, error) {
 		if keys, exprs, err = buildSortKeys(sc, s, proj, exprs); err != nil {
 			return err
 		}
+		// Set-returning calls in the select list or ORDER BY become
+		// placeholders, and each joined row expands into one row per
+		// lock-step step (srf.go). nil, the usual case, leaves the row
+		// path below exactly as it was.
+		srf := selectSRFs(exprs)
 		// When the sole table's scan can yield rows already in ORDER BY
 		// order, plan it that way and drop the sort keys: collection then
 		// stops at OFFSET+LIMIT and sortOffsetProject skips the sort.
@@ -560,10 +565,10 @@ func (d *DB) execSelect(s *Select) (*Result, error) {
 		if len(keys) > 0 && s.Limit >= 0 {
 			top = newTopN(keys, satAdd(s.Offset, s.Limit))
 		}
-		// With no ORDER BY the join order is the result order, so
-		// collection can end at OFFSET+LIMIT rows.
-		err = runJoin(tx, fp, env, func(vals []any) bool {
-			rowEnv.row = vals[:sc.width]
+		// project appends the evaluated expressions to one combined row
+		// and collects it; false stops the join (an error, or LIMIT
+		// reached with no sort to wait for).
+		project := func(vals []any) bool {
 			for _, ex := range exprs {
 				v, e := evalEx(&rowEnv, ex)
 				if e != nil {
@@ -582,6 +587,31 @@ func (d *DB) execSelect(s *Select) (*Result, error) {
 				return false
 			}
 			return len(keys) > 0 || s.Limit < 0 || int64(len(rows)) < satAdd(s.Offset, s.Limit)
+		}
+		// With no ORDER BY the join order is the result order, so
+		// collection can end at OFFSET+LIMIT rows.
+		err = runJoin(tx, fp, env, func(vals []any) bool {
+			rowEnv.row = vals[:sc.width]
+			if srf == nil {
+				return project(vals)
+			}
+			// Each step of the set functions is its own output row: a
+			// fresh copy of the joined columns, since the steps' rows are
+			// all kept. An input row whose sets are all empty yields
+			// nothing, as in Postgres.
+			more := true
+			if e := srf.run(&rowEnv, func(cur []any) bool {
+				rowEnv.srf = cur
+				row := make([]any, sc.width, sc.width+len(exprs))
+				copy(row, vals[:sc.width])
+				more = project(row)
+				return more
+			}); e != nil {
+				evalErr = e
+				return false
+			}
+			rowEnv.srf = nil
+			return more
 		})
 		if err != nil {
 			return err
