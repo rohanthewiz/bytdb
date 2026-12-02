@@ -469,11 +469,14 @@ func moreSysTables() map[string]*sysTableDef {
 				return rows
 			},
 		},
-		// COMMENT ON is accepted and ignored, so there are never rows.
+		// The built-in functions' and operators' descriptions, as
+		// Postgres has them (N-093). COMMENT ON is accepted and ignored,
+		// so there are no others.
 		"pg_catalog.pg_description": {
 			desc: sysDesc("pg_description",
 				sysCol("objoid", i64), sysCol("classoid", i64),
 				sysCol("objsubid", i64), sysCol("description", str)),
+			rows: func(*DB) [][]any { return descriptionRows() },
 		},
 		"pg_catalog.pg_sequences": {
 			desc: sysDesc("pg_sequences",

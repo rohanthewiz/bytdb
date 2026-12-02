@@ -645,8 +645,9 @@ var sysTables = map[string]*sysTableDef{
 	},
 	"pg_catalog.pg_type": {
 		// The columns after typcollation are the ones psql's \dT and
-		// \dD read (N-091). Every type is a base type in pg_catalog, so
-		// \dT (which hides pg_catalog) lists nothing, as on a fresh
+		// \dD read (N-091). Every type is in pg_catalog, a base type or
+		// (N-093) one of the pseudo-types built-in functions are declared
+		// with, so \dT (which hides pg_catalog) lists nothing, as on a fresh
 		// Postgres database, and \dTS / \dT <pattern> list these rows.
 		// typelem/typarray link text[] to text both ways: \dT leaves out
 		// a type that is its element's array type (Postgres's rule for
@@ -677,20 +678,37 @@ var sysTables = map[string]*sysTableDef{
 				name string
 				len  int64
 				cat  string
+				typ  string // typtype: "b" base, "p" pseudo
 			}{
-				{16, "bool", 1, "B"}, {17, "bytea", -1, "U"}, {19, "name", 64, "S"},
-				{20, "int8", 8, "N"}, {21, "int2", 2, "N"}, {23, "int4", 4, "N"},
-				{25, "text", -1, "S"}, {26, "oid", 4, "N"}, {700, "float4", 4, "N"},
-				{701, "float8", 8, "N"}, {1043, "varchar", -1, "S"},
-				{1009, "_text", -1, "A"},
-				{1082, "date", 4, "D"}, {1114, "timestamp", 8, "D"},
-				{1184, "timestamptz", 8, "D"}, {2950, "uuid", 16, "U"},
-				{3802, "jsonb", -1, "U"}, {1700, "numeric", -1, "N"},
-				{pgInterval, "interval", 16, "T"}, {790, "money", 8, "N"},
-				{bytdb.CITextOID, "citext", -1, "S"},
-				{1560, "bit", -1, "V"}, {1562, "varbit", -1, "V"},
+				{16, "bool", 1, "B", "b"}, {17, "bytea", -1, "U", "b"}, {19, "name", 64, "S", "b"},
+				{20, "int8", 8, "N", "b"}, {21, "int2", 2, "N", "b"}, {23, "int4", 4, "N", "b"},
+				{25, "text", -1, "S", "b"}, {26, "oid", 4, "N", "b"}, {700, "float4", 4, "N", "b"},
+				{701, "float8", 8, "N", "b"}, {1043, "varchar", -1, "S", "b"},
+				{1009, "_text", -1, "A", "b"},
+				{1082, "date", 4, "D", "b"}, {1114, "timestamp", 8, "D", "b"},
+				{1184, "timestamptz", 8, "D", "b"}, {2950, "uuid", 16, "U", "b"},
+				{3802, "jsonb", -1, "U", "b"}, {1700, "numeric", -1, "N", "b"},
+				{pgInterval, "interval", 16, "T", "b"}, {790, "money", 8, "N", "b"},
+				{bytdb.CITextOID, "citext", -1, "S", "b"},
+				{1560, "bit", -1, "V", "b"}, {1562, "varbit", -1, "V", "b"},
+				// The object-identifier types (N-092 gave them text input
+				// and output). Their values are oids, bigint underneath.
+				{24, "regproc", 4, "N", "b"}, {2202, "regprocedure", 4, "N", "b"},
+				{2203, "regoper", 4, "N", "b"}, {2204, "regoperator", 4, "N", "b"},
+				{2205, "regclass", 4, "N", "b"}, {2206, "regtype", 4, "N", "b"},
+				{4089, "regnamespace", 4, "N", "b"}, {4096, "regrole", 4, "N", "b"},
+				// The pseudo-types the catalogued built-in functions are
+				// declared with (N-093): polymorphic arguments and
+				// results, "any", record and void. They name no value
+				// type, so no column or cast can take one, but
+				// 'anyarray'::regtype resolves and regprocedure output
+				// can print array_length(anyarray,integer).
+				{2276, "any", 4, "P", "p"}, {2283, "anyelement", 4, "P", "p"},
+				{2277, "anyarray", -1, "P", "p"}, {2776, "anynonarray", 4, "P", "p"},
+				{5077, "anycompatible", 4, "P", "p"}, {5078, "anycompatiblearray", -1, "P", "p"},
+				{2249, "record", -1, "P", "p"}, {2278, "void", 4, "P", "p"},
 			} {
-				rows = append(rows, []any{t.oid, t.name, oidPGCatalog, t.len, "b", t.cat, int64(0),
+				rows = append(rows, []any{t.oid, t.name, oidPGCatalog, t.len, t.typ, t.cat, int64(0),
 					int64(10), int64(0), elemOf[t.oid], arrayOf[t.oid],
 					int64(0), int64(-1), int64(0), false, nil, nil,
 					oidPgTypeRel})

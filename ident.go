@@ -36,11 +36,28 @@ func QuoteIdent(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 }
 
-// reservedWords are Postgres's reserved keywords (the "reserved" and
-// "reserved (can be function or type)" classes): the words quote_ident
-// must quote even when they are otherwise plain.
+// reservedWords are the keywords quote_ident must quote even when they
+// are otherwise plain: every class but the unreserved one. Those are
+// the "reserved" and "reserved (can be function or type)" classes, and
+// the column-name keywords ("unreserved (cannot be function or type)":
+// int, time, position, overlay, values ...), which Postgres's
+// quote_identifier quotes as well, so pg_catalog."overlay"(...) and a
+// column named time print quoted. The column-name words were added in
+// N-093, when pg_get_functiondef's text was checked against Postgres's.
+// pg_get_keywords() lists the classes (catcode R, T, C).
 var reservedWords = func() map[string]bool {
 	m := map[string]bool{}
+	for w := range strings.FieldsSeq(`between bigint bit boolean char character
+		coalesce dec decimal exists extract float greatest grouping inout int
+		integer interval json json_array json_arrayagg json_exists json_object
+		json_objectagg json_query json_scalar json_serialize json_table
+		json_value least merge_action national nchar none normalize nullif
+		numeric out overlay position precision real row setof smallint
+		substring time timestamp treat trim values varchar xmlattributes
+		xmlconcat xmlelement xmlexists xmlforest xmlnamespaces xmlparse xmlpi
+		xmlroot xmlserialize xmltable`) {
+		m[w] = true
+	}
 	for w := range strings.FieldsSeq(`all analyse analyze and any array as asc
 		asymmetric authorization binary both case cast check collate collation
 		column concurrently constraint create cross current_catalog current_date

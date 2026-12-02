@@ -39,6 +39,10 @@ func TestSQLStateMapping(t *testing.T) {
 		{"missing argument", false, "42P02"},
 		{"too many arguments", false, "54023"},
 		{"cross-database references are not implemented: a.b.c", false, "0A000"},
+		// The built-in catalog (N-093), worded as Postgres 17 raises them.
+		{`more than one function named "abs"`, false, "42725"},
+		{"more than one operator named +", false, "42725"},
+		{`"count" is an aggregate function`, false, "42809"},
 		{"precision for type float must be less than 54 bits", false, "22023"},
 		{"precision for type float must be at least 1 bit", false, "22023"},
 		// Text that is no array (N-088: tags || 'c' reads 'c' as one).

@@ -282,6 +282,14 @@ func sqlstate(msg string, hasPos bool) string {
 		return "54023" // too_many_arguments
 	case strings.HasPrefix(msg, "cross-database references are not implemented: "):
 		return "0A000" // feature_not_supported
+	// The built-in catalog (N-093): a regproc or regoper name that
+	// matches more than one function or operator, and
+	// pg_get_functiondef of an aggregate (\sf count).
+	case strings.HasPrefix(msg, "more than one function named "),
+		strings.HasPrefix(msg, "more than one operator named "):
+		return "42725" // ambiguous_function
+	case strings.HasPrefix(msg, `"`) && strings.HasSuffix(msg, `" is an aggregate function`):
+		return "42809" // wrong_object_type
 	case strings.HasPrefix(msg, "precision for type float must be "):
 		return "22023" // invalid_parameter_value
 	case strings.HasPrefix(msg, "cannot cast type "):

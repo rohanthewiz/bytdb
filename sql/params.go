@@ -762,7 +762,7 @@ func bindExpr(e Expr, b *binder) Expr {
 		}
 		return c
 	case *ExCast:
-		return &ExCast{E: bindExpr(n.E, b), Type: n.Type, From: n.From}
+		return &ExCast{E: bindExpr(n.E, b), Type: n.Type, From: n.From, Func: n.Func}
 	case *ExIndex:
 		return &ExIndex{E: bindExpr(n.E, b), Idx: bindExpr(n.Idx, b)}
 	case *ExArray:

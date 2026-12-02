@@ -10,8 +10,8 @@ package sql
 //     the search path, so nothing a catalog lists is ever shadowed;
 //   - getdatabaseencoding and pg_char_to_encoding (\dO), with
 //     Postgres's encoding numbering, which pg_encoding_to_char shares;
-//   - the pg_get_function_* renderers \df and \sf call, NULL because
-//     pg_proc lists no functions to render;
+//   - the pg_get_function_* renderers \df and \sf call, over the
+//     built-in functions pg_proc lists (N-093, builtins.go);
 //   - pg_options_to_table, the set-returning function the foreign-data
 //     listings (\des+ \dew+ \det+ \deu+) run over their option arrays.
 //
@@ -184,16 +184,57 @@ func registerCatalogFuncs(lib map[string]*scalarFunc) {
 	lib["pg_char_to_encoding"] = &scalarFunc{min: 1, max: 1, ret: bytdb.TInt, typ: argKinds(bytdb.TInt, ""),
 		eval: func(a []any) (any, error) { return encodingNumber(textOf(a[0])), nil }}
 
-	// pg_proc is empty, so every oid names no function, and Postgres
-	// answers NULL for an oid that names none.
-	noFunction := &scalarFunc{min: 1, max: 1, ret: bytdb.TString, typ: argKinds(bytdb.TString, "bigint"),
-		eval: func([]any) (any, error) { return nil, nil }}
-	for _, name := range []string{
-		"pg_get_function_result", "pg_get_function_arguments",
-		"pg_get_function_identity_arguments", "pg_get_functiondef",
-	} {
-		lib[name] = noFunction
+	// The function renderers read pg_proc's rows (N-093): the strings
+	// Postgres gives for the argument list, the identity arguments and
+	// the result, and the CREATE text rendered from the row. An oid
+	// that names no function is NULL, as in Postgres.
+	procString := func(field func(*builtinProc) string) *scalarFunc {
+		return &scalarFunc{min: 1, max: 1, ret: bytdb.TString, typ: argKinds(bytdb.TString, "bigint"),
+			eval: func(a []any) (any, error) {
+				oid, _ := a[0].(int64)
+				p, ok := builtins().proc[oid]
+				if !ok {
+					return nil, nil
+				}
+				return field(p), nil
+			}}
 	}
+	lib["pg_get_function_arguments"] = procString(func(p *builtinProc) string { return p.args })
+	lib["pg_get_function_identity_arguments"] = procString(func(p *builtinProc) string { return p.identArgs })
+	lib["pg_get_function_result"] = procString(func(p *builtinProc) string { return p.result })
+	lib["pg_get_functiondef"] = &scalarFunc{min: 1, max: 1, ret: bytdb.TString, typ: argKinds(bytdb.TString, "bigint"),
+		eval: func(a []any) (any, error) {
+			oid, _ := a[0].(int64)
+			p, ok := builtins().proc[oid]
+			if !ok {
+				return nil, nil
+			}
+			if p.kind == "a" {
+				// Postgres has no CREATE text for an aggregate here
+				// (wrong_object_type, 42809); \sf count says the same.
+				return nil, serr.New(`"` + p.name + `" is an aggregate function`)
+			}
+			return functionDef(p), nil
+		}}
+
+	// obj_description(oid [, catalog]): the built-in functions',
+	// operators' and languages' descriptions (N-093); COMMENT ON is
+	// accepted and ignored, so nothing else has one. In the registry,
+	// not evalFunc's switch, so its arguments are typed: a placeholder
+	// oid describes and binds as bigint (it arrived as text, and found
+	// nothing, when the call was untyped).
+	lib["obj_description"] = &scalarFunc{min: 1, max: 2, ret: bytdb.TString, typ: argKinds(bytdb.TString, "bigint", ""),
+		eval: func(a []any) (any, error) {
+			oid, ok := a[0].(int64)
+			if !ok {
+				return nil, nil
+			}
+			if len(a) < 2 {
+				return builtinDescription(oid, 0), nil
+			}
+			catalog, _ := a[1].(string)
+			return builtinDescription(oid, sysRelOIDs["pg_catalog."+catalog]), nil
+		}}
 
 	lib["pg_options_to_table~option_name"] = &scalarFunc{min: 1, max: 1, typ: optionsTyp, set: optionsColumn(false)}
 	lib["pg_options_to_table~option_value"] = &scalarFunc{min: 1, max: 1, typ: optionsTyp, set: optionsColumn(true)}

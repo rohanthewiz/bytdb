@@ -3,8 +3,8 @@
 -- name back ("-" for oid 0, the number for an oid naming nothing).
 -- regclass did both directions already (D-51). A top-level reg* item
 -- is text in bytdb and the reg* type in Postgres, hence @notype there.
--- pg_proc and pg_operator list nothing in bytdb (N-093), so regproc
--- and regoper names appear here only where Postgres misses them too.
+-- regproc and regoper names that resolve are in 96_builtin_catalog.sql
+-- (N-093); here they appear only where Postgres misses them too.
 
 -- @setup
 create table rt (id bigint primary key, n integer, s text, ts timestamptz, f double precision, b boolean, tags text[]);

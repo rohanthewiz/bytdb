@@ -1783,7 +1783,7 @@ func evalFunc(env *exEnv, name string, args []any) (any, error) {
 	case "pg_get_partkeydef",
 		"pg_get_triggerdef", "pg_get_ruledef",
 		"pg_get_statisticsobjdef_columns",
-		"obj_description", "col_description", "shobj_description":
+		"col_description", "shobj_description":
 		return nil, nil
 	case "pg_table_size", "pg_total_relation_size", "pg_relation_size",
 		"pg_indexes_size", "pg_database_size", "pg_tablespace_size":
@@ -1883,6 +1883,9 @@ func formatType(typid, typmod any) any {
 	}
 	name := ""
 	switch oid {
+	case 0:
+		// InvalidOid, as in a prefix operator's oprleft (N-093).
+		return "-"
 	case 16:
 		name = "boolean"
 	case 17:
@@ -1954,6 +1957,12 @@ func formatType(typid, typmod any) any {
 			return fmt.Sprintf("numeric(%d,%d)", m>>16&0xffff, scale)
 		}
 	default:
+		// The rest of pg_type (the reg* types, the pseudo-types) prints
+		// as its typname, quoted where Postgres quotes it ("any"), and
+		// an oid naming no type as ???, as in Postgres.
+		if n, ok := regCatalog().typName[oid]; ok {
+			return quoteIdent(n)
+		}
 		return "???"
 	}
 	return name
@@ -2766,6 +2775,9 @@ func exprName(e Expr) string {
 	case *ExCase:
 		return "case"
 	case *ExCast:
+		if n.Func != "" {
+			return n.Func // int8(x) is named int8, as the call it was written as
+		}
 		return exprName(n.E)
 	case *ExArith:
 		if n.Fn != "" {

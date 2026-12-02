@@ -219,6 +219,10 @@ type ExCast struct {
 	E    Expr
 	Type string
 	From bytdb.ColType
+	// Func is the function name a function-style cast was written with
+	// (int8(x), date(ts): see funcStyleCast), which Postgres names the
+	// output column after; "" for an x::type or CAST(x AS type) cast.
+	Func string
 }
 
 // ExIndex is E[Idx]; parses, does not evaluate (no arrays).

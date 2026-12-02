@@ -1480,7 +1480,7 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 		if sub == n.E && from == n.From {
 			return n, to, nil
 		}
-		return &ExCast{E: sub, Type: n.Type, From: from}, to, nil
+		return &ExCast{E: sub, Type: n.Type, From: from, Func: n.Func}, to, nil
 	case *ExArith:
 		return t.arith(n, ts)
 	case *ExSub:
@@ -2041,6 +2041,13 @@ func (t *typer) funcExpr(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error) {
 			break
 		}
 		if !isKnownFunc(n.Name) {
+			// A one-argument call named after a type that no function
+			// claims is a cast: int8(x), date(ts), text(b). The cast is
+			// typed from the call's own argument, as written, so a
+			// placeholder under it is noted with the cast's type.
+			if to, ok := funcStyleCast(n.Name, len(n.Args)); ok {
+				return t.expr(&ExCast{E: n.Args[0], Type: to, Func: n.Name}, ts)
+			}
 			// Unknown at prepare time, as in Postgres, rather than at the
 			// first row that evaluates the call (deep-look D-53).
 			return nil, "", noFunc(n.Name, argTypes)

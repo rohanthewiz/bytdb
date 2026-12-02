@@ -9,18 +9,23 @@ package sql
 // \ddp (pg_default_acl), \dAc \dAf \dAo \dAp (the operator-class
 // catalogs) and \dd (pg_rewrite, pg_trigger, plus the opclass ones).
 //
-// Every table here is empty, and that is the right answer, not a
+// Most tables here are empty, and that is the right answer, not a
 // placeholder: bytdb has none of these objects. There is no CREATE
 // FUNCTION, OPERATOR, CAST, LANGUAGE, TRIGGER, RULE, EVENT TRIGGER,
 // SUBSCRIPTION, SERVER, FOREIGN DATA WRAPPER, TEXT SEARCH ..., OPERATOR
 // CLASS or ALTER DEFAULT PRIVILEGES, and no large objects. psql filters
 // most of these listings to objects outside pg_catalog, where a fresh
 // Postgres database has none either, so `\df`, `\do`, `\dT` and the
-// rest print the same empty table they print on Postgres. The listings
-// psql does not filter that way (\dC, \dF, \dL, \dAc ...) show
-// Postgres's built-in objects there, and are empty here: bytdb's
-// built-in functions, casts and operators are compiled in, not
-// catalogued, and it has no text search or procedural language.
+// rest print the same empty table they print on Postgres.
+//
+// The exceptions are the built-ins (N-093): pg_proc, pg_operator and
+// pg_cast list bytdb's built-in functions, operators and casts under
+// Postgres's oids and signatures (builtins.go, builtins_gen.go), and
+// pg_language the three languages they are written in. So \dfS, \df
+// now, \doS, \dC and \sf now answer as on Postgres, for what bytdb
+// has. The other listings psql does not filter to user objects (\dF,
+// \dAc ...) stay empty: bytdb has no text search, operator classes or
+// procedural language.
 //
 // Each table carries the columns psql's queries (plain and `+`) read,
 // with Postgres's types where bytdb has them: oid-typed columns are
@@ -42,7 +47,12 @@ package sql
 // that list rows (pg_class, pg_type, pg_constraint) fill it per row in
 // syscat.go.
 
-import "github.com/rohanthewiz/bytdb"
+import (
+	"strconv"
+	"strings"
+
+	"github.com/rohanthewiz/bytdb"
+)
 
 // Postgres's oids for the catalogs whose rows carry tableoid; the
 // values are also what sysRelOIDs reports for them. They are constants
@@ -52,6 +62,13 @@ const (
 	oidPgTypeRel       = int64(1247)
 	oidPgClassRel      = int64(1259)
 	oidPgConstraintRel = int64(2606)
+	// The catalogs the built-in rows live in (N-093): pg_description's
+	// classoid for a function's or an operator's description, and
+	// pg_cast's and pg_language's tableoid.
+	oidPgProcRel     = int64(1255)
+	oidPgOperatorRel = int64(2617)
+	oidPgCastRel     = int64(2605)
+	oidPgLanguageRel = int64(2612)
 )
 
 func init() {
@@ -68,35 +85,108 @@ func psqlSysTables() map[string]*sysTableDef {
 	}
 	c := sysCol
 	return map[string]*sysTableDef{
-		// Functions and the languages they are written in. bytdb's
-		// functions are built in and uncatalogued (see the file
-		// comment), so \df lists nothing and \df <name> finds nothing.
-		"pg_catalog.pg_proc": empty("pg_proc",
-			c("oid", i64), c("proname", str), c("pronamespace", i64),
-			c("proowner", i64), c("prolang", i64), c("procost", f64),
-			c("prorows", f64), c("provariadic", i64), c("prosupport", i64),
-			c("prokind", str), c("prosecdef", boolean), c("proleakproof", boolean),
-			c("proisstrict", boolean), c("proretset", boolean), c("provolatile", str),
-			c("proparallel", str), c("pronargs", i64), c("pronargdefaults", i64),
-			c("prorettype", i64), c("proargtypes", str), c("proallargtypes", arr),
-			c("proargmodes", arr), c("proargnames", arr), c("proargdefaults", str),
-			c("prosrc", str), c("probin", str), c("prosqlbody", str),
-			c("proconfig", arr), c("proacl", arr)),
-		"pg_catalog.pg_language": empty("pg_language",
-			c("oid", i64), c("lanname", str), c("lanowner", i64),
-			c("lanispl", boolean), c("lanpltrusted", boolean), c("lanplcallfoid", i64),
-			c("laninline", i64), c("lanvalidator", i64), c("lanacl", arr),
-			c("tableoid", i64)),
-		"pg_catalog.pg_operator": empty("pg_operator",
-			c("oid", i64), c("oprname", str), c("oprnamespace", i64),
-			c("oprowner", i64), c("oprkind", str), c("oprcanmerge", boolean),
-			c("oprcanhash", boolean), c("oprleft", i64), c("oprright", i64),
-			c("oprresult", i64), c("oprcom", i64), c("oprnegate", i64),
-			c("oprcode", i64), c("oprrest", i64), c("oprjoin", i64)),
-		"pg_catalog.pg_cast": empty("pg_cast",
-			c("oid", i64), c("castsource", i64), c("casttarget", i64),
-			c("castfunc", i64), c("castcontext", str), c("castmethod", str),
-			c("tableoid", i64)),
+		// Functions and the languages they are written in: bytdb's
+		// built-in functions (N-093), every one in pg_catalog and owned
+		// by the bootstrap role, as in Postgres. The regproc-typed
+		// columns (prosupport) hold oids, as bytdb's reg* values do.
+		// proargtypes is an oidvector's text ("23 25"); the oid[] and
+		// char[] columns are text[]. proargdefaults and prosqlbody are
+		// node trees in Postgres, which bytdb has no form of: NULL here
+		// (pg_get_function_arguments and pg_get_functiondef carry the
+		// defaults and bodies as Postgres prints them).
+		"pg_catalog.pg_proc": {
+			desc: sysDesc("pg_proc",
+				c("oid", i64), c("proname", str), c("pronamespace", i64),
+				c("proowner", i64), c("prolang", i64), c("procost", f64),
+				c("prorows", f64), c("provariadic", i64), c("prosupport", i64),
+				c("prokind", str), c("prosecdef", boolean), c("proleakproof", boolean),
+				c("proisstrict", boolean), c("proretset", boolean), c("provolatile", str),
+				c("proparallel", str), c("pronargs", i64), c("pronargdefaults", i64),
+				c("prorettype", i64), c("proargtypes", str), c("proallargtypes", arr),
+				c("proargmodes", arr), c("proargnames", arr), c("proargdefaults", str),
+				c("prosrc", str), c("probin", str), c("prosqlbody", str),
+				c("proconfig", arr), c("proacl", arr)),
+			rows: func(*DB) [][]any {
+				rows := make([][]any, 0, len(builtinProcs))
+				for i := range builtinProcs {
+					p := &builtinProcs[i]
+					rows = append(rows, []any{p.oid, p.name, oidPGCatalog,
+						int64(10), p.lang, p.cost,
+						p.rows, p.variadic, p.support,
+						p.kind, p.secdef, p.leakproof,
+						p.strict, p.retset, p.volatile,
+						p.parallel, p.nargs, p.nargdefaults,
+						p.rettype, oidVector(p.argtypes), oidArray(p.allargtypes),
+						textArray(p.argmodes), textArray(p.argnames), nil,
+						p.src, nil, nil,
+						nil, nil})
+				}
+				return rows
+			},
+		},
+		// internal, c and sql: the languages Postgres builds in. psql's
+		// \dL lists procedural languages only (lanispl), so it stays
+		// empty, as bytdb has none; \dLS lists these three.
+		"pg_catalog.pg_language": {
+			desc: sysDesc("pg_language",
+				c("oid", i64), c("lanname", str), c("lanowner", i64),
+				c("lanispl", boolean), c("lanpltrusted", boolean), c("lanplcallfoid", i64),
+				c("laninline", i64), c("lanvalidator", i64), c("lanacl", arr),
+				c("tableoid", i64)),
+			rows: func(*DB) [][]any {
+				var rows [][]any
+				for _, l := range builtinLangs {
+					rows = append(rows, []any{l.oid, l.name, int64(10),
+						false, l.trusted, int64(0),
+						int64(0), l.validator, nil,
+						oidPgLanguageRel})
+				}
+				return rows
+			},
+		},
+		// Operators: the built-in ones bytdb accepts (N-093). oprcode
+		// names the function behind the operator (int4pl), which
+		// pg_proc does not list: Postgres can call it by name, bytdb
+		// cannot. oprcom and oprnegate keep Postgres's values, so they
+		// can name an operator bytdb does not list.
+		"pg_catalog.pg_operator": {
+			desc: sysDesc("pg_operator",
+				c("oid", i64), c("oprname", str), c("oprnamespace", i64),
+				c("oprowner", i64), c("oprkind", str), c("oprcanmerge", boolean),
+				c("oprcanhash", boolean), c("oprleft", i64), c("oprright", i64),
+				c("oprresult", i64), c("oprcom", i64), c("oprnegate", i64),
+				c("oprcode", i64), c("oprrest", i64), c("oprjoin", i64)),
+			rows: func(*DB) [][]any {
+				rows := make([][]any, 0, len(builtinOpers))
+				for i := range builtinOpers {
+					o := &builtinOpers[i]
+					rows = append(rows, []any{o.oid, o.name, oidPGCatalog,
+						int64(10), o.kind, o.canMerge,
+						o.canHash, o.left, o.right,
+						o.result, o.com, o.negate,
+						o.code, o.rest, o.join})
+				}
+				return rows
+			},
+		},
+		// Casts between bytdb's types (N-093), with Postgres's contexts
+		// and methods. castfunc can name a function pg_proc does not
+		// list: the typmod-applying ones (numeric(numeric, integer))
+		// take two arguments, which no function-style cast does.
+		"pg_catalog.pg_cast": {
+			desc: sysDesc("pg_cast",
+				c("oid", i64), c("castsource", i64), c("casttarget", i64),
+				c("castfunc", i64), c("castcontext", str), c("castmethod", str),
+				c("tableoid", i64)),
+			rows: func(*DB) [][]any {
+				rows := make([][]any, 0, len(builtinCasts))
+				for _, k := range builtinCasts {
+					rows = append(rows, []any{k.oid, k.source, k.target,
+						k.fn, k.context, k.method, oidPgCastRel})
+				}
+				return rows
+			},
+		},
 		"pg_catalog.pg_conversion": empty("pg_conversion",
 			c("oid", i64), c("conname", str), c("connamespace", i64),
 			c("conowner", i64), c("conforencoding", i64), c("contoencoding", i64),
@@ -200,4 +290,37 @@ func psqlSysTables() map[string]*sysTableDef {
 			c("oid", i64), c("amprocfamily", i64), c("amproclefttype", i64),
 			c("amprocrighttype", i64), c("amprocnum", i64), c("amproc", i64)),
 	}
+}
+
+// oidVector is an oidvector's text: the oids separated by spaces.
+func oidVector(oids []int64) string {
+	parts := make([]string, len(oids))
+	for i, o := range oids {
+		parts[i] = strconv.FormatInt(o, 10)
+	}
+	return strings.Join(parts, " ")
+}
+
+// oidArray is an oid[] as a text[] value, NULL for none.
+func oidArray(oids []int64) any {
+	if oids == nil {
+		return nil
+	}
+	elems := make([]any, len(oids))
+	for i, o := range oids {
+		elems[i] = strconv.FormatInt(o, 10)
+	}
+	return bytdb.FormatTextArray(elems)
+}
+
+// textArray is a text[] value, NULL for none.
+func textArray(ss []string) any {
+	if ss == nil {
+		return nil
+	}
+	elems := make([]any, len(ss))
+	for i, s := range ss {
+		elems[i] = s
+	}
+	return bytdb.FormatTextArray(elems)
 }

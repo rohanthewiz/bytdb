@@ -862,6 +862,12 @@ intervals the comparison is the element type's: `array_remove(ARRAY[1.50,
   precision, which truncate and round), and typed literals `date '…'`,
   `timestamp '…'`, `uuid '…'`, `interval '…'` with an optional field
   (`interval '90' minute`), …
+- Function-style casts, as in Postgres: a one-argument call named after a
+  type is a cast to it, and its column takes the call's name:
+  `date(created_at)`, `int8(x)`, `text(true)`, `"numeric"(5)` (a type
+  whose name is a keyword is quoted), `pg_catalog.int4('7')`. The name
+  must be the type's `pg_type` name, so `integer(5)` is no cast, as in
+  Postgres.
 - String constants: `'…'`, `E'…'`, dollar quotes `$$…$$` / `$tag$…$tag$`,
   and constants continued across a newline (`'foo'` newline `'bar'`);
   unquoted identifiers may be non-ASCII; `public.t.col` names a column
@@ -1229,11 +1235,13 @@ Tested against real clients, not just protocol specs:
   `\dn+`, `\du`, `\l`, `\l+`, `\db+`, `\dp`, `\dx` and `\sv` run their real
   catalog queries (`sql/psql_test.go` pins them verbatim). So do the
   commands that list object kinds bytdb has none of, which print an empty
-  list: `\df`, `\da`, `\dT` (`\dTS` and `\dT <pattern>` list the built-in
-  types), `\dD`, `\do`, `\dC`, `\dc`, `\dL`, `\dF*`, `\dy`, `\dRs`, `\des`,
+  list: `\df`, `\da`, `\dT`, `\dD`, `\do`, `\dc`, `\dL`, `\dF*`, `\dy`, `\dRs`, `\des`,
   `\dew`, `\det`, `\deu`, `\drds`, `\dl`, `\ddp`, `\dX`, `\dd`, `\dO`, `\dA*` and
-  their `+` forms (`sql/testdata/psql17_catalog_lists.sql`). `\sf` does not
-  work: bytdb's functions are built in and not listed in `pg_proc`
+  their `+` forms (`sql/testdata/psql17_catalog_lists.sql`). Their `S` and
+  pattern forms (`\dfS`, `\df now`, `\doS`, `\dTS`, `\dT int*`) list the
+  built-in functions, operators and types, `\dC` the casts, and `\sf now`
+  prints Postgres's definition (see "Built-in functions, operators and
+  casts" below)
 - **ORM probes** sent verbatim in tests: GORM's `HasTable`
   (`information_schema.tables`), SQLAlchemy's `select pg_catalog.version()`,
   ActiveRecord/SQLAlchemy column introspection over
@@ -1287,8 +1295,9 @@ view whose base table was dropped still lists in `pg_class`, with no columns.
 The other catalog tables tools read: `pg_tables`, `pg_indexes` (with
 `indexdef`), `pg_views` (with the stored definition), `pg_sequences`,
 `pg_settings` (what `SHOW ALL` lists, from the reading session: SET values
-show `source = 'session'`), `pg_description` (always empty: `COMMENT ON` is
-accepted and ignored), `pg_tablespace` (`pg_default` and `pg_global`; the
+show `source = 'session'`), `pg_description` (the built-in functions' and
+operators' descriptions, below; `COMMENT ON` is accepted and ignored),
+`pg_tablespace` (`pg_default` and `pg_global`; the
 database reports `pg_default`), `pg_extension` (always empty: `CREATE
 EXTENSION` is accepted and ignored, and what citext, pgcrypto and uuid-ossp
 provide is built in), `pg_depend` (always empty), and `information_schema.schemata`, `.views`,
@@ -1304,16 +1313,39 @@ and `is_generated`. A `VARCHAR(n)` column reads as `character varying` /
 true for every table (each has its primary key's index) and `relnatts` counts
 attributes.
 
+**Built-in functions, operators and casts.** `pg_proc`, `pg_operator` and
+`pg_cast` list bytdb's built-ins the way Postgres lists its own: each row
+is Postgres 17's, with its oid, signature, volatility, strictness and
+description, kept where bytdb accepts that call, operator or cast and
+gives it the same result type (int2, int4 and int8 count as one there,
+as they do in bytdb). That is about 450 functions (aggregates and window
+functions among them), 390 operators and 140 casts. So psql's `\dfS`,
+`\df now`, `\doS`, `\dC` and `\sf now` answer as on Postgres for what
+bytdb has: `\df` and `\do` still list nothing, as on a fresh Postgres
+database, since the built-ins live in `pg_catalog`. `pg_language` lists
+`internal`, `c` and `sql`, and `pg_description` the built-ins'
+descriptions (`obj_description(1299, 'pg_proc')` is `current transaction
+time`). `pg_get_function_arguments`, `pg_get_function_identity_arguments`
+and `pg_get_function_result` give Postgres's text, defaults included, and
+`pg_get_functiondef` its `CREATE OR REPLACE FUNCTION` text (an aggregate
+raises `"count" is an aggregate function`, 42809). `pg_type` adds the
+reg\* types and the pseudo-types the signatures use (`anyelement`,
+`anyarray`, `"any"`, `record`, `void` ...), and `format_type` prints them.
+Not listed: functions over types bytdb's `pg_type` does not have (`json`,
+`time`, ranges), the functions behind operators (`int4pl`), which bytdb
+cannot call by name, so `pg_operator.oprcode` names a function `pg_proc`
+does not list, and the typmod-applying cast functions
+(`numeric(numeric, integer)`), so `\dC` shows no function for the nine
+casts that use one.
+
 psql's listings of the object kinds bytdb does not have read a further set
-of always-empty catalogs: `pg_proc`, `pg_language`, `pg_operator`,
-`pg_cast`, `pg_conversion`, `pg_enum`, `pg_trigger`, `pg_rewrite`,
+of always-empty catalogs: `pg_conversion`, `pg_enum`, `pg_trigger`, `pg_rewrite`,
 `pg_event_trigger`, the text search catalogs (`pg_ts_config`, `pg_ts_dict`,
 `pg_ts_parser`, `pg_ts_template`), the foreign-data catalogs
 (`pg_foreign_data_wrapper`, `pg_foreign_server`, `pg_foreign_table`,
 `pg_user_mappings`), `pg_subscription`, `pg_db_role_setting`,
 `pg_largeobject_metadata`, `pg_default_acl` and the operator-class catalogs
-(`pg_opclass`, `pg_opfamily`, `pg_amop`, `pg_amproc`). Built-in functions,
-casts and operators are compiled in rather than listed in them. Their oids
+(`pg_opclass`, `pg_opfamily`, `pg_amop`, `pg_amproc`). Their oids
 are Postgres's (`'pg_proc'::regclass` is 1255). `pg_class`, `pg_type`,
 `pg_constraint` and a few of the empty catalogs carry Postgres's `tableoid`
 system column, which psql joins `pg_description` on; it is an ordinary last
@@ -1332,13 +1364,15 @@ SQL's type keywords such as `double precision` and
 `timestamp with time zone`, a `pg_catalog.` qualifier, `text[]`; a typmod
 like `varchar(10)` is read and dropped), `'public'::regnamespace` is 2200
 and `'bytdb'::regrole` is 10. A string of digits is the oid itself, and
-`'-'` is oid 0. bytdb lists no functions or operators in `pg_proc` and
-`pg_operator`, so `'now'::regproc`, `'+'::regoper` and the
-`regprocedure`/`regoperator` forms parse their input and then report the
-name missing (`function "now" does not exist`, 42883), which is also why
-psql's `\sf` finds nothing. Unknown names fail with Postgres's errors and
-SQLSTATEs: `type "x" does not exist` and `role "x" does not exist` (42704),
-`schema "x" does not exist` (3F000), `invalid name syntax` (42602).
+`'-'` is oid 0. `'now'::regproc` (1299), `'abs(int)'::regprocedure` and
+`'+(integer,integer)'::regoperator` resolve against the built-in functions
+and operators `pg_proc` and `pg_operator` list (see below); a name with
+several overloads is ambiguous to `regproc`/`regoper` (`more than one
+function named "abs"`, 42725), as in Postgres, and `to_regproc('abs')` is
+NULL. Unknown names fail with Postgres's errors and SQLSTATEs: `type "x"
+does not exist` and `role "x" does not exist` (42704), `schema "x" does
+not exist` (3F000), `function "x" does not exist` and `operator does not
+exist: x` (42883), `invalid name syntax` (42602).
 
 In the other direction, a top-level reg\* select item (`oid::regclass`,
 `atttypid::regtype`, a `to_reg*` call) and any `x::regtype::text` render

@@ -490,6 +490,10 @@ func TestPsqlCatalogLists(t *testing.T) {
 		cmd  string
 		cols []string
 		sql  strings.Builder
+		// rows are the rows the listing must return, in order (@row);
+		// has, rows it must include (@has). With neither, it must
+		// return none.
+		rows, has []string
 	}
 	var blocks []*block
 	for _, line := range strings.Split(string(data), "\n") {
@@ -498,9 +502,22 @@ func TestPsqlCatalogLists(t *testing.T) {
 			blocks = append(blocks, &block{cmd: strings.TrimPrefix(line, "-- @cmd ")})
 		case strings.HasPrefix(line, "-- @cols "):
 			blocks[len(blocks)-1].cols = strings.Split(strings.TrimPrefix(line, "-- @cols "), "|")
+		case strings.HasPrefix(line, "-- @row "):
+			blocks[len(blocks)-1].rows = append(blocks[len(blocks)-1].rows, strings.TrimPrefix(line, "-- @row "))
+		case strings.HasPrefix(line, "-- @has "):
+			blocks[len(blocks)-1].has = append(blocks[len(blocks)-1].has, strings.TrimPrefix(line, "-- @has "))
 		case len(blocks) > 0:
 			blocks[len(blocks)-1].sql.WriteString(line + "\n")
 		}
+	}
+	// rowLine renders a row as the directives spell it: cells joined by
+	// "|", NULL as <nil>.
+	rowLine := func(r []any) string {
+		cells := make([]string, len(r))
+		for i, v := range r {
+			cells[i] = fmt.Sprint(v)
+		}
+		return strings.Join(cells, "|")
 	}
 	if len(blocks) < 50 {
 		t.Fatalf("parsed %d blocks; the file has 55", len(blocks))
@@ -515,7 +532,22 @@ func TestPsqlCatalogLists(t *testing.T) {
 		if !reflect.DeepEqual(res.Cols, b.cols) {
 			t.Errorf("%s: cols %q, want %q", b.cmd, res.Cols, b.cols)
 		}
-		if len(res.Rows) != 0 {
+		got := make([]string, len(res.Rows))
+		for i, r := range res.Rows {
+			got[i] = rowLine(r)
+		}
+		switch {
+		case b.rows != nil:
+			if !slices.Equal(got, b.rows) {
+				t.Errorf("%s: rows\n%s\nwant\n%s", b.cmd, strings.Join(got, "\n"), strings.Join(b.rows, "\n"))
+			}
+		case b.has != nil:
+			for _, h := range b.has {
+				if !slices.Contains(got, h) {
+					t.Errorf("%s: no row %s among %d", b.cmd, h, len(got))
+				}
+			}
+		case len(got) != 0:
 			t.Errorf("%s: rows %v, want none", b.cmd, res.Rows)
 		}
 		if info := describe(t, d, q); !reflect.DeepEqual(info.Cols, res.Cols) ||

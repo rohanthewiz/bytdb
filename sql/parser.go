@@ -5107,7 +5107,18 @@ func (p *parser) primary() (Expr, error) {
 		p.advance()
 		return p.funcCall(name)
 	}
-	if t.kind == tIdent && p.peekOpAt(1, ".") && p.tokAt(2).kind == tIdent && p.peekOpAt(3, "(") {
+	if t.kind == tQIdent && p.peekOp("(") {
+		// A quoted function name: "int8"(x), or "numeric"(x) for a type
+		// whose name is a keyword and so cannot be called unquoted. A
+		// quoted name is never one of the SQL forms (extract, trim,
+		// position ...), which are keywords, so it goes straight to the
+		// call; its case is kept, so "Now"() names no function, as in
+		// Postgres.
+		p.advance()
+		return p.funcCall(t.text)
+	}
+	if (t.kind == tIdent || t.kind == tQIdent) && p.peekOpAt(1, ".") &&
+		(p.tokAt(2).kind == tIdent || p.tokAt(2).kind == tQIdent) && p.peekOpAt(3, "(") {
 		// A schema-qualified function call; the schema drops.
 		name := p.tokAt(2).text
 		p.i += 3

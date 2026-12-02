@@ -6,7 +6,13 @@
 -- returns them for the same query (\dO's are hand-copied: the query
 -- reads colliculocale, which 17 renamed). TestPsqlCatalogLists runs
 -- every block against a database with a table, an index, a view and a
--- sequence, and expects the headers and no rows.
+-- sequence, and expects the headers and no rows, except where a block
+-- says otherwise: "-- @row" lines are the exact rows (cells joined by
+-- "|", NULL as <nil>), "-- @has" lines rows that must be among them.
+-- The rows are Postgres 17's for the same query, but for the owner
+-- (postgres there, bytdb here): the built-in functions, operators and
+-- casts are catalogued (N-093), so \dC and the S and pattern forms of
+-- \df list them.
 --
 -- A new psql catalog gap goes here: capture the query with
 --   docker exec bytdb-pg17 psql -h host.docker.internal -p <port> -X -E -c '\<cmd>'
@@ -151,6 +157,13 @@ ORDER BY 1, 2, 3, 4;
 
 -- @cmd \dC
 -- @cols Source type|Target type|Function|Implicit?
+-- @has bigint|integer|int4|in assignment
+-- @has integer|bigint|int8|yes
+-- @has integer|boolean|bool|no
+-- @has jsonb|integer|int4|no
+-- @has money|numeric|numeric|in assignment
+-- @has text|regclass|regclass|yes
+-- @has timestamp with time zone|date|date|in assignment
 SELECT pg_catalog.format_type(castsource, NULL) AS "Source type",
        pg_catalog.format_type(casttarget, NULL) AS "Target type",
        CASE WHEN c.castmethod = 'b' THEN '(binary coercible)'
@@ -557,6 +570,7 @@ ORDER BY oid
 
 -- @cmd \df now
 -- @cols Schema|Name|Result data type|Argument data types|Type
+-- @row pg_catalog|now|timestamp with time zone||func
 SELECT n.nspname as "Schema",
   p.proname as "Name",
   pg_catalog.pg_get_function_result(p.oid) as "Result data type",
@@ -575,6 +589,11 @@ ORDER BY 1, 2, 4;
 
 -- @cmd \dfS
 -- @cols Schema|Name|Result data type|Argument data types|Type
+-- @has pg_catalog|count|bigint||agg
+-- @has pg_catalog|count|bigint|"any"|agg
+-- @has pg_catalog|generate_series|SETOF integer|integer, integer|func
+-- @has pg_catalog|lag|anycompatible|anycompatible, integer, anycompatible|window
+-- @has pg_catalog|now|timestamp with time zone||func
 SELECT n.nspname as "Schema",
   p.proname as "Name",
   pg_catalog.pg_get_function_result(p.oid) as "Result data type",
@@ -632,6 +651,8 @@ ORDER BY 1, 2, 3, 4;
 
 -- @cmd \dC+
 -- @cols Source type|Target type|Function|Implicit?|Description
+-- @has bigint|integer|int4|in assignment|<nil>
+-- @has integer|bigint|int8|yes|<nil>
 SELECT pg_catalog.format_type(castsource, NULL) AS "Source type",
        pg_catalog.format_type(casttarget, NULL) AS "Target type",
        CASE WHEN c.castmethod = 'b' THEN '(binary coercible)'
@@ -972,6 +993,7 @@ ORDER BY 1, 2;
 
 -- @cmd \dfS+ now
 -- @cols Schema|Name|Result data type|Argument data types|Type|Volatility|Parallel|Owner|Security|Access privileges|Language|Internal name|Description
+-- @row pg_catalog|now|timestamp with time zone||func|stable|safe|bytdb|invoker|<nil>|internal|now|current transaction time
 SELECT n.nspname as "Schema",
   p.proname as "Name",
   pg_catalog.pg_get_function_result(p.oid) as "Result data type",

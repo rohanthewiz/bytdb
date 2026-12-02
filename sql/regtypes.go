@@ -26,12 +26,12 @@ package sql
 //	regtype       pg_type       plus SQL's type keywords (integer, ...)
 //	regnamespace  pg_namespace
 //	regrole       pg_roles      the one role, bytdb
-//	regproc*      pg_proc       empty: built-ins are not catalogued (N-093)
-//	regoper*      pg_operator   empty, likewise
+//	regproc*      pg_proc       the built-in functions (N-093, builtins.go)
+//	regoper*      pg_operator   the built-in operators, likewise
 //
-// so a function or operator name parses, then is reported missing with
-// Postgres's own error, the answer Postgres gives for a function it does
-// not have. The parsers follow Postgres's input functions (regproc.c):
+// so a function or operator bytdb does not have is reported missing
+// with Postgres's own error, the answer Postgres gives for a function it
+// does not have. The parsers follow Postgres's input functions (regproc.c):
 // the dotted-name splitting of SplitIdentifierString, the type grammar's
 // keywords, and parseNameAndArgTypes for name(argtype, ...).
 
@@ -94,6 +94,7 @@ type regNames struct {
 	typOID   map[string]int64 // pg_type.typname -> oid
 	typArray map[int64]int64  // element type oid -> its array type's oid
 	typName  map[int64]string // oid -> typname
+	typType  map[int64]string // oid -> typtype: "b" base, "p" pseudo-type (N-093)
 	nspOID   map[string]int64 // pg_namespace.nspname -> oid
 	nspName  map[int64]string
 	roleOID  map[string]int64 // pg_roles.rolname -> oid
@@ -107,13 +108,15 @@ type regNames struct {
 var regCatalog = sync.OnceValue(func() *regNames {
 	n := &regNames{
 		typOID: map[string]int64{}, typArray: map[int64]int64{}, typName: map[int64]string{},
-		nspOID: map[string]int64{}, nspName: map[int64]string{},
+		typType: map[int64]string{},
+		nspOID:  map[string]int64{}, nspName: map[int64]string{},
 		roleOID: map[string]int64{}, roleName: map[int64]string{},
 	}
-	rows, ix := staticCatalog("pg_catalog.pg_type", "oid", "typname", "typarray")
+	rows, ix := staticCatalog("pg_catalog.pg_type", "oid", "typname", "typarray", "typtype")
 	for _, r := range rows {
 		oid, name := r[ix[0]].(int64), r[ix[1]].(string)
 		n.typOID[name], n.typName[oid] = oid, name
+		n.typType[oid], _ = r[ix[3]].(string)
 		if arr, _ := r[ix[2]].(int64); arr != 0 {
 			n.typArray[oid] = arr
 		}
@@ -191,17 +194,40 @@ func (d *DB) regIn(typ, s string) (int64, error) {
 		if !ok {
 			return 0, invalidNameSyntax()
 		}
-		if _, _, err := qualifiedName(names); err != nil {
+		schema, name, err := qualifiedName(names)
+		if err != nil {
 			return 0, err
 		}
-		// pg_proc and pg_operator list nothing (N-093), so every name
-		// is missing. Postgres's lookup skips an unknown schema rather
-		// than raising, so 'nope.now' is missing too, and the message
-		// quotes the input as given.
+		// The built-in functions and operators (N-093), all in
+		// pg_catalog. Postgres's lookup skips a schema that holds no
+		// match rather than raising, so 'public.now' and 'nope.now' are
+		// missing; the messages quote the input as given. A name with
+		// several overloads is ambiguous: 'abs'::regproc names none of
+		// them, and to_regproc('abs') is NULL.
 		if typ == "regproc" {
-			return 0, regMissing(`function "` + s + `" does not exist`)
+			var cands []*builtinProc
+			if schema == "" || schema == "pg_catalog" {
+				cands = builtins().procByName[name]
+			}
+			switch len(cands) {
+			case 0:
+				return 0, regMissing(`function "` + s + `" does not exist`)
+			case 1:
+				return cands[0].oid, nil
+			}
+			return 0, serr.New(`more than one function named "` + s + `"`)
 		}
-		return 0, regMissing("operator does not exist: " + s)
+		var cands []*builtinOper
+		if schema == "" || schema == "pg_catalog" {
+			cands = builtins().operByName[name]
+		}
+		switch len(cands) {
+		case 0:
+			return 0, regMissing("operator does not exist: " + s)
+		case 1:
+			return cands[0].oid, nil
+		}
+		return 0, serr.New("more than one operator named " + s)
 	case "regprocedure", "regoperator":
 		names, args, err := nameAndArgTypes(s, typ == "regoperator")
 		if err != nil {
@@ -219,8 +245,27 @@ func (d *DB) regIn(typ, s string) (int64, error) {
 					"hint", "Provide two argument types for operator.")
 			}
 		}
-		if _, _, err := qualifiedName(names); err != nil {
+		schema, name, err := qualifiedName(names)
+		if err != nil {
 			return 0, err
+		}
+		// An exact match on the name and the argument types: NONE (0)
+		// for a prefix operator's left side.
+		if schema == "" || schema == "pg_catalog" {
+			ix := builtins()
+			if typ == "regprocedure" {
+				for _, p := range ix.procByName[name] {
+					if slices.Equal(p.argtypes, args) {
+						return p.oid, nil
+					}
+				}
+			} else {
+				for _, o := range ix.operByName[name] {
+					if o.left == args[0] && o.right == args[1] {
+						return o.oid, nil
+					}
+				}
+			}
 		}
 		if typ == "regprocedure" {
 			return 0, regMissing(`function "` + s + `" does not exist`)
@@ -608,9 +653,12 @@ func nameAndArgTypes(s string, allowNone bool) (names []string, args []int64, er
 
 // regOut is typ's text output for oid: the object's name, or the oid's
 // number when it names nothing. Oid 0 prints as "-" (as an operator
-// type's 0 prints as "0", "-" being an operator name). pg_proc and
-// pg_operator list nothing, so every regproc and regoper oid prints as
-// its number.
+// type's 0 prints as "0", "-" being an operator name). A function or
+// operator prints as Postgres's regprocout and regoperout print it:
+// the bare name when it alone has that name, else qualified
+// (pg_catalog.abs, pg_catalog.+), so that the text reads back as the
+// same object; regprocedure and regoperator add the argument types
+// (abs(integer), -(NONE,integer)).
 func (d *DB) regOut(typ string, oid int64) string {
 	if oid == 0 {
 		if typ == "regoper" || typ == "regoperator" {
@@ -639,6 +687,43 @@ func (d *DB) regOut(typ string, oid int64) string {
 		if n, ok := cat.roleName[oid]; ok {
 			return quoteIdent(n)
 		}
+	case "regproc", "regprocedure":
+		ix := builtins()
+		p, ok := ix.proc[oid]
+		if !ok {
+			break
+		}
+		if typ == "regprocedure" {
+			// format_procedure: the name, visible so unqualified, and
+			// the argument types without typmods, comma-separated.
+			args := make([]string, len(p.argtypes))
+			for i, a := range p.argtypes {
+				args[i], _ = formatType(a, nil).(string)
+			}
+			return quoteIdent(p.name) + "(" + strings.Join(args, ",") + ")"
+		}
+		if len(ix.procByName[p.name]) == 1 {
+			return quoteIdent(p.name)
+		}
+		return "pg_catalog." + quoteIdent(p.name)
+	case "regoper", "regoperator":
+		ix := builtins()
+		o, ok := ix.oper[oid]
+		if !ok {
+			break
+		}
+		if typ == "regoperator" {
+			left := "NONE"
+			if o.left != 0 {
+				left, _ = formatType(o.left, nil).(string)
+			}
+			right, _ := formatType(o.right, nil).(string)
+			return o.name + "(" + left + "," + right + ")"
+		}
+		if len(ix.operByName[o.name]) == 1 {
+			return o.name
+		}
+		return "pg_catalog." + o.name
 	}
 	return strconv.FormatInt(oid, 10)
 }

@@ -84,7 +84,24 @@ func TestRegTypeInOut(t *testing.T) {
 		{`select to_regtype('nope'), to_regtype('nope.int4'), to_regtype(''), to_regnamespace('nope'), to_regnamespace('a.b'),
 			to_regrole('nope'), to_regrole('a.b'), to_regproc('now'), to_regprocedure('f'), to_regprocedure('f(nosuch)'),
 			to_regoper('+'), to_regoperator('+(int)'), to_regclass('nope')`,
-			"<nil> | <nil> | <nil> | <nil> | <nil> | <nil> | <nil> | <nil> | <nil> | <nil> | <nil> | <nil> | <nil>"},
+			"<nil> | <nil> | <nil> | <nil> | <nil> | <nil> | <nil> | now | <nil> | <nil> | <nil> | <nil> | <nil>"},
+
+		// regproc and friends resolve against the built-in functions and
+		// operators (N-093), with Postgres's oids; an overloaded name is
+		// ambiguous to regproc/regoper (to_regoper('+') above is NULL).
+		{`select 'now'::regproc::oid, 'abs(int)'::regprocedure::oid, 'pg_catalog.now'::regproc::oid,
+			'-(NONE,integer)'::regoperator::oid, '+(integer,integer)'::regoperator::oid,
+			'format(text,"any")'::regprocedure::oid, '?&'::regoper::oid`,
+			"1299 | 1397 | 1299 | 558 | 551 | 3539 | 3249"},
+		// Output: the bare name when it is unique, else qualified, and
+		// the argument types for regprocedure/regoperator (Postgres 17's
+		// answers).
+		{`select 1397::regproc::text, 1299::regproc::text, 'left'::regproc::oid::regproc::text,
+			3539::regprocedure::text, 551::regoper::text, 551::regoperator::text,
+			558::regoperator::text, 2803::regproc::text, 3249::regoper::text`,
+			`pg_catalog.abs | now | "left" | format(text,"any") | pg_catalog.+ | +(integer,integer) | -(NONE,integer) | pg_catalog.count | ?&`},
+		{`select to_regproc('now'), to_regprocedure('abs(int)'), to_regoperator('-(none,int)'), 'now'::regproc`,
+			"now | abs(integer) | -(NONE,integer) | now"},
 		{`select to_regtype('23'), to_regtype('99999'), to_regnamespace('11'), to_regtype(null)`, "integer | 99999 | pg_catalog | <nil>"},
 	} {
 		if got := rowText(t, d, c.q); got != c.want {
@@ -132,16 +149,22 @@ func TestRegTypeInErrors(t *testing.T) {
 		{`select 'nope'::regrole`, `role "nope" does not exist`},
 		{`select '"Nope"'::regrole`, `role "Nope" does not exist`},
 
-		// pg_proc and pg_operator list nothing (N-093): every name is
-		// missing, quoted in the message as given.
-		{`select 'now'::regproc`, `function "now" does not exist`},
+		// A name pg_proc does not list, or only in another schema, is
+		// missing, quoted in the message as given; one it lists several
+		// times is ambiguous (N-093).
+		{`select 'nope'::regproc`, `function "nope" does not exist`},
 		{`select 'Nope'::regproc`, `function "Nope" does not exist`},
 		{`select 'nope.now'::regproc`, `function "nope.now" does not exist`},
+		{`select 'public.now'::regproc`, `function "public.now" does not exist`},
+		{`select 'abs'::regproc`, `more than one function named "abs"`},
 		{`select 'now()'::regproc`, `function "now()" does not exist`},
 		{`select 'a b'::regproc`, "invalid name syntax"},
 		{`select 'a.b.c'::regproc`, "cross-database references are not implemented: a.b.c"},
-		{`select '+'::regoper`, "operator does not exist: +"},
-		{`select '-'::regoper`, "operator does not exist: -"},
+		{`select '+'::regoper`, "more than one operator named +"},
+		{`select '-'::regoper`, "more than one operator named -"},
+		// bytdb has no prefix @ (absolute value), so the name is
+		// missing, where Postgres finds several operators.
+		{`select '@'::regoper`, "operator does not exist: @"},
 
 		{`select 'nope'::regprocedure`, "expected a left parenthesis"},
 		{`select 'nope(int'::regprocedure`, "expected a right parenthesis"},
@@ -161,7 +184,8 @@ func TestRegTypeInErrors(t *testing.T) {
 		{`select '+(int)'::regoperator`, "missing argument"},
 		{`select '+(int,int,int)'::regoperator`, "too many arguments"},
 		{`select '~~~~(none,int)'::regoperator`, "operator does not exist: ~~~~(none,int)"},
-		{`select '+(int,int)'::regoperator`, "operator does not exist: +(int,int)"},
+		{`select '+(int,text)'::regoperator`, "operator does not exist: +(int,text)"},
+		{`select 'abs(text)'::regprocedure`, `function "abs(text)" does not exist`},
 
 		// to_reg* raises the hard errors.
 		{`select to_regtype('int4 garbage')`, `invalid type name "int4 garbage"`},

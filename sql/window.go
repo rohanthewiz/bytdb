@@ -197,7 +197,7 @@ func rewriteWindows(e Expr, sc *scope, out *[]*ExWindow) Expr {
 		}
 		return c
 	case *ExCast:
-		return &ExCast{E: rw(n.E), Type: n.Type, From: n.From}
+		return &ExCast{E: rw(n.E), Type: n.Type, From: n.From, Func: n.Func}
 	case *ExIndex:
 		return &ExIndex{E: rw(n.E), Idx: rw(n.Idx)}
 	case *ExArray:
