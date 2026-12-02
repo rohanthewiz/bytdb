@@ -131,19 +131,6 @@ and N-049 are closed.
   now resolve in ORDER BY/GROUP BY (N-085), so a wrong name changes what
   `order by interval` means. Found while closing N-085.
 
-- **N-090** · raised `2026-1202-1024-n088-array-concat` · value medium
-  **No array functions beyond `array_to_string` and `array_length`.**
-  `array_cat`, `array_append`, `array_prepend` (the functions behind
-  `||` over arrays, N-088), `array_remove`, `array_position`,
-  `cardinality` are all 42883 `function … does not exist`. The `||`
-  forms cover cat/append/prepend; the three could reuse
-  `arrayConcat`'s evaluation and NULL rules (`sql/arrayconcat.go`).
-  **A consumer arrived (2026-12-02, N-089's psql sweep):** psql 17's
-  `\sv <view>` fails with `function array_remove(text[], unknown) does
-  not exist`. It sends `array_remove(array_remove(c.reloptions,
-  'check_option=local'), 'check_option=cascaded')` and `'…' = ANY
-  (c.reloptions)`; array_remove is its only gap, so value low → medium.
-
 - **N-091** · raised `2026-1202-1036-n089-psql-catalog-gaps` · value low
   **More psql 17 meta-commands fail on catalog gaps.** A sweep of psql
   17's meta-commands against bytdbd (while closing N-089) found these
@@ -155,7 +142,8 @@ and N-049 are closed.
   `pg_foreign_data_wrapper`), `\drds` (`pg_db_role_setting`), `\dl`
   (`pg_largeobject_metadata`), `\ddp` (`pg_default_acl`), `\dX`
   (`pg_statistics_obj_is_visible`), `\dd` (`tableoid` on
-  pg_constraint) and `\dO` (`getdatabaseencoding()`). `\sv` is N-090.
+  pg_constraint) and `\dO` (`getdatabaseencoding()`). `\sv` was N-090
+  (closed 2026-12-02).
   Most list object kinds bytdb doesn't have, so the right answer is an
   empty list. `\df` and `\dT` are the ones people type. Working:
   `\dt[+] \d[+] \d <seq> \di[+] \dv[+] \ds+ \dm \dE \dP \dA \dn[+]
@@ -299,6 +287,41 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-090** · raised `2026-1202-1024-n088-array-concat` · closed
+  2026-12-02, `2026-1202-1059-n090-array-funcs`. **No array functions beyond `array_to_string` and
+  `array_length`.** Added `array_cat`, `array_append`, `array_prepend`,
+  `array_remove`, `array_position` (with its optional start) and
+  `cardinality`, typed by `typer.arrayFunc` (`sql/arrayfuncs.go`) with
+  Postgres's polymorphic rules: each position takes an array or an
+  element, one element type is resolved across them with ||'s widening,
+  and an untyped argument is an array literal in an array position and
+  an element of the array's type in an element position (text when both
+  are untyped). So `array_append(tags, 'c')` is `{…,c}` and
+  `array_append(tags, NULL)` appends a NULL, where `tags || 'c'` and
+  `tags || NULL` read them as arrays. The concatenating three type into
+  the N-088 `ExArith` array kinds; the new `ExArith.Fn` keeps the call's
+  name for the column, EXPLAIN and re-typing (`arrayConcat` was split
+  into `arrayArg`/`unifyArrayArgs`/`concatArrays` to share it).
+  `array_remove`/`array_position` compare with the element type's
+  equality, NULL matching NULL: text arrays by text, any other element
+  type through a per-type variant (`array_remove~numeric`) that parses
+  elements back, so `array_remove(ARRAY[1.50, 2], 1.5)` is `{2}`. New
+  errors: `could not determine polymorphic type…` (42804,
+  `cardinality('{a}')`) and `initial position must not be null` (22004).
+  Found and fixed on the way: **a window's ORDER BY was never typed**
+  (`typer.expr`'s `ExWindow` case), so `array_cat` there was an unknown
+  function at run time and `over (order by tags || tags)` sorted joined
+  text; `over (order by name/0)` is now 42883 at prepare, as in
+  Postgres (`TestWindowErrors` updated). psql 17's `\sv` works and its
+  query is pinned in `sql/psql_test.go`; `sql/arrayfuncs_test.go` and
+  difftest corpus `93_array_funcs.sql` (green on PG17, whole corpus)
+  hold the PG17-checked cases; FuzzExec seeds added (60 s, clean).
+  pgx (simple, exec, prepared) agrees: placeholders describe as text,
+  text[] and int8, errors carry 42804/22004/42883. Commit `c20b0d7`.
+  Divergences left: bytdb names an integer literal's array `bigint[]`
+  (`integer[]` in PG), `array_position`'s start takes a bigint (PG:
+  integer only), no multi-dimensional arrays.
 
 - **N-089** · raised `2026-1202-1024-n088-array-concat` · closed
   2026-12-02, `2026-1202-1036-n089-psql-catalog-gaps`. **psql 17's `\l+`, `\dp` and `\dx`
