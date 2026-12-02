@@ -1728,13 +1728,17 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 		// left out, so its expressions ran without the pass's decisions:
 		// array_cat(a, b) there failed as an unknown function (found with
 		// N-090), and tags || tags sorted by the arrays' joined text.
+		var keyType bytdb.ColType // the first ORDER BY key's, for RANGE offsets
 		if len(n.OrderBy) > 0 {
 			order := slices.Clone(n.OrderBy)
 			orderChanged := false
 			for i := range order {
-				e, _, err := t.expr(order[i].Ex, ts)
+				e, et, err := t.expr(order[i].Ex, ts)
 				if err != nil {
 					return nil, "", err
+				}
+				if i == 0 {
+					keyType = et
 				}
 				if e != order[i].Ex {
 					order[i].Ex, orderChanged = e, true
@@ -1742,6 +1746,43 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 			}
 			if orderChanged {
 				c.OrderBy, changed = order, true
+			}
+		}
+		// Frame offsets: an untyped literal reads as the offset's type,
+		// as Postgres reads it: a ROWS or GROUPS count is bigint, a
+		// RANGE distance the ORDER BY key's type (an interval for a date
+		// or timestamp key). 'x' and '1' there were "frame starting
+		// offset must be an integer", which is also what pgx's simple
+		// protocol made of a bound integer (it sends '1').
+		if n.Frame != nil {
+			f := *n.Frame
+			frameChanged := false
+			for _, b := range []*FrameBound{&f.Start, &f.End} {
+				if b.Offset == nil {
+					continue
+				}
+				ne, ot, err := t.expr(b.Offset, ts)
+				if err != nil {
+					return nil, "", err
+				}
+				if ot == tyUnknown {
+					target := bytdb.TInt
+					if f.Mode == FrameRange && concrete(keyType) {
+						target = keyType
+						if keyType == bytdb.TTimestamp || keyType == bytdb.TDate {
+							target = bytdb.TInterval
+						}
+					}
+					if ne, err = t.coerceTo(ne, target); err != nil {
+						return nil, "", err
+					}
+				}
+				if ne != b.Offset {
+					b.Offset, frameChanged = ne, true
+				}
+			}
+			if frameChanged {
+				c.Frame, changed = &f, true
 			}
 		}
 		var typ bytdb.ColType

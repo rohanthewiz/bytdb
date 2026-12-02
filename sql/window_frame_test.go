@@ -431,7 +431,11 @@ func TestFrameErrors(t *testing.T) {
 			"frame starting offset must not be negative"},
 		{`select sum(v) over (order by k rows between current row and null following) from f`,
 			"frame ending offset must not be null"},
+		// An untyped offset reads as bigint, as Postgres reads it, so 'x'
+		// is bad bigint input (22P02 there too) and '1' works.
 		{`select sum(v) over (order by k rows 'x' preceding) from f`,
+			"invalid input syntax"},
+		{`select sum(v) over (order by k rows true preceding) from f`,
 			"frame starting offset must be an integer"},
 		// Half-written bounds are plain syntax errors (the want/got
 		// detail rides in the error's attributes, not its message).

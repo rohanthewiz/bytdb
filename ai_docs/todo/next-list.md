@@ -235,7 +235,14 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   enclosing query's windows, so a subquery's names don't leak and the
   core's ORDER BY sees its own. Views and placeholders in a definition
   work. Tests: `sql/window_named_test.go`, corpus
-  `9a_named_windows.sql`; docs/features.md has a paragraph.
+  `9a_named_windows.sql`; docs/features.md has a paragraph. Found on the
+  way, while checking it over the wire: **an untyped frame offset was
+  refused** (`rows '1' preceding`: "frame starting offset must be an
+  integer"), and pgx's simple protocol sends a bound integer exactly that
+  way. The typing pass now types frame offsets: an untyped one reads as
+  bigint for ROWS/GROUPS and as the ORDER BY key's type for RANGE (an
+  interval for a date or timestamp key), as Postgres reads them
+  (`TestFrameOffsetLiteral`).
 
 - **N-097** · raised `2026-1202-1235-n093-builtin-catalog` · closed
   2026-12-02, `2026-1202-1322-n097-n082-n098-subscripts-window-jsonb`. **No array
