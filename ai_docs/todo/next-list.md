@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-078
+**Next ID:** N-079
 
 ## Open
 
@@ -44,14 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-065** · raised `2026-1125-1326-n053-interval-money-citext-bit` · value low
-  **EXTRACT returns float8, Postgres 14+ returns numeric.** EXTRACT
-  lowers to date_part, so `extract(epoch from ts)` and, since N-053,
-  `extract(... from interval)` are float8 (OID 701) where Postgres says
-  numeric (1700). The values agree; a client binding by OID sees a
-  different type, and numeric results like `extract(second ...)` keep
-  six decimals there. `interval.Interval.Extract` already returns
-  Postgres's numeric; timestamps would need the same.
 - **N-069** · raised `2026-1125-1326-n053-interval-money-citext-bit` · value low
   **Interval: Postgres 17's infinity, and sql_standard input.** **Done
   2026-11-29** (`2026-1129-0021-n068-n069-citext-functions-interval-styles`): `SET intervalstyle`
@@ -99,6 +91,9 @@ and N-049 are closed.
   (v0.26.0, which N-069's IntervalStyle API already makes a minor
   bump), tag btypedb v0.11.1 first, as the release skill orders, and
   bump every pin to it. No API change, so a patch tag is enough.
+  The v0.26.0 notes must also call out N-065's type change: EXTRACT is
+  numeric now, so an embedded caller reading `float64` from it gets a
+  `decimal.Decimal` (`date_part` still returns `float64`).
 
 - **N-077** · raised `2026-1201-1155-n073-n074-integrity-detail-regexp-funcs` · value low
   **Set-returning functions.** Nothing in bytdb returns a set:
@@ -112,6 +107,24 @@ and N-049 are closed.
   first step would be FROM-clause SRFs (a virtual table per call,
   LATERAL-free), then select-list expansion with Postgres 10+'s
   lock-step rule. No consumer has asked.
+
+- **N-078** · raised `2026-1201-1911-n065-extract-numeric` · value medium
+  **A timestamp or date parameter over pgwire is typed bigint inside a
+  function call.** pgwire decodes a timestamptz/timestamp parameter
+  (text or binary) to int64 microseconds and a date to int64 days
+  (`pgwire/values.go`). `bindParams` substitutes the value before the
+  typing pass, so the literal is typed by its Go kind, bigint. Next to
+  a column that doesn't matter (`ts > $1` coerces it), but as a
+  function argument it does: `select extract(epoch from $1)` and
+  `select date_part('epoch', $1)` with a bound timestamp fail with
+  42883 `function …(unknown, bigint) does not exist`. Describe had
+  already told the client $1 is a timestamp. The embedded API is fine
+  because it passes `time.Time`, which binds typed. Found by /verify
+  for N-065, and it predates N-065: date_part failed the same way.
+  Possible fixes: (a) pgwire decodes finite timestamps to `time.Time`
+  (the infinities and dates stay a problem), or (b) the bound literal
+  gets `ExLit.Typ` from the statement's described parameter types, so
+  every decoded value keeps its OID's type. (b) is the complete fix.
 
 ## Validate
 
@@ -247,6 +260,36 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-065** · raised `2026-1125-1326-n053-interval-money-citext-bit` · closed
+  2026-12-01, `2026-1201-1911-n065-extract-numeric`. **EXTRACT is numeric, as in Postgres 14+.** The user
+  chose numeric over a Non-goal (unlike N-052's `round(int)`): the
+  printed values differed as well as the OID, e.g. `extract(second …)`
+  is `5.000000` in Postgres and was `5` here. The parser lowers EXTRACT
+  to its own `extract` function, not `date_part`, so the column is
+  named `extract`. EXPLAIN prints `EXTRACT(year FROM ts)`. `extract`
+  returns numeric (OID 1700, `decimal.Decimal` to a Go caller), and
+  `date_part` stays float8. `sql/funcs.go` `timestampPart(…, numeric)`
+  ports timestamptz_part_common for both functions. Seconds and
+  milliseconds come at scale 6 and 3, epoch at scale 6, and julian as
+  numeric division, `2458850.50000000000000000000`. A date resolves at
+  typing to the internal `extract~date` variant (new
+  `funcCall.variant`; `funcDisplayName` strips the `~suffix`).
+  `dateExtract` ports extract_date: whole numbers, so a date's epoch is
+  `1577836800`, and time-of-day units are 0A000. Intervals use the
+  existing `interval.Interval.Extract`. date_part changed too: it now
+  takes Postgres's unit spellings (new `interval.ExtractUnit`, so `y`,
+  `hrs`, `mm`, `msec`, `j` and the 10-byte truncation work), follows
+  Postgres for BC years (year 0 reads -1) and for decade, century,
+  millennium and isoyear at ±infinity (±Infinity, not NULL), refuses
+  `now`/`today` with 0A000, and names the type `timestamp with time
+  zone` in unit errors. Evidence: `sql/difftest/corpus/88_extract.sql`
+  (PG16, all pass, numeric compared as exact text), the `@notype` on
+  75_functions' epoch query removed, and `sql/extract_test.go` (Go
+  types, column names, EXPLAIN, the date variant through a view and a
+  CTE). The `docs/gotchas.md` row was removed and `docs/features.md`
+  updated. /verify over pgwire gave OID 1700 with `30.500000` in both
+  formats and float8 for date_part, and turned up N-078.
 
 - **N-063** · raised `2026-1120-1609-n060-multi-column-fk-default-name` · closed
   2026-12-01, `2026-1201-1849-n063-identifier-truncation`. **Identifiers aren't truncated to 63 bytes.** Generated
