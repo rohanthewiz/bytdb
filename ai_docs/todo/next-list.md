@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-099
+**Next ID:** N-100
 
 ## Open
 
@@ -80,7 +80,39 @@ and N-049 are closed.
   (tests, text-keyed caches, diffs) see a difference. The difftest corpus
   avoids multi-key documents for this reason, and docs/gotchas.md says
   documents canonicalize without saying the spacing differs. Found
-  writing `corpus/98_assign_compare.sql` (N-080).
+  writing `corpus/98_assign_compare.sql` (N-080). Checked 2026-12-02
+  (`2026-1202-1322-n097-n082-n098-subscripts-window-jsonb`): two more
+  output differences. **Key order**: Postgres orders keys by length,
+  then bytes (`{"a": 2, "c": …, "bb": 1}`), and bytdb lexically
+  (`{"a":2,"bb":1,"c":…}`). **Numbers**: Postgres prints a number as
+  numeric does (`1e3` is `1000`), while bytdb keeps the input text. The
+  root `CanonJSONB` comment calls the compact, lexical form a deliberate
+  choice ("one spelling per document"; equality is string comparison of
+  that form), so this is a product call. **Question for the user:**
+  (a) render Postgres's form only on output (pgwire text and binary,
+  `::text`, `->>` of a container, assignment to text), keeping the stored
+  canonical form, equality and index keys as they are. That is cheap and
+  touches no persisted data, but it re-parses each document on output,
+  and the Go API's values stay compact. (b) Change the stored canonical
+  form to Postgres's. Old rows are then compact and new ones spaced, so
+  equality and unique indexes need a migration. (c) Leave it as a
+  documented cosmetic divergence (Non-goals) and say so in gotchas.
+  Recommendation: (a). The numeric-equality half is N-099.
+
+- **N-099** · raised `2026-1202-1322-n097-n082-n098-subscripts-window-jsonb` · value low
+  **jsonb numbers compare as text.** `'1.0'::jsonb = '1'::jsonb`,
+  `'{"a":1e3}'::jsonb = '{"a":1000}'::jsonb` and `'[1.50]'::jsonb =
+  '[1.5]'::jsonb` are all true in Postgres 17, which compares jsonb
+  numbers as numerics, and all false here. bytdb's jsonb equality is
+  string comparison of the canonical text, which keeps each number's
+  input spelling (`CanonJSONB`). The same goes for anything keyed on
+  that text: a unique index or primary key on a jsonb column, DISTINCT,
+  GROUP BY, and probably `@>` containment of numbers (unchecked).
+  Postgres also keeps the display scale (`1.50` prints as `1.50`), so the
+  canonical text cannot simply normalize numbers without changing output.
+  A fix needs either a comparison and hash that parse numbers, or a
+  separate equality key, plus a decision on persisted rows (see N-098's
+  options). Found checking N-098.
 
 ## Validate
 
