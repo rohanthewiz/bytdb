@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-091
+**Next ID:** N-092
 
 ## Open
 
@@ -131,26 +131,36 @@ and N-049 are closed.
   now resolve in ORDER BY/GROUP BY (N-085), so a wrong name changes what
   `order by interval` means. Found while closing N-085.
 
-- **N-089** · raised `2026-1202-1024-n088-array-concat` · value medium
-  **psql 17's `\l+`, `\dp` and `\dx` fail on catalog gaps.** Found
-  while verifying N-088 with a real psql 17 client (from the
-  `bytdb-pg17` container) against bytdbd: `\l+` is 42P01 `relation
-  "pg_catalog.pg_tablespace" does not exist`, `\dp` is `column "relacl"
-  of relation "c" does not exist` (pg_class has no relacl), `\dx` is
-  `relation "pg_catalog.pg_extension" does not exist`. `\dt`, `\d`,
-  `\d+` (fixed under N-088), `\l`, `\du`, `\dn`, `\di` and `\dv` work.
-  Unrelated to `||`; each is a missing catalog relation or column.
-  `sql/psql_test.go` pins psql's queries verbatim and would take these
-  three too.
-
-- **N-090** · raised `2026-1202-1024-n088-array-concat` · value low
+- **N-090** · raised `2026-1202-1024-n088-array-concat` · value medium
   **No array functions beyond `array_to_string` and `array_length`.**
   `array_cat`, `array_append`, `array_prepend` (the functions behind
   `||` over arrays, N-088), `array_remove`, `array_position`,
   `cardinality` are all 42883 `function … does not exist`. The `||`
-  forms cover cat/append/prepend, so nothing is blocked; the three
-  could reuse `arrayConcat`'s evaluation and NULL rules
-  (`sql/arrayconcat.go`). No consumer has asked.
+  forms cover cat/append/prepend; the three could reuse
+  `arrayConcat`'s evaluation and NULL rules (`sql/arrayconcat.go`).
+  **A consumer arrived (2026-12-02, N-089's psql sweep):** psql 17's
+  `\sv <view>` fails with `function array_remove(text[], unknown) does
+  not exist`. It sends `array_remove(array_remove(c.reloptions,
+  'check_option=local'), 'check_option=cascaded')` and `'…' = ANY
+  (c.reloptions)`; array_remove is its only gap, so value low → medium.
+
+- **N-091** · raised `2026-1202-1036-n089-psql-catalog-gaps` · value low
+  **More psql 17 meta-commands fail on catalog gaps.** A sweep of psql
+  17's meta-commands against bytdbd (while closing N-089) found these
+  still failing: `\df` (`pg_proc`), `\dT` (`pg_type.typrelid`), `\dD`
+  (`pg_type.typdefault`), `\do` (`pg_operator`), `\dC` (`pg_cast`),
+  `\dc` (`pg_conversion`), `\dL` (`pg_language`), `\dF`
+  (`pg_ts_config`), `\dy` (`pg_event_trigger`), `\dRs`
+  (`pg_subscription`), `\des`/`\dew` (`pg_foreign_server`,
+  `pg_foreign_data_wrapper`), `\drds` (`pg_db_role_setting`), `\dl`
+  (`pg_largeobject_metadata`), `\ddp` (`pg_default_acl`), `\dX`
+  (`pg_statistics_obj_is_visible`), `\dd` (`tableoid` on
+  pg_constraint) and `\dO` (`getdatabaseencoding()`). `\sv` is N-090.
+  Most list object kinds bytdb doesn't have, so the right answer is an
+  empty list. `\df` and `\dT` are the ones people type. Working:
+  `\dt[+] \d[+] \d <seq> \di[+] \dv[+] \ds+ \dm \dE \dP \dA \dn[+]
+  \du[+] \dg \l[+] \db[+] \dp \z \dx \dRp \dconfig`. `psql -E` prints
+  each command's queries; pin them in `sql/psql_test.go`.
 
 ## Validate
 
@@ -289,6 +299,24 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-089** · raised `2026-1202-1024-n088-array-concat` · closed
+  2026-12-02, `2026-1202-1036-n089-psql-catalog-gaps`. **psql 17's `\l+`, `\dp` and `\dx`
+  failed on catalog gaps.** Added `pg_tablespace` (`pg_default` 1663,
+  `pg_global` 1664), `pg_database.dattablespace`, `pg_extension` (empty:
+  CREATE EXTENSION is a no-op; plpgsql left out, as bytdb has none;
+  regclass 3079), `pg_class.relacl` and `pg_attribute.attacl` (text[],
+  NULL: no GRANT), and the functions `pg_has_role` (true) and
+  `pg_database_size` (0, like the other size functions). `datacl` is
+  text[] now (was text). A sweep of psql 17 meta-commands found three
+  more, fixed here: `\db+` (`pg_tablespace_location` '',
+  `pg_tablespace_size` 0), `\dn+` (`pg_namespace.nspacl`) and `\d
+  <sequence>` (`pg_depend`, empty: OWNED BY a column is refused). The
+  six queries are pinned verbatim in `sql/psql_test.go` (each fails
+  without the fix); psql 17 from `bytdb-pg17` and /verify over pgx
+  (simple, exec, prepared: ACL columns OID 1009) agree; difftest green
+  on PG17. Commit `e66e4b7`. The sweep's other failures are N-091;
+  `\sv` is N-090.
 
 - **N-088** · raised `2026-1202-0233-n079-array-typed-elements` · closed
   2026-12-02, `2026-1202-1024-n088-array-concat`. **`||` on arrays concatenated their text.** With an
