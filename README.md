@@ -64,7 +64,7 @@ the sizing details.
   (`->` `->>` `#>` `#>>` `@>` `<@` `?` `?|` `?&` `||` `-`).
 - **Introspectable** — a virtual `pg_catalog` and `information_schema`
   answer the queries ORMs and psql actually send: `\dt`, `\d <table>`,
-  `\di`, `\du`, `\l`, and GORM's probes render for real.
+  `\di`, `\du`, `\l`, `\dp`, `\dx`, and GORM's probes render for real.
 - **Fast where it counts** — read-heavy transactions beat every embedded
   store we benchmarked (numbers below, harness in the repo).
 - **Serializable by default, concurrent when you want it** —
@@ -244,7 +244,7 @@ than v0.22.0, because those older releases carry a `replace` directive in
 their `go.mod`, which the Go toolchain refuses for `@version` installs.
 From a checkout, drop the `@latest` and the command works with any version.
 
-psql's `\dt`, `\d <table>`, `\di`, `\du`, and `\l` render for real;
+psql's `\dt`, `\d <table>`, `\di`, `\du`, `\l`, `\dp`, and `\dx` render for real;
 pgx works in both simple and extended protocol modes, text and binary
 formats, nested transactions included.
 
@@ -638,9 +638,9 @@ For introspection there is a virtual system catalog:
 `pg_attribute` (view columns included), `pg_attrdef`, `pg_type`, `pg_index`, `pg_sequence`,
 `pg_constraint` (primary keys, unique constraints, checks, and foreign keys, with
 `conkey`/`confkey` and `confdeltype`),
-`pg_am`, `pg_database`, `pg_roles`, and `pg_stat_activity` with real
-rows, a set of always-empty tables psql probes (`pg_policy`, the
-`pg_publication` family, ...), plus `information_schema.tables` (views as `VIEW`),
+`pg_am`, `pg_database`, `pg_tablespace`, `pg_roles`, and `pg_stat_activity` with real
+rows, a set of always-empty tables psql probes (`pg_policy`, `pg_extension`,
+`pg_depend`, the `pg_publication` family, ...), plus `information_schema.tables` (views as `VIEW`),
 `columns` (views included), `sequences`, `table_constraints`, and `key_column_usage`
 (primary keys, unique indexes, foreign keys, and checks), all synthesized from the engine catalog
 on the fly and queryable like any tables — WHERE, joins, and

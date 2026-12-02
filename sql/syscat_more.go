@@ -195,6 +195,10 @@ var sysRelOIDs = map[string]int64{
 	"pg_catalog.pg_index": 2610, "pg_catalog.pg_inherits": 2611,
 	"pg_catalog.pg_namespace": 2615, "pg_catalog.pg_sequence": 2224,
 	"pg_catalog.pg_collation": 3456,
+	// psql's \dx joins pg_description on classoid =
+	// 'pg_catalog.pg_extension'::regclass (N-089).
+	"pg_catalog.pg_tablespace": 1213, "pg_catalog.pg_extension": 3079,
+	"pg_catalog.pg_depend": 2608,
 }
 
 // sysRelNames is sysTables' names in sorted order, the basis of the

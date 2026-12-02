@@ -7,8 +7,9 @@ import (
 	"testing"
 )
 
-// The queries psql 17 actually sends for \dt, \d, and \d <name>
-// against a v16 server, verbatim. They exercise the whole expression
+// The queries psql 17 actually sends for \dt, \d, \d <name>, and
+// (further down) \l+, \dp, \dx, \db+, \dn+ and \d <sequence> against a
+// v16 server, verbatim; `psql -E` prints them. They exercise the whole expression
 // language at once: CASE, IN, regex operators, OPERATOR()/COLLATE,
 // functions with arguments, casts, correlated scalar subqueries,
 // EXISTS, ARRAY(SELECT ...), and UNION.
@@ -254,6 +255,187 @@ ORDER BY 1`)
 FROM pg_catalog.pg_database d
 ORDER BY 1`)
 	if len(res.Rows) != 1 || res.Rows[0][0] != "bytdb" || res.Rows[0][3] != "libc" {
+		t.Fatalf("got %v", res.Rows)
+	}
+}
+
+// psql 17's \l+, \dp and \dx, verbatim (N-089). Each failed on a
+// catalog gap: \l+ joined a missing pg_tablespace on a missing
+// pg_database.dattablespace and called pg_has_role and
+// pg_database_size; \dp read pg_class.relacl and pg_attribute.attacl;
+// \dx read a missing pg_extension. \db+, \dn+ and \d <sequence> were
+// found by the same sweep and fixed with them: \db+ needed
+// pg_tablespace_location and pg_tablespace_size, \dn+
+// pg_namespace.nspacl, \d <sequence> pg_depend.
+
+func TestPsqlListDatabasesVerbose(t *testing.T) {
+	d := openDB(t)
+	res := exec(t, d, `SELECT
+  d.datname as "Name",
+  pg_catalog.pg_get_userbyid(d.datdba) as "Owner",
+  pg_catalog.pg_encoding_to_char(d.encoding) as "Encoding",
+  CASE d.datlocprovider WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS "Locale Provider",
+  d.datcollate as "Collate",
+  d.datctype as "Ctype",
+  d.daticulocale as "Locale",
+  d.daticurules as "ICU Rules",
+  CASE WHEN pg_catalog.array_length(d.datacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(d.datacl, E'\n') END AS "Access privileges",
+  CASE WHEN pg_catalog.has_database_privilege(d.datname, 'CONNECT')
+       OR pg_catalog.pg_has_role('pg_read_all_stats', 'USAGE')
+       THEN pg_catalog.pg_size_pretty(pg_catalog.pg_database_size(d.datname))
+       ELSE 'No Access'
+  END as "Size",
+  t.spcname as "Tablespace",
+  pg_catalog.shobj_description(d.oid, 'pg_database') as "Description"
+FROM pg_catalog.pg_database d
+  JOIN pg_catalog.pg_tablespace t on d.dattablespace = t.oid
+ORDER BY 1;`)
+	want := [][]any{{"bytdb", "bytdb", "UTF8", "libc", "C", "C", nil, nil, nil,
+		"0 bytes", "pg_default", nil}}
+	if !reflect.DeepEqual(res.Rows, want) {
+		t.Fatalf("got %v", res.Rows)
+	}
+}
+
+func TestPsqlAccessPrivileges(t *testing.T) {
+	d := openDB(t)
+	seedCatalog(t, d)
+	exec(t, d, `create view v as select id from users`)
+	exec(t, d, `create sequence s`)
+	res := exec(t, d, `SELECT n.nspname as "Schema",
+  c.relname as "Name",
+  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' END as "Type",
+  CASE WHEN pg_catalog.array_length(c.relacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(c.relacl, E'\n') END AS "Access privileges",
+  pg_catalog.array_to_string(ARRAY(
+    SELECT attname || E':\n  ' || pg_catalog.array_to_string(attacl, E'\n  ')
+    FROM pg_catalog.pg_attribute a
+    WHERE attrelid = c.oid AND NOT attisdropped AND attacl IS NOT NULL
+  ), E'\n') AS "Column privileges",
+  pg_catalog.array_to_string(ARRAY(
+    SELECT polname
+    || CASE WHEN NOT polpermissive THEN
+       E' (RESTRICTIVE)'
+       ELSE '' END
+    || CASE WHEN polcmd != '*' THEN
+           E' (' || polcmd::pg_catalog.text || E'):'
+       ELSE E':'
+       END
+    || CASE WHEN polqual IS NOT NULL THEN
+           E'\n  (u): ' || pg_catalog.pg_get_expr(polqual, polrelid)
+       ELSE E''
+       END
+    || CASE WHEN polwithcheck IS NOT NULL THEN
+           E'\n  (c): ' || pg_catalog.pg_get_expr(polwithcheck, polrelid)
+       ELSE E''
+       END    || CASE WHEN polroles <> '{0}' THEN
+           E'\n  to: ' || pg_catalog.array_to_string(
+               ARRAY(
+                   SELECT rolname
+                   FROM pg_catalog.pg_roles
+                   WHERE oid = ANY (polroles)
+                   ORDER BY 1
+               ), E', ')
+       ELSE E''
+       END
+    FROM pg_catalog.pg_policy pol
+    WHERE polrelid = c.oid), E'\n')
+    AS "Policies"
+FROM pg_catalog.pg_class c
+     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r','v','m','S','f','p')
+      AND n.nspname <> 'pg_catalog'
+      AND n.nspname <> 'information_schema'
+  AND pg_catalog.pg_table_is_visible(c.oid)
+ORDER BY 1, 2;`)
+	// Default privileges everywhere: relacl NULL renders as an empty
+	// cell, and no column or policy rows.
+	want := [][]any{
+		{"public", "s", "sequence", nil, "", ""},
+		{"public", "users", "table", nil, "", ""},
+		{"public", "v", "view", nil, "", ""},
+	}
+	if !reflect.DeepEqual(res.Rows, want) {
+		t.Fatalf("got %v", res.Rows)
+	}
+}
+
+func TestPsqlListExtensions(t *testing.T) {
+	d := openDB(t)
+	exec(t, d, `create extension if not exists citext`) // a no-op: nothing to list
+	res := exec(t, d, `SELECT e.extname AS "Name", e.extversion AS "Version", n.nspname AS "Schema", c.description AS "Description"
+FROM pg_catalog.pg_extension e LEFT JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace LEFT JOIN pg_catalog.pg_description c ON c.objoid = e.oid AND c.classoid = 'pg_catalog.pg_extension'::pg_catalog.regclass
+ORDER BY 1;`)
+	if len(res.Rows) != 0 {
+		t.Fatalf("got %v", res.Rows)
+	}
+	if !reflect.DeepEqual(res.Cols, []string{"Name", "Version", "Schema", "Description"}) {
+		t.Fatalf("cols %v", res.Cols)
+	}
+	// The regclass the join compares classoid with is Postgres's own.
+	res = exec(t, d, `select 'pg_catalog.pg_extension'::pg_catalog.regclass::oid`)
+	if !reflect.DeepEqual(res.Rows, [][]any{{int64(3079)}}) {
+		t.Fatalf("pg_extension oid %v", res.Rows)
+	}
+}
+
+func TestPsqlListTablespaces(t *testing.T) {
+	d := openDB(t)
+	res := exec(t, d, `SELECT spcname AS "Name",
+  pg_catalog.pg_get_userbyid(spcowner) AS "Owner",
+  pg_catalog.pg_tablespace_location(oid) AS "Location",
+  CASE WHEN pg_catalog.array_length(spcacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(spcacl, E'\n') END AS "Access privileges",
+  spcoptions AS "Options",
+  pg_catalog.pg_size_pretty(pg_catalog.pg_tablespace_size(oid)) AS "Size",
+  pg_catalog.shobj_description(oid, 'pg_tablespace') AS "Description"
+FROM pg_catalog.pg_tablespace
+ORDER BY 1;`)
+	want := [][]any{
+		{"pg_default", "bytdb", "", nil, nil, "0 bytes", nil},
+		{"pg_global", "bytdb", "", nil, nil, "0 bytes", nil},
+	}
+	if !reflect.DeepEqual(res.Rows, want) {
+		t.Fatalf("got %v", res.Rows)
+	}
+}
+
+func TestPsqlListSchemasVerbose(t *testing.T) {
+	d := openDB(t)
+	res := exec(t, d, `SELECT n.nspname AS "Name",
+  pg_catalog.pg_get_userbyid(n.nspowner) AS "Owner",
+  CASE WHEN pg_catalog.array_length(n.nspacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(n.nspacl, E'\n') END AS "Access privileges",
+  pg_catalog.obj_description(n.oid, 'pg_namespace') AS "Description"
+FROM pg_catalog.pg_namespace n
+WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+ORDER BY 1;`)
+	if !reflect.DeepEqual(res.Rows, [][]any{{"public", "bytdb", nil, nil}}) {
+		t.Fatalf("got %v", res.Rows)
+	}
+}
+
+// TestPsqlDescribeSequenceOwner: after the sequence's parameters, \d
+// <sequence> looks for the column that owns it through pg_depend. bytdb
+// refuses OWNED BY a column, so there is never one, and psql prints no
+// "Owned by" footer.
+func TestPsqlDescribeSequenceOwner(t *testing.T) {
+	d := openDB(t)
+	exec(t, d, `create sequence s`)
+	res := exec(t, d, `select oid from pg_class where relname = 's'`)
+	oid := res.Rows[0][0].(int64)
+	res = exec(t, d, fmt.Sprintf(`SELECT pg_catalog.quote_ident(nspname) || '.' ||
+   pg_catalog.quote_ident(relname) || '.' ||
+   pg_catalog.quote_ident(attname),
+   d.deptype
+FROM pg_catalog.pg_class c
+INNER JOIN pg_catalog.pg_depend d ON c.oid=d.refobjid
+INNER JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+INNER JOIN pg_catalog.pg_attribute a ON (
+ a.attrelid=c.oid AND
+ a.attnum=d.refobjsubid)
+WHERE d.classid='pg_catalog.pg_class'::pg_catalog.regclass
+ AND d.refclassid='pg_catalog.pg_class'::pg_catalog.regclass
+ AND d.objid='%d'
+ AND d.deptype IN ('a', 'i')`, oid))
+	if len(res.Rows) != 0 {
 		t.Fatalf("got %v", res.Rows)
 	}
 }

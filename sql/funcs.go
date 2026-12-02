@@ -2127,7 +2127,7 @@ var knownFuncs = map[string]bool{
 	"pg_get_indexdef": true, "array_to_string": true, "array_length": true,
 	"pg_get_constraintdef": true, "pg_get_expr": true, "pg_get_viewdef": true,
 	"pg_get_partkeydef": true, "pg_table_size": true, "pg_total_relation_size": true,
-	"pg_relation_size": true, "pg_indexes_size": true, "pg_size_pretty": true,
+	"pg_relation_size": true, "pg_indexes_size": true, "pg_database_size": true, "pg_tablespace_size": true, "pg_size_pretty": true,
 	"pg_encoding_to_char": true, "lastval": true, "currval": true, "nextval": true, "setval": true,
 	"pg_get_ruledef": true, "pg_get_triggerdef": true, "pg_get_statisticsobjdef_columns": true,
 	"obj_description": true, "col_description": true, "shobj_description": true,

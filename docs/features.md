@@ -1202,7 +1202,11 @@ does the same for an embedded server.
 Tested against real clients, not just protocol specs:
 
 - **pgx v5** end-to-end, including its statement cache and simple-protocol mode
-- **psql 17**: `\dt`, `\d table`, `\di`, `\du`, `\l` run their real catalog queries
+- **psql 17**: `\dt`, `\d table`, `\d+ table`, `\d sequence`, `\di`, `\dv`,
+  `\dn+`, `\du`, `\l`, `\l+`, `\db+`, `\dp` and `\dx` run their real catalog
+  queries (`sql/psql_test.go` pins them verbatim). Commands that list object
+  kinds bytdb doesn't have (`\df`, `\dT`, `\do`, `\dL`, ...) still fail on
+  catalog gaps
 - **ORM probes** sent verbatim in tests: GORM's `HasTable`
   (`information_schema.tables`), SQLAlchemy's `select pg_catalog.version()`,
   ActiveRecord/SQLAlchemy column introspection over
@@ -1257,7 +1261,10 @@ The other catalog tables tools read: `pg_tables`, `pg_indexes` (with
 `indexdef`), `pg_views` (with the stored definition), `pg_sequences`,
 `pg_settings` (what `SHOW ALL` lists, from the reading session: SET values
 show `source = 'session'`), `pg_description` (always empty: `COMMENT ON` is
-accepted and ignored), and `information_schema.schemata`, `.views`,
+accepted and ignored), `pg_tablespace` (`pg_default` and `pg_global`; the
+database reports `pg_default`), `pg_extension` (always empty: `CREATE
+EXTENSION` is accepted and ignored, and what citext, pgcrypto and uuid-ossp
+provide is built in), `pg_depend` (always empty), and `information_schema.schemata`, `.views`,
 `.referential_constraints` (each FK with the parent key it references and
 its delete rule) and `.constraint_column_usage` (for an FK, the referenced
 columns). `pg_tables` lists user tables only. `information_schema.columns`

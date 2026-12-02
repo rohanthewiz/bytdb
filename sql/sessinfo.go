@@ -458,6 +458,17 @@ func registerSessionFuncs() {
 		"has_database_privilege": alwaysTrue,
 		"has_sequence_privilege": alwaysTrue,
 		"has_column_privilege":   {min: 2, max: 4, ret: bytdb.TBool, nullSafe: true, envEval: alwaysTrue.envEval},
+		// pg_has_role([user,] role, privilege): the one role is a
+		// superuser, and a superuser holds every role's privileges.
+		// psql's \l+ asks it about pg_read_all_stats before reading
+		// database sizes (N-089).
+		"pg_has_role": {min: 2, max: 3, ret: bytdb.TBool, nullSafe: true, envEval: alwaysTrue.envEval},
+		// pg_tablespace_location(oid) is '' for the two built-in
+		// tablespaces, which are the only ones pg_tablespace lists, so
+		// it is '' for every oid. psql's \db reads it.
+		"pg_tablespace_location": {min: 1, max: 1, ret: bytdb.TString, eval: func([]any) (any, error) {
+			return "", nil
+		}},
 		"quote_ident": {min: 1, max: 1, ret: bytdb.TString, eval: func(a []any) (any, error) {
 			return quoteIdent(textArg0(a)), nil
 		}},

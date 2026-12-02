@@ -1793,7 +1793,9 @@ func evalFunc(env *exEnv, name string, args []any) (any, error) {
 		"obj_description", "col_description", "shobj_description":
 		return nil, nil
 	case "pg_table_size", "pg_total_relation_size", "pg_relation_size",
-		"pg_indexes_size":
+		"pg_indexes_size", "pg_database_size", "pg_tablespace_size":
+		// Sizes read as 0 bytes. pg_database_size and pg_tablespace_size
+		// joined the others for psql's \l+ and \db+ Size columns (N-089).
 		return int64(0), nil
 	case "pg_size_pretty":
 		return "0 bytes", nil
@@ -2674,6 +2676,8 @@ var funcTypes = map[string]bytdb.ColType{
 	"pg_total_relation_size":     bytdb.TInt,
 	"pg_relation_size":           bytdb.TInt,
 	"pg_indexes_size":            bytdb.TInt,
+	"pg_database_size":           bytdb.TInt,
+	"pg_tablespace_size":         bytdb.TInt,
 	"length":                     bytdb.TInt,
 	"char_length":                bytdb.TInt,
 	"character_length":           bytdb.TInt,

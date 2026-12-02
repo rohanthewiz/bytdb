@@ -198,6 +198,13 @@ const (
 	oidInfoSchema = int64(13000)
 )
 
+// Tablespace oids (Postgres's well-known values): the database and
+// everything in it report pg_default.
+const (
+	oidPGDefaultTablespace = int64(1663)
+	oidPGGlobalTablespace  = int64(1664)
+)
+
 // Access-method oids (Postgres's well-known values): every table
 // reads as heap, every index as btree.
 const (
@@ -482,13 +489,16 @@ func seqTypeOID(t string) int64 {
 
 var sysTables = map[string]*sysTableDef{
 	"pg_catalog.pg_namespace": {
+		// nspacl is NULL (default privileges), text[] for the same
+		// reason as pg_class.relacl; psql's \dn+ reads it.
 		desc: sysDesc("pg_namespace", sysCol("oid", bytdb.TInt),
-			sysCol("nspname", bytdb.TString), sysCol("nspowner", bytdb.TInt)),
+			sysCol("nspname", bytdb.TString), sysCol("nspowner", bytdb.TInt),
+			sysCol("nspacl", bytdb.TTextArray)),
 		rows: func(*DB) [][]any {
 			return [][]any{
-				{oidPGCatalog, "pg_catalog", int64(10)},
-				{oidPublic, "public", int64(10)},
-				{oidInfoSchema, "information_schema", int64(10)},
+				{oidPGCatalog, "pg_catalog", int64(10), nil},
+				{oidPublic, "public", int64(10), nil},
+				{oidInfoSchema, "information_schema", int64(10), nil},
 			}
 		},
 	},
@@ -512,7 +522,13 @@ var sysTables = map[string]*sysTableDef{
 			// over arrays as array_cat (N-088) the subquery runs, and
 			// unnest(text) does not exist.
 			sysCol("reltoastrelid", bytdb.TInt), sysCol("reloptions", bytdb.TTextArray),
-			sysCol("relnatts", bytdb.TInt)),
+			sysCol("relnatts", bytdb.TInt),
+			// relacl is aclitem[] in Postgres, NULL for a relation that
+			// still has its default privileges. bytdb has no GRANT, so
+			// every relation is in that state. psql's \dp reads it
+			// through array_length and array_to_string, which need an
+			// array, so it is text[] and always NULL (N-089).
+			sysCol("relacl", bytdb.TTextArray)),
 		rows: func(d *DB) [][]any {
 			var rows [][]any
 			rel := func(oid int64, name, kind string, hasIdx bool, nChecks, natts int) {
@@ -527,6 +543,7 @@ var sysTables = map[string]*sysTableDef{
 					oid, name, oidPublic, kind, int64(10), "p", hasIdx, -1.0, int64(0),
 					am, int64(nChecks), false, false, false, false, false, int64(0),
 					int64(0), "d", int64(0), nil, int64(natts),
+					nil, // relacl: default privileges
 				})
 			}
 			// relhasindex is true for every table: each has its primary
@@ -567,7 +584,10 @@ var sysTables = map[string]*sysTableDef{
 			sysCol("atttypmod", bytdb.TInt), sysCol("attcollation", bytdb.TInt),
 			sysCol("attidentity", bytdb.TString), sysCol("attgenerated", bytdb.TString),
 			sysCol("attstorage", bytdb.TString), sysCol("attcompression", bytdb.TString),
-			sysCol("attstattarget", bytdb.TInt)),
+			sysCol("attstattarget", bytdb.TInt),
+			// Column privileges, NULL as for relacl. \dp lists the
+			// columns WHERE attacl IS NOT NULL, so it finds none.
+			sysCol("attacl", bytdb.TTextArray)),
 		rows: func(d *DB) [][]any {
 			var rows [][]any
 			attr := func(relid int64, num int, c bytdb.Column, notNull bool) {
@@ -586,6 +606,7 @@ var sysTables = map[string]*sysTableDef{
 					int64(num), notNull, c.Default != "", false,
 					colTypmod(c), int64(0), identity, "",
 					"p", "", int64(-1),
+					nil, // attacl
 				})
 			}
 			for _, desc := range d.userDescs() {
@@ -867,6 +888,19 @@ var sysTables = map[string]*sysTableDef{
 			return rows
 		},
 	},
+	// pg_depend is empty. psql's \d <sequence> reads it for the
+	// sequence's "Owned by" column, and bytdb refuses OWNED BY a
+	// column, so there is no owner to report. The dependencies DROP
+	// ... CASCADE follows (views over relations, foreign keys) are
+	// worked out at drop time rather than stored (drop.go), and are
+	// not listed here; nothing has asked for them.
+	"pg_catalog.pg_depend": {
+		desc: sysDesc("pg_depend",
+			sysCol("classid", bytdb.TInt), sysCol("objid", bytdb.TInt),
+			sysCol("objsubid", bytdb.TInt), sysCol("refclassid", bytdb.TInt),
+			sysCol("refobjid", bytdb.TInt), sysCol("refobjsubid", bytdb.TInt),
+			sysCol("deptype", bytdb.TString)),
+	},
 	"pg_catalog.pg_inherits": {
 		desc: sysDesc("pg_inherits",
 			sysCol("inhrelid", bytdb.TInt), sysCol("inhparent", bytdb.TInt),
@@ -904,11 +938,34 @@ var sysTables = map[string]*sysTableDef{
 			sysCol("datdba", bytdb.TInt), sysCol("encoding", bytdb.TInt),
 			sysCol("datlocprovider", bytdb.TString), sysCol("datcollate", bytdb.TString),
 			sysCol("datctype", bytdb.TString), sysCol("daticulocale", bytdb.TString),
-			sysCol("daticurules", bytdb.TString), sysCol("datacl", bytdb.TString),
-			sysCol("datistemplate", bytdb.TBool), sysCol("datallowconn", bytdb.TBool)),
+			// datacl is aclitem[] in Postgres; text[] here like relacl,
+			// so \l's array_length/array_to_string see an array.
+			sysCol("daticurules", bytdb.TString), sysCol("datacl", bytdb.TTextArray),
+			sysCol("datistemplate", bytdb.TBool), sysCol("datallowconn", bytdb.TBool),
+			// \l+ joins pg_tablespace on dattablespace for its
+			// Tablespace column (N-089).
+			sysCol("dattablespace", bytdb.TInt)),
 		rows: func(*DB) [][]any {
 			return [][]any{{int64(1), sysDatabase, int64(10), int64(6), "c",
-				"C", "C", nil, nil, nil, false, true}}
+				"C", "C", nil, nil, nil, false, true, oidPGDefaultTablespace}}
+		},
+	},
+	// pg_tablespace lists the two tablespaces every Postgres cluster
+	// has. bytdb stores everything in one file and has no CREATE
+	// TABLESPACE, so the database sits in pg_default, and pg_global is
+	// there because Postgres's shared catalogs live in it and listing
+	// it costs nothing. pg_class.reltablespace stays 0, Postgres's
+	// "the database's default" (N-089).
+	"pg_catalog.pg_tablespace": {
+		desc: sysDesc("pg_tablespace",
+			sysCol("oid", bytdb.TInt), sysCol("spcname", bytdb.TString),
+			sysCol("spcowner", bytdb.TInt), sysCol("spcacl", bytdb.TTextArray),
+			sysCol("spcoptions", bytdb.TTextArray)),
+		rows: func(*DB) [][]any {
+			return [][]any{
+				{oidPGDefaultTablespace, "pg_default", int64(10), nil, nil},
+				{oidPGGlobalTablespace, "pg_global", int64(10), nil, nil},
+			}
 		},
 	},
 	"pg_catalog.pg_roles": {
@@ -934,6 +991,21 @@ var sysTables = map[string]*sysTableDef{
 		desc: sysDesc("pg_publication_namespace",
 			sysCol("oid", bytdb.TInt), sysCol("pnpubid", bytdb.TInt),
 			sysCol("pnnspid", bytdb.TInt)),
+	},
+	// pg_extension is always empty. CREATE EXTENSION is accepted and
+	// ignored (what citext, pgcrypto and uuid-ossp provide is built
+	// in), so there is never an extension object to list. Postgres
+	// lists plpgsql in every database, but bytdb has no procedural
+	// language, so leaving it out is the honest answer. A tool that
+	// checks here before CREATE EXTENSION IF NOT EXISTS then runs the
+	// no-op, which is what it would do on a fresh Postgres database
+	// (N-089).
+	"pg_catalog.pg_extension": {
+		desc: sysDesc("pg_extension",
+			sysCol("oid", bytdb.TInt), sysCol("extname", bytdb.TString),
+			sysCol("extowner", bytdb.TInt), sysCol("extnamespace", bytdb.TInt),
+			sysCol("extrelocatable", bytdb.TBool), sysCol("extversion", bytdb.TString),
+			sysCol("extconfig", bytdb.TString), sysCol("extcondition", bytdb.TTextArray)),
 	},
 	"information_schema.tables": {
 		byVersion: true,
