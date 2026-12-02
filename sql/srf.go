@@ -52,6 +52,11 @@ package sql
 // select count(*), generate_series(1, 2) from t counts first, then
 // repeats the count twice, and a window sees the unexpanded rows.
 //
+// A set function in a window's PARTITION BY or ORDER BY runs below the
+// windows instead, so they all see the expanded rows, and a select item
+// equal to such an expression reads its value rather than expanding
+// again (N-101; srf_window.go).
+//
 // A set function in GROUP BY runs below the aggregation instead
 // (aggScanGroups): each joined row expands before it is grouped, so
 // select generate_series(1, n) g, count(*) from t group by g counts the
@@ -169,12 +174,6 @@ func errSRFNotAllowed(where string) error {
 	return serr.New("set-returning functions are not allowed in " + where)
 }
 
-// errSRFUnsupported refuses a placement Postgres allows but bytdb does
-// not implement (0A000).
-func errSRFUnsupported(what string) error {
-	return serr.New("set-returning functions " + what + " are not supported")
-}
-
 // srfLateralHint is the hint Postgres attaches to the refusals of a set
 // function inside an expression that needs one value per row (CASE,
 // COALESCE, an aggregate's or a window's arguments). The advice works
@@ -210,7 +209,7 @@ func notUnique(name string, types []bytdb.ColType) error {
 //	FROM function arguments               must appear at top level of FROM
 //	select list, ORDER BY, GROUP BY,      allowed, in any SELECT shape, and
 //	  another set function's arguments    nested (N-083)
-//	PARTITION BY / ORDER BY of a window   allowed by Postgres, not here
+//	PARTITION BY / ORDER BY of a window   allowed: expands the window's input (N-101)
 func checkSRFPlacement(s *Select) error {
 	for _, it := range s.From {
 		if boolHasSRF(it.On) {
@@ -262,7 +261,13 @@ func checkSRFPlacement(s *Select) error {
 // over its whole subtree, so depth does not matter: a set function
 // anywhere below a CASE is "in CASE". Another set function is not such
 // a construct: generate_series(1, generate_series(1, 3)) is a stacked
-// expansion (srfSet).
+// expansion (srfSet). Neither is a window call whose PARTITION BY or
+// ORDER BY holds one, since that expression is computed below the
+// windows (N-101): coalesce(count(*) over (partition by
+// generate_series(1, 2)), 0) is as allowed as the window call alone, so
+// those constructs test their subtree without entering window calls.
+// The window call is still walked into, and windowSRF and the cases
+// here check its own expressions.
 func srfNesting(e Expr) error {
 	var err error
 	walkExpr(e, func(x Expr) bool {
@@ -271,17 +276,17 @@ func srfNesting(e Expr) error {
 		}
 		switch n := x.(type) {
 		case *ExFunc:
-			if n.Name == "coalesce" && exprHasSRF(n) {
+			if n.Name == "coalesce" && srfOutsideWindows(n) {
 				err = errSRFInside("set-returning functions are not allowed in COALESCE")
 				return false
 			}
 		case *ExCase:
-			if exprHasSRF(n) {
+			if srfOutsideWindows(n) {
 				err = errSRFInside("set-returning functions are not allowed in CASE")
 				return false
 			}
 		case *ExAgg:
-			if exprHasSRF(n) {
+			if srfOutsideWindows(n) {
 				err = errSRFInside("aggregate function calls cannot contain set-returning function calls")
 				return false
 			}
@@ -297,9 +302,10 @@ func srfNesting(e Expr) error {
 // windowSRF sorts a set function in a window call by where it sits, as
 // Postgres does: in the call's own arguments it is refused like an
 // aggregate's; in a frame offset it is "not allowed in window
-// definitions"; in PARTITION BY or the window's ORDER BY Postgres
-// expands the rows before the window runs (a ProjectSet below the
-// WindowAgg), which bytdb does not implement.
+// definitions"; in PARTITION BY or the window's ORDER BY it expands the
+// rows before the windows run (a ProjectSet below the WindowAgg; N-101,
+// srf_window.go), so it is allowed, subject to srfNesting's checks of
+// those expressions.
 func windowSRF(w *ExWindow) error {
 	if exprHasSRF(w.Arg) || exprHasSRF(w.Offset) || exprHasSRF(w.Default) {
 		return errSRFInside("window function calls cannot contain set-returning function calls")
@@ -307,17 +313,25 @@ func windowSRF(w *ExWindow) error {
 	if w.Frame != nil && (exprHasSRF(w.Frame.Start.Offset) || exprHasSRF(w.Frame.End.Offset)) {
 		return errSRFNotAllowed("window definitions")
 	}
-	for _, p := range w.Partition {
-		if exprHasSRF(p) {
-			return errSRFUnsupported("in a window's PARTITION BY or ORDER BY")
-		}
-	}
-	for _, o := range w.OrderBy {
-		if exprHasSRF(o.Ex) {
-			return errSRFUnsupported("in a window's PARTITION BY or ORDER BY")
-		}
-	}
 	return nil
+}
+
+// srfOutsideWindows is exprHasSRF without entering window calls: a set
+// function in a window's PARTITION BY or ORDER BY runs below the
+// windows (N-101), not where the call sits. One in a window's
+// arguments or frame is windowSRF's refusal either way.
+func srfOutsideWindows(e Expr) bool {
+	found := false
+	walkExpr(e, func(x Expr) bool {
+		if _, ok := x.(*ExWindow); ok {
+			return false
+		}
+		if isSRFCall(x) {
+			found = true
+		}
+		return !found
+	})
+	return found
 }
 
 // --- the lock-step runner ---

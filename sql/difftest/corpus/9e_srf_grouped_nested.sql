@@ -96,6 +96,6 @@ select lag(x, generate_series(1, 2)) over () from sg;
 select 1 from sg group by case when true then generate_series(1, 2) end;
 -- @error 0A000
 select 1 from sg group by x having generate_series(1, 2) > 1;
--- Postgres expands these before the window runs; bytdb does not.
--- @bytdb: set functions in a window's PARTITION BY or ORDER BY are not implemented
+-- A window's PARTITION BY expands the rows before the window runs
+-- (N-101; more in 9f_srf_window_definition.sql).
 select count(*) over (partition by generate_series(1, 2)) from sg;

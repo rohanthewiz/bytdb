@@ -300,10 +300,14 @@ func TestSRFPlacement(t *testing.T) {
 		{`select 1 from p group by case when true then generate_series(1,2) end`, "set-returning functions are not allowed in CASE"},
 		// A window's own arguments, as Postgres refuses them.
 		{`select lag(id, generate_series(1,2)) over () from p`, "window function calls cannot contain set-returning function calls"},
-		// Postgres allows these (a ProjectSet below the WindowAgg);
-		// bytdb does not implement them.
-		{`select row_number() over (order by generate_series(1,2)) from p`, "set-returning functions in a window's PARTITION BY or ORDER BY are not supported"},
-		{`select count(*) over (partition by generate_series(1,2)) from p`, "set-returning functions in a window's PARTITION BY or ORDER BY are not supported"},
+		// A frame offset, as Postgres refuses it; PARTITION BY and the
+		// window's ORDER BY are allowed (N-101, TestSRFWindowDefinition).
+		{`select count(*) over (order by id rows between generate_series(1,2) preceding and current row) from p`, "set-returning functions are not allowed in window definitions"},
+		{`select count(*) over (order by id rows between current row and generate_series(1,2) following) from p`, "set-returning functions are not allowed in window definitions"},
+		// A window call whose definition holds a set function does not
+		// make the CASE around it take a set, but one in a branch does.
+		{`select case when row_number() over (order by generate_series(1,2)) > 1 then generate_series(1,2) end from p`, "set-returning functions are not allowed in CASE"},
+		{`select count(*) over (partition by case when true then generate_series(1,2) end) from p`, "set-returning functions are not allowed in CASE"},
 	} {
 		if msg := execErr(t, d, c.q); !strings.Contains(msg, c.want) {
 			t.Errorf("%s: %q, want %q", c.q, msg, c.want)
@@ -410,6 +414,116 @@ func TestSRFGroupedNested(t *testing.T) {
 	}
 }
 
+// TestSRFWindowDefinition: set functions in a window's PARTITION BY or
+// ORDER BY (N-101) expand the rows before any window runs, Postgres's
+// ProjectSet below the WindowAgg, and a select-list or ORDER BY
+// subexpression equal to a whole definition expression reads its
+// column rather than expanding again. Every expectation is Postgres
+// 17's answer (probed 2026-12-02; the corpus has them too, in
+// sql/difftest/corpus/9f_srf_window_definition.sql).
+func TestSRFWindowDefinition(t *testing.T) {
+	d := openDB(t)
+	exec(t, d, `create table w (id int primary key, x int, n int)`)
+	exec(t, d, `insert into w values (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 3, 40)`)
+	for _, c := range []struct{ q, want string }{
+		// Every window sees the expanded rows, the one whose definition
+		// holds the call or not; PARTITION BY a column and a call.
+		{`select count(*) over (partition by generate_series(1, 2)) c from w`, "4 | 4 | 4 | 4 | 4 | 4 | 4 | 4"},
+		{`select count(*) over () a, count(*) over (partition by generate_series(1, 2)) b from w`, "8 4 | 8 4 | 8 4 | 8 4 | 8 4 | 8 4 | 8 4 | 8 4"},
+		{`select x, n, count(*) over (partition by x, generate_series(1, 2)) c from w order by x, n, c`, "1 10 2 | 1 10 2 | 1 20 2 | 1 20 2 | 2 30 1 | 2 30 1 | 3 40 1 | 3 40 1"},
+		// A select item, or a subexpression of one, that equals a whole
+		// window-definition expression reads its column; a call of its
+		// own expands again, above the windows. The wrapped counts sum
+		// every column so Postgres cannot prune the window.
+		{`select generate_series(1, 2) g, count(*) over (partition by generate_series(1, 2)) c from w order by 1, 2`, "1 4 | 1 4 | 1 4 | 1 4 | 2 4 | 2 4 | 2 4 | 2 4"},
+		{`select count(*), sum(c), sum(g) from (select generate_series(1, 3) g, count(*) over (partition by generate_series(1, 2)) c from w) s`, "24 96 48"},
+		{`select generate_series(1, 2) + 1 g, count(*) over (partition by generate_series(1, 2)) c from w order by 1, 2`, "2 4 | 2 4 | 2 4 | 2 4 | 3 4 | 3 4 | 3 4 | 3 4"},
+		{`select generate_series(1, 2)::text g, count(*) over (partition by generate_series(1, 2)) c from w order by 1, 2`, "1 4 | 1 4 | 1 4 | 1 4 | 2 4 | 2 4 | 2 4 | 2 4"},
+		{`select x, generate_series(1, 2) g, count(*) over (partition by generate_series(1, 2) + x) c from w order by 1, 2, 3`, "1 1 2 | 1 1 2 | 1 1 3 | 1 1 3 | 1 2 2 | 1 2 2 | 1 2 3 | 1 2 3 | 2 1 2 | 2 1 3 | 2 2 2 | 2 2 3 | 3 1 1 | 3 1 2 | 3 2 1 | 3 2 2"},
+		{`select count(*), sum(c), sum(g) from (select generate_series(1, 2) g, count(*) over (partition by generate_series(1, 2) + 1) c from w) s`, "16 64 24"},
+		{`select count(*), sum(c), sum(g) from (select (generate_series(1, 2) + x) * 2 g, count(*) over (partition by generate_series(1, 2) + x) c from w) s`, "8 18 52"},
+		{`select generate_series(1, generate_series(1, 2)) g, count(*) over (partition by generate_series(1, 2)) c from w order by 1, 2`, "1 4 | 1 4 | 1 4 | 1 4 | 1 4 | 1 4 | 1 4 | 1 4 | 2 4 | 2 4 | 2 4 | 2 4"},
+		{`select generate_series(1, 2) + count(*) over (partition by generate_series(1, 2)) v from w order by 1`, "5 | 5 | 5 | 5 | 6 | 6 | 6 | 6"},
+		// The window's ORDER BY; two definitions' calls in lock-step;
+		// a partition and an order expression holding one call; nested.
+		{`select x, n, row_number() over (order by generate_series(1, 2), n) r from w order by r`, "1 10 1 | 1 20 2 | 2 30 3 | 3 40 4 | 1 10 5 | 1 20 6 | 2 30 7 | 3 40 8"},
+		{`select x, n, row_number() over (order by generate_series(1, 2) desc, n) r from w order by r limit 3`, "1 10 1 | 1 20 2 | 2 30 3"},
+		{`select x, count(*) over (partition by generate_series(1, 2)) a, row_number() over (order by generate_series(1, 3), n) b from w order by 1, 2, 3`, "1 4 1 | 1 4 2 | 1 4 5 | 1 4 6 | 1 4 9 | 1 4 10 | 2 4 3 | 2 4 7 | 2 4 11 | 3 4 4 | 3 4 8 | 3 4 12"},
+		{`select x, n, count(*) over (partition by generate_series(1, 2) order by generate_series(1, 2) + 1, n) c from w order by 1, 2, 3`, "1 10 1 | 1 10 1 | 1 20 2 | 1 20 2 | 2 30 3 | 2 30 3 | 3 40 4 | 3 40 4"},
+		{`select count(*) over (partition by generate_series(1, generate_series(1, 2))) c from w order by 1`, "4 | 4 | 4 | 4 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8"},
+		// The query's ORDER BY reads the column too; empty and NULL
+		// sets; a named window; DISTINCT; under COALESCE and CASE.
+		{`select x, count(*) over (partition by generate_series(1, 2)) c from w order by generate_series(1, 2), x`, "1 4 | 1 4 | 2 4 | 3 4 | 1 4 | 1 4 | 2 4 | 3 4"},
+		{`select id from w order by count(*) over (partition by generate_series(1, x)), id`, "4 | 3 | 4 | 1 | 2 | 3 | 4"},
+		{`select count(*) over (partition by generate_series(1, 0)) from w`, ""},
+		{`select x, count(*) over (partition by generate_series(1, case when x = 1 then null else 2 end)) c from w order by 1, 2`, "2 2 | 2 2 | 3 2 | 3 2"},
+		{`select count(*) over v from w window v as (partition by generate_series(1, 2))`, "4 | 4 | 4 | 4 | 4 | 4 | 4 | 4"},
+		{`select distinct count(*) over (partition by generate_series(1, x)) from w order by 1`, "1 | 2 | 4"},
+		{`select coalesce(count(*) over (partition by generate_series(1, 2)), 0) c from w`, "4 | 4 | 4 | 4 | 4 | 4 | 4 | 4"},
+		{`select case when row_number() over (order by generate_series(1, 2), id) > 4 then 'b' else 'a' end k from w order by 1`, "a | a | a | a | b | b | b | b"},
+		// Typed sets, and a RANGE offset over a call's key.
+		{`select unnest(array['a', 'b']) u, count(*) over (partition by unnest(array['a', 'b'])) c from w order by 1, 2`, "a 4 | a 4 | a 4 | a 4 | b 4 | b 4 | b 4 | b 4"},
+		{`select x, n, sum(n) over (order by generate_series(1, 2) range between 1 preceding and current row) s from w order by 1, 2, 3`, "1 10 100 | 1 10 200 | 1 20 100 | 1 20 200 | 2 30 100 | 2 30 200 | 3 40 100 | 3 40 200"},
+		// Aggregate + window: the groups HAVING kept expand between the
+		// aggregation and the windows.
+		{`select x, sum(x) over (partition by generate_series(1, 2)) s from w group by x order by 1, 2`, "1 6 | 1 6 | 2 6 | 2 6 | 3 6 | 3 6"},
+		{`select x, generate_series(1, 2) g, sum(x) over (partition by generate_series(1, 2)) s from w group by x order by 1, 2, 3`, "1 1 6 | 1 2 6 | 2 1 6 | 2 2 6 | 3 1 6 | 3 2 6"},
+		{`select x, rank() over (order by generate_series(1, 2), x) r from w group by x order by 2`, "1 1 | 2 2 | 3 3 | 1 4 | 2 5 | 3 6"},
+		{`select x, count(*) over (partition by generate_series(1, x)) c from w group by x having x > 1 order by 1, 2`, "2 2 | 2 2 | 3 1 | 3 2 | 3 2"},
+		{`select x, count(*) over (partition by generate_series(1, count(*)::int)) c from w group by x order by 1, 2`, "1 1 | 1 3 | 2 3 | 3 3"},
+		{`select x, generate_series(1, count(*)::int) g, count(*) over (partition by generate_series(1, count(*)::int)) c from w group by x order by 1, 2, 3`, "1 1 3 | 1 2 1 | 2 1 3 | 3 1 3"},
+		// In a correlated subquery.
+		{`select x, (select count(*) over (partition by generate_series(1, 2)) from w w2 where w2.n = w.n limit 1) c from w order by 1, 2`, "1 1 | 1 1 | 2 1 | 3 1"},
+		// EXPLAIN: the definitions' ProjectSet sits below the WindowAgg
+		// (above the aggregation), one per nesting level; a select item
+		// that reads its column adds none above.
+		{`explain select count(*) over (partition by generate_series(1, 2)) from w`,
+			"WindowAgg |   Window: count(*) OVER (PARTITION BY generate_series(1, 2)) |   ->  ProjectSet |         ->  Seq Scan on w"},
+		{`explain select generate_series(1, 2) g, count(*) over (partition by generate_series(1, 2)) from w`,
+			"WindowAgg |   Window: count(*) OVER (PARTITION BY generate_series(1, 2)) |   ->  ProjectSet |         ->  Seq Scan on w"},
+		{`explain select generate_series(1, 3) g, count(*) over (partition by generate_series(1, 2)) from w`,
+			"ProjectSet |   ->  WindowAgg |         Window: count(*) OVER (PARTITION BY generate_series(1, 2)) |         ->  ProjectSet |               ->  Seq Scan on w"},
+		{`explain select count(*) over (partition by generate_series(1, generate_series(1, 2))) from w`,
+			"WindowAgg |   Window: count(*) OVER (PARTITION BY generate_series(1, generate_series(1, 2))) |   ->  ProjectSet |         ->  ProjectSet |               ->  Seq Scan on w"},
+		{`explain select x, sum(x) over (partition by generate_series(1, 2)), generate_series(1, 3) from w group by x`,
+			"ProjectSet |   ->  WindowAgg |         Window: sum(x) OVER (PARTITION BY generate_series(1, 2)) |         ->  ProjectSet |               ->  HashAggregate |                     Group Key: x |                     ->  Seq Scan on w"},
+		{`explain select x, generate_series(1, 2), sum(x) over (partition by generate_series(1, 2)) from w group by x`,
+			"WindowAgg |   Window: sum(x) OVER (PARTITION BY generate_series(1, 2)) |   ->  ProjectSet |         ->  HashAggregate |               Group Key: x |               ->  Seq Scan on w"},
+	} {
+		if got := srfText(exec(t, d, c.q)); got != c.want {
+			t.Errorf("%s\n got %s\nwant %s", c.q, got, c.want)
+		}
+	}
+	// Behind a parameter, run twice: the expansion is per execution.
+	st, err := d.Prepare(`select count(*) over (partition by generate_series(1, $1::int)) from w`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		arg  int64
+		want string
+	}{{1, "4 | 4 | 4 | 4"}, {2, "4 | 4 | 4 | 4 | 4 | 4 | 4 | 4"}, {0, ""}} {
+		res, err := st.Exec(c.arg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := srfText(res); got != c.want {
+			t.Errorf("prepared(%d): %s", c.arg, got)
+		}
+	}
+	// In a view, read through with a filter and an order.
+	exec(t, d, `create view vw as select x, generate_series(1, 2) g, count(*) over (partition by generate_series(1, 2)) c from w`)
+	if got := srfText(exec(t, d, `select * from vw where x = 1 order by g`)); got != "1 1 4 | 1 1 4 | 1 2 4 | 1 2 4" {
+		t.Errorf("view: %s", got)
+	}
+	// The column types are the written expressions', untouched by the
+	// rewrite into column reads.
+	res := exec(t, d, `select generate_series(1, 2) g, generate_series(1, 2)::text t, count(*) over (partition by generate_series(1, 2)) c from w limit 1`)
+	if !slices.Equal(res.Types, []bytdb.ColType{bytdb.TInt, bytdb.TString, bytdb.TInt}) || !slices.Equal(res.Cols, []string{"g", "t", "c"}) {
+		t.Errorf("columns: %v %v", res.Cols, res.Types)
+	}
+}
+
 // TestSRFStatements: set functions behind prepared parameters and
 // Describe, in views and CTEs, as INSERT/UPDATE/DELETE sources, and in
 // EXPLAIN.
@@ -481,6 +595,9 @@ func TestSRFRowBudget(t *testing.T) {
 		// An aggregate's expansion is a row set of its own (N-083).
 		`select count(*), generate_series(1, 5000) from (values (1)) v(x)`,
 		`select x, row_number() over (), generate_series(1, 5000) from (values (1)) v(x)`,
+		// So is a window definition's (N-101), over rows or groups.
+		`select count(*) over (partition by generate_series(1, 5000)) from (values (1)) v(x)`,
+		`select x, count(*) over (order by generate_series(1, 5000)) from (values (1)) v(x) group by x`,
 	} {
 		if msg := execErr(t, d, q); !strings.Contains(msg, "result row limit") {
 			t.Errorf("%s: %q", q, msg)

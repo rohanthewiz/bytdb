@@ -1000,14 +1000,26 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
     the outer ones (`SELECT generate_series(1, generate_series(1, 3))` is
     `1, 1, 2, 1, 2, 3`); calls at one nesting depth step in lock-step
     wherever they sit in the list (N-083).
+  - In a window's `PARTITION BY` or `ORDER BY`, the rows expand before the
+    windows run, a `ProjectSet` below the `WindowAgg` as in Postgres, so
+    every window of the query sees the expanded rows: `SELECT count(*) OVER
+    (PARTITION BY generate_series(1, 2)) FROM t` is 8 rows of 4 over a
+    4-row `t`. A select item, or a part of one, that is the same
+    expression as a whole window-definition expression reads that value
+    rather than expanding again, as Postgres's planner matches it:
+    `generate_series(1, 2)` and `generate_series(1, 2) + 1` beside
+    `PARTITION BY generate_series(1, 2)` keep the 8 rows, while beside
+    `PARTITION BY generate_series(1, 2) + x` the item is a set function of
+    its own and doubles them. In an aggregate query the groups `HAVING`
+    kept expand, between the aggregation and the windows (N-101).
   - Refused as in Postgres (0A000): set functions in `WHERE`, `ON`,
     `HAVING`, `VALUES`, `UPDATE … SET`, a window frame offset, inside
     `CASE`, `COALESCE`, an aggregate or a window call's arguments (with
     Postgres's hint to move them into a `LATERAL FROM` item), and nested
-    in a `FROM` function's arguments. Refused where Postgres allows them:
-    in a window's `PARTITION BY` or `ORDER BY` (see gotchas)
+    in a `FROM` function's arguments.
   *(verified in `sql/srf_test.go` and `sql/difftest/corpus/90_srf.sql`,
-  `9b_lateral.sql` and `9e_srf_grouped_nested.sql` against Postgres 17)*
+  `9b_lateral.sql`, `9e_srf_grouped_nested.sql` and
+  `9f_srf_window_definition.sql` against Postgres 17)*
 - `UNION`, `INTERSECT`, `EXCEPT` (each with `ALL`), with `INTERSECT`
   binding tighter and parenthesized operands keeping their own `ORDER BY` /
   `LIMIT`; `VALUES (…), (…)` as a query and as a derived table

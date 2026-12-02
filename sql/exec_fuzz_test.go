@@ -133,6 +133,10 @@ func FuzzExec(f *testing.F) {
 		`SELECT name, generate_series(1, count(*)::int), unnest(array_agg(name)) FROM t GROUP BY name HAVING count(*) > 0 ORDER BY 2 DESC LIMIT 3`,
 		`SELECT generate_series(1, age) g, count(*), rank() OVER (ORDER BY count(*)) FROM t GROUP BY g`,
 		`SELECT DISTINCT generate_series(1, generate_series(1, age)), row_number() OVER () FROM t OFFSET 1`,
+		// N-101: set functions in a window's PARTITION BY / ORDER BY, read
+		// back by matching select items, with and without aggregation.
+		`SELECT generate_series(1, age) + 1, count(*) OVER (PARTITION BY generate_series(1, age) ORDER BY unnest(tags)), generate_series(1, 3) FROM t ORDER BY 1 LIMIT 5`,
+		`SELECT name, sum(age) OVER (ORDER BY generate_series(1, count(*)::int) RANGE 1 PRECEDING) FROM t GROUP BY name HAVING count(*) > 0`,
 		// array || and the array functions (N-088, N-090): typed element
 		// resolution, untyped arguments by position, typed comparison
 		// variants, and a NULL start.

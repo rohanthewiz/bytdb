@@ -272,6 +272,18 @@ func (d *DB) execSelectWindow(s *Select) (*Result, error) {
 			s2.OrderBy[i] = o
 		}
 
+		// A set function in a window's PARTITION BY or ORDER BY expands
+		// the base rows before any window runs (N-101, srf_window.go):
+		// each base row becomes one row per step, its FROM columns
+		// followed by the definitions' values, which the rewritten
+		// definitions read. Every window then sees the expanded rows.
+		winIn, wins := windowSRFInputs(sc, wins, sc.width)
+		if winIn != nil {
+			if base, err = winIn.expand(env, base); err != nil {
+				return err
+			}
+		}
+
 		// Compute every window's value for every row.
 		winvals := make([][]any, len(base))
 		for i := range winvals {
@@ -293,15 +305,23 @@ func (d *DB) execSelectWindow(s *Select) (*Result, error) {
 		if keys, exprs, err = buildSortKeys(sc, &s2, res.Cols, proj, exprs); err != nil {
 			return err
 		}
+		// Names and types are settled; now a subexpression equal to a
+		// window-definition expression reads its column instead of
+		// expanding again (N-101), as Postgres's setrefs matches it.
+		if winIn != nil {
+			winIn.matchAll(exprs)
+		}
 		// Set functions in the select list or ORDER BY expand each row
 		// once its windows are known (N-083): a window sees the
 		// unexpanded rows, as below Postgres's ProjectSet. Each expanded
 		// row is the base columns followed by the expressions, the
-		// combined-row shape proj and keys index.
+		// combined-row shape proj and keys index. A base row's window
+		// input columns (N-101) are not part of that shape: they sit past
+		// sc.width, and only env.row reads them.
 		if set := selectSRFs(exprs); set != nil {
 			full, err = srfExpand(env, set, len(base), func(i int) []any {
 				env.row, env.win = base[i], winvals[i]
-				return base[i]
+				return base[i][:sc.width]
 			}, exprs)
 			return err
 		}
@@ -311,6 +331,12 @@ func (d *DB) execSelectWindow(s *Select) (*Result, error) {
 			rowEnv.row = row
 			rowEnv.win = winvals[i]
 			combined := row
+			if winIn != nil {
+				// Drop the window input columns from the combined row,
+				// with a capacity cut so the appends below land in a new
+				// array rather than over the columns env.row still reads.
+				combined = row[:sc.width:sc.width]
+			}
 			for _, ex := range exprs {
 				v, e := evalEx(&rowEnv, ex)
 				if e != nil {
@@ -420,6 +446,16 @@ func (d *DB) execSelectAggWindow(s *Select) (*Result, error) {
 				return err
 			}
 		}
+		// A set function in a window's PARTITION BY or ORDER BY expands
+		// the group rows HAVING keeps before the windows run (N-101), a
+		// ProjectSet between Postgres's Agg and WindowAgg. A group row is
+		// its key values then its accumulator results, so the input
+		// columns start after those; the outputs and sort keys read them
+		// where they match.
+		winIn, wins2 := windowSRFInputs(sc, wins2, len(q.keys)+len(q.accums))
+		if winIn != nil {
+			q.matchWindowInputs(winIn)
+		}
 
 		groups, err := aggScanGroups(tx, fp, q, env)
 		if err != nil {
@@ -449,6 +485,11 @@ func (d *DB) execSelectAggWindow(s *Select) (*Result, error) {
 			base = append(base, row)
 		}
 		env.row = nil
+		if winIn != nil {
+			if base, err = winIn.expand(env, base); err != nil {
+				return err
+			}
+		}
 
 		// Compute every window's value for every group row.
 		winvals := make([][]any, len(base))

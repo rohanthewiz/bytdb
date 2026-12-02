@@ -286,9 +286,17 @@ func (x *explainer) coreNodeInner(s *Select) (*planNode, int, error) {
 			agg.details = append(agg.details, "Filter: "+x.condText(boolParts(s.Having)))
 		}
 		// Windows evaluate after grouping, so the WindowAgg node sits
-		// above the aggregation, as in Postgres.
+		// above the aggregation, as in Postgres. A set function in a
+		// window's definition expands the group rows between the two
+		// (N-101), and the select list's calls that read its columns
+		// no longer expand above.
 		if hasWindow(s) {
-			return windowNode(s, agg), q.srfLevels(), nil
+			below := 0
+			if in := q.windowSRFs(s); in != nil {
+				below = in.levels()
+				q.matchWindowInputs(in)
+			}
+			return windowNode(s, projectSetNodes(agg, below)), q.srfLevels(), nil
 		}
 		return agg, q.srfLevels(), nil
 	}
@@ -317,9 +325,55 @@ func (x *explainer) coreNodeInner(s *Select) (*planNode, int, error) {
 		return nil, 0, err
 	}
 	if hasWindow(s) {
-		return windowNode(s, n), selectSRFLevels(s), nil
+		below, above := windowSRFLevels(fp.sc, s)
+		return windowNode(s, projectSetNodes(n, below)), above, nil
 	}
 	return n, selectSRFLevels(s), nil
+}
+
+// windowSRFLevels splits a window query's ProjectSet levels (N-101):
+// below the WindowAgg, those of the set functions in its windows'
+// PARTITION BY and ORDER BY; above it, those of the select list and
+// ORDER BY once their subexpressions that match a window-definition
+// expression read its column, as execSelectWindow evaluates them.
+func windowSRFLevels(sc *scope, s *Select) (below, above int) {
+	var wins []*ExWindow
+	var exprs []Expr
+	for _, it := range s.Items {
+		exprs = append(exprs, rewriteWindows(it.Ex, sc, &wins))
+	}
+	for _, o := range s.OrderBy {
+		exprs = append(exprs, rewriteWindows(o.Ex, sc, &wins))
+	}
+	in, _ := windowSRFInputs(sc, wins, sc.width)
+	if in == nil {
+		return 0, srfLevels(exprs)
+	}
+	in.matchAll(exprs)
+	return in.levels(), srfLevels(exprs)
+}
+
+// windowSRFs is the window input expansion of an aggregate query's
+// windows (N-101), their definitions mapped onto the group phase as
+// execSelectAggWindow maps them; nil when none holds a set function or
+// a definition does not map (execution reports that error).
+func (q *aggQuery) windowSRFs(s *Select) *winSRFInputs {
+	var wins []*ExWindow
+	for _, it := range s.Items {
+		rewriteWindows(it.Ex, q.sc, &wins)
+	}
+	for _, o := range s.OrderBy {
+		rewriteWindows(o.Ex, q.sc, &wins)
+	}
+	for i, w := range wins {
+		w2, err := q.rewriteWindow(w)
+		if err != nil {
+			return nil
+		}
+		wins[i] = w2
+	}
+	in, _ := windowSRFInputs(q.sc, wins, len(q.keys)+len(q.accums))
+	return in
 }
 
 // windowNode wraps a plan node in a WindowAgg listing the query's
