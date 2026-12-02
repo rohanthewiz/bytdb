@@ -920,6 +920,14 @@ func arith(op string, l, r any) (any, error) {
 		if l == nil || r == nil {
 			return nil, nil
 		}
+		// bytea || bytea joins the bytes (N-095). The runtime kinds
+		// decide safely: the typing pass casts a bytea beside a typed
+		// text operand to text, so two []byte only meet here as bytea.
+		if lb, ok := l.([]byte); ok {
+			if rb, ok := r.([]byte); ok {
+				return append(append(make([]byte, 0, len(lb)+len(rb)), lb...), rb...), nil
+			}
+		}
 		return valText(l) + valText(r), nil
 	}
 	if l == nil || r == nil {
@@ -2572,6 +2580,9 @@ func exprType(sc *scope, e Expr) bytdb.ColType {
 			}
 			if bitType(lt) && bitType(rt) {
 				return bytdb.TVarBit // bit || bit (N-053)
+			}
+			if lt == bytdb.TBytes && rt == bytdb.TBytes {
+				return bytdb.TBytes // bytea || bytea (N-095)
 			}
 			return bytdb.TString
 		case "-":

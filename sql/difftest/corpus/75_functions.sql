@@ -55,3 +55,11 @@ select no_such_function(1);
 select upper(1);
 -- @error
 select length(123);
+-- bytea || bytea joins the bytes (N-095); an untyped literal or NULL
+-- beside a bytea is bytea, a typed text operand makes it text.
+-- @ordered
+select id, b || b, b || '\x02'::bytea, '\x00'::bytea || b from f order by id;
+select '\x01'::bytea || 'a', 'abc' || '\x01'::bytea, '\x01'::bytea || null, '\x01'::bytea || 'a'::text, 'a'::text || '\x01'::bytea;
+select pg_typeof('\x01'::bytea || '\x02'::bytea)::text, pg_typeof('\x01'::bytea || null)::text;
+-- @error 42883
+select '\x01'::bytea || 5;

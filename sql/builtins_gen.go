@@ -773,6 +773,7 @@ var builtinOpers = []builtinOper{
 	{oid: 1958, name: "<=", kind: "b", left: 17, right: 17, result: 16, com: 1960, negate: 1959, code: 1950, rest: 336, join: 386, descr: "less than or equal"},
 	{oid: 1959, name: ">", kind: "b", left: 17, right: 17, result: 16, com: 1957, negate: 1958, code: 1951, rest: 104, join: 108, descr: "greater than"},
 	{oid: 1960, name: ">=", kind: "b", left: 17, right: 17, result: 16, com: 1958, negate: 1957, code: 1952, rest: 337, join: 398, descr: "greater than or equal"},
+	{oid: 2018, name: "||", kind: "b", left: 17, right: 17, result: 17, code: 2011, descr: "concatenate"},
 	{oid: 2060, name: "=", kind: "b", canMerge: true, canHash: true, left: 1114, right: 1114, result: 16, com: 2060, negate: 2061, code: 2052, rest: 101, join: 105, descr: "equal"},
 	{oid: 2061, name: "<>", kind: "b", left: 1114, right: 1114, result: 16, com: 2061, negate: 2060, code: 2053, rest: 102, join: 106, descr: "not equal"},
 	{oid: 2062, name: "<", kind: "b", left: 1114, right: 1114, result: 16, com: 2064, negate: 2065, code: 2054, rest: 103, join: 107, descr: "less than"},

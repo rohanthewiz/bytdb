@@ -2166,6 +2166,25 @@ const ciSuffix = "~ci"
 // statically, and the argument stays only to keep the query's shape.
 const staticSuffix = "~static"
 
+// byteaOperand types an untyped operand beside a bytea in || as bytea
+// (N-095). A literal string is read as bytea input here; a placeholder
+// (noted as bytea, so Describe reports it) and a NULL keep no static
+// type of their own, so they are cast: the cast converts a text-bound
+// placeholder's '\x02' to bytes at run time, and types the column.
+func (t *typer) byteaOperand(e Expr) (Expr, error) {
+	e, err := t.coerceTo(e, bytdb.TBytes)
+	if err != nil {
+		return nil, err
+	}
+	if lit, ok := e.(*ExLit); ok && lit.Typ == "" {
+		switch lit.Val.(type) {
+		case nil, Param:
+			return &ExCast{E: e, Type: "bytea"}, nil
+		}
+	}
+	return e, nil
+}
+
 // funcDisplayName is the name a call shows as, in its column name and
 // in EXPLAIN: an internal variant's name ("name~suffix" — a citext
 // version, replace~ci, or a type overload, extract~date) without its
@@ -2245,6 +2264,23 @@ func (t *typer) arith(n *ExArith, ts *tscope) (Expr, bytdb.ColType, error) {
 		// concatenation of the arrays' text.
 		if arrayOperand(l, lt) || arrayOperand(r, rt) {
 			return t.arrayConcat(n, l, lt, r, rt)
+		}
+		// bytea || bytea joins the bytes (byteacat, N-095); an untyped
+		// literal (or NULL) beside a bytea reads as bytea input, as Postgres
+		// resolves unknown || bytea ('\x01'::bytea || 'a' is \x0161).
+		// Beside a typed text operand a bytea renders as its text form
+		// instead (anynonarray || text, below), as in Postgres.
+		if lt == bytdb.TBytes && (rt == tyUnknown || rt == tyNull) {
+			if r, err = t.byteaOperand(r); err != nil {
+				return nil, "", err
+			}
+			rt = bytdb.TBytes
+		}
+		if rt == bytdb.TBytes && (lt == tyUnknown || lt == tyNull) {
+			if l, err = t.byteaOperand(l); err != nil {
+				return nil, "", err
+			}
+			lt = bytdb.TBytes
 		}
 		if lt == bytdb.TBytes && rt == bytdb.TBytes {
 			return rebuilt(bytdb.TBytes)

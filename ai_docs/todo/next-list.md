@@ -131,13 +131,6 @@ and N-049 are closed.
   now resolve in ORDER BY/GROUP BY (N-085), so a wrong name changes what
   `order by interval` means. Found while closing N-085.
 
-- **N-095** · raised `2026-1202-1235-n093-builtin-catalog` · value medium
-  **`bytea || bytea` concatenates the hex text.** `'\x01'::bytea ||
-  '\x02'::bytea` gives `\x01\x02` (the two values' text forms joined)
-  and describes as text; Postgres gives `\x0102`, bytea. pg_typeof says
-  bytea. Found by the N-093 generator (operator 2018 dropped for the
-  text result type): regenerate after fixing.
-
 - **N-096** · raised `2026-1202-1235-n093-builtin-catalog` · value low
   **The LIKE operators `~~ !~~ ~~* !~~*` lex as two operators.**
   `'a' ~~ 'a'` parses as `'a' ~ (~ 'a')` and fails with `invalid input
@@ -292,6 +285,20 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-095** · raised `2026-1202-1235-n093-builtin-catalog` · closed
+  2026-12-02, `2026-1202-1249-n094-n095-n096-sum-bytea-like-ops`. **`bytea ||
+  bytea` concatenated the hex text.** It now joins the bytes and is
+  bytea (`\x01 || \x02` is `\x0102`, OID 17), as Postgres's byteacat.
+  The evaluator joins two `[]byte` (safe by runtime kind, because typing
+  casts a bytea beside typed text to text), and `exprType` says bytea.
+  An untyped literal, NULL or placeholder beside a bytea reads as bytea
+  (`'\x01'::bytea || 'a'` is `\x0161`, `'abc' || bytea` is
+  `\x61626301`, `$1` describes as bytea), while a typed text operand
+  keeps text concatenation (`bytea || 'a'::text` is `\x01a`), all as
+  PG17 gives them. Operator 2018 is in pg_operator after regenerating.
+  Tests: `sql/bytea_concat_test.go`, corpus `75_functions.sql`; checked
+  over the wire with pgx in both protocols.
 
 - **N-094** · raised `2026-1202-1235-n093-builtin-catalog` · closed
   2026-12-02, `2026-1202-1249-n094-n095-n096-sum-bytea-like-ops`. **`sum(bigint)`
