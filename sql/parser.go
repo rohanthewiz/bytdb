@@ -5812,7 +5812,7 @@ func (p *parser) nullsOrder() (NullsOrder, error) {
 // between their arguments, lowering each to the library function of the
 // same meaning (deep-look D-53):
 //
-//	EXTRACT(field FROM x)                         date_part('field', x)
+//	EXTRACT(field FROM x)                         extract('field', x)
 //	SUBSTRING(s FROM a [FOR n]), SUBSTRING(s FOR n) substring(s, a, n)
 //	POSITION(a IN b)                              strpos(b, a)
 //	TRIM([BOTH|LEADING|TRAILING] [chars] FROM s)  btrim / ltrim / rtrim(s, chars)
@@ -5839,7 +5839,10 @@ func (p *parser) sqlFuncForm(name string) (Expr, bool, error) {
 		if err != nil {
 			return nil, true, err
 		}
-		return &ExFunc{Name: "date_part", Args: []Expr{&ExLit{Val: field}, x}}, true, p.expectOp(")")
+		// Its own function, not date_part: Postgres 14+'s EXTRACT is
+		// numeric where date_part stays float8, and the column is named
+		// "extract" (N-065).
+		return &ExFunc{Name: "extract", Args: []Expr{&ExLit{Val: field}, x}}, true, p.expectOp(")")
 	case "position":
 		// The first operand is parsed below the comparison level, so its
 		// IN is the keyword, not an IN-list predicate.

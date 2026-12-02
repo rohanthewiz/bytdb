@@ -34,7 +34,6 @@ select id, starts_with(s, '  He'), md5(s), ascii(s), octet_length(s), length(s),
 select chr(65), chr(233), concat('a', null, 1, true, 2.5), concat_ws('-', 'a', null, 'b', 3), concat_ws(null, 'a');
 -- @ordered
 select id, extract(year from ts), extract(month from ts), extract(day from ts), extract(hour from ts), extract(dow from ts), extract(doy from ts), extract(quarter from ts) from f order by id;
--- @notype
 -- @ordered
 select id, extract(epoch from ts), date_part('second', ts), extract(week from d), extract(isodow from d) from f order by id;
 -- @ordered

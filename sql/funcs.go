@@ -8,8 +8,10 @@ package sql
 //	typing pass ──► scalarFunc.typ(argument types) ─► result type, or a
 //	                42883 "function f(t1, t2) does not exist" at prepare
 //	                time, plus any casts evaluation relies on (a date
-//	                argument to extract() becomes a timestamp; a non-text
-//	                argument to concat() becomes its text)
+//	                argument to date_part() becomes a timestamp; a non-text
+//	                argument to concat() becomes its text), or a switch
+//	                to an internal variant (extract() of a date, which
+//	                Postgres computes by date rules, not a timestamp's)
 //	evaluator  ───► scalarFunc.eval(argument values)
 //
 // Arguments arrive at eval as runtime values (int64, float64, string,
@@ -28,6 +30,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"math/rand/v2"
 	"regexp"
 	"slices"
@@ -70,6 +73,13 @@ type funcCall struct {
 	args    []Expr
 	types   []bytdb.ColType
 	changed bool
+	// variant, when set, names the internal function the call resolves
+	// to instead of name: Postgres overloads by argument type, and a
+	// date and a timestamp are both int64 at run time, so an overload
+	// that must treat them differently is told apart here, at typing,
+	// where the static type is still known. It is "name~suffix", which
+	// funcDisplayName strips again for column names and EXPLAIN.
+	variant string
 }
 
 func (c *funcCall) castArg(i int, to string) {
@@ -1115,17 +1125,77 @@ func init() {
 			}
 			return bytdb.TFloat, temporalArg(f, 1)
 		}, eval: func(a []any) (any, error) {
+			// date_part is float8 in Postgres, before and after 14, and
+			// stays so here: it is the float form callers who want one
+			// can ask for. EXTRACT has its own entry below (N-065).
 			if iv, ok := a[1].(bytdb.Interval); ok {
-				// EXTRACT lowers to date_part, so both come here: a
-				// float8, as timestamps' are in bytdb (Postgres 14+'s
-				// EXTRACT is numeric; the values agree).
 				return iv.Part(str(a[0]))
 			}
 			micros, ok := a[1].(int64)
 			if !ok {
 				return nil, serr.New("timestamp argument expected")
 			}
-			return datePart(strings.ToLower(str(a[0])), micros)
+			return timestampPart(str(a[0]), micros, false)
+		}},
+		// EXTRACT(field FROM x), which the parser lowers to
+		// extract('field', x): Postgres 14+'s numeric result (OID 1700,
+		// decimal.Decimal to a Go caller), with the digits Postgres
+		// shows — extract(second …) keeps six decimals, extract(epoch
+		// from a timestamp) too (N-065). Before N-065 EXTRACT lowered to
+		// date_part and was float8.
+		//
+		//	argument   resolves to       rules
+		//	timestamp  extract           timestamptz_part_common
+		//	date       extract~date      extract_date: whole numbers,
+		//	                             time-of-day units refused
+		//	interval   extract           interval.Extract
+		//
+		// A date keeps its type rather than being cast to a timestamp
+		// (date_part's rule), because Postgres's extract(… from date) is
+		// its own function: epoch is 1577836800, not 1577836800.000000,
+		// and hour is an error, not 0.
+		"extract": {min: 2, max: 2, typ: func(f *funcCall) (bytdb.ColType, error) {
+			if !textOrUnknown(f.types[0]) {
+				return "", noFunc("pg_catalog.extract", f.types)
+			}
+			switch f.types[1] {
+			case bytdb.TTimestamp, bytdb.TInterval, tyNull:
+			case bytdb.TDate:
+				f.variant = "extract" + dateVariantSuffix
+			case tyUnknown:
+				// Postgres calls extract(year from '2024-01-01') ambiguous
+				// (42725); bytdb reads the literal, or a parameter, as a
+				// timestamp, as date_part does, so Describe reports
+				// extract(year from $1)'s $1 as a timestamp.
+				f.castArg(1, "timestamp")
+			default:
+				return "", noFunc("pg_catalog.extract", f.types)
+			}
+			return bytdb.TNumeric, nil
+		}, eval: func(a []any) (any, error) {
+			if iv, ok := a[1].(bytdb.Interval); ok {
+				return iv.Extract(str(a[0]))
+			}
+			micros, ok := a[1].(int64)
+			if !ok {
+				return nil, serr.New("timestamp argument expected")
+			}
+			return timestampPart(str(a[0]), micros, true)
+		}},
+		// extract~date is extract of a date (see extract): reached only
+		// through the typing pass's variant switch, which is what makes
+		// its int64 argument a day count rather than microseconds.
+		"extract" + dateVariantSuffix: {min: 2, max: 2, typ: func(f *funcCall) (bytdb.ColType, error) {
+			if !textOrUnknown(f.types[0]) || f.types[1] != bytdb.TDate {
+				return "", noFunc("pg_catalog.extract", f.types)
+			}
+			return bytdb.TNumeric, nil
+		}, eval: func(a []any) (any, error) {
+			days, ok := a[1].(int64)
+			if !ok {
+				return nil, serr.New("date argument expected")
+			}
+			return dateExtract(str(a[0]), days)
 		}},
 		"date_trunc": {min: 2, max: 2, typ: func(f *funcCall) (bytdb.ColType, error) {
 			if !textOrUnknown(f.types[0]) {
@@ -1481,74 +1551,290 @@ func zoneLocation(name string) (*time.Location, error) {
 	return nil, serr.New(`time zone "` + name + `" not recognized`)
 }
 
-// datePart is EXTRACT / date_part for a timestamp's field.
-func datePart(field string, micros int64) (any, error) {
-	if micros == bytdb.TimestampInfinity || micros == bytdb.TimestampNegInfinity {
-		if field == "epoch" || field == "year" {
-			if micros > 0 {
-				return math.Inf(1), nil
-			}
-			return math.Inf(-1), nil
-		}
-		return nil, nil
+// dateVariantSuffix marks extract's date variant (funcCall.variant).
+const dateVariantSuffix = "~date"
+
+// Type names in the unit errors, as Postgres's format_type spells them.
+// bytdb's one timestamp type is timestamptz on the wire (OID 1184).
+const (
+	tsTypeName   = "timestamp with time zone"
+	dateTypeName = "date"
+)
+
+// unixEpochJDate is the Julian day number of 1970-01-01 (Postgres's
+// UNIX_EPOCH_JDATE): a timestamp's or date's julian field is its day
+// count since the Unix epoch plus this.
+const unixEpochJDate = 2440588
+
+// reservedDateWord reports the date keywords Postgres's DecodeSpecial
+// types RESERV other than epoch. They are units to extract's unit
+// lookup, so a timestamp or date refuses them as "not supported"
+// (0A000) rather than "not recognized" (22023). interval.ExtractUnit
+// leaves them out because interval's extract does call them not
+// recognized. Each is shorter than DecodeSpecial's ten-byte compare,
+// so only an exact match counts.
+func reservedDateWord(low string) bool {
+	switch low {
+	case "-infinity", "infinity", "allballs", "now", "today", "tomorrow", "yesterday":
+		return true
 	}
-	t := time.UnixMicro(micros).UTC()
-	sec := float64(t.Second()) + float64(t.Nanosecond())/1e9
-	switch field {
-	case "year", "years":
-		return float64(t.Year()), nil
-	case "month", "months":
-		return float64(t.Month()), nil
-	case "day", "days":
-		return float64(t.Day()), nil
-	case "hour", "hours":
-		return float64(t.Hour()), nil
-	case "minute", "minutes":
-		return float64(t.Minute()), nil
-	case "second", "seconds":
-		return sec, nil
-	case "millisecond", "milliseconds":
-		return sec * 1e3, nil
-	case "microsecond", "microseconds":
-		return float64(t.Second())*1e6 + float64(t.Nanosecond()/1e3), nil
+	return false
+}
+
+// unitError is extract's or date_part's refusal of a unit for typeName:
+// supported says the word is a unit this type has no use for (0A000),
+// otherwise it is no unit at all (22023). pgwire maps the two by these
+// exact words.
+func unitError(low, typeName string, supported bool) error {
+	if supported {
+		return serr.New(`unit "` + low + `" not supported for type ` + typeName)
+	}
+	return serr.New(`unit "` + low + `" not recognized for type ` + typeName)
+}
+
+// resolveDateUnit is the unit lookup timestamps and dates share:
+// interval.ExtractUnit's canonical name, or the error for a word that
+// names no unit this family can resolve.
+func resolveDateUnit(unitText, typeName string) (u, low string, err error) {
+	low = strings.ToLower(unitText)
+	u = interval.ExtractUnit(unitText)
+	if u == "" {
+		return "", low, unitError(low, typeName, reservedDateWord(low))
+	}
+	return u, low, nil
+}
+
+// monotonicUnit reports the units that grow without bound with time
+// (Postgres's NonFiniteTimestampTzPart and extract_date): of an
+// infinite timestamp or date they are ±Infinity. Every other unit
+// cycles, and of an infinite value is NULL.
+func monotonicUnit(u string) bool {
+	switch u {
+	case "year", "decade", "century", "millennium", "julian", "isoyear", "epoch":
+		return true
+	}
+	return false
+}
+
+// calendarField is a date-level field of t (a UTC instant) as Postgres's
+// timestamp_part_common and extract_date compute it, for the units the
+// two share; ok is false for any other unit.
+//
+// Years are astronomical in both Go and Postgres (year 0 is 1 BC), and
+// each formula below is Postgres's own over that year, so BC values
+// follow its conventions: there is no year 0 (1 BC reads -1), decade 0
+// spans 1 BC..9 AD, and century and millennium skip 0.
+//
+//	astronomical y   year   decade   century   millennium
+//	      2024       2024    202        21          3
+//	         1          1      0         1          1
+//	         0 (1 BC)  -1      0        -1         -1
+//	        -1 (2 BC)  -2     -1        -1         -1
+//	       -99         -100   -10       -1         -1
+//	      -100         -101   -11       -2         -1
+//
+// Go's / truncates toward zero as C's does, which these formulas rely
+// on.
+func calendarField(u string, t time.Time) (n int64, ok bool) {
+	y := int64(t.Year())
+	switch u {
+	case "day":
+		return int64(t.Day()), true
+	case "month":
+		return int64(t.Month()), true
+	case "quarter":
+		return (int64(t.Month())-1)/3 + 1, true
+	case "week":
+		_, w := t.ISOWeek() // date2isoweek: ISO 8601, proleptic Gregorian
+		return int64(w), true
+	case "year":
+		if y > 0 {
+			return y, true
+		}
+		return y - 1, true
+	case "decade":
+		if y >= 0 {
+			return y / 10, true
+		}
+		return -((8 - (y - 1)) / 10), true
+	case "century":
+		if y > 0 {
+			return (y + 99) / 100, true
+		}
+		return -((99 - (y - 1)) / 100), true
+	case "millennium":
+		if y > 0 {
+			return (y + 999) / 1000, true
+		}
+		return -((999 - (y - 1)) / 1000), true
+	case "isoyear":
+		iy, _ := t.ISOWeek()
+		if iy <= 0 {
+			iy-- // Postgres's BC adjustment, as for year
+		}
+		return int64(iy), true
 	case "dow":
-		return float64(t.Weekday()), nil
+		return int64(t.Weekday()), true
 	case "isodow":
-		wd := int(t.Weekday())
+		wd := int64(t.Weekday())
 		if wd == 0 {
 			wd = 7
 		}
-		return float64(wd), nil
+		return wd, true
 	case "doy":
-		return float64(t.YearDay()), nil
-	case "week":
-		_, w := t.ISOWeek()
-		return float64(w), nil
-	case "isoyear":
-		y, _ := t.ISOWeek()
-		return float64(y), nil
-	case "quarter":
-		return float64((int(t.Month())-1)/3 + 1), nil
-	case "decade":
-		return math.Floor(float64(t.Year()) / 10), nil
-	case "century":
-		y := t.Year()
-		if y > 0 {
-			return float64((y + 99) / 100), nil
-		}
-		return float64(-((99 - y) / 100)), nil
-	case "millennium":
-		y := t.Year()
-		if y > 0 {
-			return float64((y + 999) / 1000), nil
-		}
-		return float64(-((999 - y) / 1000)), nil
-	case "epoch":
-		return float64(micros) / 1e6, nil
-	case "timezone", "timezone_hour", "timezone_minute":
-		return 0.0, nil // every bytdb timestamp is UTC
+		return int64(t.YearDay()), true
 	}
-	return nil, serr.New(`unit "` + field + `" not recognized for type timestamp`)
+	return 0, false
+}
+
+// timestampPart is EXTRACT and date_part over a timestamp: Postgres's
+// timestamptz_part_common, whose retnumeric flag numeric mirrors.
+// EXTRACT (numeric = true) answers a decimal.Decimal, date_part a
+// float64; the two agree in value, and differ only where Postgres's do:
+//
+//	unit           numeric (EXTRACT)                   float8 (date_part)
+//	second         (sec·10⁶ + µs) at scale 6: 5.000000  sec + µs/10⁶: 5
+//	milliseconds   the same at scale 3: 5123.456       sec·1000 + µs/1000
+//	epoch          micros at scale 6                   micros / 10⁶
+//	julian         day + µs-of-day / 86400·10⁶, at     day + secs-of-day /
+//	               numeric division's scale            86400
+//	the rest       the integer as numeric              the integer as float8
+//
+// Every bytdb timestamp is UTC and so is the session, so the fields are
+// the UTC ones and timezone (with its _hour and _minute forms) is 0.
+//
+// Of ±infinity, the units that grow with time (monotonicUnit) are
+// ±Infinity and the rest NULL; an unknown unit is refused first, as in
+// Postgres.
+func timestampPart(unitText string, micros int64, numeric bool) (any, error) {
+	u, low, err := resolveDateUnit(unitText, tsTypeName)
+	if err != nil {
+		return nil, err
+	}
+	if micros == bytdb.TimestampInfinity || micros == bytdb.TimestampNegInfinity {
+		if !monotonicUnit(u) {
+			return nil, nil
+		}
+		sign := 1
+		if micros < 0 {
+			sign = -1
+		}
+		if numeric {
+			return decimal.Inf(sign), nil
+		}
+		return math.Inf(sign), nil
+	}
+	t := time.UnixMicro(micros).UTC()
+	// sec·10⁶ + fsec: Postgres's microseconds-within-the-minute, the
+	// exact base of the second, milliseconds and microseconds units.
+	sec := int64(t.Second())
+	fsec := int64(t.Nanosecond() / 1e3)
+	usecInMinute := sec*1e6 + fsec
+	if n, ok := calendarField(u, t); ok {
+		return intPart(n, numeric), nil
+	}
+	switch u {
+	case "microseconds":
+		return intPart(usecInMinute, numeric), nil
+	case "milliseconds":
+		if numeric {
+			return decimal.New(big.NewInt(usecInMinute), 3), nil
+		}
+		return float64(sec)*1000.0 + float64(fsec)/1000.0, nil
+	case "second":
+		if numeric {
+			return decimal.New(big.NewInt(usecInMinute), 6), nil
+		}
+		return float64(sec) + float64(fsec)/1000000.0, nil
+	case "minute":
+		return intPart(int64(t.Minute()), numeric), nil
+	case "hour":
+		return intPart(int64(t.Hour()), numeric), nil
+	case "timezone":
+		// The session's offset from UTC, in seconds (or hours, or
+		// minutes): always 0 here.
+		return intPart(0, numeric), nil
+	case "epoch":
+		// bytdb's micros already count from the Unix epoch, so this is
+		// Postgres's (timestamp - epoch) / 10⁶ with no overflow branch:
+		// the infinities, its only out-of-range inputs, returned above.
+		if numeric {
+			return decimal.New(big.NewInt(micros), 6), nil
+		}
+		return float64(micros) / 1000000.0, nil
+	case "julian":
+		// Floor division: a pre-1970 instant belongs to the day that
+		// starts before it, and its time of day is non-negative.
+		days := micros / microsPerDay
+		if micros%microsPerDay < 0 {
+			days--
+		}
+		usecOfDay := micros - days*microsPerDay
+		jd := days + unixEpochJDate
+		if numeric {
+			// numeric_add(jd, numeric_div(µs, 86400·10⁶)): the
+			// quotient takes Div's (select_div_scale's) scale, which
+			// is why noon reads 2458850.50000000000000000000.
+			frac, err := decimal.FromInt64(usecOfDay).Div(decimal.FromInt64(microsPerDay))
+			if err != nil {
+				return nil, err
+			}
+			return decimal.FromInt64(jd).Add(frac)
+		}
+		secOfDay := usecOfDay / 1e6
+		return float64(jd) + (float64(secOfDay)+float64(usecOfDay%1e6)/1000000.0)/86400.0, nil
+	}
+	// Every unit interval.ExtractUnit returns is handled above; this is
+	// a guard should it learn a new one.
+	return nil, unitError(low, tsTypeName, true)
+}
+
+// dateExtract is EXTRACT(unit FROM date): Postgres's extract_date, a
+// numeric that is always a whole number. It is not extract of the
+// date's midnight: the time-of-day units (and timezone) are refused
+// with 0A000 rather than read as 0, epoch is whole seconds
+// (1577836800, not 1577836800.000000) and julian a whole day number.
+// days counts from the Unix epoch; ±infinity are DateInfinity and
+// DateNegInfinity, and of those the units that grow with time are
+// ±Infinity and the rest NULL.
+func dateExtract(unitText string, days int64) (any, error) {
+	u, low, err := resolveDateUnit(unitText, dateTypeName)
+	if err != nil {
+		return nil, err
+	}
+	switch u {
+	case "microseconds", "milliseconds", "second", "minute", "hour", "timezone":
+		return nil, unitError(low, dateTypeName, true)
+	}
+	if days == bytdb.DateInfinity || days == bytdb.DateNegInfinity {
+		if !monotonicUnit(u) {
+			return nil, nil
+		}
+		if days < 0 {
+			return decimal.Inf(-1), nil
+		}
+		return decimal.Inf(1), nil
+	}
+	switch u {
+	case "epoch":
+		return decimal.FromInt64(days * 86400), nil
+	case "julian":
+		return decimal.FromInt64(days + unixEpochJDate), nil
+	}
+	n, ok := calendarField(u, time.Unix(days*86400, 0).UTC())
+	if !ok {
+		return nil, unitError(low, dateTypeName, true)
+	}
+	return decimal.FromInt64(n), nil
+}
+
+// intPart is an integer-valued field as EXTRACT's numeric or
+// date_part's float8.
+func intPart(n int64, numeric bool) any {
+	if numeric {
+		return decimal.FromInt64(n)
+	}
+	return float64(n)
 }
 
 // dateTrunc truncates a timestamp to the start of its field, in UTC.

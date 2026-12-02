@@ -884,7 +884,11 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
     (`regexp_match('ab', 'a|ab')` is `{ab}`); with a non-greedy
     quantifier the preference is RE2's (Perl's). `regexp_matches` and
     `regexp_split_to_table` return sets, which bytdb has no functions for;
-  - date/time: `EXTRACT(field FROM x)` / `date_part`, `date_trunc`
+  - date/time: `EXTRACT(field FROM x)` over a timestamp, date or
+    interval, numeric as in Postgres 14+ (`decimal.Decimal` to a Go
+    caller; `extract(second …)` keeps six decimals, and a date follows
+    Postgres's date rules: whole numbers, time-of-day units refused),
+    and `date_part`, its float8 form (`float64`); `date_trunc`
     (timestamps and intervals), `to_char` (the date/time template
     patterns), `to_timestamp(seconds)`, `make_date`, `x AT TIME ZONE z`
     (the wall time in z, as bytdb's one timestamp type), `age(t1[, t2])`,

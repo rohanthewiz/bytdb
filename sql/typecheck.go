@@ -1924,6 +1924,13 @@ func (t *typer) funcExpr(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error) {
 					// binds a value of that type, not text.
 					t.noteCastParams(fc.args, argTypes)
 				}
+				if fc.variant != "" {
+					// The rule resolved the call to an internal overload
+					// (extract of a date): the rewritten call names it, and
+					// the variant's own rule has already been satisfied by
+					// construction. The display name stays the base one.
+					return &ExFunc{Name: fc.variant, Args: args}, typ, nil
+				}
 			}
 			break
 		}
@@ -2016,6 +2023,15 @@ func citextRewrite(name string, args []Expr) Expr {
 // ciSuffix marks a citext version's internal function name (N-068).
 // No identifier can contain '~', so a query cannot call one directly.
 const ciSuffix = "~ci"
+
+// funcDisplayName is the name a call shows as, in its column name and
+// in EXPLAIN: an internal variant's name ("name~suffix" — a citext
+// version, replace~ci, or a type overload, extract~date) without its
+// suffix, so the column is named as the call was written.
+func funcDisplayName(name string) string {
+	base, _, _ := strings.Cut(name, "~")
+	return base
+}
 
 // arith types the binary operators: + - * / % and ||.
 func (t *typer) arith(n *ExArith, ts *tscope) (Expr, bytdb.ColType, error) {

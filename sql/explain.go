@@ -802,11 +802,18 @@ func exprText(e Expr) string {
 		b.WriteString(" END")
 		return b.String()
 	case *ExFunc:
+		name := funcDisplayName(n.Name)
+		if field, ok := extractField(n); ok && name == "extract" {
+			// Shown in the SQL form it came from, as Postgres's ruleutils
+			// shows it, since extract('year', ts) is no call a query can
+			// write (EXTRACT is a keyword form).
+			return "EXTRACT(" + bytdb.QuoteIdent(field) + " FROM " + exprText(n.Args[1]) + ")"
+		}
 		txts := make([]string, len(n.Args))
 		for i, a := range n.Args {
 			txts[i] = exprText(a)
 		}
-		return strings.TrimSuffix(n.Name, ciSuffix) + "(" + strings.Join(txts, ", ") + ")"
+		return name + "(" + strings.Join(txts, ", ") + ")"
 	case *ExCast:
 		return exprText(n.E) + "::" + n.Type
 	case *ExIndex:
@@ -854,4 +861,19 @@ func litText(v any) string {
 		return "$" + strconv.Itoa(int(t))
 	}
 	return fmt.Sprint(v)
+}
+
+// extractField is the field word of an extract call as the parser builds
+// it (extract('field', x)), for printing it back as EXTRACT(field FROM
+// x); ok is false for any other shape.
+func extractField(n *ExFunc) (string, bool) {
+	if len(n.Args) != 2 {
+		return "", false
+	}
+	lit, ok := n.Args[0].(*ExLit)
+	if !ok {
+		return "", false
+	}
+	field, ok := lit.Val.(string)
+	return field, ok
 }

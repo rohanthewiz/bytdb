@@ -2721,9 +2721,10 @@ func castColType(typ string) bytdb.ColType {
 func exprName(e Expr) string {
 	switch n := e.(type) {
 	case *ExFunc:
-		// A citext version (replace~ci) names its column as the call
-		// was written (N-068).
-		return strings.TrimSuffix(n.Name, ciSuffix)
+		// A citext version (replace~ci, N-068) or a type overload
+		// (extract~date, N-065) names its column as the call was
+		// written.
+		return funcDisplayName(n.Name)
 	case *ExAgg:
 		return n.Fn.name() // sum(a*b) names its column "sum", as Postgres does
 	case *ExWindow:

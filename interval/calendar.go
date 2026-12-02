@@ -347,14 +347,30 @@ func canonUnit(u string, special bool) string {
 	}
 	if special {
 		switch u {
-		case "epoch", "dow", "doy", "isodow", "isoyear", "julian", "j", "jd":
+		case "epoch", "dow", "doy", "isodow", "isoyear":
 			return u
+		case "julian", "j", "jd":
+			// One unit (DTK_JULIAN) under three spellings.
+			return "julian"
 		case "mm":
 			return "minute"
 		}
 	}
 	return ""
 }
+
+// ExtractUnit resolves an EXTRACT / date_part unit word as Postgres
+// does for every type (DecodeUnits, then DecodeSpecial), so the SQL
+// layer's timestamp and date extraction reads units exactly as Extract
+// does here. The result is one of "microseconds", "milliseconds",
+// "second", "minute", "hour", "day", "week", "month", "quarter",
+// "year", "decade", "century", "millennium", "timezone" (which
+// timezone_hour and timezone_minute also map to), "epoch", "dow",
+// "doy", "isodow", "isoyear" or "julian"; "" means the word is no unit
+// at all. Case is ignored, and plurals and abbreviations ("hrs", "y",
+// "mm" for minutes, "microsecon…" truncated at ten bytes) resolve as
+// they do in Postgres.
+func ExtractUnit(word string) string { return canonUnit(word, true) }
 
 // UnitError is extract's or date_trunc's refusal of a unit, worded as
 // Postgres words it. Supported reports which: "unit … not supported for
