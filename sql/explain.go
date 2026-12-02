@@ -265,14 +265,17 @@ func (x *explainer) coreNodeInner(s *Select) (*planNode, error) {
 		}
 		return agg, nil
 	}
-	proj, exprs, err := projectSelect(fp.sc, s, &Result{}) // validate the select list as execution would
+	// Validate the select list as execution would; pres keeps the
+	// output names ORDER BY resolves bare names against (buildSortKeys).
+	pres := &Result{}
+	proj, exprs, err := projectSelect(fp.sc, s, pres)
 	if err != nil {
 		return nil, err
 	}
 	// Decide the order-eliminating scan before building the FROM node,
 	// so scanNode can render it (and selectNode can drop the sort).
 	if !hasWindow(s) {
-		keys, _, err := buildSortKeys(fp.sc, s, proj, exprs)
+		keys, _, err := buildSortKeys(fp.sc, s, pres.Cols, proj, exprs)
 		if err != nil {
 			return nil, err
 		}

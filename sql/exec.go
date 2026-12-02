@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -528,7 +529,7 @@ func (d *DB) execSelect(s *Select) (*Result, error) {
 		if proj, exprs, err = projectSelect(sc, s, res); err != nil {
 			return err
 		}
-		if keys, exprs, err = buildSortKeys(sc, s, proj, exprs); err != nil {
+		if keys, exprs, err = buildSortKeys(sc, s, res.Cols, proj, exprs); err != nil {
 			return err
 		}
 		// Set-returning calls in the select list or ORDER BY become
@@ -704,10 +705,12 @@ func keyCmp(a, b any, desc bool, nulls NullsOrder) int {
 }
 
 // buildSortKeys resolves a SELECT's ORDER BY into combined-row sort
-// keys: select-list ordinals (ORDER BY n), output aliases, hidden sort
-// expressions (appended to exprs, evaluated per row like select items),
-// or FROM columns. It returns the keys and the possibly-extended exprs.
-func buildSortKeys(sc *scope, s *Select, proj []projEntry, exprs []Expr) ([]sortKey, []Expr, error) {
+// keys: select-list ordinals (ORDER BY n), output column names, hidden
+// sort expressions (appended to exprs, evaluated per row like select
+// items), or FROM columns. It returns the keys and the possibly-extended
+// exprs. cols are the output names projectSelect gave res, one per proj
+// entry.
+func buildSortKeys(sc *scope, s *Select, cols []string, proj []projEntry, exprs []Expr) ([]sortKey, []Expr, error) {
 	var keys []sortKey
 	for _, o := range s.OrderBy {
 		if o.IsLit { // ORDER BY n: a select-list position
@@ -725,13 +728,23 @@ func buildSortKeys(sc *scope, s *Select, proj []projEntry, exprs []Expr) ([]sort
 			exprs = append(exprs, o.Ex)
 			continue
 		}
-		// A bare name matching an output alias sorts by that output.
-		if o.Col.Table == "" {
-			if pe, ok := aliasEntry(sc, s, proj, o.Col.Name); ok {
-				if pe.ord >= 0 {
+		// A bare name matching an output column's name sorts by that
+		// output, ahead of any FROM column of the same name — whether
+		// the name was written (AS) or derived (count, upper,
+		// ?column?). See outputByName for the rule (N-085). The length
+		// guard is defensive: projectSelect appends one name per entry.
+		if o.Col.Table == "" && len(cols) == len(proj) {
+			i, err := outputByName("ORDER BY", cols, o.Col.Name, func(a, b int) bool {
+				return sameProjEntry(sc, proj, exprs, a, b)
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			if i >= 0 {
+				if pe := proj[i]; pe.ord >= 0 {
 					keys = append(keys, sortKey{pe.ord, o.Desc, o.Nulls})
 				}
-				continue
+				continue // a literal output is a constant key: no effect
 			}
 		}
 		ord, err := sc.resolve(o.Col)
@@ -852,28 +865,86 @@ func projectSelect(sc *scope, s *Select, res *Result) (proj []projEntry, exprs [
 	return proj, exprs, nil
 }
 
-// aliasEntry finds the projection entry behind an output alias, for
-// ORDER BY name resolution (an alias wins over a FROM column).
-func aliasEntry(sc *scope, s *Select, proj []projEntry, name string) (projEntry, bool) {
-	if s.Star {
-		return projEntry{}, false
-	}
-	pi := 0
-	for _, it := range s.Items {
-		if it.Star { // t.* expands to the table's width
-			st, err := sc.table(it.Col.Table)
-			if err != nil {
-				return projEntry{}, false
-			}
-			pi += len(st.desc.Columns)
+// outputByName finds the output column a bare name in ORDER BY or
+// GROUP BY (clause) denotes, by Postgres's SQL92 rule
+// (findTargetlistEntrySQL92): the name is compared with every output
+// column's name — the AS alias when there is one, otherwise the name
+// the column was given (count for count(*), upper for upper(x),
+// ?column? for x+1, a column's own name). It returns the first match's
+// index, or -1 when nothing matches and the caller falls back to FROM
+// columns.
+//
+// Several outputs may carry the name. That is only an error when they
+// are different expressions — 42702 `ORDER BY "min" is ambiguous` for
+// min(a), min(b) — while `select a, a ... order by a` and two identical
+// count(*) items are fine. same(i, j) decides "different" for the
+// caller, which knows how its outputs are represented.
+//
+// Until N-085 only an AS alias matched here, so ORDER BY count after
+// an unaliased count(*) reported `column "count" does not exist`, and
+// an implicit name that shadows a FROM column (select age::text ...
+// order by age) sorted by the FROM column instead of the output.
+func outputByName(clause string, cols []string, name string, same func(i, j int) bool) (int, error) {
+	found := -1
+	for i, c := range cols {
+		if c != name {
 			continue
 		}
-		if it.As == name && pi < len(proj) {
-			return proj[pi], true
+		if found < 0 {
+			found = i
+			continue // keep scanning: a later match may make it ambiguous
 		}
-		pi++
+		if !same(found, i) {
+			return -1, serr.New(clause+` "`+name+`" is ambiguous`, "column", name)
+		}
 	}
-	return projEntry{}, false
+	return found, nil
+}
+
+// sameProjEntry reports whether two projected outputs of a plain
+// SELECT are the same expression, for outputByName's ambiguity test.
+// A FROM column is its ordinal, a literal its typed value, and an
+// expression item its canonical key (exprKey, under which city and
+// users.city agree). Mixed kinds compare by key too, so `age` and an
+// expression that is just a column agree.
+func sameProjEntry(sc *scope, proj []projEntry, exprs []Expr, i, j int) bool {
+	// key renders entry n canonically; ok=false when it cannot (an
+	// expression exprKey refuses).
+	key := func(n int) (string, bool) {
+		pe := proj[n]
+		switch {
+		case pe.ord < 0: // literal output; the format matches writeExprKey's ExLit
+			return fmt.Sprintf("l(%T:%v)", pe.lit, pe.lit), true
+		case pe.ord < sc.width: // a FROM column
+			return fmt.Sprintf("c%d", pe.ord), true
+		}
+		k, err := exprKey(sc, exprs[pe.ord-sc.width])
+		return k, err == nil
+	}
+	ki, oki := key(i)
+	kj, okj := key(j)
+	if oki && okj && ki == kj {
+		return true
+	}
+	var ei, ej Expr
+	if pe := proj[i]; pe.ord >= sc.width {
+		ei = exprs[pe.ord-sc.width]
+	}
+	if pe := proj[j]; pe.ord >= sc.width {
+		ej = exprs[pe.ord-sc.width]
+	}
+	return sameItemExpr(ei, ej)
+}
+
+// sameItemExpr is the structural fallback when exprKey cannot decide:
+// exprKey renders aggregates and subqueries by pointer (so they never
+// match a GROUP BY key), which would make two identical count(*) items
+// look different. Two such expressions written the same way are equal
+// trees. A miss here only costs a spurious "ambiguous" error on two
+// differently-spelled equal expressions (count(age) beside
+// count(u.age)), never a wrong sort.
+func sameItemExpr(a, b Expr) bool {
+	return a != nil && b != nil && reflect.DeepEqual(a, b)
 }
 
 // litType is the column type a literal select item reports.
@@ -1793,9 +1864,13 @@ func (d *DB) execUnion(s *Select) (*Result, error) {
 			}
 		}
 	}
+	// Each output of a set operation is a column of its own, so two of
+	// one name are always ambiguous to ORDER BY — even 1 AS a, 1 AS a,
+	// as Postgres reports it.
 	keys, err := outputSortKeys(s.OrderBy, res.Cols,
 		"ORDER BY on a UNION must name an output column",
-		"ORDER BY on a UNION takes output columns or positions")
+		"ORDER BY on a UNION takes output columns or positions",
+		func(int, int) bool { return false })
 	if err != nil {
 		return nil, err
 	}
@@ -1832,7 +1907,8 @@ func (d *DB) execSelectDistinct(s *Select) (*Result, error) {
 		return nil, err
 	}
 	notInList := "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
-	keys, err := outputSortKeys(resolveQualifiedOrder(s, res.Cols), res.Cols, notInList, notInList)
+	keys, err := outputSortKeys(resolveQualifiedOrder(s, res.Cols), res.Cols, notInList, notInList,
+		distinctOutputsSame(s, res.Cols))
 	if err != nil {
 		return nil, err
 	}
@@ -1861,14 +1937,9 @@ func (d *DB) execSelectDistinct(s *Select) (*Result, error) {
 // stay unresolved: without per-column provenance the qualifier cannot
 // be validated, so bytdb errs on the strict side there.
 func resolveQualifiedOrder(s *Select, cols []string) []OrderItem {
-	// Binding name of a sole FROM table: its alias when present,
-	// else the table name. "" disables the single-table shortcuts.
-	singleFrom := ""
-	if len(s.From) == 1 && s.From[0].FuncArgs == nil {
-		if singleFrom = s.From[0].Alias; singleFrom == "" {
-			singleFrom = s.From[0].Table
-		}
-	}
+	// Binding name of a sole FROM table; "" disables the single-table
+	// shortcuts.
+	singleFrom := soleFromBinding(s)
 	itemsAligned := !s.Star && len(s.Items) == len(cols)
 	order := slices.Clone(s.OrderBy)
 	for idx, o := range order {
@@ -1905,13 +1976,58 @@ func resolveQualifiedOrder(s *Select, cols []string) []OrderItem {
 	return order
 }
 
+// soleFromBinding is the binding name of a query's only FROM table —
+// its alias when present, else the table name — or "" when FROM is not
+// exactly one table.
+func soleFromBinding(s *Select) string {
+	if len(s.From) != 1 || s.From[0].FuncArgs != nil {
+		return ""
+	}
+	if s.From[0].Alias != "" {
+		return s.From[0].Alias
+	}
+	return s.From[0].Table
+}
+
+// distinctOutputsSame is outputSortKeys' ambiguity test for SELECT
+// DISTINCT, which sorts already-projected rows and so has no scope to
+// resolve columns with. Outputs are compared through their select
+// items: two plain columns of one name are the same column when their
+// qualifiers agree or can only mean the sole FROM table (age and u.age
+// over FROM users u); anything else compares structurally
+// (sameItemExpr). Star shapes (SELECT DISTINCT *, t.*) have no item per
+// output, and two outputs of one name there are different columns —
+// a join's two id columns — so they never agree.
+func distinctOutputsSame(s *Select, cols []string) func(i, j int) bool {
+	aligned := !s.Star && len(s.Items) == len(cols) &&
+		!slices.ContainsFunc(s.Items, func(it SelectItem) bool { return it.Star })
+	if !aligned {
+		return func(int, int) bool { return false }
+	}
+	single := soleFromBinding(s)
+	plain := func(it SelectItem) bool { return it.Ex == nil && !it.IsLit && it.Agg == AggNone }
+	// binds reports whether a qualifier can denote the sole FROM table.
+	binds := func(table string) bool { return table == "" || (single != "" && table == single) }
+	return func(i, j int) bool {
+		a, b := s.Items[i], s.Items[j]
+		if plain(a) && plain(b) && a.Col.Name == b.Col.Name &&
+			(a.Col.Table == b.Col.Table || (binds(a.Col.Table) && binds(b.Col.Table))) {
+			return true
+		}
+		ea, errA := aggItemExpr(a)
+		eb, errB := aggItemExpr(b)
+		return errA == nil && errB == nil && sameItemExpr(ea, eb)
+	}
+}
+
 // outputSortKeys resolves ORDER BY items against a materialized
 // result's output columns: select-list positions (ORDER BY n) or bare
 // output column names. Anything richer — expressions, aggregates,
 // qualified names — has nothing to resolve against once rows are
 // projected, and errors with the caller's wording (errName for an
-// unmatched bare name, errShape for the rest).
-func outputSortKeys(order []OrderItem, cols []string, errName, errShape string) ([]sortKey, error) {
+// unmatched bare name, errShape for the rest). A name several outputs
+// carry is resolved by outputByName, with same as its ambiguity test.
+func outputSortKeys(order []OrderItem, cols []string, errName, errShape string, same func(i, j int) bool) ([]sortKey, error) {
 	var keys []sortKey
 	for _, o := range order {
 		switch {
@@ -1926,12 +2042,9 @@ func outputSortKeys(order []OrderItem, cols []string, errName, errShape string) 
 			}
 			keys = append(keys, sortKey{int(n - 1), o.Desc, o.Nulls})
 		case o.Ex == nil && o.Agg == AggNone && o.Col.Table == "":
-			found := -1
-			for i, c := range cols {
-				if c == o.Col.Name {
-					found = i
-					break
-				}
+			found, err := outputByName("ORDER BY", cols, o.Col.Name, same)
+			if err != nil {
+				return nil, err
 			}
 			if found < 0 {
 				return nil, serr.New(errName, "column", o.Col.Name)

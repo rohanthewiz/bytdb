@@ -284,7 +284,7 @@ func (d *DB) execSelectWindow(s *Select) (*Result, error) {
 		if proj, exprs, err = projectSelect(sc, &s2, res); err != nil {
 			return err
 		}
-		if keys, exprs, err = buildSortKeys(sc, &s2, proj, exprs); err != nil {
+		if keys, exprs, err = buildSortKeys(sc, &s2, res.Cols, proj, exprs); err != nil {
 			return err
 		}
 		full = make([][]any, len(base))

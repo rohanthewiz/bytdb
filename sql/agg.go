@@ -687,17 +687,23 @@ func resolveAgg(sc *scope, s *Select, rowMode bool) (*aggQuery, error) {
 			ex = g.Ex
 		default:
 			ex = &ExCol{Col: g.Col}
-			// GROUP BY may name an output column by its alias, as in
-			// Postgres — where, unlike ORDER BY, an input column of the
-			// same name wins (deep-look D-52).
+			// GROUP BY may name an output column, as in Postgres —
+			// where, unlike ORDER BY, an input column of the same name
+			// wins (deep-look D-52). The output's name is its alias or
+			// the name it was given (group by upper for an unaliased
+			// upper(city), N-085); two different outputs of that name
+			// are Postgres's `GROUP BY "upper" is ambiguous`.
 			if g.Col.Table == "" {
 				if _, err := sc.resolve(g.Col); err != nil {
-					for _, it := range s.Items {
-						if it.As == g.Col.Name {
-							if ex, err = aggItemExpr(it); err != nil {
-								return nil, err
-							}
-							break
+					i, aerr := outputByName("GROUP BY", aggOutputNames(s), g.Col.Name, func(a, b int) bool {
+						return sameAggItem(sc, s.Items[a], s.Items[b])
+					})
+					if aerr != nil {
+						return nil, aerr
+					}
+					if i >= 0 {
+						if ex, err = aggItemExpr(s.Items[i]); err != nil {
+							return nil, err
 						}
 					}
 				}
@@ -753,11 +759,17 @@ func resolveAgg(sc *scope, s *Select, rowMode bool) (*aggQuery, error) {
 			q.sorts = append(q.sorts, aggSortKey{ex: q.outs[n-1], desc: o.Desc, nulls: o.Nulls})
 			continue
 		}
-		// A bare name matching an output alias sorts by that output.
+		// A bare name matching an output column's name — its alias or
+		// the name it was given (count for count(*), N-085) — sorts by
+		// that output, ahead of a FROM column of the same name.
 		if o.Ex == nil && o.Agg == AggNone && !o.Star && o.Col.Table == "" {
-			if i := slices.IndexFunc(s.Items, func(it SelectItem) bool {
-				return it.As == o.Col.Name
-			}); i >= 0 {
+			i, err := outputByName("ORDER BY", aggOutputNames(s), o.Col.Name, func(a, b int) bool {
+				return sameAggItem(sc, s.Items[a], s.Items[b])
+			})
+			if err != nil {
+				return nil, err
+			}
+			if i >= 0 {
 				q.sorts = append(q.sorts, aggSortKey{ex: q.outs[i], desc: o.Desc, nulls: o.Nulls})
 				continue
 			}
@@ -1182,22 +1194,58 @@ func havingToExpr(b BoolExpr) (Expr, error) {
 // bare function name.
 func (q *aggQuery) resultCols(s *Select, res *Result) {
 	for i, it := range s.Items {
-		name := it.As
-		if name == "" {
-			switch {
-			case it.Agg != AggNone:
-				name = it.Agg.name()
-			case it.IsLit:
-				name = it.LitName
-			case it.Ex != nil:
-				name = exprName(it.Ex)
-			default:
-				name = it.Col.Name
-			}
-		}
-		res.Cols = append(res.Cols, name)
+		res.Cols = append(res.Cols, aggOutputName(it))
 		res.Types = append(res.Types, exprType(q.sc, q.outs[i]))
 	}
+}
+
+// aggOutputName is the name an aggregate query's select item gives its
+// output column (see resultCols for the rule). ORDER BY and GROUP BY
+// resolve bare names against it in resolveAgg — before resultCols has
+// run — so the rule lives in one place and the name a client sees is
+// the name those clauses match.
+func aggOutputName(it SelectItem) string {
+	if it.As != "" {
+		return it.As
+	}
+	switch {
+	case it.Agg != AggNone:
+		return it.Agg.name()
+	case it.IsLit:
+		return it.LitName
+	case it.Ex != nil:
+		return exprName(it.Ex)
+	}
+	return it.Col.Name
+}
+
+// aggOutputNames lists aggOutputName for every select item, aligned
+// with s.Items (an aggregate query has no * expansion).
+func aggOutputNames(s *Select) []string {
+	names := make([]string, len(s.Items))
+	for i, it := range s.Items {
+		names[i] = aggOutputName(it)
+	}
+	return names
+}
+
+// sameAggItem reports whether two select items of an aggregate query
+// are the same expression, for outputByName's ambiguity test: by
+// canonical key first (city and users.city agree), then structurally,
+// since exprKey renders every aggregate uniquely and two count(*)
+// items would otherwise look different.
+func sameAggItem(sc *scope, a, b SelectItem) bool {
+	ea, errA := aggItemExpr(a)
+	eb, errB := aggItemExpr(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	ka, errA := exprKey(sc, ea)
+	kb, errB := exprKey(sc, eb)
+	if errA == nil && errB == nil && ka == kb {
+		return true
+	}
+	return sameItemExpr(ea, eb)
 }
 
 // group is one group's key values and accumulator states.

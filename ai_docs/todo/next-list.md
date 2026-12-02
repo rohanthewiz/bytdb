@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-087
+**Next ID:** N-088
 
 ## Open
 
@@ -110,22 +110,6 @@ and N-049 are closed.
   accept `""` to take `unnest(array[…])`. Typing both as text[] is the
   fix, minding N-079 (non-text elements). Found while testing N-077.
 
-- **N-085** · raised `2026-1202-0203-n075-pg-aggregate-column-names` · value low
-  **ORDER BY doesn't resolve implicit output names.** ORDER BY matches an
-  output column only by its explicit `AS` alias. Postgres also matches the
-  name a column gets without one. `select upper(city) from users order by
-  upper`, `select age+1 from users order by "?column?"`, `select city,
-  sum(age+0) ... group by city order by sum` and `select count(*) ...
-  order by count` are all `column "…" does not exist` here; PG17 sorts by
-  the output column (checked live in `bytdb-pg17`). This predates N-075,
-  but N-075 makes it easier to hit: `count`/`sum` are now the names a
-  Postgres user would write in ORDER BY. The fix is in
-  `outputSortKeys`'s name lookup (and its aggregate counterpart): an
-  unqualified name matches an output name first, as SQL92 ORDER BY does,
-  before it falls back to an input column. A name shared by two outputs
-  is Postgres's 42702 `ORDER BY "min" is ambiguous`. Found while testing
-  N-075.
-
 - **N-086** · raised `2026-1202-0203-n075-pg-aggregate-column-names` · value low
   **CREATE VIEW accepts duplicate output column names.** `create view v
   as select min(age), min(name) from users` succeeds here, and `select
@@ -139,6 +123,31 @@ and N-049 are closed.
   Stored views are re-derived from their SQL at query time, so an
   existing duplicate-named view must keep opening; `WITH x(a, b)` and a
   view column list are how a caller renames. Found while testing N-075.
+
+- **N-087** · raised `2026-1202-PENDING-n085-n086-output-names` · value low
+  **Implicit column names still differ from Postgres in 61 corpus
+  statements, and difftest never compares names.** `sql/difftest`
+  compares rows and type OIDs, not `FieldDescription.Name`, which is why
+  N-075 went unseen. A temporary patch that compared names found 61
+  differing statements against PG17 (2026-12-02), in five groups:
+  (1) a cast or typed literal whose operand has no name takes the
+  type's name in Postgres (`1::bool` -> `bool`, `true::int` -> `int4`,
+  `interval '1 day'` -> `interval`, `'x'::text` -> `text`, `money '1'`,
+  `date '…'`, `::numeric(5,2)` -> `numeric`, `::bit(4)`, `::citext`,
+  `(d + interval '1 mon')::timestamptz` -> `timestamptz`); bytdb says
+  `?column?` (`exprName`'s `ExCast` case only passes through). This is
+  most of the 61. (2) A scalar subquery takes its single output's name
+  (`(select count(*) …)` -> `count`, `(select amt …)` -> `amt`); bytdb:
+  `?column?`. (3) An aliased function keeps the name it was written
+  with: `position(…)` (bytdb `strpos`), `every(b)` (bytdb `bool_and`),
+  `octet_length`/`bit_length` (bytdb `?column?`/`length`). (4) CASE
+  takes its ELSE result's name in Postgres (`case when … else n end` ->
+  `n`), and `IS [NOT] DISTINCT FROM`/`IS TRUE` are `?column?`; bytdb
+  says `case` for all of them (they lower to CASE). (5) Once the names
+  agree, difftest should compare them, so naming can't drift again.
+  This matters to clients that read columns by name. Implicit names also
+  now resolve in ORDER BY/GROUP BY (N-085), so a wrong name changes what
+  `order by interval` means. Found while closing N-085.
 
 ## Validate
 
@@ -277,6 +286,32 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-085** · raised `2026-1202-0203-n075-pg-aggregate-column-names` · closed
+  2026-12-02, `2026-1202-PENDING-n085-n086-output-names`. **ORDER BY (and GROUP BY) resolve implicit
+  output names.** The new `outputByName` (`sql/exec.go`) applies
+  Postgres's SQL92 rule (findTargetlistEntrySQL92): a bare name matches
+  every output column's name, the alias or the name the column was
+  given (`count`, `upper`, `?column?`, `n` for `n::text`). In ORDER BY
+  that match comes before FROM columns; GROUP BY keeps the FROM column
+  first (D-52). Several outputs of one name are 42702
+  `ORDER BY "x" is ambiguous` / `GROUP BY "x" is ambiguous` unless they
+  are the same expression (`age, age`, `age, users.age`, two
+  `count(*)`): `exprKey`, then structural equality for aggregates.
+  Wired into plain/window SELECT (`buildSortKeys`, replacing the
+  alias-only `aliasEntry`), aggregate SELECT (`resolveAgg`, with naming
+  now shared through `aggOutputName`), and DISTINCT and UNION
+  (`outputSortKeys`). Those two already matched implicit names but took
+  the first match. A UNION's outputs are always distinct; DISTINCT
+  compares items. Behaviour changes, all to PG17's answers:
+  `select n::text … order by n` sorts as text; `select name as age, age
+  … order by age` is now ambiguous (the alias used to win); `select
+  u.id … join … order by id` now works. Tests:
+  `sql/order_output_names_test.go` (28 statements, each answer taken
+  from PG17). The root and pgwire suites, difftest against PG17,
+  staticcheck v0.8.2 and `/verify` (simple and extended protocol, 42702
+  on the wire) all pass. Raised N-087 (implicit names that still
+  differ, and difftest not comparing names).
 
 - **N-075** · raised `2026-1129-0033-n071-with-values-run-wrap` · closed
   2026-12-02, `2026-1202-0203-n075-pg-aggregate-column-names`. **Aggregate columns
