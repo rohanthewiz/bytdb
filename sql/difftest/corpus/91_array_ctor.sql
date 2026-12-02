@@ -38,8 +38,7 @@ select array[date '2024-03-05', timestamptz '2024-03-05 10:00+00'];
 select array[1, 2.5], array[1.50::numeric, 2::float8];
 -- @notype
 select array[d, ts] from arr;
--- NULLs and all-untyped arrays stay text.
--- @notype
+-- NULLs and all-untyped arrays are text[], as in Postgres (N-084).
 select array[null, null], array['a b', 'c'];
 -- No common type: Postgres's wording, SQLSTATE 42804.
 -- @error 42804

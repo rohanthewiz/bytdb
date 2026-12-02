@@ -2477,6 +2477,10 @@ func exprType(sc *scope, e Expr) bytdb.ColType {
 		if n.Typ != "" {
 			return n.Typ
 		}
+	case *ExArray:
+		// ARRAY[...] is text[], bytdb's one array type (N-084); its
+		// elements' own type lives in ExArray.Types.
+		return bytdb.TTextArray
 	case *ExCol:
 		if ord, err := sc.resolve(n.Col); err == nil {
 			return sc.column(ord).Type
@@ -2695,6 +2699,9 @@ func branchType(sc *scope, es []Expr) bytdb.ColType {
 }
 
 var funcTypes = map[string]bytdb.ColType{
+	// ARRAY(SELECT ...) parses as a call of "array" (funcCall) and is
+	// text[], bytdb's one array type (N-084).
+	"array":                      bytdb.TTextArray,
 	"pg_table_is_visible":        bytdb.TBool,
 	"pg_function_is_visible":     bytdb.TBool,
 	"pg_type_is_visible":         bytdb.TBool,

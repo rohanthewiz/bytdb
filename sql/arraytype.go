@@ -45,8 +45,9 @@ package sql
 //     refused up front with Postgres's wording and SQLSTATE 42804:
 //     "ARRAY types bigint and boolean cannot be matched".
 //
-// The constructor's own type stays undetermined ("") in the pass; that
-// is N-084 (it should be text[]). Inside op ANY(ARRAY[...]) none of
+// The constructor itself types as text[] (N-084), as does ARRAY(SELECT
+// ...): bytdb's one array type, whatever the elements (Postgres's would
+// be integer[] for ARRAY[1]). Inside op ANY(ARRAY[...]) none of
 // this applies: typer.anyAll types those elements against the left
 // operand, and evaluation compares the raw values, never the text.
 
@@ -117,10 +118,12 @@ func (t *typer) array(n *ExArray, ts *tscope) (Expr, bytdb.ColType, error) {
 	if !slices.ContainsFunc(types, func(t bytdb.ColType) bool { return t != "" }) {
 		types = nil
 	}
+	// The constructor itself is text[], bytdb's one array type (N-084),
+	// whatever its elements; their type is in Types.
 	if !copied && slices.Equal(types, n.Types) {
-		return n, "", nil
+		return n, bytdb.TTextArray, nil
 	}
-	return &ExArray{Elems: elems, Types: types}, "", nil
+	return &ExArray{Elems: elems, Types: types}, bytdb.TTextArray, nil
 }
 
 // arrayElemType resolves the elements' static types to the array's

@@ -69,8 +69,7 @@ select x, unnest(regexp_split_to_array(x, ',')) from (values ('a,b'),(''),(null)
 select id, unnest(tags) from srf;
 -- @ordered
 select n, generate_series(1, n) as s from srf order by n desc, s limit 3;
--- ARRAY(SELECT ...) is described as text, not text[] (predates N-077).
--- @notype
+-- ARRAY(SELECT ...) of text is text[] (N-084).
 select array(select unnest(array['b','a']) order by 1);
 select 1 where 2 in (select generate_series(1, 3));
 with s as (select generate_series(1, 3) g) select sum(g) from s;

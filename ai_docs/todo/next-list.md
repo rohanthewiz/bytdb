@@ -89,23 +89,6 @@ and N-049 are closed.
   instead of holding it. Workarounds are in docs/gotchas.md. No
   consumer has asked.
 
-- **N-084** · raised `2026-1202-0152-n077-set-returning-functions` · value low
-  **ARRAY expressions have no static type in the typing pass.**
-  `typer.expr` returns `""` for `ARRAY[…]`, and `ARRAY(SELECT …)` is
-  described as text (OID 25) where Postgres says text[] (1009);
-  `corpus/90_srf.sql` marks it `@notype`. A call with such an argument
-  prints an empty type in its error (`function unnest(, ) does not
-  exist`, Postgres: `unnest(text[], text[])`), and `unnestTyp` has to
-  accept `""` to take `unnest(array[…])`. Typing both as text[] is the
-  fix, minding N-079 (non-text elements). Found while testing N-077.
-  N-079 (closed 2026-12-02) already resolves ARRAY[…]'s element type in
-  `typer.array` (`sql/arraytype.go`) and records it per element in
-  `ExArray.Types`; `typer.array` still returns `""` for the constructor
-  itself, which is the part left here. N-088 (closed 2026-12-02) tells
-  array `||` from text `||` by recognizing the two constructors by
-  shape (`arrayOperand`, `sql/arrayconcat.go`); typing them text[]
-  would let that shape check go.
-
 - **N-097** · raised `2026-1202-1235-n093-builtin-catalog` · value low
   **No array subscripts.** `a[i]` parses and then fails with `array
   subscripts are not supported`, for text[] (1-based) as for the
@@ -252,6 +235,22 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-084** · raised `2026-1202-0152-n077-set-returning-functions` · closed
+  2026-12-02, `2026-1202-1301-n087-n084-n080-names-arrays-ts`. **ARRAY expressions
+  had no static type in the typing pass.** `typer.array` and `exprType`
+  now type `ARRAY[…]` as text[], and `funcTypes["array"]` does the same
+  for `ARRAY(SELECT …)`, which used to describe as text (OID 25). Both
+  are OID 1009 on the wire now. Errors print the type
+  (`function unnest(text[], text[]) does not exist`), `length(array[…])`
+  is refused as in Postgres, and `pg_typeof` says text[]. Constructors of
+  text, NULL and untyped elements now match PG17's type exactly, so two
+  corpus `@notype` marks went (90_srf, 91_array_ctor). Non-text element
+  types stay `@notype`, because Postgres says integer[], date[] and so
+  on; docs/gotchas.md says so. `unnestTyp` still accepts `""` for
+  untyped trees, and `arrayOperand`'s shape check was left in place
+  (it is now redundant with the type check, and harmless). Tests:
+  `TestArrayConstructorType`; checked over the wire.
 
 - **N-087** · raised `2026-1202-0216-n085-n086-output-names` · closed
   2026-12-02, `2026-1202-1301-n087-n084-n080-names-arrays-ts`. **Implicit column

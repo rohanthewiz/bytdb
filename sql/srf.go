@@ -741,9 +741,9 @@ func registerSetFuncs(lib map[string]*scalarFunc) {
 
 // unnestTyp: bytdb's one array type, text[], unnests to text. An
 // untyped literal could be any array type, which Postgres calls
-// ambiguous. An argument with no static type ("") is accepted: the
-// typing pass leaves ARRAY[...] untyped (it is text[] at run time), and
-// evaluation refuses a value that is not an array.
+// ambiguous. An argument with no static type ("") is accepted for a
+// tree the typing pass did not type (ARRAY[...] itself is text[] since
+// N-084); evaluation refuses a value that is not an array.
 func unnestTyp(f *funcCall) (bytdb.ColType, error) {
 	// The arity is checked before typ on the typing pass, but not when a
 	// result type is recomputed statically (scalarFunc.resultType).

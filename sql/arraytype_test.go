@@ -5,6 +5,7 @@ package sql
 // one common type. See arraytype.go.
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -225,5 +226,49 @@ func TestArrayLengthType(t *testing.T) {
 	res := exec(t, d, `select array_length(array['a', 'b'], 1)`)
 	if res.Types[0] != bytdb.TInt || res.Rows[0][0] != int64(2) {
 		t.Errorf("array_length: %v %v", res.Types, res.Rows)
+	}
+}
+
+// TestArrayConstructorType: ARRAY[...] and ARRAY(SELECT ...) type as
+// text[], bytdb's one array type (N-084). ARRAY(SELECT ...) was
+// described as text, and ARRAY[...] had no static type, so a call
+// printed an empty type in its error: function unnest(, ) does not
+// exist.
+func TestArrayConstructorType(t *testing.T) {
+	d := openDB(t)
+	exec(t, d, `create table at (id int primary key, s text)`)
+	exec(t, d, `insert into at values (1, 'a')`)
+	for _, q := range []string{
+		`select array[1, 2]`, `select array['a']`, `select array[null]`,
+		`select array(select s from at)`, `select array(select id from at)`,
+		`select array[1] || 2`, `select case when true then array[1] else '{2}' end`,
+	} {
+		res := exec(t, d, q)
+		if res.Types[0] != bytdb.TTextArray {
+			t.Errorf("%s: Exec type %s, want text[]", q, res.Types[0])
+		}
+		st, err := d.Prepare(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := st.Describe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Types[0] != bytdb.TTextArray {
+			t.Errorf("%s: Describe type %s, want text[]", q, info.Types[0])
+		}
+	}
+	res := exec(t, d, `select pg_typeof(array[1]), pg_typeof(array(select s from at))`)
+	if !reflect.DeepEqual(res.Rows, [][]any{{"text[]", "text[]"}}) {
+		t.Errorf("pg_typeof: %v", res.Rows)
+	}
+	for q, want := range map[string]string{
+		`select unnest(array[1], array[2])`: "function unnest(text[], text[]) does not exist",
+		`select length(array['a'])`:         "function length(text[]) does not exist",
+	} {
+		if _, err := d.Exec(q); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", q, err, want)
+		}
 	}
 }
