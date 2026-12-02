@@ -582,6 +582,12 @@ func typedLitText(v any, t bytdb.ColType) (string, bool) {
 			return "", false
 		}
 		txt = strings.ReplaceAll(string(c), "'", "''")
+	case bytdb.TJSONB:
+		j, ok := v.(bytdb.JSONB)
+		if !ok {
+			return "", false
+		}
+		txt = strings.ReplaceAll(bytdb.FormatJSONB(string(j)), "'", "''")
 	case bytdb.TBit, bytdb.TVarBit:
 		b, ok := v.(string)
 		if !ok {
@@ -614,6 +620,8 @@ func placeholderVal(t bytdb.ColType) any {
 		return bytdb.Interval{}
 	case bytdb.TCIText:
 		return bytdb.CIText("")
+	case bytdb.TJSONB:
+		return bytdb.JSONB("")
 	}
 	return ""
 }
@@ -884,6 +892,10 @@ func litText(v any) string {
 		return "NULL"
 	case string:
 		return "'" + strings.ReplaceAll(t, "'", "''") + "'"
+	case bytdb.JSONB:
+		// The canonical text a predicate compares with (EXPLAIN printed
+		// it this way when a jsonb was a plain string).
+		return "'" + strings.ReplaceAll(string(t), "'", "''") + "'"
 	case int64:
 		return strconv.FormatInt(t, 10)
 	case float64:

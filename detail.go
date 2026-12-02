@@ -65,6 +65,8 @@ func ValueOutText(v any, t ColType) string {
 		return x // text, varchar, text[] and bit strings hold their text
 	case CIText:
 		return string(x)
+	case JSONB:
+		return FormatJSONB(string(x)) // jsonb_out's form, numbers as written
 	case []byte:
 		if t == TUUID && len(x) == 16 {
 			return FormatUUID(x)

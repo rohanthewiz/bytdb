@@ -597,18 +597,22 @@ func CanonTextArray(s string) (string, error) {
 
 // --- jsonb ---
 //
-// TJSONB follows the TTextArray playbook: the runtime value is a
-// string, the canonical rendering of the JSON document, and every
-// write path canonicalizes through CanonJSONB so plain string
-// comparison implements jsonb document equality — whitespace and
-// object key order vanish, the last duplicate key wins.
+// TJSONB started on the TTextArray playbook: the runtime value is the
+// canonical rendering of the JSON document, and every write path
+// canonicalizes through CanonJSONB — whitespace and object key order
+// vanish, the last duplicate key wins. The value is a JSONB (package
+// jsonb) rather than a plain string since N-099, because the
+// canonical text keeps each number as written and Postgres compares
+// jsonb numbers by value: JSONB's comparison, hash and key form
+// (JSONB.Key) read the numbers in one spelling per value, so
+// '{"a":1.0}' = '{"a":1}' while the stored text keeps 1.0.
 //
 // Canonical form is Go's encoding/json compact rendering with object
 // keys sorted lexically. What matters is that this engine has exactly
-// one spelling per document. Postgres prints jsonb differently (spaces,
-// keys length-first, numbers as numeric), and clients see that form:
-// AppendJSONB renders it at every output boundary (jsonb_out.go, N-098)
-// while the stored, compared and indexed text stays this one.
+// one spelling per document, numbers aside. Postgres prints jsonb
+// differently (spaces, keys length-first, numbers as numeric), and
+// clients see that form: AppendJSONB renders it at every output
+// boundary (jsonb_out.go, N-098) while the stored text stays this one.
 
 // CanonJSONB validates JSON text and re-renders it canonically.
 // Numbers pass through as their source text (json.Number), not

@@ -1546,6 +1546,8 @@ func textOf(v any) string {
 		return x
 	case bytdb.CIText:
 		return string(x)
+	case bytdb.JSONB:
+		return bytdb.FormatJSONB(string(x)) // jsonb's output form, as ::text gives
 	case int64:
 		return strconv.FormatInt(x, 10)
 	case float64:

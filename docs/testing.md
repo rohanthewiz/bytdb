@@ -69,6 +69,7 @@ The 11 fuzz targets, by layer:
 | `FuzzOpenEncryptedFile` | malformed encrypted logs fail cleanly, never crash or mis-decrypt |
 | `FuzzJSONBCanon` | jsonb canonicalization is stable and round-trips |
 | `FuzzFormatJSONB` | the single-pass jsonb output renderer agrees with a decode-and-re-encode reference |
+| `FuzzKey` (package jsonb) | two JSON numbers have equal jsonb keys exactly when `big.Rat` says they are equal, and every key is a JSON number of the same value that is its own key |
 | `FuzzTextArrayCanon` | text[] array-literal canonicalization round-trips |
 | `FuzzTimestampRoundTrip` | timestamp codec round-trips across text/binary/key encodings |
 | `FuzzUUIDRoundTrip` | uuid codec round-trips across text/binary/key encodings |

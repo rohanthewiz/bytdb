@@ -198,6 +198,7 @@ jobs:
           - { dir: ".", pkg: ".", target: FuzzUUIDRoundTrip }
           - { dir: ".", pkg: "./tuple", target: FuzzTupleRoundTrip }
           - { dir: ".", pkg: "./tuple", target: FuzzTupleOrder }
+          - { dir: ".", pkg: "./jsonb", target: FuzzKey }
           - { dir: ".", pkg: "./sql", target: FuzzParse }
           - { dir: ".", pkg: "./sql", target: FuzzExec }
           - { dir: "pgwire", pkg: ".", target: FuzzMessageParse }

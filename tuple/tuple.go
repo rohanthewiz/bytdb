@@ -6,7 +6,7 @@
 //
 // Supported element types (after normalization): nil (NULL), bool,
 // int64, float64, string, []byte, decimal.Decimal, interval.Interval,
-// citext.Text.
+// citext.Text, jsonb.Doc.
 // Inputs of any Go integer width are
 // normalized to int64, float32 to float64. Every NaN normalizes to one
 // canonical NaN, which sorts above +Inf (Postgres's order: NaN is
@@ -20,7 +20,8 @@
 // byte an earlier version wrote.
 //
 // Elements of different types order by type tag: NULL < false < true <
-// ints < floats < bytes < strings < decimals < intervals < citexts.
+// ints < floats < bytes < strings < decimals < intervals < citexts
+// (a jsonb.Doc ranks as a string: see tagString).
 // Within a typed
 // column only one tag
 // ever appears, so cross-type order only matters for NULL, which sorts
@@ -39,17 +40,34 @@ import (
 	"github.com/rohanthewiz/bytdb/citext"
 	"github.com/rohanthewiz/bytdb/decimal"
 	"github.com/rohanthewiz/bytdb/interval"
+	"github.com/rohanthewiz/bytdb/jsonb"
 	"github.com/rohanthewiz/serr"
 )
 
 // Type tags. Never renumber: encodings are persistent.
 const (
-	tagNull   byte = 0x01
-	tagFalse  byte = 0x02
-	tagTrue   byte = 0x03
-	tagInt    byte = 0x04
-	tagFloat  byte = 0x05
-	tagBytes  byte = 0x06
+	tagNull  byte = 0x01
+	tagFalse byte = 0x02
+	tagTrue  byte = 0x03
+	tagInt   byte = 0x04
+	tagFloat byte = 0x05
+	tagBytes byte = 0x06
+	// tagString also carries jsonb (N-099), in two forms like citext's
+	// but under the one tag. A key (Append) holds jsonb.Doc.Key, the
+	// document with its numbers in one spelling per value, so
+	// '{"a":1.0}' and '{"a":1}' are one key; a stored value
+	// (AppendValue) holds the text as written. jsonb was a plain string
+	// before N-099, encoded under this tag as written, and keeping the
+	// tag is what lets those bytes read unchanged: every stored jsonb
+	// value, and every key of a document already in key form (most
+	// are), is byte for byte what it was. Only keys of documents with
+	// numbers like 1.0 or 1e3 differ, and Open rewrites those once
+	// (bytdb's descriptor format version 2). Both forms decode to a
+	// plain string; the caller, which knows the column is jsonb, makes
+	// it a jsonb.Doc (DecodeOneJSONB). A key decodes to its Key text,
+	// whose Key is itself, which is all an index entry's primary key
+	// needs; a primary-key column's own text comes from the row value,
+	// where it is written too.
 	tagString byte = 0x07
 	// Decimals (N-048) have two forms sharing one body, the way float
 	// keys collapse -0 while stored floats keep it. A key (Append)
@@ -194,6 +212,16 @@ func appendVals(buf []byte, mask byte, vals []any, keepNegZero bool) ([]byte, er
 				buf = appendEscaped(append(buf, tagCITextAsIs^mask), mask, []byte(ct))
 			} else {
 				buf = appendEscaped(append(buf, tagCIText^mask), mask, []byte(ct.Fold()))
+			}
+			continue
+		}
+		if jd, ok := v.(jsonb.Doc); ok {
+			// A stored jsonb keeps its numbers as written, a key holds
+			// one spelling per value; both under tagString (see there).
+			if keepNegZero {
+				buf = appendEscaped(append(buf, tagString^mask), mask, []byte(jd))
+			} else {
+				buf = appendEscaped(append(buf, tagString^mask), mask, []byte(jd.Key()))
 			}
 			continue
 		}
@@ -512,6 +540,29 @@ func Decode(data []byte) ([]any, error) {
 	return out, nil
 }
 
+// DecodeOneJSONB is DecodeOne for an element of a jsonb column: a
+// string element (either jsonb form, see tagString) decodes to a
+// jsonb.Doc, boxed once. Anything else (NULL) decodes as DecodeOne
+// would. Converting DecodeOne's string afterwards would box the value a
+// second time, an allocation per jsonb value read.
+func DecodeOneJSONB(data []byte, desc bool) (v any, rest []byte, err error) {
+	if len(data) == 0 {
+		return nil, nil, serr.New("tuple: empty input")
+	}
+	var mask byte
+	if desc {
+		mask = 0xFF
+	}
+	if data[0]^mask != tagString {
+		return decodeOne(data, mask)
+	}
+	str, rest, err := unescapeString(data[1:], mask)
+	if err != nil {
+		return nil, nil, err
+	}
+	return jsonb.Doc(str), rest, nil
+}
+
 // DecodeOne decodes the first element of data — encoded ascending, or
 // descending (AppendDesc) when desc is true — returning the value and
 // the remaining bytes. Callers that mix directions within one key
@@ -776,6 +827,9 @@ func compareValues(av, bv any) int {
 	case []byte:
 		return bytes.Compare(t, b.([]byte))
 	case string:
+		if o, ok := b.(jsonb.Doc); ok { // the mirror of the jsonb.Doc case
+			return cmp.Compare(t, o.Key())
+		}
 		return cmp.Compare(t, b.(string))
 	case decimal.Decimal:
 		return t.Cmp(b.(decimal.Decimal))
@@ -783,6 +837,16 @@ func compareValues(av, bv any) int {
 		return t.Cmp(b.(interval.Interval)) // by span, as the key encodes
 	case citext.Text:
 		return t.Cmp(b.(citext.Text)) // by lowercase form, as the key encodes
+	case jsonb.Doc:
+		// By Key, as the key encodes. A jsonb ranks as a string, so the
+		// other side may be a plain string (a jsonb key decoded without
+		// its column type, which is Key text already); it compares as
+		// itself, as it encodes, so Compare keeps agreeing with byte
+		// order.
+		if o, ok := b.(jsonb.Doc); ok {
+			return t.Cmp(o)
+		}
+		return cmp.Compare(t.Key(), b.(string))
 	}
 	return 0 // nil, false, true carry their value in the rank
 }
@@ -802,7 +866,7 @@ func rank(v any) int {
 		return int(tagFloat)
 	case []byte:
 		return int(tagBytes)
-	case string:
+	case string, jsonb.Doc:
 		return int(tagString)
 	case decimal.Decimal:
 		return int(tagDecimal)
@@ -817,7 +881,7 @@ func rank(v any) int {
 // normalize maps supported inputs onto the canonical element types.
 func normalize(v any) (any, error) {
 	switch t := v.(type) {
-	case nil, bool, int64, string, []byte, decimal.Decimal, interval.Interval, citext.Text:
+	case nil, bool, int64, string, []byte, decimal.Decimal, interval.Interval, citext.Text, jsonb.Doc:
 		return t, nil
 	case int:
 		return int64(t), nil

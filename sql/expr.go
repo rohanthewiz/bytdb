@@ -1259,6 +1259,8 @@ func valText(v any) string {
 		return x.String()
 	case bytdb.CIText:
 		return string(x)
+	case bytdb.JSONB:
+		return string(x) // the stored text; typedText gives jsonb's output form
 	case bool:
 		if x {
 			return "true"
@@ -1293,12 +1295,17 @@ func typedText(v any, t bytdb.ColType) string {
 			return bytdb.FormatMoney(x)
 		}
 	case bytdb.TJSONB:
-		// The runtime value is the canonical compact text; its text
+		// The runtime value is the canonical compact text (a JSONB); its text
 		// form is Postgres's jsonb output, {"a": 1, "bb": 2} (N-098).
 		// This is the one rendering behind jsonb::text, assignment of
 		// a jsonb to a text column, concat/format arguments and array
-		// elements.
-		if x, ok := v.(string); ok {
+		// elements. The value is a JSONB; a plain string can still meet
+		// a jsonb-typed position where the typing pass left a value
+		// untyped.
+		switch x := v.(type) {
+		case bytdb.JSONB:
+			return bytdb.FormatJSONB(string(x))
+		case string:
 			return bytdb.FormatJSONB(x)
 		}
 	}
@@ -1561,13 +1568,16 @@ func castVal(env *exEnv, v any, typ string) (any, error) {
 		}
 	case "json", "jsonb":
 		// '{"a":1}'::jsonb validates and canonicalizes — the jsonb
-		// value IS its canonical text (see bytdb.TJSONB), so the cast
-		// is a parse+re-render, exactly like ::text[].
+		// value is its canonical text as a JSONB (see bytdb.TJSONB), so
+		// the cast is a parse+re-render, exactly like ::text[]. A JSONB
+		// is canonical already: jsonb::jsonb is the identity.
 		switch x := v.(type) {
 		case nil:
 			return nil, nil
+		case bytdb.JSONB:
+			return x, nil
 		case string:
-			return bytdb.CanonJSONB(x)
+			return canonJSONBVal(x)
 		}
 	}
 	if isNumericCast(typ) {

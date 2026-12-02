@@ -33,6 +33,7 @@ import (
 	"github.com/rohanthewiz/bytdb/citext"
 	"github.com/rohanthewiz/bytdb/decimal"
 	"github.com/rohanthewiz/bytdb/interval"
+	"github.com/rohanthewiz/bytdb/jsonb"
 	"github.com/rohanthewiz/bytdb/tuple"
 	"github.com/rohanthewiz/serr"
 )
@@ -74,14 +75,17 @@ const (
 	// One dimension, text elements only — enough for the tag/category
 	// columns arrays are used for, without a new tuple encoding.
 	TTextArray ColType = "text_array"
-	// TJSONB also rides on a string runtime representation: the
-	// canonical re-rendering of the JSON document (see CanonJSONB in
-	// types.go). Every write path canonicalizes, so '=' is document
-	// equality the way jsonb defines it (whitespace and key order
-	// don't matter, last duplicate key wins) — again with no new
-	// tuple encoding. Ordering (ORDER BY, index keys) is bytewise on
-	// the canonical text, not Postgres's jsonb type ordering; jsonb
-	// columns are for storage and equality, not range scans.
+	// TJSONB's runtime value is JSONB (package jsonb): the canonical
+	// re-rendering of the JSON document (see CanonJSONB in types.go),
+	// numbers kept as written. Every write path canonicalizes, so
+	// whitespace and key order don't matter and the last duplicate key
+	// wins; the value's own comparison then treats numbers as numerics,
+	// as Postgres does ('1.0'::jsonb = '1'::jsonb, N-099). Its tuple
+	// encoding follows citext's split under the string tag: keys hold
+	// the numbers in one spelling per value, stored values the text as
+	// written. Ordering (ORDER BY, index keys) is bytewise on that key
+	// text, not Postgres's jsonb type ordering; jsonb columns are for
+	// storage and equality, not range scans.
 	TJSONB ColType = "jsonb"
 	// TNumeric is Postgres's exact numeric / decimal (N-048). Unlike the
 	// types above it has its own runtime representation, Decimal, and
@@ -124,6 +128,15 @@ const (
 // or []byte; Row.String returns its text.
 type CIText = citext.Text
 
+// JSONB is the runtime value of a TJSONB column (see package jsonb): the
+// document's canonical text, numbers as written, compared as Postgres
+// compares jsonb (numbers by value, so 1.0 = 1). Insert accepts it, a
+// string or []byte of JSON text, and canonicalizes any of them; query
+// results carry it (before N-099 they carried a plain string), and
+// Row.String returns its text. FormatJSONB renders Postgres's printed
+// form.
+type JSONB = jsonb.Doc
+
 // CITextOID is the pg_type oid bytdb gives citext. Postgres assigns the
 // extension type's oid when CREATE EXTENSION runs, so no fixed value
 // exists to copy; clients look citext up by name. This one sits below
@@ -153,10 +166,12 @@ var (
 
 // keyLossy reports whether a type's key encoding drops part of the
 // value — numeric's display scale, interval's split into fields,
-// citext's case — so a
+// citext's case, jsonb's number spellings — so a
 // primary-key column of the type is also written into the row value,
 // where decodeRow reads the value as written.
-func keyLossy(t ColType) bool { return t == TNumeric || t == TInterval || t == TCIText }
+func keyLossy(t ColType) bool {
+	return t == TNumeric || t == TInterval || t == TCIText || t == TJSONB
+}
 
 // Decimal is the runtime value of a TNumeric column: an exact decimal
 // with a display scale (see package decimal). Insert accepts it, any Go
@@ -271,12 +286,55 @@ type FKDesc struct {
 // it through this constraint.
 const FKCascade = "cascade"
 
-// descFormatVersion is the version stamped into every descriptor this
-// build writes. Bump it when the persisted layout changes in a way an
-// older reader would misinterpret; Open refuses descriptors from the
-// future with a clear error instead of misreading them. Descriptors
-// written before versioning carry 0 and read as current.
-const descFormatVersion = 1
+// descFormatVersion is the newest descriptor version this build reads.
+// A descriptor is stamped with the oldest version that reads its table
+// correctly (descVersionFor), so a layout change bumps only the tables
+// it touches; Open refuses descriptors from the future with a clear
+// error instead of misreading them. Descriptors written before
+// versioning carry 0 and read as 1.
+//
+//	1  the original layout
+//	2  jsonb in a key (N-099): a primary key or index over a jsonb
+//	   column holds each document with its numbers in one spelling per
+//	   value ({"a":1.0} and {"a":1} are one key). An older build would
+//	   look such documents up by their text as written, miss, and admit
+//	   a duplicate, so it must not open the table. Open upgrades a table
+//	   stamped 0 or 1 that has jsonb in a key by rewriting the keys that
+//	   changed (migrateJSONBKeys).
+const descFormatVersion = 2
+
+// descVersionBase is the version of every descriptor no later layout
+// change touches (see descFormatVersion); sequence descriptors carry it
+// too.
+const descVersionBase = 1
+
+// descVersionJSONBKeys is the version a table with jsonb in a key
+// needs (see descFormatVersion).
+const descVersionJSONBKeys = 2
+
+// descVersionFor is the descriptor version desc is stamped with: the
+// oldest layout that reads it correctly.
+func descVersionFor(desc *TableDesc) uint32 {
+	if desc.hasJSONBKey() {
+		return descVersionJSONBKeys
+	}
+	return descVersionBase
+}
+
+// hasJSONBKey reports whether a jsonb column is part of the primary
+// key or of any index.
+func (d *TableDesc) hasJSONBKey() bool {
+	isJ := func(ord int) bool { return ord >= 0 && ord < len(d.Columns) && d.Columns[ord].Type == TJSONB }
+	if slices.ContainsFunc(d.PKCols, isJ) {
+		return true
+	}
+	for i := range d.Indexes {
+		if slices.ContainsFunc(d.Indexes[i].Cols, isJ) {
+			return true
+		}
+	}
+	return false
+}
 
 // TableDesc describes a table: its columns in declared order, which of
 // them (by ordinal) form the primary key in key order, its secondary
@@ -321,7 +379,7 @@ const nameIndexMin = 8
 // stamping the current format version. Every descriptor write goes
 // through here.
 func marshalDesc(desc *TableDesc) ([]byte, error) {
-	desc.FormatVersion = descFormatVersion
+	desc.FormatVersion = descVersionFor(desc)
 	blob, err := json.Marshal(desc)
 	if err != nil {
 		return nil, serr.Wrap(err, "op", "encode table descriptor")
@@ -1092,8 +1150,16 @@ func Open(path string, opts ...btypedb.Option) (*Engine, error) {
 	e.backfillLimit.Store(DefaultBackfillLimit)
 	e.maxResultRows.Store(DefaultMaxResultRows)
 	e.maxTxnWrites.Store(DefaultMaxTxnWrites)
-	if err := e.loadCatalog(); err != nil {
+	upgrade, err := e.loadCatalog()
+	if err != nil {
 		kv.Close() // also releases the file lock
+		return nil, err
+	}
+	// Tables written before N-099 with jsonb in a key get their keys
+	// rewritten once, before anything can read or write them (see
+	// jsonb_migrate.go).
+	if err := e.migrateJSONBKeys(upgrade); err != nil {
+		kv.Close()
 		return nil, err
 	}
 	return e, nil
@@ -1228,10 +1294,13 @@ func (e *Engine) ReadLogRange(epoch uint64, from, max int64, w io.Writer) (int64
 // re-CREATE reuse key space an existing table owns — but all offenders
 // are collected first, so one error message names every broken
 // descriptor instead of surfacing them one restart at a time.
-func (e *Engine) loadCatalog() error {
+//
+// It returns the tables whose keys Open must upgrade (jsonbKeyMigrations).
+func (e *Engine) loadCatalog() ([]string, error) {
 	prefix := descTablePrefix()
 	end := string(tuple.PrefixEnd([]byte(prefix)))
 	var bad []string
+	var descs []*TableDesc
 	for k, v := range e.kv.Ascend(prefix) {
 		if k >= end {
 			break
@@ -1242,6 +1311,7 @@ func (e *Engine) loadCatalog() error {
 			continue
 		}
 		e.cacheStore(desc.Name, string(v), desc)
+		descs = append(descs, desc)
 	}
 	// Count views for HasViews.
 	vprefix := string(tablePrefix(sysViewTableID))
@@ -1256,10 +1326,10 @@ func (e *Engine) loadCatalog() error {
 		// The offenders go in the message itself, not structured
 		// fields: this error's job is to tell an operator exactly what
 		// to repair, wherever it gets logged.
-		return serr.New(fmt.Sprintf("unreadable table descriptors (%d): %s",
+		return nil, serr.New(fmt.Sprintf("unreadable table descriptors (%d): %s",
 			len(bad), strings.Join(bad, "; ")))
 	}
-	return nil
+	return jsonbKeyMigrations(descs), nil
 }
 
 // parseDesc decodes one stored descriptor, refusing versions from the

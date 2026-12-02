@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/rohanthewiz/bytdb"
 )
 
 func TestJSONBColumns(t *testing.T) {
@@ -22,7 +24,7 @@ func TestJSONBColumns(t *testing.T) {
 	// returns the one canonical spelling.
 	exec(t, d, `insert into docs (id, body) values (1, '{"b": 2, "a": 1}')`)
 	res := exec(t, d, `select body, meta from docs`)
-	want := [][]any{{`{"a":1,"b":2}`, `{"v":1}`}}
+	want := [][]any{{bytdb.JSONB(`{"a":1,"b":2}`), bytdb.JSONB(`{"v":1}`)}}
 	if !reflect.DeepEqual(res.Rows, want) {
 		t.Fatalf("canonicalized read: %v", res.Rows)
 	}
@@ -36,7 +38,7 @@ func TestJSONBColumns(t *testing.T) {
 
 	// The ::jsonb cast validates and canonicalizes an expression.
 	res = exec(t, d, `select '{"z": 1, "a": {"y": 2, "x": 3}}'::jsonb`)
-	if !reflect.DeepEqual(res.Rows, [][]any{{`{"a":{"x":3,"y":2},"z":1}`}}) {
+	if !reflect.DeepEqual(res.Rows, [][]any{{bytdb.JSONB(`{"a":{"x":3,"y":2},"z":1}`)}}) {
 		t.Fatalf("::jsonb cast: %v", res.Rows)
 	}
 
@@ -53,7 +55,7 @@ func TestJSONBColumns(t *testing.T) {
 	exec(t, d, `create table j (id int primary key, v json)`)
 	exec(t, d, `insert into j values (1, '  [1, 2]  ')`)
 	res = exec(t, d, `select v from j`)
-	if !reflect.DeepEqual(res.Rows, [][]any{{`[1,2]`}}) {
+	if !reflect.DeepEqual(res.Rows, [][]any{{bytdb.JSONB(`[1,2]`)}}) {
 		t.Fatalf("json alias: %v", res.Rows)
 	}
 

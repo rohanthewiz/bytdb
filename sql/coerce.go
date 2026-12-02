@@ -137,8 +137,9 @@ func coerceLit(v any, t bytdb.ColType) (any, error) {
 		return bytdb.CanonTextArray(s)
 	case bytdb.TJSONB:
 		// Same as TTextArray: WHERE '{"a": 1}' = doc must compare in
-		// canonical spelling, not the query's.
-		return bytdb.CanonJSONB(s)
+		// canonical spelling, not the query's; and as a JSONB, which
+		// compares numbers by value (N-099).
+		return canonJSONBVal(s)
 	case bytdb.TInterval:
 		return bytdb.ParseInterval(s)
 	case bytdb.TMoney:

@@ -93,8 +93,9 @@ func TestDescriptorFormatVersionRoundTrip(t *testing.T) {
 	if d == nil {
 		t.Fatal("table missing after reopen")
 	}
-	if d.FormatVersion != descFormatVersion {
-		t.Fatalf("descriptor format version = %d, want %d", d.FormatVersion, descFormatVersion)
+	// No jsonb in a key: the base version, which older builds read.
+	if d.FormatVersion != descVersionBase {
+		t.Fatalf("descriptor format version = %d, want %d", d.FormatVersion, descVersionBase)
 	}
 	if d.Index("v_idx") == nil {
 		t.Fatal("index missing after reopen")

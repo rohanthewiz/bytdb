@@ -191,11 +191,28 @@ Deliberate Postgres *divergences* to know about:
   to a text column, the `database/sql` driver, error DETAIL), it is rendered
   as Postgres's jsonb output: `{"a": 2, "c": 1000, "bb": 1}`, with spaces,
   keys by length then bytes, and numbers as numeric prints them. The Go
-  API's query results carry the stored compact text; `bytdb.FormatJSONB`
-  renders it. A number with an exponent past ±1000 prints as written
-  rather than expanding to a thousand-odd digits. jsonb *equality* still
-  compares the stored text, so `'1.0'::jsonb = '1'::jsonb` is false here
-  and true in Postgres (N-099).
+  API's query results carry the stored compact text (as a `bytdb.JSONB`);
+  `bytdb.FormatJSONB` renders it. A number with an exponent past ±1000
+  prints as written rather than expanding to a thousand-odd digits.
+- **jsonb compares numbers by value, as Postgres does** (N-099):
+  `'1.0'::jsonb = '1'::jsonb`, `'[1e3]' = '[1000]'`, `'-0' = '0'`, and a
+  jsonb primary key, unique constraint, join, `DISTINCT`, `GROUP BY` or
+  `UNION` treats them as one value while each row keeps its spelling.
+  The Go API returns jsonb as `bytdb.JSONB` (a named string type; it was
+  a plain `string` before N-099), so `v.(string)` on a jsonb value no
+  longer matches: use `v.(bytdb.JSONB)` or `Row.String`. A database
+  written before N-099 with jsonb in a primary key or index has those
+  keys rewritten once when it is opened (only documents with numbers like
+  `1.0` or `1e3` change), after which the table's descriptor is version 2
+  and older bytdb builds refuse to open the database. If two such rows
+  are one value now, Open fails and names them: open with the previous
+  release and change or delete one.
+- **jsonb ordering is not Postgres's.** `ORDER BY` and index order are
+  bytewise on the document text with its numbers in one spelling, so
+  `10` sorts before `9` and documents of different kinds interleave;
+  Postgres ranks by kind (object > array > boolean > number > string >
+  null) and compares numbers by value. Equal documents still sort
+  together.
 - `DISTINCT` inside a window aggregate (`COUNT(DISTINCT x) OVER (...)`)
   **works** here — Postgres rejects it ("DISTINCT is not implemented for
   window functions"); DuckDB supports it the same way.

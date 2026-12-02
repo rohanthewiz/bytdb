@@ -44,7 +44,7 @@ var ErrUnsupportedValue = errors.New("unsupported value type")
 // common path pays nothing for the reflection.
 func NormalizeValue(v any) (any, error) {
 	switch x := v.(type) {
-	case nil, int64, float64, string, bool, []byte, time.Time, []string, Decimal, Interval, CIText:
+	case nil, int64, float64, string, bool, []byte, time.Time, []string, Decimal, Interval, CIText, JSONB:
 		return v, nil
 	case driver.Valuer:
 		dv, err := x.Value()
@@ -138,6 +138,8 @@ func (r Row) String(name string) (string, bool) {
 	case string:
 		return v, true
 	case CIText: // citext is text; its case-folding is for comparison only
+		return string(v), true
+	case JSONB: // the stored compact text; FormatJSONB gives Postgres's printed form
 		return string(v), true
 	}
 	return "", false

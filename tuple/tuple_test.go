@@ -11,6 +11,7 @@ import (
 	"github.com/rohanthewiz/bytdb/citext"
 	"github.com/rohanthewiz/bytdb/decimal"
 	"github.com/rohanthewiz/bytdb/interval"
+	"github.com/rohanthewiz/bytdb/jsonb"
 )
 
 func TestRoundTrip(t *testing.T) {
@@ -688,6 +689,53 @@ func TestCITextForms(t *testing.T) {
 	rest, err := Skip(append(k1, v...))
 	if err != nil || !bytes.Equal(rest, v) {
 		t.Fatalf("skip key form: %v", err)
+	}
+}
+
+// TestJSONBForms pins N-099's jsonb forms: a key holds the document
+// with its numbers in one spelling per value, so documents equal as
+// jsonb are one key and keys order as Doc.Cmp does; a stored value
+// keeps the numbers as written. Both are tagString, byte for byte what
+// a plain string of the same text encodes to, which is what keeps jsonb
+// written before N-099 readable. DecodeOneJSONB reads either as a Doc.
+func TestJSONBForms(t *testing.T) {
+	k1, _ := Encode(jsonb.Doc(`{"a":[1.50,1e3]}`))
+	k2, _ := Encode(jsonb.Doc(`{"a":[1.5,1000]}`))
+	if !bytes.Equal(k1, k2) {
+		t.Fatalf("equal jsonb documents encode differently:\n% x\n% x", k1, k2)
+	}
+	if ks, _ := Encode(`{"a":[1.5,1000]}`); !bytes.Equal(k1, ks) {
+		t.Fatalf("a jsonb key is not the string encoding of its Key:\n% x\n% x", k1, ks)
+	}
+	v, _ := AppendValue(nil, jsonb.Doc(`{"a":[1.50,1e3]}`))
+	if vs, _ := AppendValue(nil, `{"a":[1.50,1e3]}`); !bytes.Equal(v, vs) {
+		t.Fatalf("a stored jsonb is not the string encoding of its text:\n% x\n% x", v, vs)
+	}
+	got, rest, err := DecodeOneJSONB(v, false)
+	if err != nil || len(rest) != 0 || got != jsonb.Doc(`{"a":[1.50,1e3]}`) {
+		t.Fatalf("stored form round trip: %#v %v", got, err)
+	}
+	if got, _, err = DecodeOneJSONB(k1, false); err != nil || got != jsonb.Doc(`{"a":[1.5,1000]}`) {
+		t.Fatalf("key decode: %#v %v", got, err)
+	}
+	d, _ := AppendDesc(nil, jsonb.Doc(`1.0`))
+	if got, _, err = DecodeOneJSONB(d, true); err != nil || got != jsonb.Doc(`1`) {
+		t.Fatalf("descending key decode: %#v %v", got, err)
+	}
+	null, _ := Encode(nil)
+	if got, _, err = DecodeOneJSONB(null, false); err != nil || got != nil {
+		t.Fatalf("NULL decode: %#v %v", got, err)
+	}
+	ordered := []jsonb.Doc{`"a"`, `-1`, `0`, `1.5`, `10`, `2`, `[1]`, `{"a":1}`}
+	for i := 1; i < len(ordered); i++ {
+		a, _ := Encode(ordered[i-1])
+		b, _ := Encode(ordered[i])
+		if bytes.Compare(a, b) >= 0 || Compare([]any{ordered[i-1]}, []any{ordered[i]}) >= 0 {
+			t.Errorf("%s does not sort before %s", ordered[i-1], ordered[i])
+		}
+	}
+	if Compare([]any{jsonb.Doc(`1.0`)}, []any{jsonb.Doc(`1`)}) != 0 {
+		t.Error("1.0 and 1 compare unequal")
 	}
 }
 

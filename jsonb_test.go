@@ -79,15 +79,19 @@ func TestJSONBEngineWrites(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("get: %v ok=%v", err, ok)
 	}
-	if row.Col("body") != `{"a":1,"b":2}` {
-		t.Fatalf("stored body = %q", row.Col("body"))
+	// A jsonb reads back as a JSONB (N-099), the canonical text.
+	if row.Col("body") != JSONB(`{"a":1,"b":2}`) {
+		t.Fatalf("stored body = %#v", row.Col("body"))
+	}
+	if s, ok := row.String("body"); !ok || s != `{"a":1,"b":2}` {
+		t.Fatalf("Row.String(body) = %q, %v", s, ok)
 	}
 	row, ok, err = e.Get("docs", 2)
 	if err != nil || !ok {
 		t.Fatalf("get: %v ok=%v", err, ok)
 	}
-	if row.Col("body") != `[1,2]` {
-		t.Fatalf("stored body = %q", row.Col("body"))
+	if row.Col("body") != JSONB(`[1,2]`) {
+		t.Fatalf("stored body = %#v", row.Col("body"))
 	}
 
 	// Malformed JSON is refused at the write, not stored.

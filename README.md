@@ -418,7 +418,8 @@ and indexes, `numeric` with Postgres's rounding, division scales and
 `0.3`), `interval` with its calendar arithmetic (`'1 mon' = '30 days'`
 as values, Jan 31 + 1 mon = Feb 29 on a timestamp), `citext` comparing
 and keying without regard to case, `jsonb` in a canonical rendering so
-plain `=` is document equality.
+plain `=` is document equality, with numbers compared by value
+(`'1.0'::jsonb = '1'::jsonb`, as in Postgres).
 
 The full feature inventory — every constraint, function, and
 statement, with its exact semantics — lives in

@@ -1318,7 +1318,8 @@ func orderingOp(op PredOp) bool {
 // embedded callers bind those), bytea against uuid (a uuid's runtime
 // value is its 16 bytes, and that is how pgx's binary format and Go's
 // [16]byte bind one), and jsonb or text[] against text (their runtime
-// value is the canonical text).
+// value is the canonical text; a jsonb's is a bytdb.JSONB since N-099,
+// and compareVals reads the text side as jsonb text).
 //
 // The integer allowance applies only when bound is set, that is when
 // the integer is a value a placeholder was bound to (ExLit.Bound,

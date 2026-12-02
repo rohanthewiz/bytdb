@@ -1,8 +1,9 @@
 package sql
 
 // jsonb_ops.go: the jsonb operator family over TJSONB values. A jsonb
-// runtime value is its canonical text (see bytdb.CanonJSONB), so every
-// operator here is parse → operate on Go shapes → re-render. The Go
+// runtime value is a bytdb.JSONB holding its canonical text (see
+// bytdb.CanonJSONB), so every operator here is parse → operate on Go
+// shapes → re-render, and a jsonb result is a JSONB again. The Go
 // shapes are what encoding/json produces with UseNumber: map[string]any,
 // []any, string, json.Number, bool, nil.
 //
@@ -48,6 +49,40 @@ func parseJSONB(s string) (any, error) {
 	return v, nil
 }
 
+// canonJSONBVal is bytdb.CanonJSONB as a jsonb runtime value: the text
+// validated, canonicalized and wrapped in a JSONB.
+func canonJSONBVal(s string) (any, error) {
+	canon, err := bytdb.CanonJSONB(s)
+	if err != nil {
+		return nil, err
+	}
+	return bytdb.JSONB(canon), nil
+}
+
+// jsonbText is the text of a jsonb operand: a JSONB's canonical text,
+// or a plain string, which is what an operand the typing pass left
+// untyped (a bound value, a text expression) carries. ok is false for
+// any other value.
+func jsonbText(v any) (string, bool) {
+	switch x := v.(type) {
+	case bytdb.JSONB:
+		return string(x), true
+	case string:
+		return x, true
+	}
+	return "", false
+}
+
+// renderJSONBVal is renderJSONB for an operator's jsonb result: the
+// same text as a JSONB, so it compares, hashes and keys as jsonb.
+func renderJSONBVal(v any) (any, error) {
+	s, err := renderJSONB(v)
+	if err != nil {
+		return nil, err
+	}
+	return bytdb.JSONB(s), nil
+}
+
 // renderJSONB is parseJSONB's inverse: the canonical text of a decoded
 // document. Go's encoder sorts map keys lexically — the same order
 // CanonJSONB emits — so extracted sub-documents compare equal to
@@ -69,7 +104,7 @@ func renderJSONB(v any) (string, error) {
 // non-NULL by the caller (the operators are NULL-strict, like the rest
 // of ExArith).
 func jsonbArith(op string, l, r any) (any, error) {
-	ls, ok := l.(string)
+	ls, ok := jsonbText(l)
 	if !ok {
 		return nil, serr.New("jsonb operator requires a jsonb left operand", "op", op)
 	}
@@ -86,7 +121,7 @@ func jsonbArith(op string, l, r any) (any, error) {
 		if op == "->>" {
 			return jsonbAsText(sub)
 		}
-		return renderJSONB(sub)
+		return renderJSONBVal(sub)
 	case "#>", "#>>":
 		rs, ok := r.(string)
 		if !ok {
@@ -103,9 +138,9 @@ func jsonbArith(op string, l, r any) (any, error) {
 		if op == "#>>" {
 			return jsonbAsText(sub)
 		}
-		return renderJSONB(sub)
+		return renderJSONBVal(sub)
 	case "||":
-		rs, ok := r.(string)
+		rs, ok := jsonbText(r)
 		if !ok {
 			return nil, serr.New("jsonb || requires a jsonb right operand")
 		}
@@ -113,13 +148,13 @@ func jsonbArith(op string, l, r any) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return renderJSONB(jsonbConcatVals(doc, other))
+		return renderJSONBVal(jsonbConcatVals(doc, other))
 	case "-":
 		out, err := jsonbDeleteVal(doc, r)
 		if err != nil {
 			return nil, err
 		}
-		return renderJSONB(out)
+		return renderJSONBVal(out)
 	}
 	return nil, serr.New("internal: not a jsonb value operator", "op", op)
 }
@@ -400,8 +435,9 @@ func jsonbElemMatch(ae, be any) bool {
 
 // jsonbEqual is structural equality of decoded documents. Numbers
 // compare numerically (big.Rat, exact at any magnitude), so 1 and 1.0
-// are equal inside containment even though canonical text — and hence
-// the = operator on jsonb columns — keeps their source spellings apart.
+// are equal inside containment, as they are under = on jsonb values
+// (bytdb.JSONB's comparison, N-099), though the canonical text keeps
+// their source spellings.
 func jsonbEqual(a, b any) bool {
 	switch av := a.(type) {
 	case map[string]any:

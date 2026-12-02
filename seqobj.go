@@ -416,11 +416,13 @@ func seqDescIn(tx *btypedb.Tx[string, []byte], name string) (*SeqDesc, error) {
 	return desc, nil
 }
 
-// writeSeqDescIn stages a sequence descriptor write, stamping the
-// current format version (shared with table descriptors: both are
-// JSON records whose layout evolves together).
+// writeSeqDescIn stages a sequence descriptor write, stamping its
+// format version (the numbering is shared with table descriptors: both
+// are JSON records whose layout evolves together). No version past the
+// base has changed a sequence's layout, so it stays at descVersionBase
+// and older builds keep reading it.
 func writeSeqDescIn(tx *btypedb.Tx[string, []byte], desc *SeqDesc) error {
-	desc.FormatVersion = descFormatVersion
+	desc.FormatVersion = descVersionBase
 	blob, err := json.Marshal(desc)
 	if err != nil {
 		return err

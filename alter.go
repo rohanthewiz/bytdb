@@ -592,10 +592,14 @@ func castToText(v any, t ColType) (string, error) {
 		// Postgres's float8 output, NaN and the infinities included (a
 		// float column can hold NaN since deep-look D-36).
 		return FormatFloat(v.(float64)), nil
-	case TString, TTextArray, TJSONB, TBit, TVarBit:
-		// Arrays and jsonb already hold their canonical text, bit
-		// strings their '0'/'1' text.
+	case TString, TTextArray, TBit, TVarBit:
+		// Arrays already hold their canonical text, bit strings their
+		// '0'/'1' text.
 		return v.(string), nil
+	case TJSONB:
+		// jsonb's text output form, as jsonb::text prints it in the SQL
+		// layer (N-098): {"a": 1, "bb": 2}, numbers as written.
+		return FormatJSONB(string(v.(JSONB))), nil
 	case TBytes:
 		return `\x` + hex.EncodeToString(v.([]byte)), nil
 	case TTimestamp:
@@ -685,6 +689,8 @@ func castDefault(oldCol, newCol *Column) (string, error) {
 	case Interval:
 		out = "'" + x.String() + "'" // interval text has no quotes to escape
 	case CIText:
+		out = "'" + strings.ReplaceAll(string(x), "'", "''") + "'"
+	case JSONB:
 		out = "'" + strings.ReplaceAll(string(x), "'", "''") + "'"
 	default:
 		// []byte (bytea, uuid) has no literal form default.go reads.

@@ -138,7 +138,7 @@ Types: `int`, `float`, `numeric`/`decimal(p,s)` (exact, typmod
 enforced), `text`/`varchar(n)` (length enforced), `bool`,
 `bytea`, `timestamp[tz]`, `date`, `interval` (with field qualifiers
 and `(p)`), `money`, `citext`, `bit(n)`/`varbit(n)`, `uuid`, `text[]`, `jsonb` — jsonb with `-> ->> #>
-#>> @> <@ ? ?| ?& || -` and canonical-text equality.
+#>> @> <@ ? ?| ?& || -` and document equality that compares numbers by value (`'1.0'::jsonb = '1'::jsonb`).
 
 Constraints: PRIMARY KEY, NOT NULL, CHECK, UNIQUE, and foreign keys
 (MATCH SIMPLE; NO ACTION/RESTRICT or `ON DELETE CASCADE` — cascades
@@ -332,6 +332,12 @@ bytes, 64 hex chars, or base64 of 32).
 - `citext` compares, orders, groups and keys ignoring case and reads
   back as written (Go value `bytdb.CIText`; `Row.String` returns it);
   citext against `text` is case-sensitive, as in Postgres.
+- `jsonb` values are `bytdb.JSONB` in the Go API (a named string type
+  holding the stored compact text; `Row.String` returns it,
+  `bytdb.FormatJSONB` gives Postgres's printed form). They compare,
+  group and key with numbers by value, so `{"a":1.0}` and `{"a":1}` are
+  one primary-key value, while each reads back as written. Since N-099;
+  before, they were plain strings compared by spelling.
 - Not implemented: RIGHT/FULL joins, triggers, arrays
   beyond `text[]`, jsonb indexing, COPY, live HA/failover (replication
   is async recovery, see above). Datasets must fit in RAM.

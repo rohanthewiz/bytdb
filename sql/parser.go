@@ -1418,6 +1418,10 @@ func renderLit(v any) string {
 		return strconv.FormatBool(n)
 	case string:
 		return "'" + strings.ReplaceAll(n, "'", "''") + "'"
+	case bytdb.JSONB:
+		// The canonical text, quoted: it reads back as a string the
+		// jsonb column coerces again (N-099).
+		return "'" + strings.ReplaceAll(string(n), "'", "''") + "'"
 	case bytdb.Interval:
 		return "'" + n.String() + "'" // interval text has no quotes to double
 	}

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/rohanthewiz/bytdb"
 )
 
 func TestLikePrefixRange(t *testing.T) {
@@ -72,10 +74,10 @@ func TestArithKindDecidedByTyping(t *testing.T) {
 	if got := exec(t, d, `select `+strings.Join(parts, " || ")+` from j`).Rows[0][0]; got != strings.Repeat("x", 30) {
 		t.Fatalf("text chain = %v", got)
 	}
-	if got := exec(t, d, `select doc || '{"b": 2}' || '{"c": 3}' from j`).Rows[0][0]; got != `{"a":1,"b":2,"c":3}` {
+	if got := exec(t, d, `select doc || '{"b": 2}' || '{"c": 3}' from j`).Rows[0][0]; got != bytdb.JSONB(`{"a":1,"b":2,"c":3}`) {
 		t.Fatalf("jsonb chain = %v", got)
 	}
-	if got := exec(t, d, `select doc - 'a' from j`).Rows[0][0]; got != `{}` {
+	if got := exec(t, d, `select doc - 'a' from j`).Rows[0][0]; got != bytdb.JSONB(`{}`) {
 		t.Fatalf("jsonb minus = %v", got)
 	}
 	st, err := Parse(`select t || t, doc || doc, id - 1 from j`)

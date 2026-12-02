@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rohanthewiz/bytdb"
 	"github.com/rohanthewiz/serr"
 )
 
@@ -24,8 +25,8 @@ func TestJSONBOutputText(t *testing.T) {
 		q    string
 		want any
 	}{
-		// The jsonb value is the stored canonical text...
-		{`select doc from j where id = 1`, `{"a":[2,1e3],"bb":1,"c":{"x":null,"yy":true}}`},
+		// The jsonb value is the stored canonical text (a JSONB)...
+		{`select doc from j where id = 1`, bytdb.JSONB(`{"a":[2,1e3],"bb":1,"c":{"x":null,"yy":true}}`)},
 		// ...and its text form is Postgres's.
 		{`select doc::text from j where id = 1`, `{"a": [2, 1000], "c": {"x": null, "yy": true}, "bb": 1}`},
 		{`select doc::varchar from j where id = 2`, `{"k": 0.0}`},

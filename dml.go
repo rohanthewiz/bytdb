@@ -809,12 +809,17 @@ func coerce(v any, t ColType) (any, error) {
 	case TJSONB:
 		// Same canonicalize-on-write contract as TTextArray. []byte is
 		// json.RawMessage's underlying type, the natural shape for
-		// embedded Go callers holding marshaled JSON.
-		switch x := v.(type) {
-		case string:
-			return CanonJSONB(x)
-		case []byte:
-			return CanonJSONB(string(x))
+		// embedded Go callers holding marshaled JSON. A JSONB is
+		// canonicalized too: one the SQL layer made already is (the
+		// rewrite is then the identity), but a Go caller can wrap any
+		// text in the type, and the key form (JSONB.Key) assumes the
+		// canonical one.
+		if text, ok := jsonbInputText(v); ok {
+			canon, err := CanonJSONB(text)
+			if err != nil {
+				return nil, err
+			}
+			return JSONB(canon), nil
 		}
 	case TNumeric:
 		// The typmod (numeric(p, s)) is applied after coercion, by
@@ -890,6 +895,20 @@ func coerce(v any, t ColType) (any, error) {
 	}
 	return nil, serr.New("value does not fit column type",
 		"type", string(t), "value_type", fmt.Sprintf("%T", v))
+}
+
+// jsonbInputText is the JSON text of a value written to a jsonb column,
+// for the shapes taken as is: a JSONB, a string, a []byte.
+func jsonbInputText(v any) (string, bool) {
+	switch x := v.(type) {
+	case JSONB:
+		return string(x), true
+	case string:
+		return x, true
+	case []byte:
+		return string(x), true
+	}
+	return "", false
 }
 
 // pkValues extracts the key columns from a full coerced row, in key
@@ -998,6 +1017,12 @@ func decodeRow(desc *TableDesc, key string, val []byte) (Row, error) {
 //
 //	key:    <table id><index id><pk col 1>...<pk col k>
 //	value:  <col id><value> <col id><value> ...      (NULL columns omitted)
+//
+// Decoding is typeless — each element's tag says what it is — with one
+// exception: jsonb shares the string tag (see tuple's tagString, N-099),
+// so a jsonb column's elements decode through tuple.DecodeOneJSONB,
+// which yields a JSONB. The column-type check is a short string compare
+// per value read.
 func decodeRowCols(desc *TableDesc, key string, val []byte, need []bool) (Row, error) {
 	vals := make([]any, len(desc.Columns))
 	kb := []byte(key)
@@ -1011,7 +1036,12 @@ func decodeRowCols(desc *TableDesc, key string, val []byte, need []bool) (Row, e
 		if len(kb) == 0 {
 			return Row{}, serr.New("row key has wrong arity", "table", desc.Name)
 		}
-		if vals[ord], kb, err = tuple.DecodeOne(kb, false); err != nil {
+		if desc.Columns[ord].Type == TJSONB {
+			vals[ord], kb, err = tuple.DecodeOneJSONB(kb, false)
+		} else {
+			vals[ord], kb, err = tuple.DecodeOne(kb, false)
+		}
+		if err != nil {
 			return Row{}, serr.Wrap(err, "op", "decode row key", "table", desc.Name)
 		}
 	}
@@ -1037,7 +1067,15 @@ func decodeRowCols(desc *TableDesc, key string, val []byte, need []bool) (Row, e
 			}
 			continue
 		}
-		if vals[ord], val, err = tuple.DecodeOne(val, false); err != nil {
+		// Inline rather than a helper: a helper would not inline (too
+		// costly for the compiler's budget) and would add a call per
+		// value read; this way a non-jsonb column pays one compare.
+		if desc.Columns[ord].Type == TJSONB {
+			vals[ord], val, err = tuple.DecodeOneJSONB(val, false)
+		} else {
+			vals[ord], val, err = tuple.DecodeOne(val, false)
+		}
+		if err != nil {
 			return Row{}, serr.Wrap(err, "op", "decode row value", "table", desc.Name)
 		}
 	}

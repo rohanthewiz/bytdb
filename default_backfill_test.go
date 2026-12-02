@@ -76,7 +76,7 @@ func TestAddColumnBackfillTypes(t *testing.T) {
 		{Column{Name: "b", Type: TBool, Default: "false"}, false},
 		{Column{Name: "s", Type: TString, Default: "'it''s'"}, "it's"},
 		{Column{Name: "tags", Type: TTextArray, Default: "'{a,b}'"}, "{a,b}"},
-		{Column{Name: "doc", Type: TJSONB, Default: `'{"a": 1}'`}, `{"a":1}`},
+		{Column{Name: "doc", Type: TJSONB, Default: `'{"a": 1}'`}, JSONB(`{"a":1}`)},
 		// DEFAULT NULL is what stored rows already read: no rewrite,
 		// no error.
 		{Column{Name: "nul", Type: TInt, Default: "null"}, nil},

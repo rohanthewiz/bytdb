@@ -2,11 +2,11 @@ package bytdb
 
 // jsonb_out.go: Postgres's text form of a jsonb document (N-098).
 //
-// A jsonb value is stored and compared as CanonJSONB's text: compact,
-// object keys sorted lexically, each number spelled as it was written.
-// That spelling is the engine's identity for a document. Equality,
-// unique indexes, DISTINCT and GROUP BY all compare it as a string, so
-// it stays as it is. What a client sees is a separate matter. Postgres's
+// A jsonb value is stored as CanonJSONB's text: compact, object keys
+// sorted lexically, each number spelled as it was written. Equality,
+// unique indexes, DISTINCT and GROUP BY compare that text with its
+// numbers in one spelling per value (JSONB.Key, N-099), so it stays
+// as it is. What a client sees is a separate matter. Postgres's
 // jsonb_out (JsonbToCString) prints the same document differently:
 //
 //	stored here     {"a":2,"bb":1,"c":[1e3,-0,"x\u2028y"]}
@@ -26,10 +26,10 @@ package bytdb
 // the wire (text and binary formats), jsonb::text and every cast or
 // assignment to text that goes through it, ->> and #>> of a container,
 // the database/sql driver, and integrity-violation DETAIL. Rendering
-// only on output keeps the stored rows, their equality and their index
-// keys unchanged, so nothing persisted needs migrating. The cost is one
-// scan of the document per output. Go callers of Engine query APIs
-// still receive the stored compact text and can call FormatJSONB.
+// only on output keeps the stored rows unchanged, so nothing persisted
+// needed migrating for it. The cost is one scan of the document per
+// output. Go callers of Engine query APIs still receive the stored
+// compact text (as a JSONB) and can call FormatJSONB.
 //
 // The renderer is a single-pass scanner over the text rather than a
 // decode into map[string]any and a re-encode. Output is a hot path: a

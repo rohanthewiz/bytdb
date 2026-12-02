@@ -1070,7 +1070,10 @@ func convert(v any, t bytdb.ColType) (driver.Value, error) {
 		// it does from pgx's and lib/pq's drivers, not as the compact
 		// canonical text it is stored as (N-098). A caller unmarshalling
 		// it sees no difference; one comparing text sees Postgres's.
-		if s, ok := v.(string); ok {
+		switch s := v.(type) {
+		case bytdb.JSONB:
+			return bytdb.FormatJSONB(string(s)), nil
+		case string:
 			return bytdb.FormatJSONB(s), nil
 		}
 	}

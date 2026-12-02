@@ -320,11 +320,12 @@ func checkPred(v any, op PredOp, lit any) (tri, error) {
 			return triUnknown, nil
 		}
 		// Both sides are text at runtime: the left a jsonb document's
-		// canonical form, the right a jsonb document (@> <@), a key (?),
-		// or a '{...}' key list (?| ?&). jsonbPredicate parses and
-		// reports malformed operands in Postgres's words.
-		doc, okD := v.(string)
-		arg, okA := lit.(string)
+		// canonical form (a JSONB, or a plain string where the typing
+		// pass left it untyped), the right a jsonb document (@> <@), a
+		// key (?), or a '{...}' key list (?| ?&). jsonbPredicate parses
+		// and reports malformed operands in Postgres's words.
+		doc, okD := jsonbText(v)
+		arg, okA := jsonbText(lit)
 		if !okD || !okA {
 			return triUnknown, serr.New("jsonb operator requires text operands",
 				"op", opText(op))
@@ -416,6 +417,8 @@ func kindOf(v any) bytdb.ColType {
 		return bytdb.TInterval
 	case bytdb.CIText:
 		return bytdb.TCIText
+	case bytdb.JSONB:
+		return bytdb.TJSONB
 	case bool:
 		return bytdb.TBool
 	case []byte:
@@ -484,12 +487,27 @@ func compareVals(a, b any) (int, bool) {
 			// a text[]).
 			return cmp.Compare(string(av), bv), true
 		}
+	case bytdb.JSONB:
+		// As Postgres compares jsonb: numbers by value, so 1.0 = 1 and
+		// [1e3] = [1000] (N-099); bytewise on the key text otherwise
+		// (see package jsonb for the order).
+		switch bv := b.(type) {
+		case bytdb.JSONB:
+			return av.Cmp(bv), true
+		case string:
+			// jsonb against text: the typing pass lets them meet (their
+			// runtime values were both text before N-099). The text is
+			// read as jsonb text, compared the same way.
+			return av.Cmp(bytdb.JSONB(bv)), true
+		}
 	case string:
 		switch bv := b.(type) {
 		case string:
 			return cmp.Compare(av, bv), true
 		case bytdb.CIText:
 			return cmp.Compare(av, string(bv)), true // text = text, as above
+		case bytdb.JSONB:
+			return bytdb.JSONB(av).Cmp(bv), true // the mirror of jsonb against text
 		}
 	case bool:
 		if bv, ok := b.(bool); ok {
@@ -980,6 +998,8 @@ func litType(v any) bytdb.ColType {
 		return bytdb.TInterval
 	case bytdb.CIText:
 		return bytdb.TCIText
+	case bytdb.JSONB:
+		return bytdb.TJSONB
 	case bool:
 		return bytdb.TBool
 	case []byte:

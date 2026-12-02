@@ -10,6 +10,7 @@ import (
 	"github.com/rohanthewiz/bytdb/citext"
 	"github.com/rohanthewiz/bytdb/decimal"
 	"github.com/rohanthewiz/bytdb/interval"
+	"github.com/rohanthewiz/bytdb/jsonb"
 )
 
 // Fuzz targets for the codec — the correctness foundation of the whole
@@ -52,6 +53,9 @@ func FuzzTupleRoundTrip(f *testing.F) {
 		// N-053: citext key (folded) and stored (as written) forms.
 		{citext.Text("ABC")}, {citext.Text("a\x00B")}, {citext.Text("")},
 		{citext.Text("Straße"), "x", citext.Text("ÄÖÜ")},
+		// N-099: jsonb key (numbers in one spelling) and stored (as
+		// written) forms, both under tagString.
+		{jsonb.Doc(`{"a":1.50}`)}, {jsonb.Doc(`[1e3,-0]`), "x"},
 	}
 	for _, vals := range seeds {
 		enc, err := Encode(vals...)
@@ -230,6 +234,10 @@ var boundaryVals = []any{
 	// N-053: citexts equal under case folding, and around the escape bytes.
 	citext.Text(""), citext.Text("\x00"), citext.Text("A"), citext.Text("a"), citext.Text("B"),
 	citext.Text("ab"), citext.Text("AB"), citext.Text("a\x00"), citext.Text("_"), citext.Text("ä"), citext.Text("Ä"),
+	// N-099: jsonb documents equal by number value, beside the plain
+	// strings above (a jsonb ranks as a string and compares with one).
+	jsonb.Doc(`1`), jsonb.Doc(`1.0`), jsonb.Doc(`1e3`), jsonb.Doc(`1000`), jsonb.Doc(`-0`),
+	jsonb.Doc(`{"a":1.50}`), jsonb.Doc(`{"a":1.5}`), jsonb.Doc(`"a\u0000"`), jsonb.Doc("a"),
 }
 
 // genTuple deterministically maps raw fuzz bytes onto a tuple of

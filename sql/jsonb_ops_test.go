@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/rohanthewiz/bytdb"
 )
 
 func seedJSONB(t *testing.T, d *DB) {
@@ -40,11 +42,11 @@ func TestJSONBAccessors(t *testing.T) {
 	}{
 		// -> yields jsonb (canonical text, strings keep their quotes);
 		// ->> yields text (strings unquoted).
-		{`select body -> 'name' from docs where id = 1`, `"ana"`},
+		{`select body -> 'name' from docs where id = 1`, bytdb.JSONB(`"ana"`)},
 		{`select body ->> 'name' from docs where id = 1`, `ana`},
 		// Chained accessors and array indexes, including negative
 		// (from the end) and out-of-range (NULL).
-		{`select body -> 'tags' -> 0 from docs where id = 1`, `"go"`},
+		{`select body -> 'tags' -> 0 from docs where id = 1`, bytdb.JSONB(`"go"`)},
 		{`select body -> 'tags' ->> -1 from docs where id = 1`, `db`},
 		{`select body -> 'tags' -> 7 from docs where id = 1`, nil},
 		// A miss is NULL, and NULL-strictness carries it through chains.
@@ -60,11 +62,11 @@ func TestJSONBAccessors(t *testing.T) {
 		{`select body ->> 'geo' -> 'x' from docs where id = 1`, nil},
 		{`select body -> 'addr' ->> 'geo' from docs where id = 1`, `{"lat": 30}`},
 		{`select body ->> 'addr' from docs where id = 1`, `{"geo": {"lat": 30}, "city": "Austin"}`},
-		{`select body -> 'addr' from docs where id = 1`, `{"city":"Austin","geo":{"lat":30}}`},
+		{`select body -> 'addr' from docs where id = 1`, bytdb.JSONB(`{"city":"Austin","geo":{"lat":30}}`)},
 		{`select '{"a":1e3}'::jsonb ->> 'a' from docs where id = 3`, `1000`},
 		{`select 'null'::jsonb ->> 0 from docs where id = 3`, nil},
 		// #> / #>> walk text[] paths, mixing keys and array indexes.
-		{`select body #> '{addr,geo,lat}' from docs where id = 1`, `30`},
+		{`select body #> '{addr,geo,lat}' from docs where id = 1`, bytdb.JSONB(`30`)},
 		{`select body #>> '{addr,geo}' from docs where id = 1`, `{"lat": 30}`},
 		{`select body #>> '{tags,1}' from docs where id = 1`, `db`},
 		{`select body #> '{addr,nope}' from docs where id = 1`, nil},
@@ -154,30 +156,30 @@ func TestJSONBConcatDelete(t *testing.T) {
 	}{
 		// Object merge, right side winning collisions; result canonical.
 		{`select body || '{"z": 9, "name": "ann"}' from docs where id = 2`,
-			`{"name":"ann","tags":[],"z":9}`},
+			bytdb.JSONB(`{"name":"ann","tags":[],"z":9}`)},
 		// Array concat, and the wrap-as-array rules for mixed kinds.
 		{`select body -> 'tags' || '["sql"]' from docs where id = 1`,
-			`["go","db","sql"]`},
+			bytdb.JSONB(`["go","db","sql"]`)},
 		{`select '{"a": 1}'::jsonb || '2' from docs where id = 1`,
-			`[{"a":1},2]`},
+			bytdb.JSONB(`[{"a":1},2]`)},
 		{`select '1'::jsonb || '[2]' from docs where id = 1`,
-			`[1,2]`},
+			bytdb.JSONB(`[1,2]`)},
 		// - text drops an object key (absent key: no-op) or every equal
 		// string element of an array.
 		{`select body - 'addr' - 'n' from docs where id = 1`,
-			`{"name":"ana","tags":["go","db"]}`},
+			bytdb.JSONB(`{"name":"ana","tags":["go","db"]}`)},
 		{`select body - 'nope' from docs where id = 2`,
-			`{"name":"bo","tags":[]}`},
+			bytdb.JSONB(`{"name":"bo","tags":[]}`)},
 		// The parentheses are required, as in Postgres: '-' binds
 		// tighter than '->', so body -> 'tags' - 'go' would subtract
 		// two strings.
 		{`select (body -> 'tags') - 'go' from docs where id = 1`,
-			`["db"]`},
+			bytdb.JSONB(`["db"]`)},
 		// - integer drops by index, negative from the end, out of range
 		// is a no-op.
-		{`select (body -> 'tags') - 0 from docs where id = 1`, `["db"]`},
-		{`select body - -1 from docs where id = 3`, `[1,2]`},
-		{`select (body -> 'tags') - 5 from docs where id = 1`, `["go","db"]`},
+		{`select (body -> 'tags') - 0 from docs where id = 1`, bytdb.JSONB(`["db"]`)},
+		{`select body - -1 from docs where id = 3`, bytdb.JSONB(`[1,2]`)},
+		{`select (body -> 'tags') - 5 from docs where id = 1`, bytdb.JSONB(`["go","db"]`)},
 		// The shared spellings keep their old meanings when nothing is
 		// statically jsonb.
 		{`select 'a' || 'b' from docs where id = 1`, `ab`},
@@ -203,7 +205,7 @@ func TestJSONBConcatDelete(t *testing.T) {
 	// through || stores the merged, canonical document.
 	exec(t, d, `update docs set body = body || '{"seen": true}' where id = 2`)
 	got := one(t, d, `select body from docs where id = 2`)
-	if got != `{"name":"bo","seen":true,"tags":[]}` {
+	if got != bytdb.JSONB(`{"name":"bo","seen":true,"tags":[]}`) {
 		t.Fatalf("UPDATE via ||: %#v", got)
 	}
 }

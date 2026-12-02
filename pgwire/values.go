@@ -257,8 +257,10 @@ func appendValue(dst []byte, v any, format int, t bytdb.ColType) ([]byte, error)
 		// carries jsonb_out's form of it ({"a": 1, "bb": 2}), rendered
 		// straight into dst (N-098). jsonb's binary format is a 1-byte
 		// version prefix (always 1) ahead of that same text, as
-		// jsonb_send writes it.
-		if x, ok := v.(string); ok {
+		// jsonb_send writes it. The value is a JSONB (N-099); a plain
+		// string reaches here from a jsonb-typed position the typing
+		// pass left untyped.
+		if x, ok := jsonbText(v); ok {
 			if format == fmtText {
 				return bytdb.AppendJSONB(dst, x), nil
 			}
@@ -360,8 +362,11 @@ func kindFits(v any, t bytdb.ColType) bool {
 	case bytdb.TUUID:
 		b, ok := v.([]byte)
 		return ok && len(b) == 16
-	case bytdb.TTextArray, bytdb.TJSONB:
+	case bytdb.TTextArray:
 		_, ok := v.(string)
+		return ok
+	case bytdb.TJSONB:
+		_, ok := jsonbText(v)
 		return ok
 	case bytdb.TNumeric:
 		_, ok := v.(bytdb.Decimal)
@@ -377,6 +382,18 @@ func kindFits(v any, t bytdb.ColType) bool {
 		return ok
 	}
 	return true
+}
+
+// jsonbText is the canonical text of a value in a jsonb column: a JSONB,
+// or a plain string where the typing pass left the value untyped.
+func jsonbText(v any) (string, bool) {
+	switch x := v.(type) {
+	case bytdb.JSONB:
+		return string(x), true
+	case string:
+		return x, true
+	}
+	return "", false
 }
 
 // appendByKind is representation-driven encoding, appended to dst: the
@@ -401,6 +418,8 @@ func appendByKind(dst []byte, v any, format int) ([]byte, error) {
 			return x.AppendText(dst), nil
 		case bytdb.CIText:
 			return append(dst, x...), nil
+		case bytdb.JSONB:
+			return bytdb.AppendJSONB(dst, string(x)), nil // jsonb's output form
 		case string:
 			return append(dst, x...), nil
 		case []byte:
@@ -422,6 +441,8 @@ func appendByKind(dst []byte, v any, format int) ([]byte, error) {
 		return append(dst, x...), nil
 	case bytdb.CIText:
 		return append(dst, x...), nil
+	case bytdb.JSONB:
+		return bytdb.AppendJSONB(dst, string(x)), nil
 	case []byte:
 		return append(dst, x...), nil
 	}

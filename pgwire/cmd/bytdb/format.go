@@ -145,6 +145,8 @@ func displayValue(v any, t bytdb.ColType) (s string, ok bool) {
 		return x.String(), true
 	case bytdb.CIText:
 		return string(x), true
+	case bytdb.JSONB:
+		return string(x), true // the stored compact text, as the shell always showed it
 	case string:
 		return x, true
 	case []byte:
@@ -243,7 +245,14 @@ func jsonValue(v any, t bytdb.ColType) string {
 	}
 	switch t {
 	case bytdb.TJSONB:
-		if s, ok := v.(string); ok && json.Valid([]byte(s)) {
+		var s string
+		switch x := v.(type) {
+		case bytdb.JSONB:
+			s = string(x)
+		case string:
+			s = x
+		}
+		if s != "" && json.Valid([]byte(s)) {
 			return s // already canonical JSON text
 		}
 	case bytdb.TTextArray:
