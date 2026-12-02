@@ -226,7 +226,7 @@ func evalEx(env *exEnv, e Expr) (any, error) {
 			if sub, ok := n.Args[0].(*ExSub); ok {
 				switch n.Name {
 				case "array":
-					return evalArraySub(env, sub.Sel)
+					return evalArraySub(env, sub)
 				case "exists":
 					return evalExistsSub(env, sub.Sel)
 				}
@@ -259,7 +259,14 @@ func evalEx(env *exEnv, e Expr) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return textArrayValue(vals), nil
+		// Each element renders through its static type's text output,
+		// as the typed bind pass recorded it (N-079; see arraytype.go).
+		return textArrayValue(env, vals, func(i int) bytdb.ColType {
+			if i < len(n.Types) {
+				return n.Types[i]
+			}
+			return ""
+		}), nil
 	case *ExArith:
 		// Every arithmetic/concat operator is NULL-strict, so a NULL
 		// left operand decides the result without evaluating the right
@@ -2233,7 +2240,11 @@ func dedupScalars(vals []any) ([]any, error) {
 // rendered as a Postgres array literal ("{}" when empty). The
 // subquery's single output column sorts ascending when it has any
 // ORDER BY (the one psql writes is ORDER BY 1).
-func runArraySub(env *exEnv, sel *Select) (any, error) {
+//
+// typ is the column's static type (ExSub.Typ, "" when the typed bind
+// pass could not tell), which every element renders by: a date column
+// gives {2024-03-05}, not its day number (N-079).
+func runArraySub(env *exEnv, sel *Select, typ bytdb.ColType) (any, error) {
 	if subNeedsExecutor(sel, subArray) {
 		res, err := runSubSelect(env, sel) // D-27: ORDER BY in full, LIMIT, ...
 		if err != nil {
@@ -2242,7 +2253,12 @@ func runArraySub(env *exEnv, sel *Select) (any, error) {
 		if err := oneColumn(res, "ARRAY(SELECT ...)"); err != nil {
 			return nil, err
 		}
-		return textArrayValue(subColumnValues(res)), nil
+		// The executed subquery knows its column's type for certain;
+		// the static one is only the fallback.
+		if len(res.Types) > 0 && res.Types[0] != "" {
+			typ = res.Types[0]
+		}
+		return textArrayValue(env, subColumnValues(res), func(int) bytdb.ColType { return typ }), nil
 	}
 	if sel.Star || len(sel.Items) != 1 {
 		return nil, serr.New("ARRAY(SELECT ...) must select exactly one column")
@@ -2292,7 +2308,7 @@ func runArraySub(env *exEnv, sel *Select) (any, error) {
 	if len(sel.OrderBy) > 0 {
 		slices.SortStableFunc(vals, orderCmp)
 	}
-	return textArrayValue(vals), nil
+	return textArrayValue(env, vals, func(int) bytdb.ColType { return typ }), nil
 }
 
 // selectHasAgg reports whether any select item is or contains an
@@ -2304,25 +2320,6 @@ func selectHasAgg(sel *Select) bool {
 		}
 	}
 	return false
-}
-
-// textArrayValue renders evaluated elements as the canonical array
-// literal — the runtime form of every array-typed value. Non-string
-// elements (ints from ARRAY[1,2], say) render through valText first:
-// one dimension of text elements is the only array that exists here.
-func textArrayValue(vals []any) string {
-	elems := make([]any, len(vals))
-	for i, v := range vals {
-		if v == nil {
-			continue
-		}
-		if s, ok := v.(string); ok {
-			elems[i] = s
-		} else {
-			elems[i] = valText(v)
-		}
-	}
-	return bytdb.FormatTextArray(elems)
 }
 
 // evalExistsSub runs EXISTS (SELECT ...): whether the (possibly
@@ -2672,6 +2669,7 @@ var funcTypes = map[string]bytdb.ColType{
 	"length":                     bytdb.TInt,
 	"char_length":                bytdb.TInt,
 	"character_length":           bytdb.TInt,
+	"array_length":               bytdb.TInt, // was described as text (found with N-079)
 	"lastval":                    bytdb.TInt,
 	"currval":                    bytdb.TInt,
 	"nextval":                    bytdb.TInt,

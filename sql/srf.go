@@ -417,7 +417,9 @@ func rewriteSRFs(e Expr, out *[]*ExFunc) Expr {
 	case *ExIndex:
 		return &ExIndex{E: rw(n.E), Idx: rw(n.Idx)}
 	case *ExArray:
-		c := &ExArray{Elems: make([]Expr, len(n.Elems))}
+		// Types is the typing pass's record of each element's type;
+		// it must survive the copy, as ExArith.Kind must (N-079).
+		c := &ExArray{Elems: make([]Expr, len(n.Elems)), Types: n.Types}
 		for i, el := range n.Elems {
 			c.Elems[i] = rw(el)
 		}

@@ -1577,14 +1577,7 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 		}
 		return &c, typ, nil
 	case *ExArray:
-		elems, changed, err := t.exprs(n.Elems, ts)
-		if err != nil {
-			return nil, "", err
-		}
-		if !changed {
-			return n, "", nil
-		}
-		return &ExArray{Elems: elems}, "", nil
+		return t.array(n, ts) // arraytype.go
 	case *ExIndex:
 		sub, _, err := t.expr(n.E, ts)
 		if err != nil {
@@ -1873,6 +1866,13 @@ func (t *typer) funcExpr(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error) {
 	ci := citextCall(n.Name, argTypes)
 	switch n.Name {
 	case "coalesce", "greatest", "least", "nullif", "pg_typeof":
+	case "array", "exists":
+		// ARRAY(SELECT ...) and EXISTS (SELECT ...) parse as calls whose
+		// one argument is the subquery, and evaluation finds them by that
+		// *ExSub. A citext column made the argument a cast, and the call
+		// then failed as "function array does not exist". Neither is a
+		// function taking text: ARRAY renders the column's values as
+		// they are, and EXISTS ignores them.
 	default:
 		for i, at := range argTypes {
 			if at != bytdb.TCIText {

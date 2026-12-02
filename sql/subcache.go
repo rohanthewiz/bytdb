@@ -85,15 +85,19 @@ func evalSubquery(env *exEnv, sel *Select) (any, error) {
 	return v, err
 }
 
-func evalArraySub(env *exEnv, sel *Select) (any, error) {
+// evalArraySub takes the whole ExSub, not just its Select, because the
+// rendered elements depend on the column's static type (ExSub.Typ). The
+// memo stays keyed by the Select: one Select has one type.
+func evalArraySub(env *exEnv, sub *ExSub) (any, error) {
+	sel := sub.Sel
 	m := env.subMemo()
 	if m == nil || !m.uncorrelated(env, sel) {
-		return runArraySub(env, sel)
+		return runArraySub(env, sel, sub.Typ)
 	}
 	if v, ok := m.vals[sel]; ok {
 		return v, nil
 	}
-	v, err := runArraySub(env, sel)
+	v, err := runArraySub(env, sel, sub.Typ)
 	if err == nil {
 		m.vals[sel] = v
 	}

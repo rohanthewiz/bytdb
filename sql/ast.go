@@ -156,9 +156,23 @@ type ExAny struct {
 }
 
 // ExArray is the ARRAY[e1, e2, ...] constructor. bytdb has no
-// first-class array type; the node exists so the right-hand side of
-// op ANY(...) / op ALL(...) can be written as a list of elements.
-type ExArray struct{ Elems []Expr }
+// first-class array type: on the right of op ANY(...) / op ALL(...) the
+// elements are compared one by one, and anywhere else the constructor
+// evaluates to the text form of a one-dimensional array ("{a,b}").
+//
+// Types holds each element's static type, recorded by the typed bind
+// pass (typer.array) after it has resolved the elements to one common
+// type, as Postgres does. Evaluation needs it because the runtime
+// values cannot say what they are: a timestamp and a date are both
+// int64, a uuid is a []byte, money is int64 cents. Without it,
+// ARRAY[now()] rendered the timestamp's microseconds (N-079). It is nil
+// when the pass did not run over the node, and an entry is "" where the
+// pass could not type the element; either way those elements render by
+// their Go kind, as before.
+type ExArray struct {
+	Elems []Expr
+	Types []bytdb.ColType
+}
 
 // ExIsNull is E IS [NOT] NULL.
 type ExIsNull struct {
