@@ -15,6 +15,7 @@ import "strings"
 //	function call, aggregate, window    the call's name    2
 //	  (as written: position, every)
 //	ARRAY[...], ARRAY(SELECT ...)       array              2
+//	e[i] subscript                      e's name           e's
 //	(SELECT x ...) scalar subquery      its output's name  2
 //	x::type, CAST(x AS type), type 'x'  x's name if its strength is 2,
 //	                                    else the type's    1
@@ -48,6 +49,8 @@ func figureName(e Expr) (string, int) {
 		return n.name, 2
 	case *ExArray:
 		return "array", 2 // ARRAY[...] is named like a function call
+	case *ExIndex:
+		return figureName(n.E) // a[1] is named a, as Postgres's A_Indirection (N-097)
 	case *ExSub:
 		if n.Sel != nil {
 			return subqueryName(n.Sel), 2

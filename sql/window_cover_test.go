@@ -114,9 +114,6 @@ func TestWindowErrors(t *testing.T) {
 		{`select row_number() over (), nope from users`, "does not exist"},
 		{`select row_number() over () from users order by nope`, "does not exist"},
 		{`select row_number() over (), age/0 from users`, "division by zero"},
-		// A window inside an array subscript rewrites (ExIndex container),
-		// then the evaluator rejects the subscript itself.
-		{`select (array[1,2])[row_number() over ()] from users`, "array subscripts are not supported"},
 		// Window calls cannot nest, whether the outer call is a window
 		// function or an aggregate window.
 		{`select lag(rank() over ()) over () from users`, "window function calls cannot be nested"},
@@ -135,6 +132,13 @@ func TestWindowErrors(t *testing.T) {
 		if _, err := d.Exec(c.q); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: err %v, want containing %q", c.q, err, c.want)
 		}
+	}
+	// A window inside an array subscript rewrites (ExIndex container)
+	// and, since N-097, evaluates: the subscript keeps its typed kind
+	// through the window rewrite.
+	res := exec(t, d, `select (array[10, 20, 30, 40, 50])[row_number() over (order by age)] from users order by age`)
+	if !reflect.DeepEqual(res.Rows, [][]any{{int64(10)}, {int64(20)}, {int64(30)}, {int64(40)}, {int64(50)}}) {
+		t.Errorf("window subscript: %v", res.Rows)
 	}
 }
 

@@ -415,7 +415,7 @@ func rewriteSRFs(e Expr, out *[]*ExFunc) Expr {
 	case *ExCast:
 		return &ExCast{E: rw(n.E), Type: n.Type, From: n.From, Func: n.Func, SignFold: n.SignFold}
 	case *ExIndex:
-		return &ExIndex{E: rw(n.E), Idx: rw(n.Idx)}
+		return &ExIndex{E: rw(n.E), Idx: rw(n.Idx), Kind: n.Kind, Elem: n.Elem}
 	case *ExArray:
 		// Types is the typing pass's record of each element's type;
 		// it must survive the copy, as ExArith.Kind must (N-079).

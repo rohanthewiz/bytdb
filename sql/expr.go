@@ -257,7 +257,18 @@ func evalEx(env *exEnv, e Expr) (any, error) {
 		}
 		return castValFrom(env, v, n.From, n.Type)
 	case *ExIndex:
-		return nil, serr.New("array subscripts are not supported")
+		if n.Kind == idxUndecided {
+			return nil, serr.New("array subscripts are not supported")
+		}
+		v, err := evalEx(env, n.E)
+		if err != nil {
+			return nil, err
+		}
+		i, err := evalEx(env, n.Idx)
+		if err != nil {
+			return nil, err
+		}
+		return evalSubscript(env, n, v, i) // subscript.go (N-097)
 	case *ExArray:
 		vals, err := arrayElems(env, n)
 		if err != nil {
@@ -2481,6 +2492,10 @@ func exprType(sc *scope, e Expr) bytdb.ColType {
 		// ARRAY[...] is text[], bytdb's one array type (N-084); its
 		// elements' own type lives in ExArray.Types.
 		return bytdb.TTextArray
+	case *ExIndex:
+		if n.Elem != "" {
+			return n.Elem // the typing pass's element type (N-097)
+		}
 	case *ExCol:
 		if ord, err := sc.resolve(n.Col); err == nil {
 			return sc.column(ord).Type

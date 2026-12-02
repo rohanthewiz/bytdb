@@ -771,7 +771,7 @@ func bindExpr(e Expr, b *binder) Expr {
 	case *ExCast:
 		return &ExCast{E: bindExpr(n.E, b), Type: n.Type, From: n.From, Func: n.Func, SignFold: n.SignFold}
 	case *ExIndex:
-		return &ExIndex{E: bindExpr(n.E, b), Idx: bindExpr(n.Idx, b)}
+		return &ExIndex{E: bindExpr(n.E, b), Idx: bindExpr(n.Idx, b), Kind: n.Kind, Elem: n.Elem}
 	case *ExArray:
 		// Types is the typing pass's record of each element's type;
 		// it must survive the copy, as ExArith.Kind must (N-079).

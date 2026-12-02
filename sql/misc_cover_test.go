@@ -135,7 +135,7 @@ func TestAggRewriteErrors(t *testing.T) {
 		`select array[name] from users group by city`,
 		`select name = any(array['a']) from users group by city`,
 		`select name || 'x' from users group by city`,
-		`select name[1] from users group by city`,
+		`select (array[name])[1] from users group by city`, // inside a subscript (N-097: text itself cannot be subscripted)
 		`select count(*) from users group by city having name = 'x'`,
 		// An aggregate anywhere in ORDER BY makes the query aggregate,
 		// so an ungrouped select item errors the same way.

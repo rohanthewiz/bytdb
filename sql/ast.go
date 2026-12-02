@@ -244,8 +244,15 @@ type ExCast struct {
 	SignFold bool
 }
 
-// ExIndex is E[Idx]; parses, does not evaluate (no arrays).
-type ExIndex struct{ E, Idx Expr }
+// ExIndex is E[Idx], an array or vector subscript (N-097). Kind and
+// Elem are the typing pass's decision (subscript.go): how E's text is
+// indexed and the element's type. An undecided node (a tree the pass
+// did not type) refuses to evaluate, as every subscript did before.
+type ExIndex struct {
+	E, Idx Expr
+	Kind   idxKind
+	Elem   bytdb.ColType
+}
 
 // ExArith is arithmetic, string concatenation, or a jsonb value
 // operator: + - * / % || and -> ->> #> #>>. A unary minus parses as

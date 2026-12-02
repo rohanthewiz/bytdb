@@ -1026,3 +1026,29 @@ FROM pg_catalog.pg_proc p
 WHERE p.proname OPERATOR(pg_catalog.~) '^(now)$' COLLATE pg_catalog.default
   AND pg_catalog.pg_function_is_visible(p.oid)
 ORDER BY 1, 2, 4;
+
+-- @cmd \dfS abs bigint
+-- The argument-type pattern form joins pg_type on p.proargtypes[0], an
+-- oidvector subscript (N-097).
+-- @cols Schema|Name|Result data type|Argument data types|Type
+-- @row pg_catalog|abs|bigint|bigint|func
+SELECT n.nspname as "Schema",
+  p.proname as "Name",
+  pg_catalog.pg_get_function_result(p.oid) as "Result data type",
+  pg_catalog.pg_get_function_arguments(p.oid) as "Argument data types",
+ CASE p.prokind
+  WHEN 'a' THEN 'agg'
+  WHEN 'w' THEN 'window'
+  WHEN 'p' THEN 'proc'
+  ELSE 'func'
+ END as "Type"
+FROM pg_catalog.pg_proc p
+     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+     LEFT JOIN pg_catalog.pg_type t0 ON t0.oid = p.proargtypes[0]
+     LEFT JOIN pg_catalog.pg_namespace nt0 ON nt0.oid = t0.typnamespace
+WHERE p.proname OPERATOR(pg_catalog.~) '^(abs)$' COLLATE pg_catalog.default
+  AND pg_catalog.pg_function_is_visible(p.oid)
+  AND (t0.typname OPERATOR(pg_catalog.~) '^(bigint)$' COLLATE pg_catalog.default
+        OR pg_catalog.format_type(t0.oid, NULL) OPERATOR(pg_catalog.~) '^(bigint)$' COLLATE pg_catalog.default)
+  AND pg_catalog.pg_type_is_visible(t0.oid)
+ORDER BY 1, 2, 4;

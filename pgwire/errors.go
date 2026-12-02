@@ -96,9 +96,14 @@ func sqlstate(msg string, hasPos bool) string {
 	// operation's arms with no common type (N-070), Postgres's wording.
 	// "could not determine polymorphic type ...": an anyarray function
 	// given only an untyped literal, cardinality('{a}') (N-090).
+	// "cannot subscript type text because it does not support
+	// subscripting" and "array subscript must have type integer": a
+	// subscript on a non-array or with a non-integer index (N-097).
 	case strings.Contains(msg, "cannot be cast automatically"),
 		strings.HasSuffix(msg, "cannot be matched"),
-		strings.HasPrefix(msg, "could not determine polymorphic type"):
+		strings.HasPrefix(msg, "could not determine polymorphic type"),
+		strings.HasSuffix(msg, "does not support subscripting"),
+		msg == "array subscript must have type integer":
 		return "42804" // datatype_mismatch
 	// Every refusal here protects the one-primary-key-per-table
 	// invariant. Postgres itself uses 42P16 for a second key (in CREATE

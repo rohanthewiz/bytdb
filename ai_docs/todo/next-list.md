@@ -78,15 +78,6 @@ and N-049 are closed.
   instead of holding it. Workarounds are in docs/gotchas.md. No
   consumer has asked.
 
-- **N-097** · raised `2026-1202-1235-n093-builtin-catalog` · value low
-  **No array subscripts.** `a[i]` parses and then fails with `array
-  subscripts are not supported`, for text[] (1-based) as for the
-  vector columns (`pg_proc.proargtypes` is an oidvector, 0-based). psql
-  17's `\df <name> <argtype>` (the argument-type pattern form) joins
-  pg_type on `p.proargtypes[0]` and fails; the Atlas inspect item
-  (Roadmap) needs `indclass[...]` too. `proargtypes` is text here ("23
-  25"), so a subscript would need to know the oidvector form.
-
 - **N-098** · raised `2026-1202-1301-n087-n084-n080-names-arrays-ts` · value low
   **jsonb prints compact; Postgres puts spaces in.** bytdb canonicalizes
   a jsonb document to compact text (`{"a":1,"b":[1,2]}`) and sends that
@@ -235,6 +226,27 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-097** · raised `2026-1202-1235-n093-builtin-catalog` · closed
+  2026-12-02, `2026-1202-1322-n097-n082-n098-subscripts-window-jsonb`. **No array
+  subscripts.** `e[i]` now evaluates (`sql/subscript.go`). The typing pass
+  decides how a subscript indexes and records it on `ExIndex` (new `Kind`
+  and `Elem`). A text[] value is 1-based, an index out of bounds or NULL
+  gives NULL, and a constructor's element type comes back
+  (`(array[1,2])[1] + 1` is 2). The catalog's oidvector/int2vector
+  columns (`pg_proc.proargtypes`, `pg_index.indkey`, `pg_trigger.tgattr`)
+  are 0-based and space-separated, and its int2[]/oid[] columns
+  (`conkey`, `confkey`, `proallargtypes`) are 1-based; all of them give
+  bigint, from a registry keyed by system-table column, so a stored table
+  with the same names doesn't match. Subscripting any other type is
+  42804 `cannot subscript type text because it does not support
+  subscripting`, as in PG17, and a non-integer index is 42804 too. The
+  column takes the subscripted expression's name (`a[1]` is `a`). The
+  window/srf/bind rewrites keep the decision. psql 17's `\dfS abs
+  bigint` now matches PG17 and is pinned in
+  `sql/testdata/psql17_catalog_lists.sql`. Tests: `sql/subscript_test.go`,
+  corpus `99_subscripts.sql`; three tests that pinned the old error now
+  assert values.
 
 - **N-080** · raised `2026-1201-1933-n078-typed-wire-params` · closed
   2026-12-02, `2026-1202-1301-n087-n084-n080-names-arrays-ts`. **Timestamp/integer

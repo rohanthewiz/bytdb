@@ -1755,18 +1755,7 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 	case *ExArray:
 		return t.array(n, ts) // arraytype.go
 	case *ExIndex:
-		sub, _, err := t.expr(n.E, ts)
-		if err != nil {
-			return nil, "", err
-		}
-		idx, _, err := t.expr(n.Idx, ts)
-		if err != nil {
-			return nil, "", err
-		}
-		if sub == n.E && idx == n.Idx {
-			return n, "", nil
-		}
-		return &ExIndex{E: sub, Idx: idx}, "", nil
+		return t.subscript(n, ts) // subscript.go (N-097)
 	}
 	// Executor-internal nodes (group, accumulator and window references)
 	// never reach the pass; anything else keeps its exprType typing.

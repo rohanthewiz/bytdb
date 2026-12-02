@@ -115,10 +115,10 @@ func TestBindExprPositions(t *testing.T) {
 	}
 
 	// A param inside an array subscript clones through bindExpr's
-	// ExIndex arm before the evaluator rejects the subscript.
-	if _, err = d.Exec(`select (array[1])[$1]`, 1); err == nil ||
-		!strings.Contains(err.Error(), "array subscripts are not supported") {
-		t.Fatalf("index param: %v", err)
+	// ExIndex arm (subscripts evaluate since N-097).
+	if res, err = d.Exec(`select (array[7, 8])[$1]`, 2); err != nil ||
+		!reflect.DeepEqual(res.Rows, [][]any{{int64(8)}}) {
+		t.Fatalf("index param: %v %v", res, err)
 	}
 
 	// A subquery on the right of a comparison binds through bindSelect.
