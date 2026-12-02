@@ -440,13 +440,6 @@ func registerSessionFuncs() {
 			}
 			return id, nil
 		}},
-		"to_regclass": {min: 1, max: 1, ret: bytdb.TInt, envEval: func(env *exEnv, a []any) (any, error) {
-			v, err := castVal(env, textArg0(a), "regclass")
-			if err != nil {
-				return nil, nil // no such relation: NULL, not an error
-			}
-			return v, nil
-		}},
 		"pg_get_serial_sequence": {min: 2, max: 2, ret: bytdb.TString, envEval: func(env *exEnv, a []any) (any, error) {
 			col, _ := a[1].(string)
 			return serialSequence(env, textArg0(a), col)
@@ -481,4 +474,9 @@ func registerSessionFuncs() {
 		scalarFuncs[name] = f
 	}
 	scalarFuncs["pg_current_xact_id"] = scalarFuncs["txid_current"]
+	// to_regclass, to_regtype and the rest: the reg* input with NULL
+	// for a missing name (toRegFunc, regtypes.go; N-092).
+	for name, typ := range toRegFuncs {
+		scalarFuncs[name] = toRegFunc(typ)
+	}
 }

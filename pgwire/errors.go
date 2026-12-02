@@ -258,6 +258,32 @@ func sqlstate(msg string, hasPos bool) string {
 	case strings.HasPrefix(msg, "operator does not exist"),
 		strings.HasPrefix(msg, "function ") && strings.Contains(msg, " does not exist"):
 		return "42883" // undefined_function
+	// The reg* types' text input (N-092, sql/regtypes.go): a name that
+	// names nothing, and the input functions' syntax errors, worded and
+	// coded as Postgres's regproc.c and type grammar raise them.
+	// ('function "now" does not exist' and 'operator does not exist: +'
+	// take the 42883 case above.)
+	case strings.HasPrefix(msg, `type "`) && strings.HasSuffix(msg, `" does not exist`),
+		strings.HasPrefix(msg, `role "`) && strings.HasSuffix(msg, `" does not exist`):
+		return "42704" // undefined_object
+	case strings.HasPrefix(msg, `schema "`) && strings.HasSuffix(msg, `" does not exist`):
+		return "3F000" // invalid_schema_name
+	case strings.HasPrefix(msg, `invalid type name "`),
+		strings.HasPrefix(msg, "improper qualified name (too many dotted names): "):
+		return "42601" // syntax_error
+	case msg == "invalid name syntax":
+		return "42602" // invalid_name
+	case msg == "expected a left parenthesis", msg == "expected a right parenthesis",
+		msg == "expected a type name", msg == "improper type name":
+		return "22P02" // invalid_text_representation
+	case msg == "missing argument":
+		return "42P02" // undefined_parameter
+	case msg == "too many arguments":
+		return "54023" // too_many_arguments
+	case strings.HasPrefix(msg, "cross-database references are not implemented: "):
+		return "0A000" // feature_not_supported
+	case strings.HasPrefix(msg, "precision for type float must be "):
+		return "22023" // invalid_parameter_value
 	case strings.HasPrefix(msg, "cannot cast type "):
 		return "42846" // cannot_coerce
 	// Set-returning functions (N-077): an overload untyped literals

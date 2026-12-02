@@ -244,7 +244,7 @@ func (d *DB) typeStatement(st Statement, note func(any, bytdb.ColType)) (Stateme
 		if err != nil {
 			return nil, err
 		}
-		return regclassOutputs(out), nil
+		return regOutputs(out), nil
 	case *Insert:
 		return t.insert(s)
 	case *Update:
@@ -1457,7 +1457,16 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 			return nil, "", err
 		}
 		to := castColType(n.Type)
-		if st == tyUnknown {
+		// $1::type describes $1 as the cast's type, except under a reg*
+		// cast (N-092). A reg* value has two text forms, a name and an
+		// oid, and bytdb's reg* types are bigint underneath, so
+		// describing $1 as bigint made the server refuse a bound name
+		// ($1::regtype with 'integer': 22P02 bad integer parameter).
+		// Postgres describes it as the reg* type, which drivers have no
+		// codec for, so they send each value's own text form: a string
+		// as is, 23 as "23". Leaving $1 untyped (OID 0, deep-look D-25)
+		// gets drivers to do the same here, and regIn reads either form.
+		if st == tyUnknown && !regTypes[n.Type] {
 			if lit, ok := sub.(*ExLit); ok {
 				if p, ok := lit.Val.(Param); ok && t.note != nil && !strings.HasSuffix(n.Type, "[]") {
 					t.note(p, to)

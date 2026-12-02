@@ -22,11 +22,12 @@ func TestCastValPairs(t *testing.T) {
 		'true'::bool, 'f'::boolean, null::bool,
 		'2.5'::numeric, 1::float8, 2.25::real, null::decimal`)
 	// 3.9::bigint rounds (Postgres float→int semantics), not truncates.
-	// A top-level regclass renders as the relation's name, and an oid
-	// that names nothing as its number (Postgres's regclass output).
+	// A top-level reg* item renders as the object's name, and an oid
+	// that names nothing as its number (Postgres's reg* output; the
+	// other reg* types since N-092).
 	want := [][]any{{int64(42), int64(4), nil, int64(7),
 		"123", "5", nil,
-		int64(99), int64(42), nil,
+		"99", "42", nil,
 		"1.5", "true", nil,
 		true, false, nil,
 		decv("2.5"), 1.0, 2.25, nil}} // '2.5'::numeric is numeric (N-048)
@@ -58,8 +59,8 @@ func TestCastValErrors(t *testing.T) {
 		// date has no cast to a number at all.
 		{`select current_date::int`, "cannot cast type date to bigint"},
 		{`select 'missing'::regclass`, `relation "missing" does not exist`},
-		// reg* types other than regclass do not resolve names.
-		{`select 'pg_type'::regtype`, "unsupported cast"},
+		// regtype resolves type names, not relation names (N-092).
+		{`select 'pg_type'::regtype`, `type "pg_type" does not exist`},
 		{`select 'maybe'::bool`, "invalid input syntax for type bool"},
 		{`select 'abc'::float8`, "invalid input syntax for type float"},
 		{`select '{1}'::int[]`, "array casts are not supported"},

@@ -355,12 +355,6 @@ func (d *DB) relName(oid int64) string {
 	return strconv.FormatInt(oid, 10)
 }
 
-// isRegclassCast reports whether e is x::regclass.
-func isRegclassCast(e Expr) bool {
-	c, ok := e.(*ExCast)
-	return ok && c.Type == "regclass"
-}
-
 // isTextType reports whether a cast target is one of the text types.
 func isTextType(typ string) bool {
 	switch typ {
@@ -368,39 +362,6 @@ func isTextType(typ string) bool {
 		return true
 	}
 	return false
-}
-
-// regclassOutputs makes a top-level select item x::regclass render as
-// the relation's name, as Postgres's regclass output does: the item
-// becomes (x::regclass)::text under its original column name. Only the
-// statement's own select list is rewritten — inside a subquery, a view
-// or a WHERE clause a regclass stays an oid, so comparisons with oid
-// columns keep working (bytdb has no regclass value type to carry both).
-// The parsed tree is shared through the parse cache, so the rewrite
-// copies.
-func regclassOutputs(s *Select) *Select {
-	if len(s.Union) > 0 {
-		return s // arms must agree on types; leave set operations alone
-	}
-	var items []SelectItem
-	for i, it := range s.Items {
-		if !isRegclassCast(it.Ex) {
-			continue
-		}
-		if items == nil {
-			items = slices.Clone(s.Items)
-		}
-		if items[i].As == "" {
-			items[i].As = exprName(it.Ex)
-		}
-		items[i].Ex = &ExCast{E: it.Ex, Type: "text", From: bytdb.TInt}
-	}
-	if items == nil {
-		return s
-	}
-	cp := *s
-	cp.Items = items
-	return &cp
 }
 
 // --- the tables ---

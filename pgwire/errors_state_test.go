@@ -20,6 +20,27 @@ func TestSQLStateMapping(t *testing.T) {
 		hasPos bool
 		want   string
 	}{
+		// The reg* types' text input (N-092), as Postgres 17 codes it.
+		{`type "nope" does not exist`, false, "42704"},
+		{`type "pg_catalog.nope[]" does not exist`, false, "42704"},
+		{`role "nope" does not exist`, false, "42704"},
+		{`schema "nope" does not exist`, false, "3F000"},
+		{`function "now" does not exist`, false, "42883"},
+		{`function "f(numeric(10,2))" does not exist`, false, "42883"},
+		{"operator does not exist: +(int,int)", false, "42883"},
+		{`invalid type name "int4 garbage"`, false, "42601"},
+		{`invalid type name ""`, false, "42601"},
+		{"improper qualified name (too many dotted names): a.b.c.d", false, "42601"},
+		{"invalid name syntax", false, "42602"},
+		{"expected a left parenthesis", false, "22P02"},
+		{"expected a right parenthesis", false, "22P02"},
+		{"expected a type name", false, "22P02"},
+		{"improper type name", false, "22P02"},
+		{"missing argument", false, "42P02"},
+		{"too many arguments", false, "54023"},
+		{"cross-database references are not implemented: a.b.c", false, "0A000"},
+		{"precision for type float must be less than 54 bits", false, "22023"},
+		{"precision for type float must be at least 1 bit", false, "22023"},
 		// Text that is no array (N-088: tags || 'c' reads 'c' as one).
 		{`malformed array literal: "c"`, false, "22P02"},
 		{"malformed array literal", false, "22P02"},

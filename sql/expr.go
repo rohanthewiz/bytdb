@@ -245,11 +245,15 @@ func evalEx(env *exEnv, e Expr) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		// regclass's text form is the relation's name (conrelid::regclass
-		// ::text in ORM key queries); its value is the oid, so only the
-		// shape of the expression can tell (deep-look D-51).
-		if x, ok := v.(int64); ok && isTextType(n.Type) && isRegclassCast(n.E) {
-			return env.d.relName(x), nil
+		// A reg* type's text form is the object's name
+		// (conrelid::regclass::text in ORM key queries,
+		// stxnamespace::regnamespace::text in psql's \dX); its value is
+		// the oid, so only the shape of the expression can tell
+		// (deep-look D-51 for regclass, N-092 for the rest; regtypes.go).
+		if x, ok := v.(int64); ok && isTextType(n.Type) {
+			if rt := regOutType(n.E); rt != "" {
+				return env.d.regOut(rt, x), nil
+			}
 		}
 		return castValFrom(env, v, n.From, n.Type)
 	case *ExIndex:
@@ -1365,7 +1369,7 @@ func castValFrom(env *exEnv, v any, from bytdb.ColType, typ string) (any, error)
 // castVal applies E::type. Casts exist for catalog compatibility:
 // numbers and digit strings move between the integer/oid families,
 // anything renders as text, and the reg* object-identifier types stay
-// numeric (a name string resolves through the catalog for regclass).
+// numeric (a name string resolves through the catalog: regIn).
 func castVal(env *exEnv, v any, typ string) (any, error) {
 	if strings.HasSuffix(typ, "[]") {
 		switch typ {
@@ -1440,35 +1444,23 @@ func castVal(env *exEnv, v any, typ string) (any, error) {
 			}
 			return nil, serr.New("invalid input syntax for type "+name, "value", x)
 		}
-	case "regclass":
+	// The object-identifier types: the value is the oid, and a string is
+	// the type's text input, a number or a name resolved through the
+	// catalog the type reads (regIn, regtypes.go; regclass since
+	// deep-look D-51, the others since N-092). regoperator joined for
+	// psql's \dAo (amopopr::regoperator, N-091).
+	case "regclass", "regtype", "regnamespace", "regproc", "regprocedure", "regoper", "regoperator", "regrole":
 		switch x := v.(type) {
 		case nil:
 			return nil, nil
 		case int64:
 			return x, nil
 		case string:
-			if n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil {
-				return n, nil
+			oid, err := env.d.regIn(typ, x)
+			if err != nil {
+				return nil, err
 			}
-			// Tables, sequences (nextval's 'name'::regclass argument),
-			// views, indexes and system tables share the relation
-			// namespace; "Quoted" names keep their case (deep-look D-51).
-			if oid, ok := env.d.relOID(x); ok {
-				return oid, nil
-			}
-			return nil, noSuchTable(x)
-		}
-	// regoperator joined for psql's \dAo (amopopr::regoperator, N-091).
-	case "regtype", "regnamespace", "regproc", "regprocedure", "regoper", "regoperator", "regrole":
-		switch x := v.(type) {
-		case nil:
-			return nil, nil
-		case int64:
-			return x, nil
-		case string:
-			if n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil {
-				return n, nil
-			}
+			return oid, nil
 		}
 	case "text", "varchar", "name", "char", "bpchar", "cstring":
 		if v == nil {

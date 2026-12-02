@@ -1146,7 +1146,7 @@ The functions tools call on connect and around migrations:
 | `current_setting(name [, missing_ok])` | what `SHOW` reports; with missing_ok, NULL for an unknown name |
 | `set_config(name, value, is_local)` | `SET name = value` (is_local scopes to the session, like `SET LOCAL`) |
 | `txid_current()`, `pg_current_xact_id()` | an id stable within a block, fresh per autocommit statement; unique within the process, not durable |
-| `to_regclass(text)` | the relation's oid, or NULL |
+| `to_regclass(text)`, `to_regtype`, `to_regnamespace`, `to_regrole`, `to_regproc`, `to_regprocedure`, `to_regoper`, `to_regoperator` | the type's text input (`'…'::regclass` etc.), but NULL for a name that names nothing or does not split; a type-name syntax error still raises, as in Postgres |
 | `pg_get_serial_sequence(table, column)` | `public.t_id_seq` for a serial or identity column, else NULL |
 | `has_table_privilege(...)` and the schema/database/sequence/column forms | true (no roles) |
 | `quote_ident(text)`, `pg_typeof(x)`, `pg_is_in_recovery()` | as in Postgres (`pg_typeof` names bytdb's types: `bigint`, `double precision`, ...) |
@@ -1323,16 +1323,35 @@ column here, so `SELECT *` over those tables shows it. `pg_type` has
 `pg_char_to_encoding` and `pg_encoding_to_char` (Postgres's encoding
 numbering) are there for the same queries.
 
-**regclass.** `'name'::regclass` resolves tables, views, sequences, indexes
-and system tables (`'pg_class'::regclass` is Postgres's 1259), with
-`"Quoted"` names keeping their case and an optional schema. In the other
-direction, a top-level `oid::regclass` select item and any
-`x::regclass::text` render the relation's name (quoted where needed; an oid
-that names nothing renders as its number), as Postgres's regclass output
-does. bytdb has no regclass value type, so inside a subquery, a view or a
-WHERE clause a regclass stays its oid; comparisons such as
-`attrelid = 't'::regclass` work as before, but an outer query reading a
-subquery's regclass column sees the number. Use `::regclass::text` there.
+**regclass and the other reg\* types.** `'name'::regclass` resolves tables,
+views, sequences, indexes and system tables (`'pg_class'::regclass` is
+Postgres's 1259), with `"Quoted"` names keeping their case and an optional
+schema. The other object-identifier types read names the same way, each
+against the catalog it names: `'integer'::regtype` is 23 (pg_type's names,
+SQL's type keywords such as `double precision` and
+`timestamp with time zone`, a `pg_catalog.` qualifier, `text[]`; a typmod
+like `varchar(10)` is read and dropped), `'public'::regnamespace` is 2200
+and `'bytdb'::regrole` is 10. A string of digits is the oid itself, and
+`'-'` is oid 0. bytdb lists no functions or operators in `pg_proc` and
+`pg_operator`, so `'now'::regproc`, `'+'::regoper` and the
+`regprocedure`/`regoperator` forms parse their input and then report the
+name missing (`function "now" does not exist`, 42883), which is also why
+psql's `\sf` finds nothing. Unknown names fail with Postgres's errors and
+SQLSTATEs: `type "x" does not exist` and `role "x" does not exist` (42704),
+`schema "x" does not exist` (3F000), `invalid name syntax` (42602).
+
+In the other direction, a top-level reg\* select item (`oid::regclass`,
+`atttypid::regtype`, a `to_reg*` call) and any `x::regtype::text` render
+the object's name as Postgres's output functions do: `integer`,
+`character varying`, `text[]`, `public`, the relation's name (quoted where
+needed). An oid that names nothing renders as its number, and oid 0 as `-`
+(`0` for regoper and regoperator). bytdb has no reg\* value types, so inside
+a subquery, a view or a WHERE clause the value stays its oid. Comparisons
+such as `attrelid = 't'::regclass` and `atttypid = 'integer'::regtype`
+work, but an outer query reading a subquery's reg\* column sees the number.
+Use `::regclass::text` there. A placeholder under a reg\* cast
+(`$1::regtype`) is described to the client as untyped, so a driver can bind
+either a name or an integer oid.
 
 Errors carry Postgres SQLSTATEs (42P01 undefined_table, 23505
 unique_violation, 23503 foreign_key_violation, 22P02
