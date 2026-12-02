@@ -965,10 +965,12 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
     as a one-row table (`FROM lower('X')`). Column names follow Postgres:
     the column alias, else the table alias, else the function's name. The
     arguments may read an enclosing query's row, so a correlated subquery
-    re-runs the function per outer row; they may not read an earlier item
-    of the same `FROM` (Postgres's implicit `LATERAL`), which is refused
-    with 0A000. A function that is the first `FROM` item streams its rows;
-    one joined later is held, under the result row cap.
+    re-runs the function per outer row; they may also read the items to
+    their left in the same `FROM` (Postgres's implicit `LATERAL`:
+    `FROM t, unnest(t.tags) u`, `t LEFT JOIN generate_series(1, t.n) g ON
+    true`), and the function then runs once per combined row of them. A
+    function that is the first `FROM` item streams its rows; one joined
+    later is held, under the result row cap, unless it is lateral.
   - In a select list (and `ORDER BY`), Postgres 10+'s lock-step rule: one
     output row per step of all the set functions together, a function that
     has run out giving NULL, and an input row whose sets are all empty

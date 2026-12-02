@@ -69,7 +69,17 @@ and N-049 are closed.
   the sort there; LATERAL needs a FROM function's rows per outer row of
   its own join, which `runJoin` could produce by re-running the step
   instead of holding it. Workarounds are in docs/gotchas.md. No
-  consumer has asked.
+  consumer has asked. **Implicit LATERAL done 2026-12-02**
+  (`2026-1202-1339-n083-srf-lateral`, see below); three placements remain:
+  the aggregate/window select list, GROUP BY, and nesting. The first
+  looks best done as a rewrite: the grouped query becomes a derived
+  table computing every SRF-free subexpression, and the outer query
+  expands the set functions and applies DISTINCT, ORDER BY and LIMIT.
+  Implicit LATERAL: a FROM function whose arguments name an item to its
+  left is typed in that scope (`fromFuncType.lateral`) and streamed by
+  `rec` per combined row (`fromFuncScan.streamAt`), never held or
+  hash-joined. `UPDATE … FROM` keeps the refusal. Corpus
+  `9b_lateral.sql`.
 
 - **N-098** · raised `2026-1202-1301-n087-n084-n080-names-arrays-ts` · value low
   **jsonb prints compact; Postgres puts spaces in.** bytdb canonicalizes

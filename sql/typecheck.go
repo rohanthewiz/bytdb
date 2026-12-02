@@ -389,23 +389,26 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 			continue
 		}
 		// Postgres reads a function's arguments with the FROM items to
-		// its left in scope (implicit LATERAL); a name that resolves
-		// there would mean something bytdb cannot evaluate, so it is
-		// refused before typing would misread it as an outer column or
-		// fail on it. Items to its right, and its own columns, are not
-		// in scope in Postgres either, so a name matching only those
-		// reads the outer query.
+		// its left in scope (implicit LATERAL, N-083): FROM t,
+		// unnest(t.tags). A function whose arguments name one of them is
+		// typed in that scope and marked lateral, so the join runs it
+		// per combined row of those items. Items to its right, and its
+		// own columns, are not in scope in Postgres either, so a name
+		// matching only those reads the outer query.
+		fnScope := &tscope{outer: outer}
+		lateral := false
 		if k > 0 {
 			if left, err := buildScope(t.lookup, from[:k]); err == nil {
-				if err := lateralRef(it.FuncArgs, left); err != nil {
-					return nil, nil, err
+				if _, ok := refIn(it.FuncArgs, left); ok {
+					fnScope, lateral = &tscope{sc: left, outer: outer}, true
 				}
 			}
 		}
 		if !fromCopied {
 			from, fromCopied = append([]FromItem(nil), s.From...), true
 		}
-		from[k].fn = t.typeFromFunc(it, &tscope{outer: outer})
+		from[k].fn = t.typeFromFunc(it, fnScope)
+		from[k].fn.lateral = lateral
 		changed = true
 		if from[k].fn.err != nil {
 			c := *s

@@ -122,7 +122,7 @@ func TestSRFSelectList(t *testing.T) {
 // TestSRFCorrelated: a FROM function's arguments read the enclosing
 // query's row, re-evaluated per outer row (never memoized as an
 // uncorrelated subquery), while a reference to an earlier FROM item of
-// its own level — Postgres's implicit LATERAL — is refused.
+// its own level is Postgres's implicit LATERAL (N-083).
 func TestSRFCorrelated(t *testing.T) {
 	d := openDB(t)
 	exec(t, d, `create table t (id int primary key, n int, tags text[])`)
@@ -141,8 +141,16 @@ func TestSRFCorrelated(t *testing.T) {
 			t.Errorf("%s\n got %s\nwant %s", c.q, got, c.want)
 		}
 	}
-	if msg := execErr(t, d, `select x from (values (1),(2)) v(x), generate_series(1, x) g`); !strings.Contains(msg, "LATERAL is not supported") {
-		t.Errorf("lateral: %q", msg)
+	// Implicit LATERAL (N-083; it was refused as unsupported): the
+	// function reads each row of the FROM items to its left.
+	for _, c := range []struct{ q, want string }{
+		{`select x, g from (values (1),(2)) v(x), generate_series(1, x) g order by 1, 2`, "1 1 | 2 1 | 2 2"},
+		{`select t.id, u from t, unnest(t.tags) u order by 1, 2`, "1 a | 1 b | 2 c"},
+		{`select t.id, g from t left join generate_series(1, t.n) g on true order by 1, 2`, "1 1 | 1 2 | 2 1 | 2 2 | 2 3 | 3 <nil>"},
+	} {
+		if got := srfText(exec(t, d, c.q)); got != c.want {
+			t.Errorf("%s\n got %s\nwant %s", c.q, got, c.want)
+		}
 	}
 	// The workarounds docs/gotchas.md gives for what bytdb refuses.
 	for _, c := range []struct{ q, want string }{

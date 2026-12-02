@@ -381,7 +381,9 @@ func prepareFrom(lk tableLookup, items []FromItem, where BoolExpr) (*fromPlan, e
 				step.tmpls = append(step.tmpls, predTmpl{item: *pr.RItem, op: flip(pr.Op), srcOrd: bd.l, pr: pr})
 			}
 		}
-		if k > 0 {
+		// A lateral function's rows differ per outer row, so they can
+		// never be built into a hash table once (N-083).
+		if k > 0 && !(st.fn != nil && st.fn.lateral) {
 			step.hashEq = chooseHashJoin(sc, &step)
 		}
 		fp.steps = append(fp.steps, step)
@@ -503,8 +505,8 @@ func runJoin(tx *bytdb.Txn, fp *fromPlan, env *exEnv, yield func([]any) bool) er
 	// generate_series(1, 1e9) costs time, not memory. See srf.go.
 	for k := range fp.steps {
 		fn := fp.steps[k].st.fn
-		if fn == nil || k == 0 {
-			continue
+		if fn == nil || k == 0 || fn.lateral {
+			continue // a lateral function runs per combined row, in rec (N-083)
 		}
 		rows, err := fn.rows(env)
 		if err != nil {
@@ -609,6 +611,12 @@ func (j *joinRun) rec(k int, partial []any) {
 			// rows skip the static-conjunct prefilter virtualRows applies,
 			// which only saves work: the WHERE re-checks every conjunct.
 			if err := step.st.fn.stream(j.env, next); err != nil && j.err == nil {
+				j.err = err
+			}
+		} else if step.st.fn != nil && step.st.fn.lateral {
+			// A lateral function (N-083): run again for every combined
+			// row of the steps before it, its arguments reading that row.
+			if err := step.st.fn.streamAt(j.env, j.fp.sc.prefix(k), partial, next); err != nil && j.err == nil {
 				j.err = err
 			}
 		} else if step.st.rows != nil {

@@ -462,6 +462,11 @@ func selectSRFs(exprs []Expr) *srfRunner {
 
 // fromFuncType is the typing pass's verdict on a function in FROM.
 type fromFuncType struct {
+	// lateral marks a function whose arguments read the FROM items to
+	// its left (implicit LATERAL, N-083): FROM t, unnest(t.tags). Its
+	// rows are produced per combined row of those items, not once per
+	// join run.
+	lateral bool
 	// calls are the typed expressions behind the item's columns, in
 	// order: the call itself, or one unnest per array of a
 	// multi-argument unnest(a, b).
@@ -506,7 +511,8 @@ func fromFuncCalls(it FromItem) []*ExFunc {
 }
 
 // typeFromFunc types a function item's calls with ts as their scope:
-// the enclosing queries only, never the item's own FROM (no LATERAL).
+// the enclosing queries, plus, for a lateral item, the FROM items to
+// its left (N-083).
 // Aggregates are refused as Postgres refuses them; anything else the
 // typing pass accepts as a function call is accepted.
 func (t *typer) typeFromFunc(it FromItem, ts *tscope) *fromFuncType {
@@ -590,6 +596,7 @@ func untypedFromFunc(it FromItem) *fromFuncType {
 type fromFuncScan struct {
 	runner     srfRunner
 	ordinality bool
+	lateral    bool // arguments read earlier FROM items: run per combined row (N-083)
 }
 
 // fromFuncTable builds a function item's virtual-table shape. Column
@@ -638,17 +645,25 @@ func fromFuncTable(it FromItem, tableName string) (*bytdb.TableDesc, *fromFuncSc
 		cols[i] = bytdb.Column{Name: names[i], Type: types[i]}
 	}
 	desc := &bytdb.TableDesc{Name: tableName, Columns: cols}
-	return desc, &fromFuncScan{runner: srfRunner{exprs: ft.calls}, ordinality: it.Ordinality}, nil
+	return desc, &fromFuncScan{runner: srfRunner{exprs: ft.calls}, ordinality: it.Ordinality, lateral: ft.lateral}, nil
 }
 
 // stream produces the function's rows for one join run, each a fresh
 // slice the consumer may keep, until yield returns false. The arguments
 // see the enclosing query's row through env.outer and nothing of the
 // join itself: their scope is empty, so a reference to a sibling FROM
-// item (which the typing pass refuses) cannot silently read a stale
-// slot.
+// item cannot silently read a stale slot (a lateral function goes
+// through streamAt instead).
 func (fs *fromFuncScan) stream(env *exEnv, yield func(row []any) bool) error {
-	argEnv := &exEnv{sc: &scope{}}
+	return fs.streamAt(env, &scope{}, nil, yield)
+}
+
+// streamAt is stream with the arguments evaluated against sc and row:
+// for a lateral function (N-083), the FROM items to its left and the
+// combined row built so far, so FROM t, unnest(t.tags) unnests each
+// row's own tags.
+func (fs *fromFuncScan) streamAt(env *exEnv, sc *scope, row []any, yield func(row []any) bool) error {
+	argEnv := &exEnv{sc: sc, row: row}
 	if env != nil {
 		argEnv.d, argEnv.tx, argEnv.outer, argEnv.subs = env.d, env.tx, env.outer, env.subs
 	}
