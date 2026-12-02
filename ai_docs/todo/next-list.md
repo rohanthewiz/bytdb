@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-101
+**Next ID:** N-104
 
 ## Open
 
@@ -56,31 +56,6 @@ and N-049 are closed.
   would hit bytdb's emulated catalog (needs a pass with a psql 17
   client). `docs/gotchas.md` names the advertised version.
 
-- **N-083** · raised `2026-1202-0152-n077-set-returning-functions` · value low
-  **Set-returning functions where Postgres allows them and bytdb
-  refuses (0A000).** N-077 left four placements out: the select list
-  of an aggregate or window query (`select x, generate_series(1,
-  count(*)) from t group by x`, `select unnest(array_agg(x))`),
-  `GROUP BY` an SRF, an SRF nested in another's arguments
-  (`generate_series(1, generate_series(1, 3))`, Postgres's stacked
-  ProjectSet), and implicit `LATERAL` (`from t, generate_series(1,
-  t.n)`). The aggregate and window paths sort and limit groups before
-  they project (`execSelectAgg`), so expansion has to move ahead of
-  the sort there; LATERAL needs a FROM function's rows per outer row of
-  its own join, which `runJoin` could produce by re-running the step
-  instead of holding it. Workarounds are in docs/gotchas.md. No
-  consumer has asked. **Implicit LATERAL done 2026-12-02**
-  (`2026-1202-1339-n083-srf-lateral`, see below); three placements remain:
-  the aggregate/window select list, GROUP BY, and nesting. The first
-  looks best done as a rewrite: the grouped query becomes a derived
-  table computing every SRF-free subexpression, and the outer query
-  expands the set functions and applies DISTINCT, ORDER BY and LIMIT.
-  Implicit LATERAL: a FROM function whose arguments name an item to its
-  left is typed in that scope (`fromFuncType.lateral`) and streamed by
-  `rec` per combined row (`fromFuncScan.streamAt`), never held or
-  hash-joined. `UPDATE … FROM` keeps the refusal. Corpus
-  `9b_lateral.sql`.
-
 - **N-100** · raised `2026-1202-1457-n099-jsonb-numeric-equality` · value low
   **jsonb accepts numbers outside numeric's range.**
   `'1e999999999'::jsonb` is stored here, and Postgres 17 refuses it with
@@ -93,6 +68,43 @@ and N-049 are closed.
   (`jsonb.Doc.Key`) already copies a number with an exponent of more than
   9 digits as written, so no stored value breaks equality. Found while
   doing N-099.
+
+- **N-101** · raised `2026-1202-1516-n083-srf-grouped-nested` · value low
+  **Set functions in a window's PARTITION BY or ORDER BY.** Postgres 17
+  expands the rows before the window runs (a ProjectSet below the
+  WindowAgg): `select count(*) over (partition by generate_series(1, 2))
+  from t` is 8 rows of 4 over a 4-row table. bytdb refuses it (0A000,
+  "set-returning functions in a window's PARTITION BY or ORDER BY are
+  not supported"; corpus `9e_srf_grouped_nested.sql` carries it as
+  `@bytdb`). A fix would expand the base rows before `computeWindow`,
+  the way `aggScanGroups` expands GROUP BY's calls, with the window
+  definitions' calls read from extra base columns. The catch is
+  matching: a select item identical to a window-definition call must
+  read that column rather than expand again, as Postgres's setrefs does.
+  A frame offset (`rows between generate_series(1,2) preceding …`) stays
+  refused, as in Postgres. Found while doing N-083. No consumer has asked.
+
+- **N-102** · raised `2026-1202-1516-n083-srf-grouped-nested` · value medium
+  **A subquery in an aggregate query cannot read a grouped column.**
+  `select x, (select count(*) from t t2 where t2.x = t.x) from t group by
+  x` fails with "column is not yet available here". Postgres 17 answers
+  it (1 2 | 2 1 | 3 1). The group phase runs with `env.row` nil
+  (`aggScanGroups` clears it), so the subquery's outer reference to `t.x`
+  finds no row (`exEnv.lookupVal`). A fix would give the group phase a
+  row in which the grouped columns hold the group's key values. A
+  reference to an ungrouped column must still fail, with Postgres's
+  `subquery uses ungrouped column "t.n" from outer query` (42803), not
+  read NULL. This is everyday SQL (a per-group lookup), which is why the
+  value is medium. Found while doing N-083.
+
+- **N-103** · raised `2026-1202-1516-n083-srf-grouped-nested` · value low
+  **A derived table inside a subquery cannot read the outer query.**
+  `select x, (select count(*) from (select t2.n from t t2 where t2.x =
+  t.x) s) from t` fails with "no such table in FROM", and Postgres 17
+  answers it. Derived tables are hoisted as uncorrelated CTEs, so an
+  outer reference inside one has nowhere to resolve. A fix would run a
+  derived table that references an enclosing query per outer row, the way
+  a correlated subquery runs. Found while doing N-083.
 
 ## Validate
 
@@ -159,6 +171,9 @@ arrives.
   *N-077 (`2026-1202-0152-n077-set-returning-functions`) added set-returning functions in a plain SELECT's
   select list and in FROM; one in an aggregate query's select list is
   still refused (N-083). fksQuery not re-probed.*
+  *N-083 (`2026-1202-1516-n083-srf-grouped-nested`) added them in
+  aggregate and window select lists, GROUP BY and nested calls.
+  fksQuery not re-probed.*
 
 ## Non-goals
 
@@ -231,6 +246,41 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-083** · raised `2026-1202-0152-n077-set-returning-functions` · closed
+  2026-12-02, `2026-1202-1516-n083-srf-grouped-nested` (implicit LATERAL earlier the same day,
+  `2026-1202-1339-n083-srf-lateral`). **Set-returning functions where
+  Postgres allows them and bytdb refused them (0A000).** All four of
+  N-077's placements now work. The derived-table rewrite this item
+  suggested was not used, because derived tables are hoisted
+  uncorrelated CTEs and the rewrite would break a correlated subquery
+  that aggregates and expands. Expansion happens in the executor
+  instead. `srfSet` (srf.go) rewrites the calls of a list of
+  expressions into `exSRFRef` slots and stacks them by nesting depth.
+  Each depth steps in lock-step, the innermost first, and each of its
+  rows runs the next level (Postgres's stacked ProjectSet; PG17 confirms
+  that calls of one depth share a level wherever they sit). The
+  aggregate path (`execSelectAgg`), the aggregate-with-window path and
+  the window path expand their finished rows (after HAVING and windows)
+  through `srfExpand`. ORDER BY, OFFSET and LIMIT then apply to the
+  expanded rows, as `sortOffsetProject` already did for plain SELECT.
+  A sort key that is an output (`ORDER BY 1`) reads that column rather
+  than stepping a second copy (`aggQuery.groupSRFs`). GROUP BY's calls
+  expand each joined row before grouping (`aggScanGroups`), and a select
+  item equal to the key reads the key. EXPLAIN draws one ProjectSet per
+  level, above Agg/WindowAgg, or below the Agg for GROUP BY. The
+  CASE/COALESCE/aggregate/window refusals now carry Postgres's "move it
+  into a LATERAL FROM item" hint. A set function in a window's frame
+  offset is refused as Postgres refuses it ("not allowed in window
+  definitions"). One in a window's PARTITION BY or ORDER BY is still
+  refused (raised as N-101). Tests: `TestSRFGroupedNested` (41
+  statements, each PG17's answer, plus prepared, view and hint checks),
+  `TestSRFPlacement`, `TestSRFRowBudget` (expanded aggregate and window
+  rows are charged; a GROUP BY expansion streams), FuzzExec seeds (90s
+  clean). New corpus `9e_srf_grouped_nested.sql` (58 statements);
+  `90_srf.sql` lost its two `@bytdb` lines. The whole corpus passes
+  against PG17. Raised N-101, N-102 and N-103 (the last two are
+  unrelated gaps hit while probing correlated cases).
 
 - **N-099** · raised `2026-1202-1322-n097-n082-n098-subscripts-window-jsonb` · closed
   2026-12-02, `2026-1202-1457-n099-jsonb-numeric-equality`. **jsonb numbers
