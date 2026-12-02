@@ -81,34 +81,6 @@ and N-049 are closed.
   hash-joined. `UPDATE … FROM` keeps the refusal. Corpus
   `9b_lateral.sql`.
 
-- **N-098** · raised `2026-1202-1301-n087-n084-n080-names-arrays-ts` · value low
-  **jsonb prints compact; Postgres puts spaces in.** bytdb canonicalizes
-  a jsonb document to compact text (`{"a":1,"b":[1,2]}`) and sends that
-  on the wire, through `::text` and into a text column. Postgres's
-  jsonb output puts a space after each `:` and `,` (`{"a": 1, "b": [1,
-  2]}`). JSON parsers don't care, but clients that compare jsonb text
-  (tests, text-keyed caches, diffs) see a difference. The difftest corpus
-  avoids multi-key documents for this reason, and docs/gotchas.md says
-  documents canonicalize without saying the spacing differs. Found
-  writing `corpus/98_assign_compare.sql` (N-080). Checked 2026-12-02
-  (`2026-1202-1322-n097-n082-n098-subscripts-window-jsonb`): two more
-  output differences. **Key order**: Postgres orders keys by length,
-  then bytes (`{"a": 2, "c": …, "bb": 1}`), and bytdb lexically
-  (`{"a":2,"bb":1,"c":…}`). **Numbers**: Postgres prints a number as
-  numeric does (`1e3` is `1000`), while bytdb keeps the input text. The
-  root `CanonJSONB` comment calls the compact, lexical form a deliberate
-  choice ("one spelling per document"; equality is string comparison of
-  that form), so this is a product call. **Question for the user:**
-  (a) render Postgres's form only on output (pgwire text and binary,
-  `::text`, `->>` of a container, assignment to text), keeping the stored
-  canonical form, equality and index keys as they are. That is cheap and
-  touches no persisted data, but it re-parses each document on output,
-  and the Go API's values stay compact. (b) Change the stored canonical
-  form to Postgres's. Old rows are then compact and new ones spaced, so
-  equality and unique indexes need a migration. (c) Leave it as a
-  documented cosmetic divergence (Non-goals) and say so in gotchas.
-  Recommendation: (a). The numeric-equality half is N-099.
-
 - **N-099** · raised `2026-1202-1322-n097-n082-n098-subscripts-window-jsonb` · value low
   **jsonb numbers compare as text.** `'1.0'::jsonb = '1'::jsonb`,
   `'{"a":1e3}'::jsonb = '{"a":1000}'::jsonb` and `'[1.50]'::jsonb =
@@ -121,8 +93,10 @@ and N-049 are closed.
   Postgres also keeps the display scale (`1.50` prints as `1.50`), so the
   canonical text cannot simply normalize numbers without changing output.
   A fix needs either a comparison and hash that parse numbers, or a
-  separate equality key, plus a decision on persisted rows (see N-098's
-  options). Found checking N-098.
+  separate equality key, plus a decision on persisted rows. N-098 went
+  with output-only rendering (2026-12-02), so the stored text still keeps
+  each number's spelling and output already prints numbers as numeric:
+  `1e3` shows as `1000` but does not equal it. Found checking N-098.
 
 ## Validate
 
@@ -261,6 +235,32 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-098** · raised `2026-1202-1301-n087-n084-n080-names-arrays-ts` · closed
+  2026-12-02, `2026-1202-1417-n098-jsonb-output-form`. **jsonb printed
+  compact; Postgres puts spaces in.** The user chose option (a): render
+  Postgres's form only on output. The stored canonical text, its
+  equality and index keys, and the Go API's values are unchanged, so
+  nothing persisted needs migrating. New root API
+  `bytdb.AppendJSONB` / `FormatJSONB` (`jsonb_out.go`): a single-pass
+  scanner over the canonical text that adds a space after `:` and `,`,
+  orders keys by byte length then bytes, prints numbers as numeric does
+  (`1e3` is `1000`, `-0.0` is `0.0`, `1.50` stays) and escapes strings
+  as escape_json does (U+2028 raw, other control characters as lowercase
+  `\u00xx`). It allocates nothing once the caller's buffer has grown
+  (about 550 ns for a 300-byte record that needs reordering). Wired in at
+  pgwire text and binary, `typedText` (`::text`, assignment to text,
+  array elements, aggregates), `textArg` (concat, format), `->>` and
+  `#>>` of a container or number, `ValueOutText` (DETAIL) and the stdlib
+  driver. The CLI keeps its own display. A number whose exponent is past
+  ±1000 prints as written, so a few stored bytes cannot expand into
+  thousands on every read. Tests: `jsonb_out_test.go` (PG17-confirmed
+  cases, plus `FuzzFormatJSONB` against a decode-and-re-encode
+  reference), `sql/jsonb_output_test.go`, and corpus `9c_jsonb_output.sql`,
+  which fails with the change stashed. Checked over the wire with pgx
+  (text, and binary forced) and with psql 17 from `bytdb-pg17`. pgwire
+  now calls the new root API, so a `GOWORK=off` pgwire build waits on
+  the next release. Docs: gotchas, features, stdlib, testing.
 
 - **N-082** · raised `2026-1201-2357-n069-interval-infinity-pg17` · closed
   2026-12-02, `2026-1202-1322-n097-n082-n098-subscripts-window-jsonb`. **No named
