@@ -95,7 +95,10 @@ func identitySeqName(table, column string) string {
 // catalog, which only setval and pg_get_serial_sequence-style lookups
 // pay for.
 func identityBySeqName(e *bytdb.Engine, name string) (table, column string, ok bool) {
-	name = strings.TrimPrefix(name, "public.")
+	// A name given as a string is truncated as the lexer truncates an
+	// identifier (N-063), the way Postgres reads one in nextval('...');
+	// the implied names it is compared with already fit in 63 bytes.
+	name = bytdb.TruncateIdent(strings.TrimPrefix(name, "public."))
 	if !strings.HasSuffix(name, "_seq") || e.Sequence(name) != nil {
 		return "", "", false
 	}

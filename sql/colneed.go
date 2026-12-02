@@ -51,6 +51,14 @@ func (ns *nameSet) has(name string) bool {
 	return ok
 }
 
+// hasStored is has for a name as the catalog stores it. A column or
+// table stored under a name over 63 bytes before N-063 is mentioned by
+// its truncation, the only form the lexer now produces, so that form
+// counts too; missing it would read the column as NULL.
+func (ns *nameSet) hasStored(name string) bool {
+	return ns.has(name) || (len(name) > bytdb.MaxIdentLen && ns.has(bytdb.TruncateIdent(name)))
+}
+
 func (ns *nameSet) selectNames(sel *Select) {
 	if sel == nil || ns.all {
 		return
@@ -167,13 +175,13 @@ func (step *joinStep) needCols() []bool {
 	desc := step.st.desc
 	// A name equal to the table's own name or alias may be a whole-row
 	// reference (SELECT t FROM t): keep every column.
-	if ns.all || ns.has(step.st.name) || ns.has(desc.Name) {
+	if ns.all || ns.has(step.st.name) || ns.hasStored(desc.Name) {
 		return nil
 	}
 	need := make([]bool, len(desc.Columns))
 	skips := false
 	for i, c := range desc.Columns {
-		if ns.has(c.Name) {
+		if ns.hasStored(c.Name) {
 			need[i] = true
 		} else if !isPKOrdinal(desc, i) {
 			skips = true

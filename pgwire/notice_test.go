@@ -116,3 +116,60 @@ func TestNoticeSeverities(t *testing.T) {
 		}
 	}
 }
+
+// TestTruncationNotice: an identifier over 63 bytes is truncated with
+// Postgres's NOTICE 42622 (N-063). The simple protocol raises it with
+// the statement; the extended protocol raises it at Parse, and a
+// prepared statement executed again (pgx's statement cache) does not
+// raise it again, as in Postgres.
+func TestTruncationNotice(t *testing.T) {
+	ctx := context.Background()
+	cfg, err := pgx.ParseConfig(startServer(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var notices []string
+	cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) {
+		mu.Lock()
+		notices = append(notices, n.Severity+" "+n.Code+" "+n.Message)
+		mu.Unlock()
+	}
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	take := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		got := notices
+		notices = nil
+		return got
+	}
+
+	name := strings.Repeat("n", 70)
+	want := `NOTICE 42622 identifier "` + name + `" will be truncated to "` + name[:63] + `"`
+	mustExec(t, c, `create table `+name+` (id int primary key)`) // simple protocol: no arguments
+	if got := take(); len(got) != 1 || got[0] != want {
+		t.Fatalf("simple: %q", got)
+	}
+	for i := range 2 {
+		var n int
+		if err := c.QueryRow(ctx, `select count(*) from `+name+` where id > $1`, 0).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		got := take()
+		if i == 0 && (len(got) != 1 || got[0] != want) {
+			t.Fatalf("extended, first run: %q", got)
+		}
+		if i == 1 && len(got) != 0 {
+			t.Fatalf("extended, cached statement re-raised: %q", got)
+		}
+	}
+	// The table is stored under the truncated name.
+	var rel string
+	if err := c.QueryRow(ctx, `select relname from pg_class where relkind = 'r'`).Scan(&rel); err != nil || rel != name[:63] {
+		t.Fatalf("relname %q, %v", rel, err)
+	}
+}

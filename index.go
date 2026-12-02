@@ -187,17 +187,24 @@ func (e *Engine) RenameIndex(table, oldName, newName string) error {
 		return serr.New("new index name is required", "table", table, "index", oldName)
 	}
 	err := e.alterDesc(table, func(tx *btypedb.Tx[string, []byte], old *TableDesc) (*TableDesc, error) {
-		if old.Index(oldName) == nil {
+		ix := old.Index(oldName)
+		if ix == nil {
 			return nil, serr.New("no such index", "table", table, "index", oldName)
 		}
-		if newName == oldName {
+		// oldName may be the truncation of a legacy long name (N-063):
+		// compare and key with the stored one.
+		stored := ix.Name
+		if newName == stored {
 			return nil, nil // nothing to change; Postgres accepts it too
 		}
-		if old.Index(newName) != nil || newName == PKConstraintName(table) {
+		// newName is taken unless the index it resolves to is this one,
+		// which is a legacy index renamed to its own truncation: the way
+		// to migrate it.
+		if x := old.Index(newName); (x != nil && x.Name != stored) || newName == PKConstraintName(old.Name) {
 			return nil, errRelationExists(newName)
 		}
 		desc := old.clone() // clone() copies Indexes, so the write below is private
-		desc.Index(oldName).Name = newName
+		desc.Index(stored).Name = newName
 		return desc, nil
 	})
 	if err != nil {

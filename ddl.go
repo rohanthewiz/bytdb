@@ -39,25 +39,30 @@ func (e *Engine) CreateTableWithChecks(name string, cols []Column, checks []Chec
 		return nil, serr.New("a primary key is required", "table", name)
 	}
 	desc := &TableDesc{Name: name, Columns: slices.Clone(cols), Checks: slices.Clone(checks)}
+	// Names are compared by their 63-byte truncation (N-063). SQL can
+	// only ever name an object by that form, so two names over 63 bytes
+	// that agree in it (possible only through this Go API, which keeps
+	// names whole) would leave both columns, or both CHECKs, unreachable
+	// from SQL. For names of 63 bytes or less this is plain equality.
 	seenCheck := map[string]bool{}
 	for _, ck := range checks {
 		if ck.Name == "" {
 			return nil, serr.New("check constraint name is required", "table", name)
 		}
-		if seenCheck[ck.Name] {
+		if seenCheck[TruncateIdent(ck.Name)] {
 			return nil, serr.New("duplicate check constraint name", "table", name, "constraint", ck.Name)
 		}
-		seenCheck[ck.Name] = true
+		seenCheck[TruncateIdent(ck.Name)] = true
 	}
 	seen := map[string]bool{}
 	for _, c := range cols {
 		if c.Name == "" {
 			return nil, serr.New("column name is required", "table", name)
 		}
-		if seen[c.Name] {
+		if seen[TruncateIdent(c.Name)] {
 			return nil, serr.New("duplicate column", "table", name, "column", c.Name)
 		}
-		seen[c.Name] = true
+		seen[TruncateIdent(c.Name)] = true
 		if !validTypes[c.Type] {
 			return nil, serr.New("unknown column type", "table", name, "column", c.Name, "type", string(c.Type))
 		}
@@ -94,6 +99,12 @@ func (e *Engine) CreateTableWithChecks(name string, cols []Column, checks []Chec
 		// Sequences and views share the relation namespace, as in
 		// Postgres.
 		if tx.Contains(sqlSeqKey(name)) || tx.Contains(viewKey(name)) {
+			return errRelationExists(name)
+		}
+		// A relation stored under a longer name before N-063 answers to
+		// this one. A new table here would shadow it, and SQL could never
+		// name the old one again.
+		if _, ok := resolveCatalogName(tx, name, relKeys...); ok {
 			return errRelationExists(name)
 		}
 		// Allocate the next table ID from the sequence key.
@@ -640,7 +651,7 @@ func (e *Engine) DropCheck(table, name string) (bool, error) {
 		// attempt that lost, then the escalation); the outcome must be
 		// the last run's, not a stale true from a lost attempt.
 		existed = false
-		i := slices.IndexFunc(old.Checks, func(c CheckDesc) bool { return c.Name == name })
+		i := old.checkIndex(name) // a legacy long name answers to its truncation (N-063)
 		if i < 0 {
 			return nil, nil // absent: a no-op, not an error
 		}
@@ -665,15 +676,26 @@ func (e *Engine) RenameTable(oldName, newName string) error {
 	if newName == "" {
 		return serr.New("new table name is required", "table", oldName)
 	}
+	stored := oldName // the old name as stored; see below
 	err := e.updateDDL(func(tx *btypedb.Tx[string, []byte]) error {
 		desc, err := e.descForDDL(tx, oldName) // persisted below: build on the stored bytes
 		if err != nil {
 			return err
 		}
+		// oldName may be the truncation of a legacy long name (N-063);
+		// from here on everything keys on and compares with the name the
+		// table is stored under.
+		stored = desc.Name
 		if tx.Contains(descKey(newName)) || tx.Contains(sqlSeqKey(newName)) || tx.Contains(viewKey(newName)) {
 			return errRelationExists(newName)
 		}
-		refs, err := e.referencingFKs(tx, oldName, true)
+		if s, ok := resolveCatalogName(tx, newName, relKeys...); ok && s != stored {
+			// A legacy relation answers to newName: taking the name would
+			// shadow it. Renaming a legacy table to its own truncation is
+			// the one exception, and the way to migrate it.
+			return errRelationExists(newName)
+		}
+		refs, err := e.referencingFKs(tx, stored, true)
 		if err != nil {
 			return err
 		}
@@ -685,11 +707,11 @@ func (e *Engine) RenameTable(oldName, newName string) error {
 		next := desc.clone()
 		next.Name = newName
 		for i := range next.ForeignKeys {
-			if next.ForeignKeys[i].RefTable == oldName { // self-reference follows
+			if next.ForeignKeys[i].RefTable == stored { // self-reference follows
 				next.ForeignKeys[i].RefTable = newName
 			}
 		}
-		if _, err := tx.Delete(descKey(oldName)); err != nil {
+		if _, err := tx.Delete(descKey(stored)); err != nil {
 			return err
 		}
 		return writeDescIn(tx, newName, next)
@@ -697,7 +719,7 @@ func (e *Engine) RenameTable(oldName, newName string) error {
 	if err != nil {
 		return serr.Wrap(err, "op", "rename table", "table", oldName, "to", newName)
 	}
-	e.cacheEvict(oldName)
+	e.cacheEvict(stored)
 	return nil
 }
 
@@ -716,7 +738,14 @@ func (e *Engine) RenameColumn(table, oldName, newName string) error {
 		if ord < 0 {
 			return nil, errNoSuchColumn(table, oldName)
 		}
-		if old.ColIndex(newName) >= 0 {
+		// The table and column may be legacy long names reached by their
+		// truncations (N-063). Foreign keys store names as they are
+		// stored, so compare with those spellings, not the ones given.
+		table, oldName := old.Name, old.Columns[ord].Name
+		if i := old.ColIndex(newName); i >= 0 && (i != ord || oldName == newName) {
+			// i == ord with a different stored name is a legacy column
+			// renamed to its own truncation, the way to migrate it. A
+			// rename to the very same name is refused, as in Postgres.
 			return nil, serr.New(`column "` + newName + `" of relation "` + table + `" already exists`)
 		}
 		refs, err := e.referencingFKs(tx, table, false)
@@ -772,7 +801,10 @@ func (e *Engine) alterDesc(table string, mutate func(tx *btypedb.Tx[string, []by
 		if err != nil || desc == nil {
 			return err
 		}
-		return writeDescIn(tx, table, desc)
+		// old.Name, not table: table may be the truncation of a legacy
+		// long name (N-063), and the descriptor lives under the stored
+		// one. A mutation never renames (RenameTable does that itself).
+		return writeDescIn(tx, old.Name, desc)
 	})
 }
 

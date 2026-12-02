@@ -421,6 +421,7 @@ func conflictBody() wbuf {
 //	there is already a transaction in progress  WARNING   25001
 //	there is no transaction in progress,
 //	  SET TRANSACTION outside a block           WARNING   25P01
+//	identifier "…" will be truncated to "…"     NOTICE    42622 name_too_long
 //	anything else, e.g. VACUUM's
 //	  skipping "v" --- cannot vacuum …          WARNING   01000
 //
@@ -442,6 +443,10 @@ func noticeBody(msg string) wbuf {
 		// report carry no errcode, so they get the NOTICE default,
 		// successful_completion.
 		severity, code = "NOTICE", "00000"
+	case strings.HasPrefix(msg, `identifier "`) && strings.Contains(msg, `" will be truncated to "`):
+		// The lexer's notice for an identifier over 63 bytes (N-063),
+		// Postgres's scanner's wording and code.
+		severity, code = "NOTICE", "42622" // name_too_long
 	case strings.HasPrefix(msg, "compacted the storage log: "):
 		// VACUUM VERBOSE's report (sql.vacuumReport). Postgres sends
 		// VERBOSE output at INFO, which clients always receive, whatever

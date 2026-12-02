@@ -165,6 +165,10 @@ func (e *Engine) DropTables(names []string, opts DropOptions) ([]Dependent, erro
 	// retries it after an optimistic conflict (concurrent-writes mode).
 	var droppedIDs []uint64
 	var cascaded []Dependent
+	// stored is names as the tables are stored: a name may be the
+	// truncation of a legacy long one (N-063), and foreign keys, views'
+	// reads and the descriptor keys all hold the stored spelling.
+	stored := slices.Clone(names)
 	err := e.updateDDL(func(tx *btypedb.Tx[string, []byte]) error {
 		droppedIDs, cascaded = nil, nil
 		dropSet := make(map[string]bool, len(names))
@@ -175,7 +179,8 @@ func (e *Engine) DropTables(names []string, opts DropOptions) ([]Dependent, erro
 				return err
 			}
 			descs[i] = desc
-			dropSet[n] = true
+			stored[i] = desc.Name
+			dropSet[desc.Name] = true
 		}
 
 		// Normal dependents, part 1: foreign keys on surviving tables.
@@ -211,7 +216,7 @@ func (e *Engine) DropTables(names []string, opts DropOptions) ([]Dependent, erro
 
 		// Part 2: views reading a dropped table, and views reading those.
 		roots := make(map[string]string, len(names))
-		for _, n := range names {
+		for _, n := range stored {
 			roots[n] = "table " + QuoteIdent(n)
 		}
 		views, err := viewDependents(tx, roots, opts.ViewReads)
@@ -226,7 +231,7 @@ func (e *Engine) DropTables(names []string, opts DropOptions) ([]Dependent, erro
 			// dependent needs.
 			target := ""
 			if len(names) == 1 {
-				target = "table " + QuoteIdent(names[0])
+				target = "table " + QuoteIdent(stored[0])
 			}
 			return errDependents(target, deps)
 		}
@@ -265,7 +270,7 @@ func (e *Engine) DropTables(names []string, opts DropOptions) ([]Dependent, erro
 	for _, id := range droppedIDs {
 		e.invalidateCounterPrefix(string(identitySeqTablePrefix(id)))
 	}
-	for _, n := range names {
+	for _, n := range stored {
 		e.cacheEvict(n)
 	}
 	e.viewCount.Add(-int64(countKind(cascaded, DepView)))
@@ -304,6 +309,10 @@ func (e *Engine) DropColumnWith(table, name string, opts DropOptions) ([]Depende
 		if ord < 0 {
 			return errNoSuchColumn(table, name)
 		}
+		// Either name may be the truncation of a legacy long one (N-063).
+		// Foreign keys and the descriptor key hold the stored spellings,
+		// so the rest of the drop works with those.
+		table, name := old.Name, old.Columns[ord].Name
 		if old.isPK(ord) {
 			return serr.New("cannot drop a primary key column", "table", table, "column", name)
 		}
@@ -342,7 +351,10 @@ func (e *Engine) DropColumnWith(table, name string, opts DropOptions) ([]Depende
 				if err != nil {
 					return serr.Wrap(err, "constraint", ck.Name)
 				}
-				if slices.Contains(cols, name) {
+				// The names come from re-lexing the stored expression, so a
+				// legacy long column name comes back truncated: resolve
+				// each to an ordinal rather than compare spellings.
+				if slices.ContainsFunc(cols, func(c string) bool { return old.ColIndex(c) == ord }) {
 					dropChecks = append(dropChecks, ck.Name)
 				}
 			}
@@ -447,6 +459,9 @@ func (e *Engine) DropIndexWith(table, name string, opts DropOptions) ([]Dependen
 		if idx == nil {
 			return serr.New("no such index", "table", table, "index", name)
 		}
+		// Stored spellings from here on: either name may be the
+		// truncation of a legacy long one (N-063).
+		table, name := old.Name, idx.Name
 		desc := old.clone() // clone() copies Indexes, so DeleteFunc is safe
 		desc.Indexes = slices.DeleteFunc(desc.Indexes, func(x IndexDesc) bool { return x.Name == name })
 		var deps []Dependent
@@ -490,6 +505,9 @@ func (e *Engine) DropViewWith(name string, opts DropOptions) (bool, []Dependent,
 	var cascaded []Dependent
 	err := e.updateDDL(func(tx *btypedb.Tx[string, []byte]) error {
 		existed, cascaded = false, nil // the closure may re-run; see DropTables
+		// A legacy view stored under a longer name answers to its
+		// truncation (N-063); the rest works with the stored spelling.
+		name := storedRelName(tx, name)
 		if !tx.Contains(viewKey(name)) {
 			return nil
 		}
@@ -614,6 +632,12 @@ func viewDependents(v kvView, roots map[string]string, reads func(string) ([]str
 			return nil, serr.Wrap(err, "op", "read view dependencies", "view", vd.Name)
 		}
 		names = slices.Clone(names)
+		for i, n := range names {
+			// The reads come from re-lexing the stored query, which
+			// truncates a legacy long name (N-063); the roots and view
+			// names here are stored spellings.
+			names[i] = storedRelName(v, n)
+		}
 		slices.Sort(names) // a stable On when a view reads several dropped relations
 		all = append(all, viewInfo{vd.Name, names})
 	}

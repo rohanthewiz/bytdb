@@ -13,24 +13,38 @@ import (
 )
 
 // Parse parses one SQL statement; a trailing semicolon is allowed.
+// Identifiers longer than 63 bytes are truncated, as in Postgres; the
+// notices that raises are dropped here (parseNoticed keeps them).
 func Parse(src string) (Statement, error) {
-	toks, err := lex(src)
+	st, _, err := parseNoticed(src)
+	return st, err
+}
+
+// parseNoticed is Parse that also returns the lexer's notices, one line
+// per identifier it truncated (N-063). They belong to the statement
+// text, not to an execution: the parse cache keeps them with the tree,
+// DB.Exec and Session.Exec put them ahead of the Result's own notice,
+// and a prepared Stmt reports them once, from Stmt.Notice, the way
+// Postgres raises them at PREPARE (or the wire Parse) and not again at
+// each EXECUTE.
+func parseNoticed(src string) (Statement, []string, error) {
+	toks, notices, err := lexNoticed(src)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	p := &parser{toks: toks, src: src}
 	st, err := p.statement()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	p.acceptOp(";")
 	if p.cur().kind != tEOF {
-		return nil, p.unexpected("end of statement")
+		return nil, nil, p.unexpected("end of statement")
 	}
 	if err := attachCTEs(st, p.ctes); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return st, nil
+	return st, notices, nil
 }
 
 // attachCTEs hangs the statement's accumulated WITH entries (written

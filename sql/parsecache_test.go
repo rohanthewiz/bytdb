@@ -75,7 +75,7 @@ func TestParseCacheTreesStayPristine(t *testing.T) {
 func TestParseCacheLRU(t *testing.T) {
 	c := newParseCache()
 	for i := range parseCacheSize + 10 {
-		if _, err := c.parse(fmt.Sprintf("select %d", i)); err != nil {
+		if _, _, err := c.parse(fmt.Sprintf("select %d", i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -99,7 +99,7 @@ func TestParseCacheLRU(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			trees[i], _ = c.parse("select 1 + 1")
+			trees[i], _, _ = c.parse("select 1 + 1")
 		}()
 	}
 	wg.Wait()
@@ -114,7 +114,7 @@ func TestParseCacheLRU(t *testing.T) {
 }
 
 func cachedParse(c *parseCache, q string) Statement {
-	st, err := c.parse(q)
+	st, _, err := c.parse(q)
 	if err != nil {
 		panic(err)
 	}

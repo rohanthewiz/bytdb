@@ -282,6 +282,23 @@ Four semantic notes that surprise people (all Postgres-faithful):
   a retired column ID (invisible, but occupying space) until rows are updated
   or compaction-adjacent rewrites happen. Re-adding the same name gets a fresh
   ID; old data can never resurface.
+- **Names over 63 bytes stored before identifiers were truncated.** bytdb
+  once kept long identifiers whole, and the engine's Go API still does.
+  SQL now truncates every identifier to 63 bytes, so it names such an
+  object by its first 63 bytes. The engine resolves that form to the
+  stored name: it tries the exact name first, then (for a name over 63
+  bytes, from a string or the Go API) its truncation, then the one
+  longer stored name with those first 63 bytes. Reads, writes, CHECK and
+  foreign-key enforcement, views, sequences and DDL all keep working. A new
+  object may not take a name a stored long one answers to (42P07), since
+  it would hide the old one from SQL for good. Two long names that share
+  their first 63 bytes resolve to neither, and the engine refuses to
+  create a second one. Catalogs (`pg_class`, `information_schema`) show
+  the stored long name. To migrate, rename each table, column and index
+  to its own truncation (`ALTER TABLE <name> RENAME TO <name>`, `RENAME
+  COLUMN`, `ALTER INDEX … RENAME TO`); the rename is allowed because the
+  name resolves to that same object. A long constraint name can only be
+  dropped and re-added, since bytdb has no `RENAME CONSTRAINT`.
 - **Index names are scoped to their table**, not to the schema as in
   Postgres. Two tables can each have an index `idx_id`, and an index can share
   a name with a table, view or sequence. A collision within one table is

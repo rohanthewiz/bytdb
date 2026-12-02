@@ -36,6 +36,11 @@ func (e *Engine) CreateView(name, query string, orReplace bool) error {
 	}
 	replaced := false // reset on every run: updateDDL may retry the closure
 	err := e.updateDDL(func(tx *btypedb.Tx[string, []byte]) error {
+		// A relation stored under a longer name before N-063 answers to
+		// this one: a legacy table or sequence makes it taken, and OR
+		// REPLACE of a legacy view replaces that view, under its stored
+		// name, rather than adding one that would shadow it.
+		name := storedRelName(tx, name)
 		if tx.Contains(descKey(name)) || tx.Contains(sqlSeqKey(name)) {
 			return errRelationExists(name)
 		}
@@ -80,7 +85,14 @@ func (e *Engine) View(name string) *ViewDesc {
 	e.kv.View(func(tx *btypedb.Tx[string, []byte]) error {
 		blob, ok := tx.Get(viewKey(name))
 		if !ok {
-			return nil
+			// A legacy view under a longer name answers to its
+			// truncation (N-063).
+			if s := storedRelName(tx, name); s != name {
+				blob, ok = tx.Get(viewKey(s))
+			}
+			if !ok {
+				return nil
+			}
 		}
 		v := &ViewDesc{}
 		if json.Unmarshal(blob, v) == nil {

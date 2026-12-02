@@ -44,30 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-063** · raised `2026-1120-1609-n060-multi-column-fk-default-name` · value low
-  **Identifiers aren't truncated to 63 bytes (half done; the rest needs
-  a decision).** **Done 2026-11-29**
-  (`2026-1129-0010-n063-n067-generated-names-bit-aggregates`): every
-  generated name (`_pkey`, `_key`, `_idx`, `_fkey`, `_check`, `_seq`)
-  goes through `bytdb.MakeObjectName`, a port of makeObjectName (the
-  longer part shrinks first, UTF-8 clipped, the label kept whole, the
-  collision number in the label), so it fits in 63 bytes as
-  Postgres's does. **Still open: truncating identifiers that are
-  written.** Postgres's scanner truncates any identifier over 63 bytes
-  with a NOTICE (42622). bytdb has always accepted longer names and
-  stored them whole. If the lexer starts truncating, an existing table,
-  column, index or constraint whose name is over 63 bytes becomes
-  unreachable: the truncated name no longer matches it, and not even
-  DROP or RENAME can name it. **Question for the user:**
-  (a) Truncate in the lexer like Postgres, and resolve a name that
-  matches nothing against stored names by their 63-byte prefix, so old
-  objects stay reachable (recommended, if you want Postgres's
-  behaviour). (b) Truncate only names in CREATE and RENAME, so new
-  objects fit and old ones keep their names. (c) Leave written names
-  alone; Postgres's rule then matters only to DDL that relies on
-  truncation, which is rare. The NOTICE also needs a path from the
-  parser to the Result (the parse cache can carry it). Prepared
-  statements would not show it.
 - **N-065** · raised `2026-1125-1326-n053-interval-money-citext-bit` · value low
   **EXTRACT returns float8, Postgres 14+ returns numeric.** EXTRACT
   lowers to date_part, so `extract(epoch from ts)` and, since N-053,
@@ -272,6 +248,43 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-063** · raised `2026-1120-1609-n060-multi-column-fk-default-name` · closed
+  2026-12-01, `SESSDOC`. **Identifiers aren't truncated to 63 bytes.** Generated
+  names were done 2026-11-29 (`bytdb.MakeObjectName`). The user chose
+  option (a) for written names: the lexer (`sql/lexer.go`
+  `truncateIdent`) clips every identifier, quoted or not, to 63 bytes
+  at a UTF-8 boundary, after case folding, with Postgres's
+  `identifier "…" will be truncated to "…"`. pgwire classifies that as
+  NOTICE 42622. The notices travel with the statement text: the parse
+  cache keeps them with the tree, `DB.Exec`/`Session.Exec` put them
+  ahead of `Result.Notice`, new `Stmt.Notice()` reports them for a
+  prepared statement (its executions don't repeat them), and pgwire
+  sends them before a simple-protocol statement runs and at Parse.
+  Objects stored under longer names stay reachable: `ident.go`
+  `resolveIdent` (exact, then the truncation of a long name, then the
+  one legacy name over 63 bytes with that prefix; two such names
+  resolve to neither) backs `ColIndex`/`ColIndexUnique`, `Index`, the
+  CHECK+FK constraint namespace, and `resolveCatalogName` for tables,
+  views and sequences as one namespace. The catalog search seeks to
+  the truncated key's run instead of scanning, and costs nothing under
+  60 bytes. Engine DDL then keys and compares by the stored spelling
+  (RenameTable/Column/Index, alterDesc, DropTables/Column/Index/View,
+  AddForeignKey records the parent's and columns' stored names,
+  referencingFKs, sequences and the OCC allocator), and the SQL
+  layer's column masks match truncations (a legacy column read as
+  NULL before that fix). A new name that a legacy one answers to is
+  refused (42P07) rather than shadowing it; renaming an object to its
+  own truncation is how to migrate it. `clipUTF8` no longer backs up
+  through invalid UTF-8 to an empty name. Docs: features.md
+  (identifiers) and gotchas.md (legacy long names). Tests:
+  `ident_test.go`, `sql/ident_trunc_test.go` (lexer, notice paths, a
+  legacy battery, a legacy-vs-short differential over 27 query
+  shapes, DDL), and `pgwire/notice_test.go` `TestTruncationNotice`.
+  /verify served a file written by the previous build (70-byte names)
+  with the new one: 17 wire checks. Notice text and the 62-byte UTF-8
+  cut match PG16 live. pgwire now calls `Stmt.Notice`, so its
+  `GOWORK=off` build waits on the v0.26.0 release, as it already did
+  for N-069.
 - **N-074** · raised `2026-1129-0021-n068-n069-citext-functions-interval-styles` · closed
   2026-12-01, `2026-1201-1155-n073-n074-integrity-detail-regexp-funcs`. **No regexp_* functions.** New
   `sql/regexp_funcs.go`: `regexp_like`, `regexp_match`, `regexp_replace`

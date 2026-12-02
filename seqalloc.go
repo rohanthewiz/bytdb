@@ -518,6 +518,11 @@ func (a *seqObjAlloc) reserveLocked(e *Engine, name string) error {
 // allocSeqObj draws the sequence object's next value,
 // non-transactionally (nextval semantics: never rolled back).
 func (e *Engine) allocSeqObj(name string) (int64, error) {
+	// The allocator is keyed by the stored name, which DDL invalidates
+	// by. A legacy sequence reached by its truncation (N-063) must not
+	// get a second allocator under the truncated key that DROP and
+	// ALTER would never invalidate.
+	name = e.storedRelNameNow(name)
 	key := sqlSeqKey(name)
 	for range seqAllocRetries {
 		a := e.seqObjAllocFor(key)
@@ -556,6 +561,7 @@ func (e *Engine) allocSeqObj(name string) (int64, error) {
 // Effective immediately; never rolled back (Postgres setval is
 // explicitly non-transactional).
 func (e *Engine) setValDirect(name string, v int64, called bool) error {
+	name = e.storedRelNameNow(name) // invalidate the allocator by its stored key (N-063)
 	err := e.seqPut(func(tx *btypedb.Tx[string, []byte]) error {
 		desc, err := seqDescIn(tx, name)
 		if err != nil {

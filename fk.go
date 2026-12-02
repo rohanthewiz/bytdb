@@ -34,15 +34,10 @@ func (e *Engine) AddForeignKey(table string, fk FKDesc, validateRows bool) error
 		return serr.New("unsupported ON DELETE action", "table", table, "action", fk.OnDelete)
 	}
 	err := e.alterDesc(table, func(tx *btypedb.Tx[string, []byte], old *TableDesc) (*TableDesc, error) {
-		for _, c := range old.Checks {
-			if c.Name == fk.Name {
-				return nil, serr.New(`constraint "` + fk.Name + `" for relation "` + table + `" already exists`)
-			}
-		}
-		for _, f := range old.ForeignKeys {
-			if f.Name == fk.Name {
-				return nil, serr.New(`constraint "` + fk.Name + `" for relation "` + table + `" already exists`)
-			}
+		// hasConstraint counts a legacy long constraint name as taking
+		// its truncation (N-063).
+		if old.hasConstraint(fk.Name) {
+			return nil, serr.New(`constraint "` + fk.Name + `" for relation "` + table + `" already exists`)
 		}
 		for _, ord := range fk.Cols {
 			if ord < 0 || ord >= len(old.Columns) {
@@ -51,9 +46,16 @@ func (e *Engine) AddForeignKey(table string, fk FKDesc, validateRows bool) error
 		}
 		// A self-reference resolves to the pre-change descriptor, which
 		// is fine: the FK does not change columns or keys.
+		//
+		// Both table names may be truncations of legacy long ones
+		// (N-063), so they are compared as stored. The foreign key then
+		// records the parent's stored name and its columns' stored
+		// names, because everything that reads RefTable and RefCols
+		// later (referencingFKs, RENAME, DROP COLUMN) compares them with
+		// stored names.
 		parent := old
-		if fk.RefTable != table {
-			p, err := e.tableFromView(tx, fk.RefTable)
+		if ref := storedRelName(tx, fk.RefTable); ref != old.Name {
+			p, err := e.tableFromView(tx, ref)
 			if err != nil {
 				return nil, err
 			}
@@ -62,6 +64,7 @@ func (e *Engine) AddForeignKey(table string, fk FKDesc, validateRows bool) error
 			}
 			parent = p
 		}
+		fk.RefTable = parent.Name
 		if len(fk.RefCols) == 0 {
 			for _, ord := range parent.PKCols {
 				fk.RefCols = append(fk.RefCols, parent.Columns[ord].Name)
@@ -71,11 +74,15 @@ func (e *Engine) AddForeignKey(table string, fk FKDesc, validateRows bool) error
 			return nil, serr.New("number of referencing and referenced columns for foreign key disagree",
 				"table", table, "constraint", fk.Name)
 		}
+		// A private copy: the stored spellings go in below, and the
+		// caller's slice must not change (the closure may also re-run).
+		fk.RefCols = slices.Clone(fk.RefCols)
 		for i, name := range fk.RefCols {
 			pOrd := parent.ColIndex(name)
 			if pOrd < 0 {
 				return nil, errNoSuchColumn(fk.RefTable, name)
 			}
+			fk.RefCols[i] = parent.Columns[pOrd].Name
 			ct, pt := old.Columns[fk.Cols[i]].Type, parent.Columns[pOrd].Type
 			if ct != pt {
 				return nil, serr.New("foreign key column types do not match",
@@ -209,8 +216,8 @@ func validateExistingRefs(tx *btypedb.Tx[string, []byte], child, parent *TableDe
 func (e *Engine) DropForeignKey(table, name string) (bool, error) {
 	existed := false
 	err := e.alterDesc(table, func(_ *btypedb.Tx[string, []byte], old *TableDesc) (*TableDesc, error) {
-		existed = false // the closure may re-run; see DropCheck
-		i := slices.IndexFunc(old.ForeignKeys, func(f FKDesc) bool { return f.Name == name })
+		existed = false                // the closure may re-run; see DropCheck
+		i := old.foreignKeyIndex(name) // a legacy long name answers to its truncation (N-063)
 		if i < 0 {
 			return nil, nil // absent: a no-op, not an error
 		}
@@ -242,6 +249,11 @@ type FKRef struct {
 // commit conflicts every overlapping transaction wholesale (see
 // updateDDL), which subsumes per-key catalog read tracking.
 func (e *Engine) referencingFKs(v kvView, table string, skipSelf bool) ([]FKRef, error) {
+	// Foreign keys store the parent's stored name. table may be the
+	// truncation of a legacy long one (N-063), say from Txn.ReferencingFKs
+	// with a name the SQL lexer truncated; matching it as given would
+	// find no children and skip their enforcement.
+	table = storedRelName(v, table)
 	prefix := descTablePrefix()
 	end := string(tuple.PrefixEnd([]byte(prefix)))
 	var refs []FKRef

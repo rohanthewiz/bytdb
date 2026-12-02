@@ -717,6 +717,14 @@ func (c *conn) simpleQuery(q string) {
 			failed = true
 			break
 		}
+		// Parsing's own notices (an identifier over 63 bytes truncated,
+		// N-063) go out before the statement runs, as Postgres's scanner
+		// raises them. Postgres lexes the whole Query string first, so a
+		// later statement's notices would precede an earlier one's
+		// results there; here each statement's come just before its own.
+		if n := st.Notice(); n != "" {
+			c.sendNotice(n)
+		}
 		res, err := c.sess.ExecStmtCtx(ctx, st)
 		c.logQuery(p.text, start, err)
 		if err != nil {
@@ -800,6 +808,12 @@ func (c *conn) parse(r *rbuf) {
 		if err != nil {
 			c.sendError(err, query, 0)
 			return
+		}
+		// Truncation notices (N-063) belong to Parse, as in Postgres, and
+		// precede any analysis error Describe raises. Execute does not
+		// repeat them: Stmt.Exec leaves them out of its Result.
+		if n := st.Notice(); n != "" {
+			c.sendNotice(n)
 		}
 		info, err := st.Describe()
 		if err != nil {

@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
+	"github.com/rohanthewiz/bytdb"
 	"github.com/rohanthewiz/serr"
 )
 
@@ -37,9 +39,21 @@ type token struct {
 // lowercase, so keywords and column names match case-insensitively;
 // "quoted" identifiers and 'string' literals resolve their doubled
 // quote escapes. -- line and /* block */ comments are skipped; block
-// comments nest (blockCommentLen).
+// comments nest (blockCommentLen). Identifiers longer than 63 bytes are
+// truncated (see truncateIdent); lex drops the notices that raises, for
+// the callers re-reading stored text (a CHECK, a view), where Postgres
+// would not have re-raised them either.
 func lex(src string) ([]token, error) {
+	toks, _, err := lexNoticed(src)
+	return toks, err
+}
+
+// lexNoticed is lex that also returns its notices: one line per
+// identifier it truncated, in source order, the way Postgres's scanner
+// raises one NOTICE per identifier.
+func lexNoticed(src string) ([]token, []string, error) {
 	var toks []token
+	var notices []string
 	i := 0
 	for i < len(src) {
 		c := src[i]
@@ -53,14 +67,14 @@ func lex(src string) ([]token, error) {
 		case c == '/' && i+1 < len(src) && src[i+1] == '*':
 			n := blockCommentLen(src[i:])
 			if n < 0 {
-				return nil, serr.New("unterminated block comment", "pos", fmt.Sprint(i))
+				return nil, nil, serr.New("unterminated block comment", "pos", fmt.Sprint(i))
 			}
 			i += n
 		case (c == 'b' || c == 'B' || c == 'x' || c == 'X') && i+1 < len(src) && src[i+1] == '\'':
 			// B'...' and X'...' bit-string constants.
 			text, n, err := scanQuoted(src[i+1:], '\'')
 			if err != nil {
-				return nil, serr.Wrap(err, "pos", fmt.Sprint(i))
+				return nil, nil, serr.Wrap(err, "pos", fmt.Sprint(i))
 			}
 			toks = append(toks, token{tBits, string(c|0x20) + text, i})
 			i += 1 + n
@@ -68,7 +82,7 @@ func lex(src string) ([]token, error) {
 			// E'...' escape-string literal (\n, \t, \\, '', \', ...)
 			text, n, err := scanEString(src[i+1:])
 			if err != nil {
-				return nil, serr.Wrap(err, "pos", fmt.Sprint(i))
+				return nil, nil, serr.Wrap(err, "pos", fmt.Sprint(i))
 			}
 			toks = append(toks, token{tString, text, i})
 			i += 1 + n
@@ -77,18 +91,22 @@ func lex(src string) ([]token, error) {
 			for i < len(src) && isIdentPart(src[i]) {
 				i++
 			}
-			toks = append(toks, token{tIdent, strings.ToLower(src[start:i]), start})
+			// Folded first, then truncated, as Postgres's
+			// downcase_truncate_identifier does: the NOTICE shows the
+			// folded name.
+			text := truncateIdent(strings.ToLower(src[start:i]), &notices)
+			toks = append(toks, token{tIdent, text, start})
 		case c == '"':
 			text, n, err := scanQuoted(src[i:], '"')
 			if err != nil {
-				return nil, serr.Wrap(err, "pos", fmt.Sprint(i))
+				return nil, nil, serr.Wrap(err, "pos", fmt.Sprint(i))
 			}
-			toks = append(toks, token{tQIdent, text, i})
+			toks = append(toks, token{tQIdent, truncateIdent(text, &notices), i})
 			i += n
 		case c == '\'':
 			text, n, err := scanQuoted(src[i:], '\'')
 			if err != nil {
-				return nil, serr.Wrap(err, "pos", fmt.Sprint(i))
+				return nil, nil, serr.Wrap(err, "pos", fmt.Sprint(i))
 			}
 			start := i
 			i += n
@@ -107,7 +125,7 @@ func lex(src string) ([]token, error) {
 				}
 				more, m, err := scanQuoted(src[j:], '\'')
 				if err != nil {
-					return nil, serr.Wrap(err, "pos", fmt.Sprint(j))
+					return nil, nil, serr.Wrap(err, "pos", fmt.Sprint(j))
 				}
 				text += more
 				i = j + m
@@ -117,12 +135,12 @@ func lex(src string) ([]token, error) {
 			start := i
 			end, err := scanNumber(src, i)
 			if err != nil {
-				return nil, serr.Wrap(err, "pos", fmt.Sprint(start))
+				return nil, nil, serr.Wrap(err, "pos", fmt.Sprint(start))
 			}
 			i = end
 			text, err := normalizeNumber(src[start:i])
 			if err != nil {
-				return nil, serr.Wrap(err, "pos", fmt.Sprint(start))
+				return nil, nil, serr.Wrap(err, "pos", fmt.Sprint(start))
 			}
 			toks = append(toks, token{tNumber, text, start})
 		case c == '$' && i+1 < len(src) && (src[i+1] == '$' || isIdentStart(src[i+1])):
@@ -131,7 +149,7 @@ func lex(src string) ([]token, error) {
 			// scripts quote text full of quotes (deep-look D-52).
 			text, n, err := scanDollarQuoted(src[i:])
 			if err != nil {
-				return nil, serr.Wrap(err, "pos", fmt.Sprint(i))
+				return nil, nil, serr.Wrap(err, "pos", fmt.Sprint(i))
 			}
 			toks = append(toks, token{tString, text, i})
 			i += n
@@ -145,13 +163,45 @@ func lex(src string) ([]token, error) {
 		default:
 			op := scanOp(src, i)
 			if op == "" {
-				return nil, serr.New("unexpected character", "char", string(c), "pos", fmt.Sprint(i))
+				return nil, nil, serr.New("unexpected character", "char", string(c), "pos", fmt.Sprint(i))
 			}
 			toks = append(toks, token{tOp, op, i})
 			i += len(op)
 		}
 	}
-	return append(toks, token{tEOF, "", len(src)}), nil
+	return append(toks, token{tEOF, "", len(src)}), notices, nil
+}
+
+// testKeepLongIdents, when set, turns truncation off: tests use it to
+// build a schema the way bytdb stored it before N-063, with names over
+// 63 bytes kept whole, and then check those objects stay reachable.
+// It is read only for an identifier already over 63 bytes.
+var testKeepLongIdents atomic.Bool
+
+// truncateIdent clips an identifier to bytdb.MaxIdentLen bytes, as
+// Postgres's scanner does (N-063), adding Postgres's NOTICE to notices
+// when it had to:
+//
+//	identifier "<the whole name>" will be truncated to "<first 63 bytes>"
+//
+// The cut falls on a UTF-8 character boundary (bytdb.TruncateIdent).
+// Postgres's SQLSTATE for it is 42622 (name_too_long); the wire server
+// picks that from the message's wording.
+//
+// Every identifier is clipped, wherever it appears: an object's name, a
+// column, an alias, a CTE. That is what makes a long name written twice
+// the same name twice, so CREATE TABLE <70 bytes> and SELECT FROM <the
+// same 70 bytes> agree, as in Postgres. Objects bytdb stored under a
+// longer name before this rule remain reachable through the engine's
+// lookups, which resolve a truncated name to them (see the engine's
+// resolveIdent in ident.go).
+func truncateIdent(name string, notices *[]string) string {
+	if len(name) <= bytdb.MaxIdentLen || testKeepLongIdents.Load() {
+		return name
+	}
+	t := bytdb.TruncateIdent(name)
+	*notices = append(*notices, `identifier "`+name+`" will be truncated to "`+t+`"`)
+	return t
 }
 
 // blockCommentLen returns the length of the block comment that opens at

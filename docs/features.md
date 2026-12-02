@@ -262,8 +262,23 @@ ALTER TABLE child DROP CONSTRAINT IF EXISTS child_p_fkey;
   Postgres's name finds bytdb's. The pkey name is derived from the
   table's name, not stored, so two tables whose names agree in their
   first 58 bytes get the same `_pkey` name; Postgres would number the
-  second one (`_pkey1`). Identifiers you write are kept at full length,
-  where Postgres truncates them to 63 bytes.
+  second one (`_pkey1`).
+- Identifiers you write are **truncated to 63 bytes**, as Postgres's
+  scanner truncates them, quoted or not, wherever they appear (object
+  and column names, aliases, CTE names), with Postgres's
+  `NOTICE 42622: identifier "…" will be truncated to "…"`. The cut falls on
+  a UTF-8 character boundary, so 40 `é` keep 31 (62 bytes). A long name
+  written twice is the same name twice, so `CREATE TABLE <70 bytes>` and
+  `SELECT FROM <the same 70 bytes>` agree, and the 63-byte form names
+  the object too. A name given as a string (`'…'::regclass`,
+  `nextval('…')`) is truncated silently, as in Postgres. The notice comes
+  with `DB.Exec` and `Session.Exec` results (ahead of the statement's
+  own notice), on the wire before the statement's results (simple
+  protocol) or at Parse (extended protocol), and from `Stmt.Notice()`
+  for a prepared statement, whose executions don't repeat it. The engine's
+  Go API passes names through whole. Objects created with longer names
+  before this rule stay reachable; see
+  [Gotchas](gotchas.md#schema-change-edges).
 - `ON DELETE NO ACTION` / `RESTRICT` refuse a parent DELETE while children
   reference it. **`ON DELETE CASCADE`** removes referencing rows transitively
   instead. `ON UPDATE CASCADE` and `SET NULL/DEFAULT` are rejected at parse

@@ -186,6 +186,11 @@ func (e *Engine) CreateSequence(desc *SeqDesc) error {
 		if tx.Contains(sqlSeqKey(desc.Name)) || tx.Contains(descKey(desc.Name)) || tx.Contains(viewKey(desc.Name)) {
 			return errRelationExists(desc.Name)
 		}
+		// A relation stored under a longer name before N-063 answers to
+		// this one; a new sequence here would shadow it.
+		if _, ok := resolveCatalogName(tx, desc.Name, relKeys...); ok {
+			return errRelationExists(desc.Name)
+		}
 		id, err := nextFromCounter(tx, seqKey(), firstUserTableID, "table-id")
 		if err != nil {
 			return err
@@ -209,8 +214,12 @@ func (e *Engine) DropSequence(name string) (existed bool, err error) {
 	if err := checkSeqName(name); err != nil {
 		return false, err
 	}
+	stored := name // the stored spelling; see below
 	err = e.updateDDL(func(tx *btypedb.Tx[string, []byte]) error {
-		existed, err = tx.Delete(sqlSeqKey(name))
+		// A legacy sequence under a longer name answers to its
+		// truncation (N-063).
+		stored = storedRelName(tx, name)
+		existed, err = tx.Delete(sqlSeqKey(stored))
 		return err
 	})
 	if err != nil {
@@ -218,7 +227,7 @@ func (e *Engine) DropSequence(name string) (existed bool, err error) {
 	}
 	// After the delete lands, no cached draws may survive: a nextval
 	// racing the drop must re-anchor and report "does not exist".
-	e.invalidateSeqObj(sqlSeqKey(name))
+	e.invalidateSeqObj(sqlSeqKey(stored))
 	return existed, nil
 }
 
@@ -227,11 +236,13 @@ func (e *Engine) DropSequence(name string) (existed bool, err error) {
 // and the result is re-validated and persisted atomically. A missing
 // sequence is the Postgres "does not exist" error.
 func (e *Engine) AlterSequence(name string, mutate func(*SeqDesc) error) error {
+	stored := name // desc.Name: name may be a legacy one's truncation (N-063)
 	err := e.updateDDL(func(tx *btypedb.Tx[string, []byte]) error {
 		desc, err := seqDescIn(tx, name)
 		if err != nil {
 			return err
 		}
+		stored = desc.Name
 		if err := mutate(desc); err != nil {
 			return err
 		}
@@ -245,7 +256,7 @@ func (e *Engine) AlterSequence(name string, mutate func(*SeqDesc) error) error {
 	}
 	// Drop cached draws so RESTART and option changes apply from the
 	// very next nextval, not after the old cache drains.
-	e.invalidateSeqObj(sqlSeqKey(name))
+	e.invalidateSeqObj(sqlSeqKey(stored))
 	return nil
 }
 
@@ -388,7 +399,15 @@ func seqDescIn(tx *btypedb.Tx[string, []byte], name string) (*SeqDesc, error) {
 	}
 	raw, ok := tx.Get(sqlSeqKey(name))
 	if !ok {
-		return nil, errNoSuchTable(name) // sequences share the relation namespace
+		// A legacy sequence under a longer name answers to its
+		// truncation (N-063). The descriptor carries the stored name,
+		// which writeSeqDescIn keys on.
+		if s := storedRelName(tx, name); s != name {
+			raw, ok = tx.Get(sqlSeqKey(s))
+		}
+		if !ok {
+			return nil, errNoSuchTable(name) // sequences share the relation namespace
+		}
 	}
 	desc := &SeqDesc{}
 	if err := json.Unmarshal(raw, desc); err != nil {

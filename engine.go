@@ -349,18 +349,64 @@ func (x *IndexDesc) DescAt(i int) bool {
 }
 
 // hasConstraint reports whether a CHECK or foreign key on the table
-// already uses name; the two share one namespace per table.
+// already uses name; the two share one namespace per table. A legacy
+// constraint name over 63 bytes counts as using its truncation
+// (N-063): a new constraint under that name would leave the old one
+// unreachable from SQL.
 func (d *TableDesc) hasConstraint(name string) bool {
-	return slices.ContainsFunc(d.Checks, func(c CheckDesc) bool { return c.Name == name }) ||
-		slices.ContainsFunc(d.ForeignKeys, func(f FKDesc) bool { return f.Name == name })
+	return d.constraintName(name) != ""
 }
 
-// Index returns the named index's descriptor, or nil.
+// constraintName resolves name among the table's CHECK and foreign-key
+// names, as resolveIdent describes, returning the stored name or "".
+// The two kinds share one namespace, so they are searched as one list:
+// a CHECK named exactly <63 bytes> wins over a legacy foreign key whose
+// name begins with those 63 bytes, and a truncation two legacy
+// constraints share (one of each kind) is ambiguous.
+func (d *TableDesc) constraintName(name string) string {
+	nc := len(d.Checks)
+	at := func(i int) string {
+		if i < nc {
+			return d.Checks[i].Name
+		}
+		return d.ForeignKeys[i-nc].Name
+	}
+	if i := resolveIdent(name, nc+len(d.ForeignKeys), at); i >= 0 {
+		return at(i)
+	}
+	return ""
+}
+
+// checkIndex returns the position in Checks of the CHECK constraint
+// name resolves to (constraintName), or -1.
+func (d *TableDesc) checkIndex(name string) int {
+	n := d.constraintName(name)
+	if n == "" {
+		return -1
+	}
+	return slices.IndexFunc(d.Checks, func(c CheckDesc) bool { return c.Name == n })
+}
+
+// foreignKeyIndex is checkIndex for ForeignKeys.
+func (d *TableDesc) foreignKeyIndex(name string) int {
+	n := d.constraintName(name)
+	if n == "" {
+		return -1
+	}
+	return slices.IndexFunc(d.ForeignKeys, func(f FKDesc) bool { return f.Name == n })
+}
+
+// Index returns the named index's descriptor, or nil. The name
+// resolves as resolveIdent describes; the returned descriptor's Name is
+// the stored spelling, which is what a caller must key on afterwards.
 func (d *TableDesc) Index(name string) *IndexDesc {
 	for i := range d.Indexes {
 		if d.Indexes[i].Name == name {
 			return &d.Indexes[i]
 		}
+	}
+	if i := resolveTruncated(name, len(d.Indexes), func(i int) string { return d.Indexes[i].Name }); i >= 0 {
+		return &d.Indexes[i]
 	}
 	return nil
 }
@@ -407,20 +453,37 @@ func (d *TableDesc) Clone() *TableDesc {
 	return d.clone()
 }
 
-// ColIndex returns the ordinal of the named column, or -1.
+// ColIndex returns the ordinal of the named column, or -1. A column
+// stored under a name longer than 63 bytes before N-063 answers to its
+// truncation too (resolveIdent's rule), so a reference the lexer
+// truncated still finds it, and so does a stored CHECK or DEFAULT
+// expression that names it, which is re-lexed under the same rule.
+// Callers that go on to compare the name with stored ones (a foreign
+// key's columns, say) should use Columns[ord].Name, the stored
+// spelling.
 func (d *TableDesc) ColIndex(name string) int {
 	if d.ordByName != nil {
 		if i, ok := d.ordByName[name]; ok {
 			return int(i)
 		}
-		return -1
+		return d.colTruncated(name)
 	}
 	for i, c := range d.Columns {
 		if c.Name == name {
 			return i
 		}
 	}
-	return -1
+	return d.colTruncated(name)
+}
+
+// colTruncated is ColIndex's fallback after the exact name missed. It
+// returns at once for a name too short to be a truncation, so the miss
+// path of an everyday lookup costs a length check.
+func (d *TableDesc) colTruncated(name string) int {
+	if len(name) < minTruncatedLen {
+		return -1
+	}
+	return resolveTruncated(name, len(d.Columns), func(i int) string { return d.Columns[i].Name })
 }
 
 // ColIndexUnique is ColIndex that also reports whether the name is
@@ -434,7 +497,7 @@ func (d *TableDesc) ColIndexUnique(name string) (ord int, unique bool) {
 		if i, ok := d.ordByName[name]; ok {
 			return int(i), true
 		}
-		return -1, true
+		return d.colTruncated(name), true
 	}
 	ord = -1
 	for i := range d.Columns {
@@ -444,6 +507,12 @@ func (d *TableDesc) ColIndexUnique(name string) (ord int, unique bool) {
 			}
 			ord = i
 		}
+	}
+	if ord < 0 {
+		// No exact match: a legacy long name may answer to the
+		// truncation (see ColIndex). resolveTruncated already refuses
+		// two legacy candidates, so what it returns is unique.
+		ord = d.colTruncated(name)
 	}
 	return ord, true
 }
@@ -1218,7 +1287,16 @@ func descKeyName(k string) string {
 func (e *Engine) tableFromView(v kvView, name string) (*TableDesc, error) {
 	blob, ok := v.Get(descKey(name))
 	if !ok {
-		return nil, nil
+		// A miss may be a legacy table stored under a name longer than
+		// 63 bytes, asked for by the truncated name the lexer now makes
+		// of it (N-063). The fallback costs nothing for names under 60
+		// bytes, which is every lookup in practice.
+		if name, ok = resolveCatalogName(v, name, relKeys...); !ok {
+			return nil, nil
+		}
+		if blob, ok = v.Get(descKey(name)); !ok {
+			return nil, nil // the name belongs to a view or sequence
+		}
 	}
 	e.cacheMu.RLock()
 	ent, hit := e.descCache[name]
@@ -1247,7 +1325,16 @@ func (e *Engine) tableFromView(v kvView, name string) (*TableDesc, error) {
 func (e *Engine) descForDDL(v kvView, table string) (*TableDesc, error) {
 	blob, ok := v.Get(descKey(table))
 	if !ok {
-		return nil, errNoSuchTable(table)
+		// As in tableFromView: a legacy long name answers to its
+		// truncation (N-063). The caller persists under desc.Name, the
+		// stored spelling, never under the name it asked with.
+		stored, found := resolveCatalogName(v, table, relKeys...)
+		if found {
+			blob, ok = v.Get(descKey(stored))
+		}
+		if !ok {
+			return nil, errNoSuchTable(table)
+		}
 	}
 	desc, err := parseDesc(blob)
 	if err != nil {

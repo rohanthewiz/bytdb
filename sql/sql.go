@@ -624,11 +624,12 @@ type Result struct {
 // $1-style placeholders (the statement's highest $n and len(args)
 // must agree).
 func (d *DB) Exec(query string, args ...any) (*Result, error) {
-	st, err := d.parse(query)
+	st, notices, err := d.parse(query)
 	if err != nil {
 		return nil, err
 	}
-	return d.run(st, args)
+	res, err := d.run(st, args)
+	return withNotices(res, notices), err
 }
 
 // ExecCtx is Exec bounded by ctx: cancellation or deadline expiry
@@ -637,11 +638,12 @@ func (d *DB) Exec(query string, args ...any) (*Result, error) {
 // rows). A statement aborted inside a transaction block fails the
 // block like any other error.
 func (d *DB) ExecCtx(ctx context.Context, query string, args ...any) (*Result, error) {
-	st, err := d.parse(query)
+	st, notices, err := d.parse(query)
 	if err != nil {
 		return nil, err
 	}
-	return d.runCtx(ctx, st, args)
+	res, err := d.runCtx(ctx, st, args)
+	return withNotices(res, notices), err
 }
 
 // ExecScript runs a script of ;-separated statements as one unit, in a
@@ -671,21 +673,30 @@ func (d *DB) runCtx(ctx context.Context, st Statement, args []any) (*Result, err
 // Prepare parses a statement once for repeated execution with
 // per-call parameter values.
 func (d *DB) Prepare(query string) (*Stmt, error) {
-	st, err := d.parse(query)
+	st, notices, err := d.parse(query)
 	if err != nil {
 		return nil, err
 	}
-	return &Stmt{db: d, st: st, n: numParams(st)}, nil
+	return &Stmt{db: d, st: st, n: numParams(st), notices: notices}, nil
 }
 
 // Stmt is a prepared statement. Execution binds parameters into a
 // copy of the parsed form, so a Stmt may be executed any number of
 // times and is safe for concurrent use.
 type Stmt struct {
-	db *DB
-	st Statement
-	n  int
+	db      *DB
+	st      Statement
+	n       int
+	notices []string // parsing's; see Notice
 }
+
+// Notice is what parsing the statement raised, in Result.Notice's
+// form (lines joined by "\n"), or "": one line per identifier longer
+// than 63 bytes that was truncated (N-063). Postgres raises these when
+// it parses a statement, at PREPARE or the wire protocol's Parse, and
+// not again when the statement is executed; so Exec leaves them out of
+// its Result, and a caller that wants them reads them here, once.
+func (s *Stmt) Notice() string { return strings.Join(s.notices, "\n") }
 
 // NumParams is the number of values Exec expects: the statement's
 // highest $n.

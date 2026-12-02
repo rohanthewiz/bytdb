@@ -21,6 +21,7 @@ package sql
 
 import (
 	"container/list"
+	"strings"
 	"sync"
 )
 
@@ -40,46 +41,54 @@ type parseCache struct {
 }
 
 type parseEntry struct {
-	query string
-	st    Statement
+	query   string
+	st      Statement
+	notices []string // the lexer's, raised again on every hit (see parse)
 }
 
 func newParseCache() *parseCache {
 	return &parseCache{ll: list.New(), ent: map[string]*list.Element{}}
 }
 
-// parse returns query's parsed statement, from the cache when it holds
-// one. A nil cache parses every time. Parse errors are not cached.
-func (c *parseCache) parse(query string) (Statement, error) {
+// parse returns query's parsed statement and the lexer's notices (an
+// identifier truncated, N-063), from the cache when it holds them. A
+// nil cache parses every time. Parse errors are not cached.
+//
+// A hit returns the notices the first parse raised. Postgres lexes
+// every statement it receives, so it raises a truncation NOTICE each
+// time the text is sent; returning them from the cache does the same
+// without lexing again. The slice is shared and must not be modified.
+func (c *parseCache) parse(query string) (Statement, []string, error) {
 	if c == nil || len(query) > maxCachedQueryLen {
-		return Parse(query)
+		return parseNoticed(query)
 	}
 	c.mu.Lock()
 	if el, ok := c.ent[query]; ok {
 		c.ll.MoveToFront(el)
-		st := el.Value.(*parseEntry).st
+		ent := el.Value.(*parseEntry)
 		c.mu.Unlock()
-		return st, nil
+		return ent.st, ent.notices, nil
 	}
 	c.mu.Unlock()
 
-	st, err := Parse(query)
+	st, notices, err := parseNoticed(query)
 	if err != nil || !cacheableStatement(st) {
-		return st, err
+		return st, notices, err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if el, ok := c.ent[query]; ok { // another session parsed it meanwhile
 		c.ll.MoveToFront(el)
-		return el.Value.(*parseEntry).st, nil
+		ent := el.Value.(*parseEntry)
+		return ent.st, ent.notices, nil
 	}
-	c.ent[query] = c.ll.PushFront(&parseEntry{query: query, st: st})
+	c.ent[query] = c.ll.PushFront(&parseEntry{query: query, st: st, notices: notices})
 	if c.ll.Len() > parseCacheSize {
 		old := c.ll.Back()
 		c.ll.Remove(old)
 		delete(c.ent, old.Value.(*parseEntry).query)
 	}
-	return st, nil
+	return st, notices, nil
 }
 
 // cacheableStatement reports whether a statement kind may be shared
@@ -93,7 +102,25 @@ func cacheableStatement(st Statement) bool {
 	return false
 }
 
-// parse parses query through the DB's statement cache.
-func (d *DB) parse(query string) (Statement, error) {
+// parse parses query through the DB's statement cache, returning the
+// lexer's notices with the tree.
+func (d *DB) parse(query string) (Statement, []string, error) {
 	return d.parses.parse(query)
+}
+
+// withNotices puts a statement's parse-time notices (identifiers the
+// lexer truncated) ahead of the notice its execution raised, as
+// Postgres sends them: the scanner's NOTICEs come before anything the
+// statement itself reports. Result.Notice holds lines joined by "\n",
+// which wire servers send as one NoticeResponse each.
+func withNotices(res *Result, notices []string) *Result {
+	if res == nil || len(notices) == 0 {
+		return res
+	}
+	lines := strings.Join(notices, "\n")
+	if res.Notice != "" {
+		lines += "\n" + res.Notice
+	}
+	res.Notice = lines
+	return res
 }

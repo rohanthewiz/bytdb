@@ -251,12 +251,13 @@ func (s *Session) Exec(query string, args ...any) (*Result, error) {
 // the insert, where Postgres answers the COMMIT with ROLLBACK (deep-look
 // D-07).
 func (s *Session) ExecCtx(ctx context.Context, query string, args ...any) (*Result, error) {
-	st, err := s.db.parse(query)
+	st, notices, err := s.db.parse(query)
 	if err != nil {
 		s.Fail()
 		return nil, err
 	}
-	return s.runCtx(ctx, st, args)
+	res, err := s.runCtx(ctx, st, args)
+	return withNotices(res, notices), err
 }
 
 // ExecScript runs a script of ;-separated statements in order (split by

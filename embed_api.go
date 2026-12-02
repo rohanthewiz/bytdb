@@ -281,7 +281,14 @@ func (e *Engine) LookupView(name string) (*ViewDesc, error) {
 	err := e.kv.View(func(tx *btypedb.Tx[string, []byte]) error {
 		blob, ok := tx.Get(viewKey(name))
 		if !ok {
-			return nil
+			// A legacy view under a longer name answers to its
+			// truncation (N-063), as in View.
+			if s := storedRelName(tx, name); s != name {
+				blob, ok = tx.Get(viewKey(s))
+			}
+			if !ok {
+				return nil
+			}
 		}
 		v := &ViewDesc{}
 		if err := json.Unmarshal(blob, v); err != nil {
