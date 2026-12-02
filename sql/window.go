@@ -61,7 +61,7 @@ func (w *ExWindow) resultType(sc *scope) bytdb.ColType {
 	if w.Arg != nil {
 		// SUM/AVG by the accumulator's rule (numeric over integers and
 		// numerics for AVG); MIN/MAX and the rest keep the argument's.
-		return sumAvgType(w.Agg, exprType(sc, w.Arg))
+		return sumAvgType(w.Agg, sumArgType(w.Agg, exprType(sc, w.Arg), int8Expr(sc.colLookup(), w.Arg))) // N-094
 	}
 	if w.Agg == AggAvg {
 		return bytdb.TFloat
@@ -1498,7 +1498,12 @@ func assignAggFrame(env *exEnv, sc *scope, w *ExWindow, fr *framer, base [][]any
 	if w.Arg != nil {
 		argType = exprType(sc, w.Arg)
 	}
-	intSum, numArg := intSumType(argType), argType == bytdb.TNumeric
+	// sum over a known bigint totals as numeric (N-094).
+	tot := argType
+	if w.Arg != nil {
+		tot = sumArgType(w.Agg, argType, int8Expr(sc.colLookup(), w.Arg))
+	}
+	intSum, numArg := intSumType(tot), tot == bytdb.TNumeric
 	newAcc := func() *accum {
 		a := &accum{fn: w.Agg, ord: -1, argEx: w.Arg, intSum: intSum, numArg: numArg, distinct: w.Distinct,
 			money: argType == bytdb.TMoney}

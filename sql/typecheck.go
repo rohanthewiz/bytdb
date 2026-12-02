@@ -547,7 +547,7 @@ func (t *typer) items(in []SelectItem, ts *tscope) ([]SelectItem, []bytdb.ColTyp
 			}
 			types = append(types, outputType(typ))
 		case it.Agg != AggNone: // before Star: count(*) is an aggregate with Star set
-			types = append(types, t.aggType(it.Agg, it.Star, ts.colType(it.Col), it.Col))
+			types = append(types, t.aggType(it.Agg, it.Star, t.aggColType(it, ts), it.Col))
 		case it.Star:
 			// t.* expands at projection; its columns are not one type.
 			types = append(types, "")
@@ -571,6 +571,13 @@ func outputType(t bytdb.ColType) bytdb.ColType {
 		return bytdb.TString
 	}
 	return t
+}
+
+// aggColType is the argument type a column aggregate item totals in:
+// the column's type, or numeric for sum over a bigint column (N-094).
+func (t *typer) aggColType(it SelectItem, ts *tscope) bytdb.ColType {
+	arg := ts.colType(it.Col)
+	return sumArgType(it.Agg, arg, int8Expr(ts.colLookup(), &ExCol{Col: it.Col}))
 }
 
 func (t *typer) aggType(fn AggFunc, star bool, arg bytdb.ColType, _ ColRef) bytdb.ColType {
@@ -1065,7 +1072,7 @@ func (t *typer) itemType(it SelectItem, ts *tscope, having bool) bytdb.ColType {
 	if having && it.Agg != AggNone {
 		var arg bytdb.ColType
 		if !it.Star {
-			arg = ts.colType(it.Col)
+			arg = t.aggColType(it, ts)
 		}
 		return t.aggType(it.Agg, it.Star, arg, it.Col)
 	}
@@ -1557,7 +1564,15 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 				c.OrderBy, changed = order, true
 			}
 		}
-		typ := t.aggType(n.Fn, n.Star, arg, n.Col)
+		// Known bigint arguments: the typed argument, or the column.
+		var int8 bool
+		switch {
+		case c.Arg != nil:
+			int8 = int8Expr(ts.colLookup(), c.Arg)
+		case !n.Star:
+			int8 = int8Expr(ts.colLookup(), &ExCol{Col: n.Col})
+		}
+		typ := t.aggType(n.Fn, n.Star, sumArgType(n.Fn, arg, int8), n.Col)
 		if !changed {
 			return n, typ, nil
 		}
@@ -1978,6 +1993,12 @@ func (t *typer) funcExpr(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error) {
 			if concrete(argTypes[0]) {
 				name = pgTypeName(argTypes[0])
 			}
+			if findAgg(args[0]) != AggNone || hasWindowExpr(args[0]) {
+				// The argument has to stay: it is what makes the query
+				// aggregate (or windowed), so pg_typeof(sum(x)) returns
+				// one row, not one per input row.
+				return &ExFunc{Name: "pg_typeof" + staticSuffix, Args: []Expr{&ExLit{Val: name}, args[0]}}, bytdb.TString, nil
+			}
 			return &ExLit{Val: name, Name: "pg_typeof"}, bytdb.TString, nil
 		}
 		return nil, "", noFunc(n.Name, argTypes)
@@ -2139,6 +2160,11 @@ func citextRewrite(name string, args []Expr) Expr {
 // ciSuffix marks a citext version's internal function name (N-068).
 // No identifier can contain '~', so a query cannot call one directly.
 const ciSuffix = "~ci"
+
+// staticSuffix marks pg_typeof's internal version over an aggregate or
+// window argument (pg_typeof~static, sessinfo.go): the name is known
+// statically, and the argument stays only to keep the query's shape.
+const staticSuffix = "~static"
 
 // funcDisplayName is the name a call shows as, in its column name and
 // in EXPLAIN: an internal variant's name ("name~suffix" — a citext

@@ -487,6 +487,7 @@ func itemType(sc *scope) func(SelectItem) (bytdb.ColType, error) {
 		if err != nil {
 			return "", err
 		}
-		return sumAvgType(it.Agg, sc.column(ord).Type), nil
+		c := sc.column(ord)
+		return sumAvgType(it.Agg, sumArgType(it.Agg, c.Type, int8Col(c, sc.storedOrd(ord)))), nil // N-094
 	}
 }

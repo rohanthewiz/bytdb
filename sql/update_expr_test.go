@@ -188,26 +188,34 @@ func TestUpdateSetExpressionParams(t *testing.T) {
 
 // TestSumOverflow: an integer SUM whose true total leaves int64's
 // range must error like scalar arithmetic ("bigint out of range"),
-// not wrap silently. Float SUM and AVG never take that path.
+// not wrap silently. Float SUM and AVG never take that path. Since
+// N-094 a sum over a bigint column totals as numeric, as Postgres's
+// sum(int8) does, so the bigint path is reached here through a CTE,
+// whose columns carry no integer width (sumint8.go).
 func TestSumOverflow(t *testing.T) {
 	d := openDB(t)
 	exec(t, d, `create table s (id int primary key, n bigint, f float)`)
 	exec(t, d, `insert into s values (1, 9223372036854775807, 1.0), (2, 1, 2.0)`)
+	const cteSum = `with c as (select n from s) select sum(n) from c`
 
-	if msg := execErr(t, d, `select sum(n) from s`); !strings.Contains(msg, "bigint out of range") {
+	if msg := execErr(t, d, cteSum); !strings.Contains(msg, "bigint out of range") {
 		t.Fatalf("sum overflow: %q", msg)
+	}
+	// The bigint column itself sums past 2^63-1 into numeric (N-094).
+	if res := exec(t, d, `select sum(n) from s`); !reflect.DeepEqual(res.Rows[0][0], decv("9223372036854775808")) {
+		t.Fatalf("sum(bigint): %v", res.Rows)
 	}
 	// The negative direction overflows too.
 	exec(t, d, `update s set n = -9223372036854775807 where id = 1`)
 	exec(t, d, `update s set n = -2 where id = 2`)
-	if msg := execErr(t, d, `select sum(n) from s`); !strings.Contains(msg, "bigint out of range") {
+	if msg := execErr(t, d, cteSum); !strings.Contains(msg, "bigint out of range") {
 		t.Fatalf("negative sum overflow: %q", msg)
 	}
 
 	// A sum that stays in range is unaffected.
 	exec(t, d, `update s set n = 9223372036854775806 where id = 1`)
 	exec(t, d, `update s set n = 1 where id = 2`)
-	res := exec(t, d, `select sum(n) from s`)
+	res := exec(t, d, cteSum)
 	if res.Rows[0][0] != int64(math.MaxInt64) {
 		t.Fatalf("exact-boundary sum: %v", res.Rows)
 	}
@@ -227,7 +235,7 @@ func TestSumOverflow(t *testing.T) {
 	}
 
 	// The window-function SUM shares the accumulator and the check.
-	if msg := execErr(t, d, `select sum(n) over () from s`); !strings.Contains(msg, "bigint out of range") {
+	if msg := execErr(t, d, `with c as (select n from s) select sum(n) over () from c`); !strings.Contains(msg, "bigint out of range") {
 		t.Fatalf("window sum overflow: %q", msg)
 	}
 }

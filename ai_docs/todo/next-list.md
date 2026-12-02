@@ -131,14 +131,6 @@ and N-049 are closed.
   now resolve in ORDER BY/GROUP BY (N-085), so a wrong name changes what
   `order by interval` means. Found while closing N-085.
 
-- **N-094** · raised `2026-1202-1235-n093-builtin-catalog` · value medium
-  **`sum(bigint)` is bigint, not numeric.** `select sum(x)` over an
-  int8 column describes as bigint and raises `bigint out of range` past
-  2^63-1, where Postgres sums int8 into numeric (`sum(9223372036854775807,
-  1)` is 9223372036854775808). sum(int2) and sum(int4) are bigint in both.
-  Found by the N-093 generator, which drops `sum(bigint)` from pg_proc
-  for the result-type mismatch: regenerate after fixing to list it.
-
 - **N-095** · raised `2026-1202-1235-n093-builtin-catalog` · value medium
   **`bytea || bytea` concatenates the hex text.** `'\x01'::bytea ||
   '\x02'::bytea` gives `\x01\x02` (the two values' text forms joined)
@@ -300,6 +292,29 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-094** · raised `2026-1202-1235-n093-builtin-catalog` · closed
+  2026-12-02, `2026-1202-1249-n094-n095-n096-sum-bytea-like-ops`. **`sum(bigint)`
+  was bigint, not numeric.** A SUM whose argument is known to be int8
+  now totals as numeric, as Postgres's sum(int8) does, so it describes
+  as numeric and sums past 2^63-1 (`sql/sumint8.go`). bytdb has one
+  integer type in expressions, so "known int8" means a stored bigint
+  column, a `::bigint`/`int8()` cast, a literal outside int4's range,
+  or arithmetic, CASE, coalesce/abs/mod… and nextval over one of those.
+  sum(int), sum(smallint), sum(1) and anything of unknown width keep
+  the bigint total and its overflow. A CTE's, derived table's or view's
+  columns carry no width (docs/gotchas.md, corpus `@bytdb`). The
+  accumulator keeps adding int64s and folds into the exact total only
+  on overflow. The legacy column item, the expression argument,
+  HAVING, window frames, the correlated single-aggregate path and the
+  typing pass all go through `sumArgType`. Found on the way:
+  **`pg_typeof(sum(x))` returned one row per input row**, because the
+  typing pass folded the whole call to a literal and the aggregate
+  vanished; over an aggregate or window call it now becomes
+  `pg_typeof~static`, which keeps the call. `sum(bigint)` (oid 2107) is
+  in pg_proc after regenerating. Tests: `sql/sumint8_test.go`,
+  `TestSumOverflow` (now through a CTE), corpus `85_int_width.sql`;
+  difftest against PG17 passes.
 
 - **N-093** · raised `2026-1202-1127-n091-psql-catalog-lists` · closed
   2026-12-02, `2026-1202-1235-n093-builtin-catalog`. **Built-in functions, casts and operators

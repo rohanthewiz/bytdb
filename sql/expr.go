@@ -2120,7 +2120,8 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 			if err := aggArgCheck(it.Agg, t, ""); err != nil {
 				return nil, err
 			}
-			acc.ord, acc.intSum, acc.numArg = ord, intSumType(t), t == bytdb.TNumeric
+			tot := sumArgType(it.Agg, t, int8Col(fp.sc.column(ord), fp.sc.storedOrd(ord))) // N-094
+			acc.ord, acc.intSum, acc.numArg = ord, intSumType(tot), tot == bytdb.TNumeric
 			acc.money = t == bytdb.TMoney
 			acc.spec = &accumSpec{elemType: t} // array_agg renders by it
 		} else if it.Agg != AggCount {
@@ -2485,10 +2486,11 @@ func exprType(sc *scope, e Expr) bytdb.ColType {
 		var t bytdb.ColType
 		switch {
 		case n.Arg != nil:
-			t = exprType(sc, n.Arg)
+			t = sumArgType(n.Fn, exprType(sc, n.Arg), int8Expr(sc.colLookup(), n.Arg)) // N-094
 		case !n.Star:
 			if ord, err := sc.resolve(n.Col); err == nil {
-				t = sc.column(ord).Type
+				c := sc.column(ord)
+				t = sumArgType(n.Fn, c.Type, int8Col(c, sc.storedOrd(ord)))
 			}
 		}
 		if t != "" {

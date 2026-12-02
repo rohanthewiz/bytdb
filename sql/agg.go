@@ -953,7 +953,10 @@ func (q *aggQuery) accumFor(n *ExAgg) (int, error) {
 			return 0, err
 		}
 		argType = exprType(q.sc, n.Arg)
-		a.argEx, a.intSum, a.numArg = n.Arg, intSumType(argType), argType == bytdb.TNumeric
+		// sum over a known bigint totals as numeric (N-094): the
+		// accumulator then folds into its exact total on overflow.
+		tot := sumArgType(n.Fn, argType, int8Expr(q.sc.colLookup(), n.Arg))
+		a.argEx, a.intSum, a.numArg = n.Arg, intSumType(tot), tot == bytdb.TNumeric
 		a.money = argType == bytdb.TMoney
 		key = "e:" + txt
 	case !n.Star:
@@ -969,7 +972,8 @@ func (q *aggQuery) accumFor(n *ExAgg) (int, error) {
 			return 0, serr.New(n.Fn.name()+" requires a numeric column",
 				"column", n.Col.String(), "type", string(t))
 		}
-		a.ord, a.intSum, a.numArg = ord, intSumType(t), t == bytdb.TNumeric
+		tot := sumArgType(n.Fn, t, int8Col(q.sc.column(ord), q.sc.storedOrd(ord))) // N-094
+		a.ord, a.intSum, a.numArg = ord, intSumType(tot), tot == bytdb.TNumeric
 		a.money = t == bytdb.TMoney
 		argType = t
 		key = fmt.Sprintf("c%d", ord)
@@ -1110,9 +1114,10 @@ func (q *aggQuery) accumType(n *ExAgg, i int) bytdb.ColType {
 	a := q.accums[i]
 	switch {
 	case a.argEx != nil:
-		return sumAvgType(n.Fn, exprType(q.sc, a.argEx))
+		return sumAvgType(n.Fn, sumArgType(n.Fn, exprType(q.sc, a.argEx), int8Expr(q.sc.colLookup(), a.argEx)))
 	case a.ord >= 0:
-		return sumAvgType(n.Fn, q.sc.column(a.ord).Type)
+		c := q.sc.column(a.ord)
+		return sumAvgType(n.Fn, sumArgType(n.Fn, c.Type, int8Col(c, q.sc.storedOrd(a.ord))))
 	}
 	return bytdb.TInt
 }
