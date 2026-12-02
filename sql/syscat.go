@@ -528,7 +528,11 @@ var sysTables = map[string]*sysTableDef{
 			// every relation is in that state. psql's \dp reads it
 			// through array_length and array_to_string, which need an
 			// array, so it is text[] and always NULL (N-089).
-			sysCol("relacl", bytdb.TTextArray)),
+			sysCol("relacl", bytdb.TTextArray),
+			// tableoid is pg_class's own oid on every row; \det+ joins
+			// pg_description on it (see syscat_psql.go on why it is a
+			// visible column, N-091).
+			sysCol("tableoid", bytdb.TInt)),
 		rows: func(d *DB) [][]any {
 			var rows [][]any
 			rel := func(oid int64, name, kind string, hasIdx bool, nChecks, natts int) {
@@ -544,6 +548,7 @@ var sysTables = map[string]*sysTableDef{
 					am, int64(nChecks), false, false, false, false, false, int64(0),
 					int64(0), "d", int64(0), nil, int64(natts),
 					nil, // relacl: default privileges
+					oidPgClassRel,
 				})
 			}
 			// relhasindex is true for every table: each has its primary
@@ -639,13 +644,34 @@ var sysTables = map[string]*sysTableDef{
 		},
 	},
 	"pg_catalog.pg_type": {
+		// The columns after typcollation are the ones psql's \dT and
+		// \dD read (N-091). Every type is a base type in pg_catalog, so
+		// \dT (which hides pg_catalog) lists nothing, as on a fresh
+		// Postgres database, and \dTS / \dT <pattern> list these rows.
+		// typelem/typarray link text[] to text both ways: \dT leaves out
+		// a type that is its element's array type (Postgres's rule for
+		// not listing _int4 beside int4), so text[] must point back at
+		// text and text at text[]. The other types' array types are not
+		// listed, so their typarray is 0. typrelid is 0 (no composite
+		// types), and the domain columns (typbasetype, typtypmod,
+		// typnotnull, typdefault) hold a base type's values. typacl is
+		// NULL text[] like relacl (N-089).
 		desc: sysDesc("pg_type",
 			sysCol("oid", bytdb.TInt), sysCol("typname", bytdb.TString),
 			sysCol("typnamespace", bytdb.TInt), sysCol("typlen", bytdb.TInt),
 			sysCol("typtype", bytdb.TString), sysCol("typcategory", bytdb.TString),
-			sysCol("typcollation", bytdb.TInt)),
+			sysCol("typcollation", bytdb.TInt),
+			sysCol("typowner", bytdb.TInt), sysCol("typrelid", bytdb.TInt),
+			sysCol("typelem", bytdb.TInt), sysCol("typarray", bytdb.TInt),
+			sysCol("typbasetype", bytdb.TInt), sysCol("typtypmod", bytdb.TInt),
+			sysCol("typndims", bytdb.TInt), sysCol("typnotnull", bytdb.TBool),
+			sysCol("typdefault", bytdb.TString), sysCol("typacl", bytdb.TTextArray),
+			sysCol("tableoid", bytdb.TInt)),
 		rows: func(*DB) [][]any {
 			var rows [][]any
+			// elemOf and arrayOf are the one array pairing listed.
+			elemOf := map[int64]int64{1009: 25}
+			arrayOf := map[int64]int64{25: 1009}
 			for _, t := range []struct {
 				oid  int64
 				name string
@@ -664,7 +690,10 @@ var sysTables = map[string]*sysTableDef{
 				{bytdb.CITextOID, "citext", -1, "S"},
 				{1560, "bit", -1, "V"}, {1562, "varbit", -1, "V"},
 			} {
-				rows = append(rows, []any{t.oid, t.name, oidPGCatalog, t.len, "b", t.cat, int64(0)})
+				rows = append(rows, []any{t.oid, t.name, oidPGCatalog, t.len, "b", t.cat, int64(0),
+					int64(10), int64(0), elemOf[t.oid], arrayOf[t.oid],
+					int64(0), int64(-1), int64(0), false, nil, nil,
+					oidPgTypeRel})
 			}
 			return rows
 		},
@@ -762,10 +791,20 @@ var sysTables = map[string]*sysTableDef{
 			return rows
 		},
 	},
+	// pg_collation is empty: bytdb compares text bytewise (the C
+	// collation) and has no CREATE COLLATION. Postgres's own
+	// collations live in pg_catalog, which \dO hides, so \dO prints an
+	// empty list there too. The columns after collnamespace are \dO's
+	// (N-091); colliculocale is the Postgres 16 name psql uses against
+	// the version bytdb advertises (17 renamed it colllocale).
 	"pg_catalog.pg_collation": {
 		desc: sysDesc("pg_collation",
 			sysCol("oid", bytdb.TInt), sysCol("collname", bytdb.TString),
-			sysCol("collnamespace", bytdb.TInt)),
+			sysCol("collnamespace", bytdb.TInt), sysCol("collowner", bytdb.TInt),
+			sysCol("collprovider", bytdb.TString), sysCol("collisdeterministic", bytdb.TBool),
+			sysCol("collencoding", bytdb.TInt), sysCol("collcollate", bytdb.TString),
+			sysCol("collctype", bytdb.TString), sysCol("colliculocale", bytdb.TString),
+			sysCol("collicurules", bytdb.TString), sysCol("collversion", bytdb.TString)),
 	},
 	"pg_catalog.pg_constraint": {
 		byVersion: true,
@@ -777,7 +816,9 @@ var sysTables = map[string]*sysTableDef{
 			sysCol("contypid", bytdb.TInt), sysCol("conindid", bytdb.TInt),
 			sysCol("conparentid", bytdb.TInt), sysCol("confrelid", bytdb.TInt),
 			sysCol("confupdtype", bytdb.TString), sysCol("confdeltype", bytdb.TString),
-			sysCol("conkey", bytdb.TString), sysCol("confkey", bytdb.TString)),
+			sysCol("conkey", bytdb.TString), sysCol("confkey", bytdb.TString),
+			// tableoid: \dd joins pg_description on it (N-091).
+			sysCol("tableoid", bytdb.TInt)),
 		rows: func(d *DB) [][]any {
 			// All four kinds: PRIMARY KEY (p), UNIQUE (u), CHECK (c)
 			// and FOREIGN KEY (f).
@@ -810,7 +851,7 @@ var sysTables = map[string]*sysTableDef{
 					false, false, true, int64(desc.ID),
 					int64(0), pkOID, int64(0), int64(0),
 					" ", " ",
-					attnumArray(desc.PKCols), nil,
+					attnumArray(desc.PKCols), nil, oidPgConstraintRel,
 				})
 				for _, ix := range desc.Indexes {
 					// A bare CREATE UNIQUE INDEX is no constraint: Postgres
@@ -826,7 +867,7 @@ var sysTables = map[string]*sysTableDef{
 						false, false, true, int64(desc.ID),
 						int64(0), ixOID, int64(0), int64(0),
 						" ", " ",
-						attnumArray(ix.Cols), nil,
+						attnumArray(ix.Cols), nil, oidPgConstraintRel,
 					})
 				}
 				for i, ck := range desc.Checks {
@@ -835,7 +876,7 @@ var sysTables = map[string]*sysTableDef{
 						false, false, true, int64(desc.ID),
 						int64(0), int64(0), int64(0), int64(0),
 						" ", " ", // action chars are ' ' on non-FK rows, as in Postgres
-						nil, nil,
+						nil, nil, oidPgConstraintRel,
 					})
 				}
 				for i := range desc.ForeignKeys {
@@ -855,7 +896,7 @@ var sysTables = map[string]*sysTableDef{
 						false, false, true, int64(desc.ID),
 						int64(0), int64(0), int64(0), confrelid,
 						"a", deltype,
-						attnumArray(fk.Cols), confkey,
+						attnumArray(fk.Cols), confkey, oidPgConstraintRel,
 					})
 				}
 			}

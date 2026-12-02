@@ -903,6 +903,12 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
     octet_length bit_length concat concat_ws`, and `overlay(s PLACING r
     FROM n [FOR m])` (or `overlay(s, r, n[, m])`) over text, bit strings
     and bytea (`'\x0203'::bytea` reads bytea text input);
+  - `format(fmt, args...)` with Postgres's specifiers (`%s`, `%I` quoted
+    as an identifier, `%L` as a literal, `%%`), `n$` positions, the `-`
+    flag and literal or `*`/`*n$` widths, and `quote_ident`,
+    `quote_literal` and `quote_nullable`. Arguments render as their
+    type's output (`format('%s', true)` is `t`, a money value `$1.50`);
+    concat renders money the same way;
   - regular expressions: `regexp_like`, `regexp_match` (a `text[]` of the
     groups), `regexp_replace` (with `\1`..`\9` and `\&`, the flags form
     and the `start [, N]` form), `regexp_split_to_array`, `regexp_count`,
@@ -1220,10 +1226,14 @@ Tested against real clients, not just protocol specs:
 
 - **pgx v5** end-to-end, including its statement cache and simple-protocol mode
 - **psql 17**: `\dt`, `\d table`, `\d+ table`, `\d sequence`, `\di`, `\dv`,
-  `\dn+`, `\du`, `\l`, `\l+`, `\db+`, `\dp` and `\dx` run their real catalog
-  queries (`sql/psql_test.go` pins them verbatim). Commands that list object
-  kinds bytdb doesn't have (`\df`, `\dT`, `\do`, `\dL`, ...) still fail on
-  catalog gaps
+  `\dn+`, `\du`, `\l`, `\l+`, `\db+`, `\dp`, `\dx` and `\sv` run their real
+  catalog queries (`sql/psql_test.go` pins them verbatim). So do the
+  commands that list object kinds bytdb has none of, which print an empty
+  list: `\df`, `\da`, `\dT` (`\dTS` and `\dT <pattern>` list the built-in
+  types), `\dD`, `\do`, `\dC`, `\dc`, `\dL`, `\dF*`, `\dy`, `\dRs`, `\des`,
+  `\dew`, `\det`, `\deu`, `\drds`, `\dl`, `\ddp`, `\dX`, `\dd`, `\dO`, `\dA*` and
+  their `+` forms (`sql/testdata/psql17_catalog_lists.sql`). `\sf` does not
+  work: bytdb's functions are built in and not listed in `pg_proc`
 - **ORM probes** sent verbatim in tests: GORM's `HasTable`
   (`information_schema.tables`), SQLAlchemy's `select pg_catalog.version()`,
   ActiveRecord/SQLAlchemy column introspection over
@@ -1293,6 +1303,25 @@ and `is_generated`. A `VARCHAR(n)` column reads as `character varying` /
 `format_type` renders `character varying(20)`. `pg_class.relhasindex` is
 true for every table (each has its primary key's index) and `relnatts` counts
 attributes.
+
+psql's listings of the object kinds bytdb does not have read a further set
+of always-empty catalogs: `pg_proc`, `pg_language`, `pg_operator`,
+`pg_cast`, `pg_conversion`, `pg_enum`, `pg_trigger`, `pg_rewrite`,
+`pg_event_trigger`, the text search catalogs (`pg_ts_config`, `pg_ts_dict`,
+`pg_ts_parser`, `pg_ts_template`), the foreign-data catalogs
+(`pg_foreign_data_wrapper`, `pg_foreign_server`, `pg_foreign_table`,
+`pg_user_mappings`), `pg_subscription`, `pg_db_role_setting`,
+`pg_largeobject_metadata`, `pg_default_acl` and the operator-class catalogs
+(`pg_opclass`, `pg_opfamily`, `pg_amop`, `pg_amproc`). Built-in functions,
+casts and operators are compiled in rather than listed in them. Their oids
+are Postgres's (`'pg_proc'::regclass` is 1255). `pg_class`, `pg_type`,
+`pg_constraint` and a few of the empty catalogs carry Postgres's `tableoid`
+system column, which psql joins `pg_description` on; it is an ordinary last
+column here, so `SELECT *` over those tables shows it. `pg_type` has
+`typrelid`, `typelem`, `typarray` and the domain columns, and
+`pg_options_to_table`, the `*_is_visible` functions, `getdatabaseencoding`,
+`pg_char_to_encoding` and `pg_encoding_to_char` (Postgres's encoding
+numbering) are there for the same queries.
 
 **regclass.** `'name'::regclass` resolves tables, views, sequences, indexes
 and system tables (`'pg_class'::regclass` is Postgres's 1259), with

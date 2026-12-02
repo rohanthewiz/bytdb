@@ -4815,6 +4815,18 @@ func (p *parser) primary() (Expr, error) {
 	} else if ok {
 		return &ExLit{Val: v, Name: name}, nil
 	}
+	// pg_catalog.name(...) is the built-in itself, so the qualifier
+	// drops here, before the checks below that look at a bare name:
+	// aggregates, window functions and the SQL special forms. Only the
+	// generic call path further down dropped it before, so
+	// pg_catalog.string_agg(x, ', '), which psql 17's \dAf sends, was
+	// read as an unknown scalar function, and pg_catalog.count(*) was a
+	// syntax error (N-091). Postgres accepts both, and
+	// pg_catalog.row_number() OVER (...).
+	if c := p.cur(); c.kind == tIdent && c.text == "pg_catalog" && p.peekOpAt(1, ".") &&
+		p.tokAt(2).kind == tIdent && p.peekOpAt(3, "(") {
+		p.i += 2 // pg_catalog and '.'; cur is now the bare name
+	}
 	t := p.cur()
 	if t.kind == tBits {
 		// B'0101' / X'1F': a bit constant of exactly its own length.

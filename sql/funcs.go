@@ -483,12 +483,13 @@ func temporalArg(f *funcCall, i int) error {
 
 // textArg makes argument i renderable by textOf: the types whose
 // runtime value is not their text — a timestamp or date (a count), a
-// uuid (16 bytes) — are cast to text first. Numbers, booleans and bytea
-// render by textOf as Postgres's output functions do (true is 't', not
-// the 'true' a ::text cast gives).
+// uuid (16 bytes), money (a count of cents, which rendered as 150 for
+// $1.50 in concat until N-091) — are cast to text first. Numbers,
+// booleans and bytea render by textOf as Postgres's output functions do
+// (true is 't', not the 'true' a ::text cast gives).
 func textArg(f *funcCall, i int) {
 	switch f.types[i] {
-	case bytdb.TTimestamp, bytdb.TDate, bytdb.TUUID:
+	case bytdb.TTimestamp, bytdb.TDate, bytdb.TUUID, bytdb.TMoney:
 		f.castArg(i, "text")
 	}
 }
@@ -1488,6 +1489,8 @@ func init() {
 	registerSetFuncs(scalarFuncs)
 	registerArrayFuncs(scalarFuncs)
 	registerSessionFuncs()
+	registerCatalogFuncs(scalarFuncs)
+	registerFormatFuncs(scalarFuncs)
 }
 
 // resultType is the call's result type for a result description: the

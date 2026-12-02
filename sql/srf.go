@@ -485,6 +485,16 @@ func fromFuncName(table string) string {
 // array, stepped together (ROWS FROM (unnest(a), unnest(b))).
 func fromFuncCalls(it FromItem) []*ExFunc {
 	name := fromFuncName(it.Table)
+	// A function with composite rows (pg_options_to_table) is one
+	// internal call per output column over the same arguments; see
+	// compositeSRFs.
+	if cols, ok := compositeSRFs[name]; ok {
+		calls := make([]*ExFunc, len(cols))
+		for i, col := range cols {
+			calls[i] = &ExFunc{Name: name + "~" + col, Args: it.FuncArgs}
+		}
+		return calls
+	}
 	if name == "unnest" && len(it.FuncArgs) > 1 {
 		calls := make([]*ExFunc, len(it.FuncArgs))
 		for i, a := range it.FuncArgs {
@@ -606,6 +616,12 @@ func fromFuncTable(it FromItem, tableName string) (*bytdb.TableDesc, *fromFuncSc
 	}
 	if n == 1 && it.Alias != "" {
 		names[0] = it.Alias
+	}
+	// A composite function's columns carry its row type's names
+	// (option_name, option_value), not the function's; a table alias
+	// names the item only, as in Postgres.
+	if cols, ok := compositeSRFs[fromFuncName(it.Table)]; ok && len(cols) == n {
+		copy(names, cols)
 	}
 	types := append([]bytdb.ColType(nil), ft.types...)
 	if it.Ordinality {

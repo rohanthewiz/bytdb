@@ -1458,7 +1458,8 @@ func castVal(env *exEnv, v any, typ string) (any, error) {
 			}
 			return nil, noSuchTable(x)
 		}
-	case "regtype", "regnamespace", "regproc", "regprocedure", "regoper", "regrole":
+	// regoperator joined for psql's \dAo (amopopr::regoperator, N-091).
+	case "regtype", "regnamespace", "regproc", "regprocedure", "regoper", "regoperator", "regrole":
 		switch x := v.(type) {
 		case nil:
 			return nil, nil
@@ -1800,7 +1801,19 @@ func evalFunc(env *exEnv, name string, args []any) (any, error) {
 	case "pg_size_pretty":
 		return "0 bytes", nil
 	case "pg_encoding_to_char":
-		return "UTF8", nil
+		// Postgres's numbering (catfuncs.go): 6 is UTF8, the database's
+		// encoding; a number that names no encoding is ''. It answered
+		// UTF8 for every argument before N-091 added the table for
+		// pg_char_to_encoding.
+		switch x := argN(0).(type) {
+		case int64:
+			return encodingName(x), nil
+		case string: // an untyped literal: pg_encoding_to_char('6')
+			if n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil {
+				return encodingName(n), nil
+			}
+		}
+		return nil, nil
 	case "lastval":
 		return env.d.seq.lastval()
 	case "currval":
@@ -2692,13 +2705,16 @@ var funcTypes = map[string]bytdb.ColType{
 	"clock_timestamp":            bytdb.TTimestamp,
 	"current_date":               bytdb.TDate,
 	"gen_random_uuid":            bytdb.TUUID,
+	// Text, so pg_char_to_encoding(pg_encoding_to_char(n)) types: an
+	// untyped result was refused by its argument check (N-091).
+	"pg_encoding_to_char": bytdb.TString,
 }
 
 func castColType(typ string) bytdb.ColType {
 	switch typ {
 	case "oid", "int", "integer", "bigint", "smallint", "int2", "int4", "int8",
 		"regclass", "regtype", "regnamespace", "regproc", "regprocedure",
-		"regoper", "regrole":
+		"regoper", "regoperator", "regrole":
 		return bytdb.TInt
 	case "bool", "boolean":
 		return bytdb.TBool

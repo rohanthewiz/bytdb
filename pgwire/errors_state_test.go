@@ -27,6 +27,14 @@ func TestSQLStateMapping(t *testing.T) {
 		{"could not determine polymorphic type because input has type unknown", false, "42804"},
 		{"initial position must not be null", false, "22004"},
 		{"function array_remove(text[], bigint) does not exist", false, "42883"},
+		// format() (N-091).
+		{"unterminated format() type specifier", false, "22023"},
+		{`unrecognized format() type specifier "x"`, false, "22023"},
+		{"too few arguments for format()", false, "22023"},
+		{"format specifies argument 0, but arguments are numbered from 1", false, "22023"},
+		{`width argument position must be ended by "$"`, false, "22023"},
+		{"null values cannot be formatted as an SQL identifier", false, "22004"},
+		{"number is out of range", false, "22003"},
 		// Set-returning functions (N-077), as Postgres 17 codes them.
 		{"function unnest(unknown) is not unique", false, "42725"},
 		{"function generate_series(unknown, unknown) is not unique", false, "42725"},

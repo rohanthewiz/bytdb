@@ -188,10 +188,10 @@ func serialDefault(table, column string) string {
 // hardcode some of them (classoid = 1259 in pg_description lookups).
 // Other system tables get synthetic oids from sysRelOID.
 var sysRelOIDs = map[string]int64{
-	"pg_catalog.pg_type": 1247, "pg_catalog.pg_attribute": 1249,
-	"pg_catalog.pg_class": 1259, "pg_catalog.pg_database": 1262,
+	"pg_catalog.pg_type": oidPgTypeRel, "pg_catalog.pg_attribute": 1249,
+	"pg_catalog.pg_class": oidPgClassRel, "pg_catalog.pg_database": 1262,
 	"pg_catalog.pg_am": 2601, "pg_catalog.pg_attrdef": 2604,
-	"pg_catalog.pg_constraint": 2606, "pg_catalog.pg_description": 2609,
+	"pg_catalog.pg_constraint": oidPgConstraintRel, "pg_catalog.pg_description": 2609,
 	"pg_catalog.pg_index": 2610, "pg_catalog.pg_inherits": 2611,
 	"pg_catalog.pg_namespace": 2615, "pg_catalog.pg_sequence": 2224,
 	"pg_catalog.pg_collation": 3456,
@@ -199,6 +199,22 @@ var sysRelOIDs = map[string]int64{
 	// 'pg_catalog.pg_extension'::regclass (N-089).
 	"pg_catalog.pg_tablespace": 1213, "pg_catalog.pg_extension": 3079,
 	"pg_catalog.pg_depend": 2608,
+	// The N-091 catalogs (syscat_psql.go) and two older empty ones,
+	// checked against Postgres 17. The empty catalogs' tableoid columns
+	// would hold these values if they had rows.
+	"pg_catalog.pg_proc": 1255, "pg_catalog.pg_language": 2612,
+	"pg_catalog.pg_operator": 2617, "pg_catalog.pg_cast": 2605,
+	"pg_catalog.pg_conversion": 2607, "pg_catalog.pg_enum": 3501,
+	"pg_catalog.pg_ts_config": 3602, "pg_catalog.pg_ts_dict": 3600,
+	"pg_catalog.pg_ts_parser": 3601, "pg_catalog.pg_ts_template": 3764,
+	"pg_catalog.pg_event_trigger": 3466, "pg_catalog.pg_trigger": 2620,
+	"pg_catalog.pg_rewrite": 2618, "pg_catalog.pg_subscription": 6100,
+	"pg_catalog.pg_foreign_data_wrapper": 2328, "pg_catalog.pg_foreign_server": 1417,
+	"pg_catalog.pg_foreign_table": 3118, "pg_catalog.pg_db_role_setting": 2964,
+	"pg_catalog.pg_largeobject_metadata": 2995, "pg_catalog.pg_default_acl": 826,
+	"pg_catalog.pg_opclass": 2616, "pg_catalog.pg_opfamily": 2753,
+	"pg_catalog.pg_amop": 2602, "pg_catalog.pg_amproc": 2603,
+	"pg_catalog.pg_statistic_ext": 3381,
 }
 
 // sysRelNames is sysTables' names in sorted order, the basis of the

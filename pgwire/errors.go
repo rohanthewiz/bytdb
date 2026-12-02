@@ -145,6 +145,19 @@ func sqlstate(msg string, hasPos bool) string {
 	// array_position(a, x, NULL) (N-090).
 	case strings.HasPrefix(msg, "initial position must not be null"):
 		return "22004" // null_value_not_allowed
+	// format()'s refusals (N-091), in Postgres's codes: a malformed
+	// specifier or a missing argument is 22023, %I over NULL 22004, and
+	// a position or width past int32 22003.
+	case msg == "unterminated format() type specifier",
+		strings.HasPrefix(msg, "unrecognized format() type specifier "),
+		msg == "too few arguments for format()",
+		msg == "format specifies argument 0, but arguments are numbered from 1",
+		msg == `width argument position must be ended by "$"`:
+		return "22023" // invalid_parameter_value
+	case msg == "null values cannot be formatted as an SQL identifier":
+		return "22004" // null_value_not_allowed
+	case msg == "number is out of range":
+		return "22003" // numeric_value_out_of_range
 	// Arithmetic range and domain errors, numeric's (N-048) and the
 	// integer ones that predate it, which used to fall through to XX000.
 	case msg == "bigint out of range", msg == "integer out of range",

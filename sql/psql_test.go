@@ -2,14 +2,18 @@ package sql
 
 import (
 	"fmt"
+	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
 
 // The queries psql 17 actually sends for \dt, \d, \d <name>, and
-// (further down) \l+, \dp, \dx, \db+, \dn+ and \d <sequence> against a
-// v16 server, verbatim; `psql -E` prints them. They exercise the whole expression
+// (further down) \l+, \dp, \dx, \db+, \dn+, \d <sequence>, \sv and \dT
+// against a v16 server, verbatim; `psql -E` prints them. The listings
+// of object kinds bytdb has none of (\df, \do, \dC, ... N-091) live in
+// testdata/psql17_catalog_lists.sql, run by TestPsqlCatalogLists. They exercise the whole expression
 // language at once: CASE, IN, regex operators, OPERATOR()/COLLATE,
 // functions with arguments, casts, correlated scalar subqueries,
 // EXISTS, ARRAY(SELECT ...), and UNION.
@@ -459,5 +463,176 @@ func TestPsqlShowView(t *testing.T) {
 	}
 	if !reflect.DeepEqual(res.Cols, []string{"nspname", "relname", "relkind", "pg_get_viewdef", "reloptions", "checkoption"}) {
 		t.Fatalf("cols %v", res.Cols)
+	}
+}
+
+// TestPsqlCatalogLists runs psql 17's catalog query for each
+// meta-command in testdata/psql17_catalog_lists.sql (N-091): \df \da
+// \dT+ \dD \do \dC \dc \dL \dF* \dy \dRs \des \dew \det \deu \drds \dl
+// \ddp \dX \dd \dO \dA* \lo_list and their + forms. Each failed on a
+// missing catalog, column or function: pg_proc, pg_type.typrelid,
+// tableoid, getdatabaseencoding(), format(), pg_options_to_table, a
+// pg_catalog-qualified string_agg, and more. They list object kinds
+// bytdb has none of, so each must answer psql's column headers and no
+// rows, and its Describe must agree with what it returns (the prepared
+// path pgx-based tools take).
+func TestPsqlCatalogLists(t *testing.T) {
+	data, err := os.ReadFile("testdata/psql17_catalog_lists.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := openDB(t)
+	seedCatalog(t, d)
+	exec(t, d, `create view adults as select id, name from users where age >= 18`)
+	exec(t, d, `create sequence s`)
+
+	type block struct {
+		cmd  string
+		cols []string
+		sql  strings.Builder
+	}
+	var blocks []*block
+	for _, line := range strings.Split(string(data), "\n") {
+		switch {
+		case strings.HasPrefix(line, "-- @cmd "):
+			blocks = append(blocks, &block{cmd: strings.TrimPrefix(line, "-- @cmd ")})
+		case strings.HasPrefix(line, "-- @cols "):
+			blocks[len(blocks)-1].cols = strings.Split(strings.TrimPrefix(line, "-- @cols "), "|")
+		case len(blocks) > 0:
+			blocks[len(blocks)-1].sql.WriteString(line + "\n")
+		}
+	}
+	if len(blocks) < 50 {
+		t.Fatalf("parsed %d blocks; the file has 55", len(blocks))
+	}
+	for _, b := range blocks {
+		q := strings.TrimSpace(b.sql.String())
+		res, err := d.Exec(q)
+		if err != nil {
+			t.Errorf("%s: %v", b.cmd, err)
+			continue
+		}
+		if !reflect.DeepEqual(res.Cols, b.cols) {
+			t.Errorf("%s: cols %q, want %q", b.cmd, res.Cols, b.cols)
+		}
+		if len(res.Rows) != 0 {
+			t.Errorf("%s: rows %v, want none", b.cmd, res.Rows)
+		}
+		if info := describe(t, d, q); !reflect.DeepEqual(info.Cols, res.Cols) ||
+			!reflect.DeepEqual(info.Types, res.Types) {
+			t.Errorf("%s: Describe %q %q, Exec %q %q", b.cmd, info.Cols, info.Types, res.Cols, res.Types)
+		}
+	}
+}
+
+// \dT and \dTS run the same query, \dT with pg_catalog hidden. Every
+// bytdb type is a base type in pg_catalog, so \dT is empty, as on a
+// fresh Postgres database, and \dTS / \dT <pattern> list the types.
+// text[] is left out because it is text's array type (typelem and
+// typarray link the two), which is how Postgres keeps _int4 off the
+// list beside int4.
+const psqlListTypes = `SELECT n.nspname as "Schema",
+  pg_catalog.format_type(t.oid, NULL) AS "Name",
+  pg_catalog.obj_description(t.oid, 'pg_type') as "Description"
+FROM pg_catalog.pg_type t
+     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+WHERE (t.typrelid = 0 OR (SELECT c.relkind = 'c' FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid))
+  AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_type el WHERE el.oid = t.typelem AND el.typarray = t.oid)
+%s  AND pg_catalog.pg_type_is_visible(t.oid)
+ORDER BY 1, 2;`
+
+func TestPsqlListTypes(t *testing.T) {
+	d := openDB(t)
+	// \dT: user types only.
+	res := exec(t, d, fmt.Sprintf(psqlListTypes, `      AND n.nspname <> 'pg_catalog'
+      AND n.nspname <> 'information_schema'
+`))
+	if len(res.Rows) != 0 {
+		t.Fatalf("\\dT got %v", res.Rows)
+	}
+	// \dT int*: the pattern matches typname or the formatted name.
+	res = exec(t, d, fmt.Sprintf(psqlListTypes, `  AND (t.typname OPERATOR(pg_catalog.~) '^(int.*)$' COLLATE pg_catalog.default
+        OR pg_catalog.format_type(t.oid, NULL) OPERATOR(pg_catalog.~) '^(int.*)$' COLLATE pg_catalog.default)
+`))
+	want := [][]any{
+		{"pg_catalog", "bigint", nil}, {"pg_catalog", "integer", nil},
+		{"pg_catalog", "interval", nil}, {"pg_catalog", "smallint", nil},
+	}
+	if !reflect.DeepEqual(res.Rows, want) {
+		t.Fatalf("\\dT int* got %v", res.Rows)
+	}
+	// \dTS: every type but text[].
+	res = exec(t, d, fmt.Sprintf(psqlListTypes, ""))
+	var names []string
+	for _, r := range res.Rows {
+		names = append(names, r[1].(string))
+	}
+	all := exec(t, d, `select count(*) from pg_type`).Rows[0][0].(int64)
+	if int64(len(names)) != all-1 || slices.Contains(names, "text[]") || !slices.Contains(names, "text") {
+		t.Fatalf("\\dTS listed %d of %d types: %v", len(names), all, names)
+	}
+}
+
+// TestPsqlTableoid: the catalogs psql joins pg_description through
+// carry tableoid, holding the catalog's own oid as Postgres's system
+// column does, so classoid = x.tableoid compares the right numbers.
+func TestPsqlTableoid(t *testing.T) {
+	d := openDB(t)
+	seedCatalog(t, d)
+	res := exec(t, d, `select
+  (select min(tableoid) from pg_class) = 'pg_catalog.pg_class'::regclass,
+  (select max(tableoid) from pg_class) = 1259,
+  (select min(tableoid) from pg_type) = 'pg_type'::regclass::oid,
+  (select min(tableoid) from pg_constraint) = 'pg_constraint'::regclass,
+  'pg_catalog.pg_proc'::regclass::oid, 'pg_language'::regclass::oid`)
+	if !reflect.DeepEqual(res.Rows, [][]any{{true, true, true, true, int64(1255), int64(2612)}}) {
+		t.Fatalf("got %v", res.Rows)
+	}
+}
+
+// TestPgCatalogQualifiedAggregates: pg_catalog.string_agg(...) in
+// psql's \dAf read as an unknown scalar function, and
+// pg_catalog.count(*) was a syntax error: the qualifier only dropped on
+// the generic function-call path, after the aggregate, window and
+// special-form checks had looked for a bare name (N-091).
+func TestPgCatalogQualifiedAggregates(t *testing.T) {
+	d := openDB(t)
+	seedCatalog(t, d)
+	exec(t, d, `insert into users values (1, 'ann', 30), (2, 'bob', 40)`)
+	res := exec(t, d, `select pg_catalog.count(*), pg_catalog.count(distinct name),
+  pg_catalog.sum(age), pg_catalog.max(name),
+  pg_catalog.string_agg(name, ', ' order by name desc), pg_catalog.array_agg(id order by id),
+  pg_catalog.substring('hello' from 2 for 3)
+from users`)
+	want := [][]any{{int64(2), int64(2), int64(70), "bob", "bob, ann", "{1,2}", "ell"}}
+	if !reflect.DeepEqual(res.Rows, want) {
+		t.Fatalf("got %v", res.Rows)
+	}
+	res = exec(t, d, `select id, pg_catalog.row_number() over (order by id desc), pg_catalog.sum(age) over () from users order by id`)
+	if !reflect.DeepEqual(res.Rows, [][]any{{int64(1), int64(2), int64(70)}, {int64(2), int64(1), int64(70)}}) {
+		t.Fatalf("window got %v", res.Rows)
+	}
+}
+
+// TestPgOptionsToTable: the composite set function psql's foreign-data
+// listings run over option arrays, expanded into one column call per
+// output column (compositeSRFs).
+func TestPgOptionsToTable(t *testing.T) {
+	d := openDB(t)
+	res := exec(t, d, `select * from pg_catalog.pg_options_to_table('{fillfactor=70,autovacuum_enabled,x=a=b}') o`)
+	want := [][]any{{"fillfactor", "70"}, {"autovacuum_enabled", nil}, {"x", "a=b"}}
+	if !reflect.DeepEqual(res.Rows, want) || !reflect.DeepEqual(res.Cols, []string{"option_name", "option_value"}) {
+		t.Fatalf("got %v %v", res.Cols, res.Rows)
+	}
+	// NULL options (every reloptions here): no rows. The correlated form
+	// psql writes under a CASE.
+	res = exec(t, d, `select array(select quote_ident(option_name) || ' ' || quote_literal(option_value)
+  from pg_options_to_table(c.reloptions)) from pg_class c limit 1`)
+	if len(res.Rows) > 0 && res.Rows[0][0] != "{}" {
+		t.Fatalf("got %v", res.Rows)
+	}
+	if _, err := d.Exec(`select * from pg_options_to_table(5)`); err == nil ||
+		!strings.Contains(err.Error(), "pg_options_to_table(bigint) does not exist") {
+		t.Fatalf("err %v", err)
 	}
 }
