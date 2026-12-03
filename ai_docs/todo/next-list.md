@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-109
+**Next ID:** N-110
 
 ## Open
 
@@ -77,6 +77,16 @@ and N-049 are closed.
   Terminal and in a plain `cmd.exe` console, check prompt editing, Ctrl-C
   mid-query, `.shell` (`cmd /C`), `.edit` (notepad by default), and that
   the console is sane after exit.
+
+- **N-109** · raised `2026-1203-0834-benchmark-rerun-m3-readme-refresh` · value low
+  **Re-run the `bench/run.sh` latency suite on the M3 and refresh its docs.**
+  The README's two tables (head-to-head and OCC self-comparison) and
+  `docs/concurrency.md` were re-measured on the Apple M3 on 2026-12-03, but
+  `docs/benchmarks.md` (latency and throughput tables, "Environment: Apple
+  M1 Pro") and the "~5 µs" point-read figure in `docs/index.md` still come
+  from the 2026-08-05 M1 Pro run. Needs Docker (tmpfs Postgres on :54329)
+  and redis-server; `bench/go.mod` may need `GOWORK=off go mod tidy` first
+  if its bytdb pin is stale. Measurement and number updates only.
 
 ## Roadmap
 
