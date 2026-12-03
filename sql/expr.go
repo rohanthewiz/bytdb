@@ -46,6 +46,15 @@ type exEnv struct {
 	// a SELECT path expands a row (or aggScanGroups a GROUP BY's);
 	// exSRFRef reads them (srfSet.run in srf.go).
 	srf []any
+	// gkeys is set for an aggregate query's group phase, where there is
+	// no input row any more, only groups (N-102). It maps each ordinal
+	// of sc to the GROUP BY key that is exactly that column, or -1 for a
+	// column no key names. The query's own expressions never read sc in
+	// this phase (resolveAgg rewrote them into key and accumulator
+	// references), so the only reader is a subquery's outer reference,
+	// which lookupVal serves from the current group's key values. See
+	// groupColVal.
+	gkeys []int
 }
 
 // exGroupRef and exAccRef are the shapes resolveAgg rewrites an
@@ -116,6 +125,9 @@ func (env *exEnv) lookupVal(c ColRef) (any, error) {
 	for e := env; e != nil; e = e.outer {
 		ord, err := e.sc.resolve(c)
 		if err == nil {
+			if e.gkeys != nil {
+				return e.groupColVal(ord)
+			}
 			if ord >= len(e.row) {
 				return nil, serr.New("column is not yet available here", "column", c.String())
 			}

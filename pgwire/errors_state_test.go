@@ -66,6 +66,9 @@ func TestSQLStateMapping(t *testing.T) {
 		{`table "g" has 1 columns available but 2 columns specified`, false, "42P10"},
 		{`invalid reference to FROM-clause entry for table "dst"`, false, "42P10"},
 		{"aggregate functions are not allowed in functions in FROM", false, "42803"},
+		// Grouping errors (N-102), Postgres's wording.
+		{`column "t.n" must appear in the GROUP BY clause or be used in an aggregate function`, false, "42803"},
+		{`subquery uses ungrouped column "t.n" from outer query`, false, "42803"},
 		{"set-returning functions are not allowed in WHERE", false, "0A000"},
 		{"set-returning functions are not allowed in CASE", false, "0A000"},
 		{"set-returning functions in a window's PARTITION BY or ORDER BY are not supported", false, "0A000"},

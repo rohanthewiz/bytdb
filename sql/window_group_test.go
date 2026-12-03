@@ -153,11 +153,11 @@ func TestWindowOverGroupsErrors(t *testing.T) {
 
 	for _, c := range []struct{ q, want string }{
 		{`select city, rank() over (order by age) from users group by city`,
-			`column "age" must appear in the GROUP BY clause`},
+			`column "users.age" must appear in the GROUP BY clause`},
 		{`select rank() over (partition by name) from users group by city`,
-			`column "name" must appear in the GROUP BY clause`},
+			`column "users.name" must appear in the GROUP BY clause`},
 		{`select sum(age), avg(age) over () from users group by city`,
-			`column "age" must appear in the GROUP BY clause`},
+			`column "users.age" must appear in the GROUP BY clause`},
 		{`select sum(rank() over ()) from users group by city`,
 			"aggregate function calls cannot contain window function calls"},
 	} {

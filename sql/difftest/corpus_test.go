@@ -61,6 +61,7 @@ select 3;
 	for _, bad := range []string{
 		"select 1",                        // unterminated
 		"-- @todo 23: x\nselect 1;",       // malformed item
+		"-- @todo X-23: x\nselect 1;",     // neither a D- nor an N- item
 		"-- @nonsense\nselect 1;",         // unknown directive
 		"-- @setup\n-- @error\nselect 1;", // setup takes no entry directives
 	} {

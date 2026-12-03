@@ -825,7 +825,8 @@ func (q *aggQuery) rewrite(e Expr) (Expr, error) {
 		// columns fail at evaluation.
 		return e, nil
 	case *ExCol:
-		if _, err := q.sc.resolve(n.Col); err != nil {
+		ord, err := q.sc.resolve(n.Col)
+		if err != nil {
 			if q.sc.correlated {
 				// An outer reference: one value per evaluation of the
 				// subquery, so a constant within every group (as in
@@ -834,7 +835,10 @@ func (q *aggQuery) rewrite(e Expr) (Expr, error) {
 			}
 			return nil, err
 		}
-		return nil, serr.New(`column "` + n.Col.String() +
+		// Named as Postgres names it, table-qualified ("users.age")
+		// however the query spelled it — the same form as the
+		// subquery variant in groupColVal.
+		return nil, serr.New(`column "` + q.sc.qualName(ord) +
 			`" must appear in the GROUP BY clause or be used in an aggregate function`)
 	case *ExAgg:
 		i, err := q.accumFor(n)
@@ -1431,7 +1435,13 @@ func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*gro
 	if scanErr != nil {
 		return nil, scanErr
 	}
+	// The group phase that follows has no input row, only groups: a
+	// subquery's outer reference to this query's columns reads the
+	// current group's key values through gkeys instead (N-102). Both
+	// group phases (execSelectAgg, execSelectAggWindow) start here, so
+	// both get it; neither evaluates the scan's own expressions again.
 	env.row = nil
+	env.gkeys = q.colKeys()
 	keys := make([]string, 0, len(groups))
 	for k := range groups {
 		keys = append(keys, k)
@@ -1442,6 +1452,65 @@ func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*gro
 		out = append(out, groups[k])
 	}
 	return out, nil
+}
+
+// colKeys maps each ordinal of the FROM scope to the GROUP BY key that
+// is exactly that column (aggKey.ord), or -1 for a column no key names
+// by itself; exEnv.gkeys holds it for the group phase. A key that is
+// an expression over a column (GROUP BY x+1, lower(name)) does not make
+// the column readable: the group has one value of x+1, not of x.
+func (q *aggQuery) colKeys() []int {
+	m := make([]int, q.sc.width)
+	for i := range m {
+		m[i] = -1
+	}
+	for i, k := range q.keys {
+		// resolveAgg refuses a duplicate key, so no ordinal repeats;
+		// the guard keeps the first key regardless.
+		if k.ord >= 0 && m[k.ord] < 0 {
+			m[k.ord] = i
+		}
+	}
+	return m
+}
+
+// groupColVal reads column ord of the aggregate query whose group phase
+// env is in. Only a subquery's outer reference gets here (see
+// exEnv.gkeys), and Postgres allows it exactly when the column is
+// grouped — named by itself in GROUP BY, so every row of the group
+// shares one value. Any other column has no single value per group and
+// is Postgres's 42803 (N-102):
+//
+//	select x, (select count(*) from t t2 where t2.x = t.x) from t group by x  -- t.x: key 0
+//	select x, (select t.n) from t group by x   -- subquery uses ungrouped column "t.n" ...
+//	select count(*), (select t.x) from t       -- the same: no GROUP BY groups nothing
+//
+// Postgres raises the error while parsing; here it is raised when the
+// reference evaluates, so a reference that never evaluates (a subquery
+// whose WHERE drops every row, or zero groups) does not fail — the
+// lazy resolution the rest of evaluation already has.
+//
+// The current group's key values live in one of two places. The plain
+// group phase (execSelectAgg) sets env.grp. The window-over-groups
+// phase (aggQuery.rowMode) leaves env.grp nil and sets env.row to the
+// group row, which starts with the key values in key order:
+//
+//	group row: [ key0 key1 … | acc0 acc1 … | window SRF inputs … ]
+//	             ▲ gkeys[ord] indexes this prefix
+func (env *exEnv) groupColVal(ord int) (any, error) {
+	k := env.gkeys[ord]
+	if k < 0 {
+		return nil, serr.New(`subquery uses ungrouped column "` + env.sc.qualName(ord) +
+			`" from outer query`)
+	}
+	if env.grp != nil {
+		return env.grp.keyVals[k], nil
+	}
+	if k < len(env.row) {
+		return env.row[k], nil
+	}
+	// Between groups (no group or group row installed): nothing to read.
+	return nil, serr.New("column is not yet available here", "column", env.sc.qualName(ord))
 }
 
 func (d *DB) execSelectAgg(s *Select) (*Result, error) {

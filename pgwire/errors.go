@@ -310,7 +310,14 @@ func sqlstate(msg string, hasPos bool) string {
 		strings.HasSuffix(msg, " columns specified"),
 		strings.HasPrefix(msg, "invalid reference to FROM-clause entry for table "):
 		return "42P10" // invalid_column_reference
-	case msg == "aggregate functions are not allowed in functions in FROM":
+	// Grouping errors: an aggregate in a FROM function's arguments, a
+	// column an aggregate query reads that neither GROUP BY nor an
+	// aggregate covers, and a subquery's outer reference to such a
+	// column (N-102). The second used to fall through to XX000.
+	case msg == "aggregate functions are not allowed in functions in FROM",
+		strings.HasPrefix(msg, `column "`) &&
+			strings.HasSuffix(msg, `" must appear in the GROUP BY clause or be used in an aggregate function`),
+		strings.HasPrefix(msg, `subquery uses ungrouped column "`) && strings.HasSuffix(msg, `" from outer query`):
 		return "42803" // grouping_error
 	case strings.HasPrefix(msg, "set-returning functions are not allowed in "),
 		strings.HasPrefix(msg, "set-returning functions ") && strings.HasSuffix(msg, " are not supported"),

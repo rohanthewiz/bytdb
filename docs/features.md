@@ -892,6 +892,13 @@ intervals the comparison is the element type's: `array_remove(ARRAY[1.50,
 DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
 ```
 
+  In an aggregate query's select list, `HAVING` or `ORDER BY`, a
+  subquery reads the grouped columns, those named by themselves in
+  `GROUP BY` (a per-group lookup:
+  `SELECT x, (SELECT count(*) FROM u WHERE u.x = t.x) FROM t GROUP BY x`).
+  Any other column of the aggregate query is Postgres's 42803,
+  `subquery uses ungrouped column "t.n" from outer query`.
+
 - Scalar functions: `coalesce`, `nullif`, `greatest`, `least`, `lower`,
   `upper`, `length` (text or bytea), `array_to_string`, `array_length`,
   `array_cat`, `array_append`, `array_prepend`, `array_remove`,

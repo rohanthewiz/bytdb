@@ -137,6 +137,11 @@ func FuzzExec(f *testing.F) {
 		// back by matching select items, with and without aggregation.
 		`SELECT generate_series(1, age) + 1, count(*) OVER (PARTITION BY generate_series(1, age) ORDER BY unnest(tags)), generate_series(1, 3) FROM t ORDER BY 1 LIMIT 5`,
 		`SELECT name, sum(age) OVER (ORDER BY generate_series(1, count(*)::int) RANGE 1 PRECEDING) FROM t GROUP BY name HAVING count(*) > 0`,
+		// N-102: group-phase subqueries reading the enclosing query's
+		// grouped columns (and refusing ungrouped ones), plain and
+		// under windows over groups.
+		`SELECT name, (SELECT count(*) FROM u WHERE u.label = t.name), (SELECT t.age) FROM t GROUP BY name HAVING (SELECT t.name) IS NOT NULL ORDER BY (SELECT max(u.id) FROM u WHERE u.tid = t.id)`,
+		`SELECT age, count(*), (SELECT t.age + u.tid FROM u LIMIT 1), rank() OVER (ORDER BY (SELECT t.age)) FROM t GROUP BY age`,
 		// array || and the array functions (N-088, N-090): typed element
 		// resolution, untyped arguments by position, typed comparison
 		// variants, and a NULL start.

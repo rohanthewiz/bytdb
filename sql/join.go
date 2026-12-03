@@ -165,6 +165,15 @@ func (sc *scope) column(ord int) bytdb.Column {
 	return st.desc.Columns[ord-st.off]
 }
 
+// qualName names the column behind a combined ordinal the way Postgres
+// does in its grouping errors: the FROM item's alias (or table name),
+// a dot, the column name — "t.n" however the query spelled the
+// reference (n, t.n, or through a USING merge).
+func (sc *scope) qualName(ord int) string {
+	st := sc.tables[sc.tableOf(ord)]
+	return st.name + "." + st.desc.Columns[ord-st.off].Name
+}
+
 // tableOf is the index of the scope table containing ordinal ord.
 func (sc *scope) tableOf(ord int) int {
 	for i := len(sc.tables) - 1; i >= 0; i-- {

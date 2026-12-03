@@ -226,6 +226,12 @@ Deliberate Postgres *divergences* to know about:
   the counter past itself, so draws after a restore never collide.
 - `LIKE`'s `ESCAPE` accepts only the default backslash — any other escape
   character is rejected rather than silently misapplied.
+- A subquery's reference to an **ungrouped column** of the aggregate query
+  around it (`SELECT x, (SELECT t.n) FROM t GROUP BY x`) fails with 42803
+  when the reference is evaluated, not when the query is parsed. A
+  reference that never evaluates, because the subquery's `WHERE` drops
+  every row or there are no groups, returns a result where Postgres
+  refuses the query.
 
 Four semantic notes that surprise people (all Postgres-faithful):
 

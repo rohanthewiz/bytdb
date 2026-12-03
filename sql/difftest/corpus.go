@@ -24,7 +24,11 @@ import (
 //	-- @error [SQLSTATE]   both sides must fail; with a code, bytdb's must match
 //	-- @todo D-xx: why     a known bytdb bug: the result is expected to
 //	                       differ until the plan item lands, and the run
-//	                       fails once it matches, so the line gets deleted
+//	                       fails once it matches, so the line gets deleted.
+//	                       The item is a deep-look plan ID (D-xx) or a
+//	                       Next-list ID (N-xxx, ai_docs/todo/next-list.md),
+//	                       where open work has been tracked since that
+//	                       plan finished
 //	-- @bytdb: why         a deliberate, documented divergence (the
 //	                       gotchas): same mechanics as @todo, but meant
 //	                       to stay
@@ -124,8 +128,8 @@ func applyDirective(e *entry, setup *bool, d string) error {
 		}
 	case word == "todo":
 		item, why, ok := strings.Cut(rest, ":")
-		if !ok || !strings.HasPrefix(item, "D-") {
-			return fmt.Errorf("want '-- @todo D-xx: reason', got %q", d)
+		if !ok || !strings.HasPrefix(item, "D-") && !strings.HasPrefix(item, "N-") {
+			return fmt.Errorf("want '-- @todo D-xx: reason' (or N-xxx), got %q", d)
 		}
 		e.todo, e.reason = strings.TrimSpace(item), strings.TrimSpace(why)
 	case word == "bytdb:":
