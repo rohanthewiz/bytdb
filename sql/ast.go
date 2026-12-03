@@ -1286,6 +1286,19 @@ type CTE struct {
 	Name string
 	Cols []string
 	Sel  *Select
+	// InSub marks an entry hoisted from inside an expression subquery
+	// (a derived table in a scalar, EXISTS, IN or ARRAY subquery's
+	// FROM). Its body may read the enclosing query's row, which does
+	// not exist when the statement materializes its CTEs, so one that
+	// fails there is deferred and materialized per run of the
+	// subquery instead (N-103; execSelectWith, DB.withDeferred).
+	InSub bool
+	// Untyped is an InSub entry's body as bound, before the statement's
+	// typing pass, which typed it without the enclosing query's scope
+	// (its outer columns had no type, and a call over one could fail to
+	// resolve). A deferred entry is typed again from this, against the
+	// real enclosing scopes, when it materializes. nil when not InSub.
+	Untyped *Select
 }
 
 // Select is SELECT over one table or a chain of joins. A query with

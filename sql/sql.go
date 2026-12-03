@@ -555,6 +555,13 @@ func (d *DB) SetActivityProvider(f func() []Activity) { d.activity = f }
 type vtab struct {
 	desc *bytdb.TableDesc
 	rows [][]any
+	// deferred holds a subquery's CTE that could not materialize with
+	// the statement's others because it reads an enclosing query's row
+	// (CTE.InSub, N-103). desc and rows are nil until a run of the
+	// subquery materializes it into that run's own copy of vtabs
+	// (DB.withDeferred); until then lookup finds no table, so any path
+	// that skips the materialization reports "no such table".
+	deferred *CTE
 }
 
 // New wraps an Engine for SQL execution.

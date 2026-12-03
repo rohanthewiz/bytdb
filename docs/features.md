@@ -910,6 +910,11 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
   Any other column of the aggregate query is Postgres's 42803,
   `subquery uses ungrouped column "t.n" from outer query`.
 
+  A derived table inside a subquery may read the enclosing query's row
+  too: `SELECT x, (SELECT count(*) FROM (SELECT u.n FROM u WHERE u.x = t.x) s)
+  FROM t` runs the derived table once per row of `t`. One that reads no
+  outer column still runs once per statement.
+
   An aggregate in a subquery may read the enclosing query's columns
   beside its own: in `SELECT k, (SELECT sum(u.y * t.k) FROM u) FROM t` the
   sum is the subquery's and `t.k` a constant for each run of it.

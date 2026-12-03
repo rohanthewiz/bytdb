@@ -157,6 +157,10 @@ type parser struct {
 	// SELECT; nDerived numbers the synthetic names.
 	ctes     []CTE
 	nDerived int
+	// subDepth counts the expression subqueries being parsed
+	// (subSelect): a CTE hoisted while it is positive is marked
+	// CTE.InSub, since its body may read an enclosing query's row.
+	subDepth int
 
 	// windows holds the named windows (WINDOW w AS (...)) of the SELECT
 	// core being parsed, for OVER w and OVER (w ...) to resolve
@@ -774,7 +778,7 @@ func (p *parser) withStmt() (Statement, error) {
 		if err := p.expectOp(")"); err != nil {
 			return nil, err
 		}
-		p.ctes = append(p.ctes, CTE{Name: name, Cols: cols, Sel: sel})
+		p.ctes = append(p.ctes, CTE{Name: name, Cols: cols, Sel: sel, InSub: p.subDepth > 0})
 		if !p.acceptOp(",") {
 			break
 		}
@@ -2829,7 +2833,7 @@ func (p *parser) asArm(s *Select) *Select {
 func (p *parser) wrapDerived(s *Select) *Select {
 	p.nDerived++
 	name := fmt.Sprintf("*derived*%d", p.nDerived)
-	p.ctes = append(p.ctes, CTE{Name: name, Sel: s})
+	p.ctes = append(p.ctes, CTE{Name: name, Sel: s, InSub: p.subDepth > 0})
 	return &Select{Star: true, From: []FromItem{{Table: name, Alias: "*set*" + strconv.Itoa(p.nDerived)}}, Limit: -1}
 }
 
@@ -3833,6 +3837,15 @@ func (p *parser) sysFuncCall() (val, name string, ok bool, err error) {
 	return v, name, true, nil
 }
 
+// subSelect parses an expression subquery's SELECT ("select" is
+// consumed) — scalar, EXISTS, IN, ANY/ALL, ARRAY — counting the nesting
+// so the CTEs its derived tables hoist to are marked CTE.InSub (N-103).
+func (p *parser) subSelect() (Statement, error) {
+	p.subDepth++
+	defer func() { p.subDepth-- }()
+	return p.selectStmt()
+}
+
 // tableRef parses "t", "t alias", "t AS alias", or a derived table
 // "(SELECT ...) [AS] alias" — which lowers to a synthetic CTE (see
 // parser.ctes): the subquery materializes once and joins like any
@@ -3878,7 +3891,7 @@ func (p *parser) tableRef() (FromItem, error) {
 		}
 		p.nDerived++
 		it.Table = fmt.Sprintf("*derived*%d", p.nDerived) // '*' cannot appear in identifiers
-		p.ctes = append(p.ctes, CTE{Name: it.Table, Cols: cols, Sel: st})
+		p.ctes = append(p.ctes, CTE{Name: it.Table, Cols: cols, Sel: st, InSub: p.subDepth > 0})
 		return it, nil
 	}
 	name, err := p.tableName()
@@ -4400,7 +4413,7 @@ func (p *parser) exprCmp() (Expr, error) {
 				nested, err := p.measure(func() error {
 					if c := p.cur(); c.kind == tIdent && c.text == "select" {
 						p.advance()
-						st, err := p.selectStmt()
+						st, err := p.subSelect()
 						if err != nil {
 							return err
 						}
@@ -4455,7 +4468,7 @@ func (p *parser) inTail(e Expr, not bool) (Expr, error) {
 		p.tokAt(1).kind == tIdent && p.tokAt(1).text == "select" {
 		p.advance() // (
 		p.advance() // select
-		st, err := p.selectStmt()
+		st, err := p.subSelect()
 		if err != nil {
 			return nil, err
 		}
@@ -4977,7 +4990,7 @@ func (p *parser) primary() (Expr, error) {
 		p.advance()
 		if c := p.cur(); c.kind == tIdent && c.text == "select" {
 			p.advance()
-			st, err := p.selectStmt()
+			st, err := p.subSelect()
 			if err != nil {
 				return nil, err
 			}
@@ -5279,7 +5292,7 @@ func (p *parser) funcCall(name string) (Expr, error) {
 		var a Expr
 		if t := p.cur(); t.kind == tIdent && t.text == "select" {
 			p.advance()
-			st, err := p.selectStmt()
+			st, err := p.subSelect()
 			if err != nil {
 				return nil, err
 			}

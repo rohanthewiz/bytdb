@@ -56,15 +56,6 @@ and N-049 are closed.
   would hit bytdb's emulated catalog (needs a pass with a psql 17
   client). `docs/gotchas.md` names the advertised version.
 
-- **N-103** · raised `2026-1202-1516-n083-srf-grouped-nested` · value low
-  **A derived table inside a subquery cannot read the outer query.**
-  `select x, (select count(*) from (select t2.n from t t2 where t2.x =
-  t.x) s) from t` fails with "no such table in FROM", and Postgres 17
-  answers it. Derived tables are hoisted as uncorrelated CTEs, so an
-  outer reference inside one has nowhere to resolve. A fix would run a
-  derived table that references an enclosing query per outer row, the way
-  a correlated subquery runs. Found while doing N-083.
-
 - **N-104** · raised `2026-1202-1534-n101-srf-window-definition` · value low
   **Window functions Postgres has and bytdb lacks.** `ntile(n)`,
   `percent_rank()` and `cume_dist()` fail as a syntax error at "(",
@@ -250,6 +241,35 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-103** · raised `2026-1202-1516-n083-srf-grouped-nested` · closed
+  2026-12-02, `2026-1202-2001-n103-n104-derived-tables-window-functions`. **A derived table inside a subquery reads the
+  outer query.** `select x, (select count(*) from (select t2.n from t t2
+  where t2.x = t.x) s) from t` now answers 1 2 | 1 2 | 2 1 | 3 1, as
+  Postgres 17 does, in scalar, EXISTS, IN and ARRAY subqueries, through a
+  derived table over a derived table, in a UNION arm, two levels down,
+  in a view and in INSERT ... SELECT. Derived tables still hoist to
+  statement CTEs at parse, but one hoisted from an expression subquery is
+  marked `CTE.InSub` (`parser.subSelect`). When such a CTE fails to
+  materialize with the statement's others, it is deferred
+  (`vtab.deferred`) rather than failing the query. Each run of the
+  subquery that reads it materializes it into its own copy of vtabs
+  (`DB.withDeferred`, routed through `runSubSelect`), with the run's
+  outer row, typed against the real enclosing scopes from its bound body
+  (`CTE.Untyped`, `deferredBody`, cached per statement) and decorrelated
+  as a subquery body is. Uncorrelated ones still materialize once. The
+  typer derives a deferred CTE's shape where the subquery's FROM names it
+  (`typer.typePending`), so Describe types `sum(s.y)` as bigint, and
+  Describe's and EXPLAIN's `staticWith` skip a shape it cannot derive.
+  One difference is left: Postgres does not compute a derived-table
+  column the subquery never reads (`count(*)` over `select y / 0`),
+  where bytdb computes every column. That holds for uncorrelated derived
+  tables too. Checked with `sql/corr_derived_test.go` (shapes, the
+  missing-column error, view, INSERT ... SELECT, prepared with a
+  parameter, Describe, EXPLAIN), the new corpus
+  `9m_correlated_derived_tables.sql` against `bytdb-pg17` (types
+  included), FuzzExec seeds and a 60 s run, the full suites, and
+  `/verify` 11/11 (column OIDs in extended mode).
 
 - **N-100** · raised `2026-1202-1457-n099-jsonb-numeric-equality` · closed
   2026-12-02, `2026-1202-1930-n107-n108-n100-stars-jsonb-range`. **jsonb refuses numbers outside numeric's

@@ -30,13 +30,20 @@ package sql
 // (subMemo).
 
 import (
+	"maps"
+
 	"github.com/rohanthewiz/serr"
 )
 
 // subNeedsExecutor reports whether a subquery has a shape the reduced
 // runners do not implement. kind distinguishes the scalar runner, the
 // only one that folds a plain aggregate item itself.
-func subNeedsExecutor(sel *Select, kind subKind) bool {
+func subNeedsExecutor(d *DB, sel *Select, kind subKind) bool {
+	// A deferred CTE in FROM (N-103) is materialized per run, which
+	// only runSubSelect does.
+	if len(d.deferredRefs(sel)) > 0 {
+		return true
+	}
 	if len(sel.Union) > 0 || len(sel.GroupBy) > 0 || sel.Having != nil || len(sel.OrderBy) > 0 ||
 		sel.Limit >= 0 || sel.Offset > 0 || sel.LimitParam != 0 || sel.OffsetParam != 0 {
 		return true
@@ -69,14 +76,137 @@ func exprHasWindow(e Expr) bool {
 // correlation scope for references the subquery's own FROM does not
 // resolve.
 func runSubSelect(env *exEnv, sel *Select) (*Result, error) {
-	body, err := decorrelatedBody(env, sel)
-	if err != nil {
-		return nil, err
-	}
 	dd := *env.d
 	dd.tx = env.tx
 	dd.outer = env
+	// Deferred CTEs this run reads materialize first, with env as their
+	// outer row, so the decorrelation below sees their shapes.
+	if err := dd.withDeferred(env, sel); err != nil {
+		return nil, err
+	}
+	body, err := decorrelatedBody(env, &dd, sel)
+	if err != nil {
+		return nil, err
+	}
 	return dd.runSelectBody(body)
+}
+
+// deferredRefs lists the deferred CTEs (vtab.deferred, N-103) that sel
+// reads directly: its FROM items' and its UNION arms'. A deferred CTE
+// used only by a subquery nested inside sel is that subquery's to
+// materialize, with its own outer row.
+func (d *DB) deferredRefs(sel *Select) []string {
+	var out []string
+	for _, f := range sel.From {
+		if v, ok := d.vtabs[f.Table]; ok && v.deferred != nil {
+			out = append(out, f.Table)
+		}
+	}
+	for _, u := range sel.Union {
+		out = append(out, d.deferredRefs(u.Sel)...)
+	}
+	return out
+}
+
+// withDeferred materializes the deferred CTEs sel reads into d, a DB
+// copy that belongs to one run of a subquery: d.vtabs is replaced by a
+// clone first, so the materialized rows never leak to another run (the
+// next outer row reads different rows). env is the row the subquery
+// runs for, which a derived table in its FROM reads as its enclosing
+// query's (a derived table does not see the FROM it sits in; Postgres
+// would need LATERAL for that).
+//
+//	select x, (select count(*) from (select t2.n from t t2 where t2.x = t.x) s) from t
+//	                                  └── *derived*1, deferred; per t row: s ─▶ count
+//
+// A deferred CTE over another deferred CTE (a derived table in a derived
+// table) materializes its input first, with the same env: the inner one
+// also sits in a FROM, so its enclosing row is the same outer row.
+func (d *DB) withDeferred(env *exEnv, sel *Select) error {
+	names := d.deferredRefs(sel)
+	if len(names) == 0 {
+		return nil
+	}
+	d.vtabs = maps.Clone(d.vtabs)
+	for _, name := range names {
+		if err := d.materializeDeferred(env, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// materializeDeferred runs one deferred CTE's body for env and stores
+// its rows in d.vtabs (withDeferred's clone). One already materialized
+// by an earlier dependency is skipped.
+func (d *DB) materializeDeferred(env *exEnv, name string) error {
+	cte := d.vtabs[name].deferred
+	if cte == nil {
+		return nil
+	}
+	for _, dep := range d.deferredRefs(cte.Sel) {
+		if err := d.materializeDeferred(env, dep); err != nil {
+			return err
+		}
+	}
+	run := *d
+	run.outer = env
+	body, err := deferredBody(env, &run, cte)
+	if err != nil {
+		return serr.Wrap(err, "with_query", displayCTEName(cte.Name))
+	}
+	res, err := run.runSelectBody(body)
+	if err != nil {
+		return serr.Wrap(err, "with_query", displayCTEName(cte.Name))
+	}
+	desc, err := vtabDesc(displayCTEName(cte.Name), res.Cols, res, cte.Cols)
+	if err != nil {
+		return err
+	}
+	d.vtabs[name] = vtab{desc: desc, rows: res.Rows}
+	return nil
+}
+
+// deferredBody prepares a deferred CTE's body for run (N-103). The
+// statement's typing pass typed it with no enclosing scope, so it is
+// typed again from the bound body (CTE.Untyped) with the scopes of
+// env's chain as its enclosing queries, the way a correlated subquery
+// is typed in place. It is then decorrelated as a subquery body is: a
+// predicate naming an outer column becomes a Cond leaf the planner
+// leaves alone. Both depend only on the shapes in scope, which are the
+// same on every run, so the result is cached per statement.
+func deferredBody(env *exEnv, run *DB, cte *CTE) (*Select, error) {
+	src := cte.Untyped
+	if src == nil {
+		src = cte.Sel // not typed by a pass that knew it was InSub
+	}
+	m := env.subMemo()
+	if m != nil {
+		if b, ok := m.bodies[src]; ok {
+			return b, nil
+		}
+	}
+	typed, _, err := run.newTyper(nil).sel(src, typerScopes(env))
+	if err != nil {
+		return nil, err
+	}
+	body := decorrelateSelect(env, run, typed)
+	if m != nil {
+		if m.bodies == nil {
+			m.bodies = map[*Select]*Select{}
+		}
+		m.bodies[src] = body
+	}
+	return body, nil
+}
+
+// typerScopes is the typer's view of env's chain: each query level's
+// scope, innermost first.
+func typerScopes(env *exEnv) *tscope {
+	if env == nil {
+		return nil
+	}
+	return &tscope{sc: env.sc, outer: typerScopes(env.outer)}
 }
 
 // decorrelatedBody returns sel with every reference to an enclosing
@@ -87,14 +217,18 @@ func runSubSelect(env *exEnv, sel *Select) (*Result, error) {
 // subquery's own scope; expressions fall back to the outer row at
 // evaluation (exEnv.lookupVal). The rewrite depends only on the
 // subquery and the catalog, so it is cached per statement.
-func decorrelatedBody(env *exEnv, sel *Select) (*Select, error) {
+//
+// d is the DB the body will run on: its lookup must see the deferred
+// CTEs withDeferred materialized (N-103), or the scope cannot be built
+// and the body would go uncorrelated.
+func decorrelatedBody(env *exEnv, d *DB, sel *Select) (*Select, error) {
 	m := env.subMemo()
 	if m != nil {
 		if b, ok := m.bodies[sel]; ok {
 			return b, nil
 		}
 	}
-	body := decorrelateSelect(env, sel)
+	body := decorrelateSelect(env, d, sel)
 	if m != nil {
 		if m.bodies == nil {
 			m.bodies = map[*Select]*Select{}
@@ -104,8 +238,8 @@ func decorrelatedBody(env *exEnv, sel *Select) (*Select, error) {
 	return body, nil
 }
 
-func decorrelateSelect(env *exEnv, sel *Select) *Select {
-	sc, err := buildScope(env.d.shapeLookup(env.tx.TableShared), sel.From)
+func decorrelateSelect(env *exEnv, d *DB, sel *Select) *Select {
+	sc, err := buildScope(d.shapeLookup(env.tx.TableShared), sel.From)
 	if err != nil {
 		return sel // an unknown table: the executor reports it
 	}
@@ -143,7 +277,7 @@ func decorrelateSelect(env *exEnv, sel *Select) *Select {
 	if len(sel.Union) > 0 {
 		c.Union = append([]UnionArm(nil), sel.Union...)
 		for i := range c.Union {
-			c.Union[i].Sel = decorrelateSelect(env, c.Union[i].Sel)
+			c.Union[i].Sel = decorrelateSelect(env, d, c.Union[i].Sel)
 		}
 	}
 	return &c

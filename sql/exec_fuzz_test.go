@@ -146,6 +146,10 @@ func FuzzExec(f *testing.F) {
 		// of an aggregate over outer columns only.
 		`SELECT id, (SELECT sum(u.tid * t.age) FILTER (WHERE u.label <> t.name) FROM u), (SELECT max(t.bal) FROM u) FROM t`,
 		`SELECT name, (SELECT count(*) OVER () + t.age FROM u GROUP BY tid HAVING sum(id) > t.id - 5 LIMIT 1) FROM t GROUP BY name, age, id`,
+		// N-103: derived tables inside subqueries reading the outer row
+		// (deferred CTEs), nested, in a UNION arm, typed per run.
+		`SELECT id, (SELECT count(*) FROM (SELECT u.label FROM u WHERE u.tid = t.id UNION ALL SELECT t.name) s), EXISTS (SELECT 1 FROM (SELECT * FROM (SELECT u.id FROM u WHERE u.id > t.age - 40) a) b) FROM t`,
+		`SELECT name, (SELECT max(s.l) FROM (SELECT length(u.label || t.name) AS l FROM u ORDER BY abs(u.id - t.age) LIMIT 2) s) FROM t GROUP BY name, age`,
 		// N-108: a bare * beside other items, plain, grouped, windowed.
 		`SELECT *, count(*) OVER () AS total, * FROM t ORDER BY name LIMIT 1`,
 		`SELECT 1, *, unnest(tags) FROM t, u WHERE u.tid = t.id`,

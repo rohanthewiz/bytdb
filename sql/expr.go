@@ -653,7 +653,7 @@ func parseArrayLiteral(s string) ([]any, error) {
 // its single output column's values — the row-set form of ANY/ALL's
 // right-hand side, sharing evalArraySub's non-aggregate constraints.
 func runSubColumn(env *exEnv, sel *Select) ([]any, error) {
-	if subNeedsExecutor(sel, subColumn) {
+	if subNeedsExecutor(env.d, sel, subColumn) {
 		res, err := runSubSelect(env, sel) // D-27
 		if err != nil {
 			return nil, err
@@ -2130,7 +2130,7 @@ func constraintdef(d *DB, oid int64) any {
 // the whole correlation mechanism. The result is the single item's
 // value from the single row; zero rows read as NULL.
 func runScalarSub(env *exEnv, sel *Select) (any, error) {
-	if subNeedsExecutor(sel, subScalar) {
+	if subNeedsExecutor(env.d, sel, subScalar) {
 		return scalarFromExecutor(env, sel) // ORDER BY, LIMIT, GROUP BY, ...: D-27
 	}
 	if len(sel.Union) > 0 {
@@ -2323,7 +2323,7 @@ func dedupScalars(vals []any) ([]any, error) {
 // pass could not tell), which every element renders by: a date column
 // gives {2024-03-05}, not its day number (N-079).
 func runArraySub(env *exEnv, sel *Select, typ bytdb.ColType) (any, error) {
-	if subNeedsExecutor(sel, subArray) {
+	if subNeedsExecutor(env.d, sel, subArray) {
 		res, err := runSubSelect(env, sel) // D-27: ORDER BY in full, LIMIT, ...
 		if err != nil {
 			return nil, err
@@ -2403,7 +2403,7 @@ func selectHasAgg(sel *Select) bool {
 // evalExistsSub runs EXISTS (SELECT ...): whether the (possibly
 // correlated) subquery yields any row; its select list is irrelevant.
 func runExistsSub(env *exEnv, sel *Select) (any, error) {
-	if subNeedsExecutor(sel, subExists) {
+	if subNeedsExecutor(env.d, sel, subExists) {
 		// GROUP BY, HAVING, UNION, LIMIT 0, ...: run it and see whether
 		// any row comes back (deep-look D-27).
 		res, err := runSubSelect(env, sel)

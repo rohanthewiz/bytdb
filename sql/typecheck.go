@@ -143,6 +143,12 @@ type typer struct {
 	// ctes holds the statement's WITH entries as their typed shapes, in
 	// the order registered: each entry and the body see the ones before.
 	ctes map[string]*bytdb.TableDesc
+	// pending holds the WITH entries hoisted from expression subqueries
+	// (CTE.InSub) whose shape the WITH pass could not derive, because
+	// their bodies read an enclosing query's columns (N-103). core types
+	// one when a FROM names it: that FROM's enclosing scopes are the
+	// derived table's too.
+	pending map[string]*CTE
 	// views caches static shapes of views resolved on demand.
 	views map[string]*bytdb.TableDesc
 	// note, when set (Describe), receives the type a placeholder takes
@@ -290,11 +296,26 @@ func (t *typer) sel(s *Select, outer *tscope) (*Select, []bytdb.ColType, error) 
 	if len(s.With) > 0 {
 		with := make([]CTE, len(s.With))
 		for i, cte := range s.With {
+			with[i] = cte
+			if cte.InSub {
+				// A derived table inside an expression subquery may read
+				// the enclosing query's columns, which have no scope
+				// here: if it is deferred, it is typed again from this
+				// body against the real scopes (N-103, CTE.Untyped).
+				with[i].Untyped = cte.Sel
+				changed = true
+			}
 			typed, _, err := t.sel(cte.Sel, outer)
 			if err != nil {
+				if cte.InSub {
+					// It cannot run with the statement's CTEs either, and
+					// is deferred (execSelectWith); its typing waits for
+					// the FROM that names it (typer.core).
+					t.addPending(&with[i])
+					continue
+				}
 				return nil, nil, serr.Wrap(err, "with_query", displayCTEName(cte.Name))
 			}
-			with[i] = cte
 			with[i].Sel = typed
 			changed = changed || typed != cte.Sel
 			// Register the entry's shape so later entries and the body
@@ -308,6 +329,8 @@ func (t *typer) sel(s *Select, outer *tscope) (*Select, []bytdb.ColType, error) 
 					}
 					t.ctes[cte.Name] = desc
 				}
+			} else if cte.InSub {
+				t.addPending(&with[i])
 			}
 		}
 		if changed {
@@ -367,9 +390,60 @@ func (t *typer) sel(s *Select, outer *tscope) (*Select, []bytdb.ColType, error) 
 	return &c, types, nil
 }
 
+// addPending records an InSub WITH entry whose shape is not known yet.
+func (t *typer) addPending(c *CTE) {
+	if t.pending == nil {
+		t.pending = map[string]*CTE{}
+	}
+	t.pending[c.Name] = c
+}
+
+// typePending derives the shape of each pending entry (typer.pending)
+// that from names, by typing its body with outer as its enclosing
+// scopes: a derived table sees the queries around the FROM it sits in,
+// not that FROM. The shape is the body's output names (the WITH column
+// list, when given) with the types the pass found, so the subquery
+// reading it types as Postgres types it (sum(s.y) is bigint, not text).
+// Only the shape is kept: execution types the body again per run
+// (deferredBody). A body that still fails, or has a star whose columns
+// cannot be named here, stays unknown, as before.
+func (t *typer) typePending(from []FromItem, outer *tscope) {
+	for _, it := range from {
+		c, ok := t.pending[it.Table]
+		if !ok {
+			continue
+		}
+		delete(t.pending, it.Table) // once; a failure stays unknown
+		src := c.Untyped
+		if src == nil {
+			src = c.Sel
+		}
+		if src.Star || slices.ContainsFunc(src.Items, func(si SelectItem) bool { return si.Star && si.Agg == AggNone }) {
+			continue
+		}
+		_, types, err := t.sel(src, outer)
+		names := aggOutputNames(src) // a set chain's names are its first arm's
+		if len(c.Cols) > 0 {
+			names = c.Cols
+		}
+		if err != nil || len(types) != len(names) {
+			continue
+		}
+		cols := make([]bytdb.Column, len(names))
+		for i, n := range names {
+			cols[i] = bytdb.Column{Name: n, Type: outputType(types[i])}
+		}
+		if t.ctes == nil {
+			t.ctes = map[string]*bytdb.TableDesc{}
+		}
+		t.ctes[c.Name] = &bytdb.TableDesc{Name: displayCTEName(c.Name), Columns: cols}
+	}
+}
+
 // core types one SELECT core: FROM's ON conditions, WHERE, the select
 // list, GROUP BY, HAVING and ORDER BY.
 func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error) {
+	t.typePending(s.From, outer)
 	ts := &tscope{outer: outer}
 	// Each rebuilt part lands in its own local, and *s is copied only
 	// at the end if one of them differs: see sel for why the copy is

@@ -44,12 +44,24 @@ func (d *DB) execSelectWith(s *Select) (*Result, error) {
 		for k, v := range d.vtabs {
 			dw.vtabs[k] = v
 		}
-		for _, cte := range s.With {
+		for i := range s.With {
+			cte := &s.With[i]
 			// Each entry sees the ones before it (and the statement's
 			// views); its own With is always empty — Parse hoists
 			// everything to the top level.
 			res, err := dw.runSelectBody(cte.Sel)
 			if err != nil {
+				if cte.InSub {
+					// A derived table inside an expression subquery may
+					// read the enclosing query's row, which does not exist
+					// yet (N-103): the subquery materializes it per run
+					// instead (withDeferred). Any error defers, as
+					// Postgres runs such a subquery's FROM only when the
+					// subquery runs: one that never runs never fails, and
+					// one that does reports the error then.
+					dw.vtabs[cte.Name] = vtab{deferred: cte}
+					continue
+				}
 				return nil, serr.Wrap(err, "with_query", displayCTEName(cte.Name))
 			}
 			desc, err := vtabDesc(displayCTEName(cte.Name), res.Cols, res, cte.Cols)
@@ -316,6 +328,13 @@ func (d *DB) staticWith(s *Select) (*DB, error) {
 		res := &Result{}
 		if err := describeSelect(dw.lookup(dw.e.TableShared), cte.Sel,
 			func(any, bytdb.ColType) {}, res); err != nil {
+			if cte.InSub {
+				// A subquery's derived table reading the enclosing row
+				// (N-103) has no static shape here, as it has no rows
+				// before its subquery runs; the typing pass derives its
+				// shape where the subquery's FROM names it.
+				continue
+			}
 			return nil, serr.Wrap(err, "with_query", displayCTEName(cte.Name))
 		}
 		desc, err := vtabDesc(displayCTEName(cte.Name), res.Cols, res, cte.Cols)
