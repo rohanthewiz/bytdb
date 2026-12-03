@@ -146,6 +146,9 @@ func FuzzExec(f *testing.F) {
 		// of an aggregate over outer columns only.
 		`SELECT id, (SELECT sum(u.tid * t.age) FILTER (WHERE u.label <> t.name) FROM u), (SELECT max(t.bal) FROM u) FROM t`,
 		`SELECT name, (SELECT count(*) OVER () + t.age FROM u GROUP BY tid HAVING sum(id) > t.id - 5 LIMIT 1) FROM t GROUP BY name, age, id`,
+		// N-108: a bare * beside other items, plain, grouped, windowed.
+		`SELECT *, count(*) OVER () AS total, * FROM t ORDER BY name LIMIT 1`,
+		`SELECT 1, *, unnest(tags) FROM t, u WHERE u.tid = t.id`,
 		// N-107: stars in an aggregate query, expanded before grouping.
 		`SELECT t.*, count(u.id), rank() OVER (ORDER BY count(u.id)) FROM t LEFT JOIN u ON u.tid = t.id GROUP BY 1 ORDER BY 3`,
 		`SELECT DISTINCT * FROM u GROUP BY id HAVING count(*) > 0`,

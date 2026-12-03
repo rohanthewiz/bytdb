@@ -727,11 +727,13 @@ func expandAggStars(sc *scope, s *Select) (*Select, error) {
 			c.Items = append(c.Items, it)
 			continue
 		}
-		st, err := sc.table(it.Col.Table)
+		sts, err := sc.starTables(it) // t.*, or a bare * (N-108)
 		if err != nil {
 			return nil, err
 		}
-		c.Items = cols(st, c.Items)
+		for _, st := range sts {
+			c.Items = cols(st, c.Items)
+		}
 	}
 	return &c, nil
 }

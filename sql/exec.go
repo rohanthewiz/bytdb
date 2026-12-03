@@ -881,12 +881,14 @@ func projectSelect(sc *scope, s *Select, res *Result) (proj []projEntry, exprs [
 			res.Cols = append(res.Cols, name(it, it.LitName))
 			res.Types = append(res.Types, litType(it.Lit))
 			continue
-		case it.Star: // t.*
-			st, err := sc.table(it.Col.Table)
+		case it.Star: // t.*, or a bare * beside other items (N-108)
+			sts, err := sc.starTables(it)
 			if err != nil {
 				return nil, nil, err
 			}
-			project(st)
+			for _, st := range sts {
+				project(st)
+			}
 			continue
 		}
 		ord, err := sc.resolve(it.Col)

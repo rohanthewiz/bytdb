@@ -1053,6 +1053,9 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
   (`SELECT true UNION SELECT 1`) are refused with SQLSTATE 42804. Unlike
   Postgres, a real text column is read like an untyped literal: it parses
   as the other arms' type instead of being refused.
+- `*` anywhere in the select list, beside other items: `SELECT *, count(*)
+  OVER () AS total FROM t LIMIT 10` expands the star over every `FROM`
+  table in place, as `t.*` expands over one.
 - `ORDER BY … NULLS FIRST | LAST`; `GROUP BY` an output alias; `LIMIT ALL`,
   `OFFSET n ROWS`, `FETCH FIRST | NEXT n ROWS ONLY`
 - `SELECT … FOR UPDATE | SHARE [OF t] [NOWAIT | SKIP LOCKED]`: in the default

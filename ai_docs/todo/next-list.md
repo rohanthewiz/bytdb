@@ -91,20 +91,6 @@ and N-049 are closed.
   their accumulators run over each row's frame, as `assignAggFrame` does
   for the classic five. Found while probing N-101. No consumer has asked.
 
-- **N-108** · raised `2026-1202-1930-n107-n108-n100-stars-jsonb-range` · value medium
-  **A bare `*` beside other select items does not parse.** `select *,
-  count(*) over () as total from t limit 10` (the usual "page plus total
-  count" query), `select *, 1 from t` and `select 1, * from t` all fail
-  with `syntax error at or near ","` (or `"*"`). Postgres 17 accepts a
-  bare `*` anywhere in the select list. The parser takes `*` only as the
-  whole list (`Select.Star`, `parser.go` near `acceptOp("*")`), and
-  `t.*` is the only star item form. A fix would parse a bare `*` as a
-  star item (`SelectItem{Star: true}` with no table) and teach every
-  consumer that reads star items to expand it over every FROM table:
-  `projectSelect` (`case it.Star: // t.*`), `expandAggStars`, the window
-  paths, typecheck, `colneed` (it already turns masks off for any star),
-  DISTINCT's alignment checks, and Describe. Found while doing N-107.
-
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -277,6 +263,25 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-108** · raised `2026-1202-1930-n107-n108-n100-stars-jsonb-range` · closed 2026-12-02, `2026-1202-1930-n107-n108-n100-stars-jsonb-range`.
+  **A bare `*` beside other select items parses.** `select *, count(*)
+  over () as total from t limit 10`, `select 1, * from t`, `select *, *`
+  and `select t2.*, * from ...` now answer as Postgres 17 does, column
+  names included. The SELECT list parser takes `*` as an item anywhere
+  (`SelectItem{Star: true}` with no table) and folds a lone `*` back into
+  `Select.Star`, the form every consumer already reads. RETURNING, which
+  shares `selectListItem`, still takes `*` only as its whole list.
+  `scope.starTables` expands a star item over the table it names or,
+  bare, over every FROM table, for `projectSelect` (plain, window, SRF,
+  RETURNING and Describe paths) and `expandAggStars` (aggregates, N-107).
+  The other star readers already treated any star item as unaligned. A
+  FROM-less `select *, 1` keeps bytdb's `SELECT * requires a FROM clause`
+  (Postgres: `SELECT * with no tables specified is not valid`). Checked
+  with `sql/star_item_test.go` (values, column names, Describe, the
+  lone-star parse), the new corpus `9k_bare_star_items.sql` against
+  `bytdb-pg17`, FuzzExec seeds and a 45 s run, the full suites, and
+  `/verify` 13/13.
 
 - **N-107** · raised `2026-1202-1914-n106-n105-group-by-pk-outer-aggregates` · closed
   2026-12-02, `2026-1202-1930-n107-n108-n100-stars-jsonb-range`. **`*` and `t.*` work in an aggregate query.**

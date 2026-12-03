@@ -3063,19 +3063,31 @@ func (p *parser) selectCore() (*Select, error) {
 	} else {
 		p.acceptKw("all")
 	}
-	if p.acceptOp("*") {
-		s.Star = true
-	} else {
-		for {
-			item, err := p.selectListItem()
-			if err != nil {
+	// A bare * may sit anywhere in the list, as in Postgres: select *,
+	// count(*) over () from t (N-108). Beside other items it is a star
+	// item with no table (SelectItem.Star, Col.Table ""), which expands
+	// over every FROM table where t.* expands over one (scope.starTables).
+	// Alone it stays Select.Star, the form every consumer has always
+	// read. It is parsed here, not in selectListItem, which RETURNING
+	// shares: RETURNING takes * only as its whole list.
+	for {
+		var item SelectItem
+		if t := p.cur(); t.kind == tOp && t.text == "*" {
+			p.advance()
+			item = SelectItem{Star: true}
+		} else {
+			var err error
+			if item, err = p.selectListItem(); err != nil {
 				return nil, err
 			}
-			s.Items = append(s.Items, item)
-			if !p.acceptOp(",") {
-				break
-			}
 		}
+		s.Items = append(s.Items, item)
+		if !p.acceptOp(",") {
+			break
+		}
+	}
+	if len(s.Items) == 1 && s.Items[0].Star && s.Items[0].Agg == AggNone && s.Items[0].Col.Table == "" {
+		s.Star, s.Items = true, nil
 	}
 	if p.acceptKw("from") { // FROM is optional: SELECT 1, SELECT version()
 		if s.From, err = p.fromClause(); err != nil {

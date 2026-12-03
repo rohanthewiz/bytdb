@@ -230,6 +230,24 @@ func (sc *scope) table(name string) (scopeTable, error) {
 	return scopeTable{}, serr.New("no such table in FROM", "table", name)
 }
 
+// starTables is the scope tables a star select item expands over, in
+// FROM order: the one it names for t.*, every table for a bare * that
+// sits beside other items (select *, count(*) over () from t, N-108).
+// A bare * needs a FROM clause, as SELECT * does.
+func (sc *scope) starTables(it SelectItem) ([]scopeTable, error) {
+	if it.Col.Table == "" {
+		if len(sc.tables) == 0 {
+			return nil, serr.New("SELECT * requires a FROM clause")
+		}
+		return sc.tables, nil
+	}
+	st, err := sc.table(it.Col.Table)
+	if err != nil {
+		return nil, err
+	}
+	return []scopeTable{st}, nil
+}
+
 // column is the descriptor column behind a combined ordinal.
 func (sc *scope) column(ord int) bytdb.Column {
 	st := sc.tables[sc.tableOf(ord)]
