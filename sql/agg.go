@@ -619,6 +619,14 @@ func writeExprKey(b *strings.Builder, sc *scope, e Expr) error {
 	case *ExCol:
 		ord, err := sc.resolve(n.Col)
 		if err != nil {
+			// An enclosing query's column, read by a correlated
+			// subquery's aggregate argument (sum(t2.y * t.k)): one value
+			// per run of this query, keyed by where it resolves so two
+			// spellings of it match, as local columns do.
+			if lvl, oord, ok := sc.resolveOuter(n.Col); ok {
+				fmt.Fprintf(b, "o%d.%d", lvl, oord)
+				return nil
+			}
 			return err
 		}
 		fmt.Fprintf(b, "c%d", ord)
@@ -1019,10 +1027,59 @@ func (q *aggQuery) rewrite(e Expr) (Expr, error) {
 	return e, nil
 }
 
+// outerOnlyAggErr is the refusal of an aggregate that belongs to an
+// enclosing query (see outerOnly); pgwire sends it as 0A000.
+func outerOnlyAggErr() error {
+	return serr.New("an aggregate whose arguments are all outer-query columns is not supported")
+}
+
+// outerOnly reports whether an aggregate call reads columns, all of
+// them an enclosing query's: Postgres's rule for which query level an
+// aggregate belongs to (check_agg_arguments) is the innermost level
+// among the columns its arguments, ORDER BY and FILTER read, and the
+// call's own level when it reads none (count(*), sum(1)).
+//
+//	(select sum(t2.y * t.k) from t2)   t2.y is local: this query's aggregate,
+//	                                   t.k a constant per run (works)
+//	(select sum(t.n) from t2)          only t.n: the enclosing query's
+//
+// A subquery's own columns resolve in its scope, so the walk stops at
+// one.
+func (q *aggQuery) outerOnly(n *ExAgg) bool {
+	local, outer := false, false
+	col := func(c ColRef) {
+		if _, err := q.sc.resolve(c); err == nil {
+			local = true
+		} else if _, _, ok := q.sc.resolveOuter(c); ok {
+			outer = true
+		}
+	}
+	if n.Arg == nil && !n.Star {
+		col(n.Col)
+	}
+	walkExpr(n, func(sub Expr) bool {
+		switch c := sub.(type) {
+		case *ExSub:
+			return false
+		case *ExCol:
+			col(c.Col)
+		}
+		return true
+	})
+	return outer && !local
+}
+
 // accumFor finds or creates the accumulator for one aggregate call;
 // identical calls share one. SUM and AVG over a column require a
 // numeric column; expression arguments are checked at evaluation.
 func (q *aggQuery) accumFor(n *ExAgg) (int, error) {
+	if q.outerOnly(n) {
+		// Postgres gives such a call to the enclosing query, which
+		// computes it per group (N-105); bytdb has no way to hand it
+		// there, and folding it here would aggregate a constant over
+		// this query's rows: a wrong answer, so refuse it instead.
+		return 0, outerOnlyAggErr()
+	}
 	a := accum{fn: n.Fn, ord: -1, distinct: n.Distinct, spec: &accumSpec{}}
 	key := "*"
 	var argType bytdb.ColType
@@ -1615,7 +1672,7 @@ func (d *DB) execSelectAgg(s *Select) (*Result, error) {
 			return err
 		}
 		fp.readColumnsOf(s) // scans decode only what s can read (D-39)
-		fp.sc.correlated = d.outer != nil
+		fp.sc.setOuter(d.outer)
 		q, err := resolveAgg(fp.sc, s, false)
 		if err != nil {
 			return err

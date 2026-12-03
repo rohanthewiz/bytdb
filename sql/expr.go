@@ -2157,6 +2157,12 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 		if !it.Star {
 			ord, err := fp.sc.resolve(it.Col)
 			if err != nil {
+				// (select sum(t.n) from t2): the enclosing query's
+				// column alone, so the enclosing query's aggregate in
+				// Postgres (aggQuery.outerOnly).
+				if _, _, ok := fp.sc.resolveIn(outerScopes(env), it.Col); ok {
+					return nil, outerOnlyAggErr()
+				}
 				return nil, err
 			}
 			t := fp.sc.column(ord).Type
@@ -2530,6 +2536,11 @@ func exprType(sc *scope, e Expr) bytdb.ColType {
 	case *ExCol:
 		if ord, err := sc.resolve(n.Col); err == nil {
 			return sc.column(ord).Type
+		}
+		// An enclosing query's column (scope.outers): a correlated
+		// aggregate argument types like a local one.
+		if lvl, ord, ok := sc.resolveOuter(n.Col); ok {
+			return sc.outers[lvl].column(ord).Type
 		}
 	case *ExCmp, *ExAny, *ExIsNull, *ExIn, *ExAnd, *ExOr, *ExNot:
 		return bytdb.TBool

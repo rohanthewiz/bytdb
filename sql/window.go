@@ -410,6 +410,9 @@ func (d *DB) execSelectAggWindow(s *Select) (*Result, error) {
 		}
 		fp.readColumnsOf(s) // scans decode only what s can read (D-39)
 		sc := fp.sc
+		// As execSelectAgg: a correlated subquery's outer references
+		// pass the rewriter and key, rather than failing to resolve.
+		sc.setOuter(d.outer)
 		env := &exEnv{d: d, tx: tx, sc: sc, subs: newSubMemo(), outer: d.outer}
 
 		// Extract window calls from a shallow copy of the select list

@@ -70,6 +70,7 @@ func TestSQLStateMapping(t *testing.T) {
 		{`column "t.n" must appear in the GROUP BY clause or be used in an aggregate function`, false, "42803"},
 		{`subquery uses ungrouped column "t.n" from outer query`, false, "42803"},
 		{"set-returning functions are not allowed in WHERE", false, "0A000"},
+		{"an aggregate whose arguments are all outer-query columns is not supported", false, "0A000"},
 		{"set-returning functions are not allowed in CASE", false, "0A000"},
 		{"set-returning functions in a window's PARTITION BY or ORDER BY are not supported", false, "0A000"},
 		{"set-returning functions are not allowed in window definitions", false, "0A000"},

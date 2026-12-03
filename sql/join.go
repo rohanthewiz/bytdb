@@ -23,6 +23,15 @@ type scope struct {
 	// Only the aggregate rewriter consults it — it otherwise insists that
 	// every column be a group key or an aggregate argument.
 	correlated bool
+	// outers lists the scopes of the queries enclosing this one,
+	// innermost first, when it runs as a correlated subquery (empty
+	// otherwise). Evaluation reaches outer columns through the exEnv
+	// chain; this copy serves the static work done before any row
+	// exists: the aggregate rewriter keys and types an aggregate's
+	// argument that reads an enclosing query's column, as in
+	// (select sum(t2.y * t.k) from t2), and spots an aggregate that
+	// reads only such columns (resolveOuter, exprKey, exprType).
+	outers []*scope
 	// merged maps the columns of JOIN ... USING to the left table's
 	// ordinal: an unqualified reference to one is not ambiguous, as in
 	// Postgres, where the USING column is a single merged column. For
@@ -143,6 +152,68 @@ func (sc *scope) resolve(c ColRef) (int, error) {
 		return -1, noSuchColumn("", c.Name)
 	}
 	return found, nil
+}
+
+// outerScopes lists the scopes of the queries enclosing the one env
+// starts, innermost first: env's own scope, then each outer env's.
+// Copies of an env share their scope, so a chain holds one entry per
+// query level.
+func outerScopes(env *exEnv) []*scope {
+	var out []*scope
+	for e := env; e != nil; e = e.outer {
+		out = append(out, e.sc)
+	}
+	return out
+}
+
+// setOuter marks sc as the scope of a query that runs inside env's (a
+// correlated subquery; env is DB.outer, nil at the top level).
+func (sc *scope) setOuter(env *exEnv) {
+	sc.correlated = env != nil
+	sc.outers = outerScopes(env)
+}
+
+// claims reports whether c belongs to this scope by name: its
+// qualifier names one of the scope's tables, or, unqualified, one of
+// the tables has a column of that name. A reference the scope claims
+// but cannot resolve (an ambiguous name, a missing column of a named
+// table) is an error here, never an outer reference — Postgres looks
+// outward only for a name the inner query does not have.
+func (sc *scope) claims(c ColRef) bool {
+	if c.Table != "" {
+		return slices.ContainsFunc(sc.tables, func(st scopeTable) bool { return st.name == c.Table })
+	}
+	if _, ok := sc.merged[c.Name]; ok {
+		return true
+	}
+	return slices.ContainsFunc(sc.tables, func(st scopeTable) bool { return st.desc.ColIndex(c.Name) >= 0 })
+}
+
+// resolveOuter resolves a reference this scope does not claim against
+// the enclosing queries' scopes (sc.outers), innermost first: lvl is
+// the index into sc.outers (0 is the query directly enclosing this
+// one) and ord the column's ordinal in that scope. ok is false when
+// this scope claims c, or no enclosing scope resolves it.
+func (sc *scope) resolveOuter(c ColRef) (lvl, ord int, ok bool) {
+	return sc.resolveIn(sc.outers, c)
+}
+
+// resolveIn is resolveOuter against an explicit list of enclosing
+// scopes, for a scope whose own outers are not set (the reduced
+// subquery runners, which keep their scope across runs).
+func (sc *scope) resolveIn(outers []*scope, c ColRef) (lvl, ord int, ok bool) {
+	if sc.claims(c) {
+		return 0, 0, false
+	}
+	for i, o := range outers {
+		if ord, err := o.resolve(c); err == nil {
+			return i, ord, true
+		}
+		if o.claims(c) {
+			return 0, 0, false // that level's error (ambiguous) stands
+		}
+	}
+	return 0, 0, false
 }
 
 func ambiguousColumn(name string) error {

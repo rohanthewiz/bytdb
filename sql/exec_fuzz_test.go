@@ -142,6 +142,10 @@ func FuzzExec(f *testing.F) {
 		// under windows over groups.
 		`SELECT name, (SELECT count(*) FROM u WHERE u.label = t.name), (SELECT t.age) FROM t GROUP BY name HAVING (SELECT t.name) IS NOT NULL ORDER BY (SELECT max(u.id) FROM u WHERE u.tid = t.id)`,
 		`SELECT age, count(*), (SELECT t.age + u.tid FROM u LIMIT 1), rank() OVER (ORDER BY (SELECT t.age)) FROM t GROUP BY age`,
+		// N-105 (part): correlated aggregate arguments, and the refusal
+		// of an aggregate over outer columns only.
+		`SELECT id, (SELECT sum(u.tid * t.age) FILTER (WHERE u.label <> t.name) FROM u), (SELECT max(t.bal) FROM u) FROM t`,
+		`SELECT name, (SELECT count(*) OVER () + t.age FROM u GROUP BY tid HAVING sum(id) > t.id - 5 LIMIT 1) FROM t GROUP BY name, age, id`,
 		// N-106: a grouped primary key makes its table's other columns
 		// readable (dependent keys), plain and under windows over groups.
 		`SELECT t.id, name, tags, meta, count(u.id), (SELECT t.born) FROM t LEFT JOIN u ON u.tid = t.id GROUP BY t.id HAVING ok ORDER BY at`,

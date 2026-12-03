@@ -325,7 +325,11 @@ func sqlstate(msg string, hasPos bool) string {
 		msg == "set-returning function called in context that cannot accept a set",
 		msg == "aggregate function calls cannot contain set-returning function calls",
 		msg == "window function calls cannot contain set-returning function calls",
-		strings.HasPrefix(msg, "function arguments in FROM cannot reference other FROM items"):
+		strings.HasPrefix(msg, "function arguments in FROM cannot reference other FROM items"),
+		// An aggregate that Postgres hands to the enclosing query
+		// ((select sum(t.n)) in an aggregate query, N-105): bytdb
+		// cannot, and refuses it rather than fold a constant.
+		msg == "an aggregate whose arguments are all outer-query columns is not supported":
 		return "0A000" // feature_not_supported
 	case msg == "step size cannot equal zero",
 		msg == "step size cannot be infinite",

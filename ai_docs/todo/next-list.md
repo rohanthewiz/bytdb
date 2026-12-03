@@ -91,19 +91,6 @@ and N-049 are closed.
   their accumulators run over each row's frame, as `assignAggFrame` does
   for the classic five. Found while probing N-101. No consumer has asked.
 
-- **N-105** · raised `2026-1202-1857-n102-grouped-subquery` · value low
-  **An aggregate over outer columns inside a subquery belongs to the
-  outer query.** `select x, (select sum(t.n)) from t group by x` fails
-  here with "no such table in FROM"; Postgres 17 answers it (1 30 | 2 30
-  | 3 NULL). Postgres gives an aggregate whose arguments are all
-  outer-level columns to the outer query, which computes it per group,
-  and the subquery reads the result as a constant. A fix would find
-  such calls while `resolveAgg` rewrites the outer query, register them
-  as the outer query's accumulators, and have the subquery read each one
-  as an outer reference. The form is unusual and no one has asked for
-  it. Pinned as `@todo N-105` in `sql/difftest/corpus/9g_grouped_subquery.sql`.
-  Found while doing N-102.
-
 - **N-107** · raised `2026-1202-1914-n106-n105-group-by-pk-outer-aggregates` · value medium
   **`*` and `t.*` are refused in an aggregate query.** `select u.*,
   count(o.oid) from u left join o on o.uid = u.id group by u.id` fails
@@ -187,6 +174,38 @@ arrives.
   *N-083 (`2026-1202-1516-n083-srf-grouped-nested`) added them in
   aggregate and window select lists, GROUP BY and nested calls.
   fksQuery not re-probed.*
+
+- **N-105** · raised `2026-1202-1857-n102-grouped-subquery` · value low
+  **An aggregate over outer columns inside a subquery belongs to the
+  outer query.** `select x, (select sum(t.n)) from t group by x` is
+  refused here; Postgres 17 answers it (1 30 | 2 30 | 3 NULL). Postgres
+  gives an aggregate whose arguments, ORDER BY and FILTER read only
+  outer-level columns to the innermost of those levels, which computes
+  it per group, and the subquery reads the result as a constant.
+  `select (select sum(t.n)) from t` even makes the outer query an
+  aggregate (one row, 60).
+  *Part done 2026-12-02 (`2026-1202-1914-n106-n105-group-by-pk-outer-aggregates`)*: an aggregate that reads the
+  subquery's own columns as well as outer ones (`(select sum(u.y * t.k)
+  from u)`) used to fail with "no such table in FROM" and now works
+  (`scope.outers`/`resolveOuter`, `exprKey`/`exprType`). The outer-only
+  form is refused with 0A000 (`aggQuery.outerOnly`, and the scalar
+  runner's plain aggregate item) instead of the misleading "no such
+  table", and never folded over the subquery's rows. Pinned `@todo
+  N-105` in `9g_grouped_subquery.sql` and `9i_correlated_aggregate_args.sql`;
+  documented in `docs/gotchas.md`.
+  *Moved to Roadmap 2026-12-02 by `/work-next-list`*: the rest is a
+  large change for an unusual form nobody has asked for. The outer
+  `resolveAgg` would walk every subquery (each nested Select's scope
+  built through a table lookup, which `resolveAgg` does not have today)
+  to find calls of its level. It would register them as its own
+  accumulators and substitute each with a node that evaluates the
+  accumulator reference in the outer group env, cloning the subquery
+  AST along the way, including the legacy `SelectItem.Agg` and HAVING
+  `Pred` forms. `runSelectCore` would treat a query whose subqueries
+  hold its aggregates as an aggregate query, and the positions Postgres
+  refuses (WHERE, GROUP BY, inside another aggregate) would keep the
+  refusal. **Trigger:** someone needs an outer-level aggregate inside a
+  subquery.
 
 ## Non-goals
 

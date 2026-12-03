@@ -907,6 +907,10 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
   Any other column of the aggregate query is Postgres's 42803,
   `subquery uses ungrouped column "t.n" from outer query`.
 
+  An aggregate in a subquery may read the enclosing query's columns
+  beside its own: in `SELECT k, (SELECT sum(u.y * t.k) FROM u) FROM t` the
+  sum is the subquery's and `t.k` a constant for each run of it.
+
 - Scalar functions: `coalesce`, `nullif`, `greatest`, `least`, `lower`,
   `upper`, `length` (text or bytea), `array_to_string`, `array_length`,
   `array_cat`, `array_append`, `array_prepend`, `array_remove`,
