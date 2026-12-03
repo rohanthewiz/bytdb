@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-105
+**Next ID:** N-107
 
 ## Open
 
@@ -69,19 +69,6 @@ and N-049 are closed.
   9 digits as written, so no stored value breaks equality. Found while
   doing N-099.
 
-- **N-102** · raised `2026-1202-1516-n083-srf-grouped-nested` · value medium
-  **A subquery in an aggregate query cannot read a grouped column.**
-  `select x, (select count(*) from t t2 where t2.x = t.x) from t group by
-  x` fails with "column is not yet available here". Postgres 17 answers
-  it (1 2 | 2 1 | 3 1). The group phase runs with `env.row` nil
-  (`aggScanGroups` clears it), so the subquery's outer reference to `t.x`
-  finds no row (`exEnv.lookupVal`). A fix would give the group phase a
-  row in which the grouped columns hold the group's key values. A
-  reference to an ungrouped column must still fail, with Postgres's
-  `subquery uses ungrouped column "t.n" from outer query` (42803), not
-  read NULL. This is everyday SQL (a per-group lookup), which is why the
-  value is medium. Found while doing N-083.
-
 - **N-103** · raised `2026-1202-1516-n083-srf-grouped-nested` · value low
   **A derived table inside a subquery cannot read the outer query.**
   `select x, (select count(*) from (select t2.n from t t2 where t2.x =
@@ -103,6 +90,37 @@ and N-049 are closed.
   groups, which `peerGroups` already computes); the aggregates would need
   their accumulators run over each row's frame, as `assignAggFrame` does
   for the classic five. Found while probing N-101. No consumer has asked.
+
+- **N-105** · raised `2026-1202-1857-n102-grouped-subquery` · value low
+  **An aggregate over outer columns inside a subquery belongs to the
+  outer query.** `select x, (select sum(t.n)) from t group by x` fails
+  here with "no such table in FROM"; Postgres 17 answers it (1 30 | 2 30
+  | 3 NULL). Postgres gives an aggregate whose arguments are all
+  outer-level columns to the outer query, which computes it per group,
+  and the subquery reads the result as a constant. A fix would find
+  such calls while `resolveAgg` rewrites the outer query, register them
+  as the outer query's accumulators, and have the subquery read each one
+  as an outer reference. The form is unusual and no one has asked for
+  it. Pinned as `@todo N-105` in `sql/difftest/corpus/9g_grouped_subquery.sql`.
+  Found while doing N-102.
+
+- **N-106** · raised `2026-1202-1857-n102-grouped-subquery` · value medium
+  **GROUP BY a primary key does not make the table's other columns
+  readable.** `select k, n from t group by k`, with `k` the primary key,
+  fails with `column "t.n" must appear in the GROUP BY clause ...`.
+  Postgres 17 answers it, because `n` is functionally dependent on the
+  key. Postgres checks only the table's primary key, not its unique
+  constraints, and only for a plain table, not a view or derived table.
+  The same goes for a subquery's outer reference (`(select t.n)`, N-102's
+  42803). This is the usual shape of `select u.id, u.name, count(o.id)
+  from users u join orders o ... group by u.id`, common in hand-written
+  SQL and in ORMs written for Postgres. A fix would mark every column of
+  a FROM table whose full primary key is among the plain-column GROUP BY
+  keys as grouped, and carry those columns' values from the group's
+  first row (hidden values that take no part in the group's hash key),
+  for `rewrite` and `colKeys` to read. Pinned as `@todo N-106` (two
+  lines) in `sql/difftest/corpus/9g_grouped_subquery.sql`. Found while
+  doing N-102.
 
 ## Validate
 
@@ -244,6 +262,34 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-102** · raised `2026-1202-1516-n083-srf-grouped-nested` · closed
+  2026-12-02, `2026-1202-1857-n102-grouped-subquery`. **A subquery in an
+  aggregate query reads the grouped columns.** `select x, (select
+  count(*) from t t2 where t2.x = t.x) from t group by x` now answers
+  1 2 | 2 1 | 3 1, as Postgres 17 does. The fix is a key map rather than
+  a synthetic row: `aggScanGroups` ends by setting `exEnv.gkeys`
+  (`aggQuery.colKeys`, each FROM ordinal to the GROUP BY key that is
+  exactly that column, or -1), and `lookupVal` sends any read of that
+  env's scope to `groupColVal`. That reads the key from `env.grp` in the
+  plain group phase, or from the group row's key prefix in the
+  window-over-groups phase. An ungrouped column, including one only an
+  expression key covers (`group by x+1`), is Postgres's
+  `subquery uses ungrouped column "t.n" from outer query`. The fix also
+  closed two **silent wrong answers** in the window-over-groups path,
+  which gave subqueries the group row (keys then aggregates) indexed by
+  FROM ordinals. `select n, count(*), (select t.n), row_number() over ()
+  from t group by n` read the count, and an ungrouped `(select t.x)` read
+  the key. Along the way:
+  the top-level grouping error now names the column as Postgres does
+  (`column "t.n" must appear ...`, `scope.qualName`). pgwire maps both
+  messages to 42803; the top-level one used to go out as XX000. The
+  difftest `@todo` directive accepts N- IDs as well as D- IDs. One
+  difference stays, documented in `docs/gotchas.md` and pinned `@bytdb`
+  in the new corpus file `9g_grouped_subquery.sql`: the error is raised
+  when the reference evaluates, so one that never evaluates (zero
+  groups, a WHERE that drops every row) does not fail. Raised N-105 and
+  N-106.
 
 - **N-101** · raised `2026-1202-1516-n083-srf-grouped-nested` · closed
   2026-12-02, `2026-1202-1534-n101-srf-window-definition`. **Set functions in a window's PARTITION BY or
