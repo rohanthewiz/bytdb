@@ -274,10 +274,12 @@ func (x *explainer) coreNodeInner(s *Select) (*planNode, int, error) {
 		}
 		n = projectSetNodes(n, srfLevels(keyExprs))
 		agg := &planNode{title: "Aggregate", children: []*planNode{n}}
-		if len(q.keys) > 0 {
+		if q.grouping > 0 {
 			agg.title = "HashAggregate"
-			keys := make([]string, len(q.keys))
-			for i, k := range q.keys {
+			// The keys the query wrote; the dependent columns a grouped
+			// primary key adds (N-106) are not keys to Postgres either.
+			keys := make([]string, q.grouping)
+			for i, k := range q.keys[:q.grouping] {
 				keys[i] = exprText(k.ex)
 			}
 			agg.details = append(agg.details, "Group Key: "+strings.Join(keys, ", "))

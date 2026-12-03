@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-107
+**Next ID:** N-108
 
 ## Open
 
@@ -104,23 +104,20 @@ and N-049 are closed.
   it. Pinned as `@todo N-105` in `sql/difftest/corpus/9g_grouped_subquery.sql`.
   Found while doing N-102.
 
-- **N-106** · raised `2026-1202-1857-n102-grouped-subquery` · value medium
-  **GROUP BY a primary key does not make the table's other columns
-  readable.** `select k, n from t group by k`, with `k` the primary key,
-  fails with `column "t.n" must appear in the GROUP BY clause ...`.
-  Postgres 17 answers it, because `n` is functionally dependent on the
-  key. Postgres checks only the table's primary key, not its unique
-  constraints, and only for a plain table, not a view or derived table.
-  The same goes for a subquery's outer reference (`(select t.n)`, N-102's
-  42803). This is the usual shape of `select u.id, u.name, count(o.id)
-  from users u join orders o ... group by u.id`, common in hand-written
-  SQL and in ORMs written for Postgres. A fix would mark every column of
-  a FROM table whose full primary key is among the plain-column GROUP BY
-  keys as grouped, and carry those columns' values from the group's
-  first row (hidden values that take no part in the group's hash key),
-  for `rewrite` and `colKeys` to read. Pinned as `@todo N-106` (two
-  lines) in `sql/difftest/corpus/9g_grouped_subquery.sql`. Found while
-  doing N-102.
+- **N-107** · raised `2026-1202-1914-n106-n105-group-by-pk-outer-aggregates` · value medium
+  **`*` and `t.*` are refused in an aggregate query.** `select u.*,
+  count(o.oid) from u left join o on o.uid = u.id group by u.id` fails
+  with "t.* is not allowed in an aggregate query" (and `select * from u
+  group by id` with "SELECT * is not allowed ..."), where Postgres 17
+  expands the star and, since N-106, every expanded column is readable
+  through the grouped primary key. It is the shape ActiveRecord and
+  similar ORMs emit for "the parent row plus a count". Postgres expands
+  the star first and then applies the usual check, so `select * from u
+  group by name` is 42803 for `u.id`. A fix would expand stars into
+  plain column items before `resolveAgg` (and wherever the aggregate
+  path reads `s.Items`: `resultCols`, `aggOutputNames`, describe, the
+  window-over-groups path, EXPLAIN), so GROUP BY and ORDER BY positions
+  count the expanded columns. Found while doing N-106.
 
 ## Validate
 
@@ -262,6 +259,25 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-106** · raised `2026-1202-1857-n102-grouped-subquery` · closed
+  2026-12-02, `2026-1202-1914-n106-n105-group-by-pk-outer-aggregates`. **GROUP BY a primary key makes the table's other
+  columns readable.** `select u.id, u.name, count(o.oid) from u join o
+  on o.uid = u.id group by u.id` now answers as in Postgres 17.
+  `resolveAgg` appends, after the written keys, a dependent key for
+  every column of a stored table whose whole primary key is among the
+  plain-column GROUP BY keys (`aggQuery.addDependentKeys`); rewrite,
+  `colKeys` (a subquery's outer reference) and the window-over-groups
+  row read it like any key. Dependent keys stay out of the group's hash
+  (`aggQuery.grouping`), take their value from the group's first row,
+  and are not listed in EXPLAIN's Group Key. Postgres's limits hold and
+  are pinned: a UNIQUE column, part of a composite key, `GROUP BY id+0`,
+  a view or derived table, and a key equal through a join leave the
+  columns ungrouped (42803). Checked with `sql/group_pk_test.go`, the
+  new corpus file `9h_group_by_primary_key.sql` against `bytdb-pg17`
+  (the two `@todo N-106` lines in `9g` now pass), FuzzExec seeds and a
+  45 s run, the full root/pgwire/difftest suites, and `/verify` (23/23,
+  simple and extended). Raised N-107 (`*` in an aggregate query).
 
 - **N-102** · raised `2026-1202-1516-n083-srf-grouped-nested` · closed
   2026-12-02, `2026-1202-1857-n102-grouped-subquery`. **A subquery in an

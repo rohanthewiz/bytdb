@@ -560,9 +560,18 @@ type aggSortKey struct {
 // accumulator templates (one per distinct aggregate call anywhere in
 // the query), and the rewritten output, HAVING, and sort expressions.
 type aggQuery struct {
-	sc     *scope
-	keys   []aggKey
-	accums []accum
+	sc   *scope
+	keys []aggKey
+	// grouping is how many of keys the query wrote (GROUP BY as
+	// written): they define the groups. Keys past it are dependent
+	// keys: columns the query did not group by but that depend on a
+	// grouped primary key (N-106, addDependentKeys). A dependent key
+	// reads like any other, but takes no part in the group's identity:
+	// its value is copied from the group's first row, and EXPLAIN does
+	// not list it. They come last so that the written keys keep their
+	// positions in exGroupRef and in the row-mode group row.
+	grouping int
+	accums   []accum
 
 	outs   []Expr
 	having Expr // nil: all groups
@@ -725,6 +734,11 @@ func resolveAgg(sc *scope, s *Select, rowMode bool) (*aggQuery, error) {
 		}
 		q.keys = append(q.keys, aggKey{ex: ex, ord: ord, typ: exprType(sc, ex), txt: txt})
 	}
+	q.grouping = len(q.keys)
+	// Before anything rewrites: rewrite matches columns against
+	// q.keys, and the accumulator offsets in row mode start after the
+	// last key, dependent ones included.
+	q.addDependentKeys()
 
 	for _, it := range s.Items {
 		ex, err := aggItemExpr(it)
@@ -785,6 +799,76 @@ func resolveAgg(sc *scope, s *Select, rowMode bool) (*aggQuery, error) {
 		q.sorts = append(q.sorts, aggSortKey{ex: r, desc: o.Desc, nulls: o.Nulls})
 	}
 	return q, nil
+}
+
+// addDependentKeys adds, as dependent keys (see aggQuery.grouping), every column
+// of a FROM table whose whole primary key is among the plain-column
+// GROUP BY keys (N-106). Postgres allows those columns anywhere a
+// grouped column is allowed, because they are functionally dependent
+// on the key: every row of the group comes from one row of that table,
+// so they have one value per group. The usual shape is
+//
+//	select u.id, u.name, count(o.id) from users u join orders o on o.uid = u.id group by u.id
+//
+// Postgres's rule (check_functional_grouping), probed on postgres:17,
+// and followed exactly:
+//
+//   - Only a stored table's PRIMARY KEY counts. A UNIQUE constraint does
+//     not (its columns may be NULL), and a view, CTE, derived table, or
+//     function in FROM has no key to depend on. Here a stored table is
+//     a scope table without materialized rows or a function scan; a
+//     vtab's descriptor has no PKCols either.
+//   - Each key column must be a GROUP BY key by itself. GROUP BY id+0
+//     groups by a value, not by the column, and makes nothing readable.
+//   - A key reached through a join counts only for its own table: in
+//     u join o on o.uid = u.id, GROUP BY o.uid does not make u's columns
+//     readable, even though o.uid = u.id on every row. A USING column
+//     resolves to the left table's ordinal (scope.merged), the column
+//     Postgres's join-alias flattening reaches too.
+//   - The side of an outer join does not matter. A NULL-extended row
+//     has a NULL key, and every column of that table is NULL in the
+//     same group, so the copied value is still the group's only value.
+//
+// The added keys never join the group's hash key (aggScanGroups hashes
+// only q.keys[:q.grouping]): two rows with equal primary keys are the
+// same table row, so the extra values could not split a group, and
+// hashing them would only cost time. Their values are copied from the
+// group's first row.
+func (q *aggQuery) addDependentKeys() {
+	if q.grouping == 0 {
+		return // no GROUP BY: one group, nothing grouped
+	}
+	grouped := make([]bool, q.sc.width)
+	for _, k := range q.keys {
+		if k.ord >= 0 {
+			grouped[k.ord] = true
+		}
+	}
+	for _, st := range q.sc.tables {
+		if st.rows != nil || st.fn != nil || len(st.desc.PKCols) == 0 {
+			continue // not a stored table with a primary key
+		}
+		if !slices.ContainsFunc(st.desc.PKCols, func(pk int) bool { return !grouped[st.off+pk] }) {
+			for i, c := range st.desc.Columns {
+				ord := st.off + i
+				if grouped[ord] {
+					continue // already a key: GROUP BY id, name
+				}
+				ex := &ExCol{Col: ColRef{Table: st.name, Name: c.Name}}
+				// exprKey renders the resolved ordinal, so the key
+				// matches the column however a query spells it (name,
+				// table.name, or a USING merge). A stored table's
+				// column names are unique, so the qualified name always
+				// resolves; the guard only keeps a failure harmless.
+				txt, err := exprKey(q.sc, ex)
+				if err != nil {
+					continue
+				}
+				grouped[ord] = true
+				q.keys = append(q.keys, aggKey{ex: ex, ord: ord, typ: c.Type, txt: txt})
+			}
+		}
+	}
 }
 
 // rewrite maps an expression onto the group phase: a subtree matching
@@ -1382,7 +1466,7 @@ func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*gro
 	// expansion) and feeds it to the group's accumulators.
 	add := func(vals []any) bool {
 		keyVals := make([]any, len(q.keys))
-		for i, k := range q.keys {
+		for i, k := range q.keys[:q.grouping] {
 			if k.ord >= 0 {
 				keyVals[i] = vals[k.ord]
 				continue
@@ -1393,14 +1477,21 @@ func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*gro
 		}
 		// The order-preserving tuple encoding makes group values a
 		// map key (NULLs group together) whose byte order is the
-		// groups' semantic order.
-		kb, err := hashKey(keyVals...)
+		// groups' semantic order. Only the keys the query wrote form
+		// it; the dependent keys past q.grouping are fixed by them.
+		kb, err := hashKey(keyVals[:q.grouping]...)
 		if err != nil {
 			scanErr = serr.Wrap(err, "op", "encode group key")
 			return false
 		}
 		g, ok := groups[string(kb)]
 		if !ok {
+			// A dependent key (N-106) is a plain column of a table whose
+			// primary key is grouped, so the group's first row holds the
+			// value every later row shares.
+			for i := q.grouping; i < len(q.keys); i++ {
+				keyVals[i] = vals[q.keys[i].ord]
+			}
 			g = q.newGroup(keyVals)
 			groups[string(kb)] = g
 			if scanErr = budget.check(len(groups)); scanErr != nil {
@@ -1458,7 +1549,9 @@ func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*gro
 // is exactly that column (aggKey.ord), or -1 for a column no key names
 // by itself; exEnv.gkeys holds it for the group phase. A key that is
 // an expression over a column (GROUP BY x+1, lower(name)) does not make
-// the column readable: the group has one value of x+1, not of x.
+// the column readable: the group has one value of x+1, not of x. A
+// dependent key (a column of a table whose primary key is grouped,
+// N-106) is a plain column too, so it maps like any other.
 func (q *aggQuery) colKeys() []int {
 	m := make([]int, q.sc.width)
 	for i := range m {
@@ -1477,8 +1570,9 @@ func (q *aggQuery) colKeys() []int {
 // groupColVal reads column ord of the aggregate query whose group phase
 // env is in. Only a subquery's outer reference gets here (see
 // exEnv.gkeys), and Postgres allows it exactly when the column is
-// grouped — named by itself in GROUP BY, so every row of the group
-// shares one value. Any other column has no single value per group and
+// grouped — named by itself in GROUP BY, or dependent on a grouped
+// primary key (N-106), so every row of the group shares one value.
+// Any other column has no single value per group and
 // is Postgres's 42803 (N-102):
 //
 //	select x, (select count(*) from t t2 where t2.x = t.x) from t group by x  -- t.x: key 0

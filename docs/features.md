@@ -576,6 +576,14 @@ GROUP BY age / 10 HAVING count(*) >= 2
 ORDER BY n DESC, decade LIMIT 3
 ```
 
+Grouping by a table's whole primary key makes the table's other columns
+readable, as in Postgres (they depend on the key, so each has one value per
+group): `SELECT u.id, u.name, count(o.id) FROM users u JOIN orders o ON
+o.user_id = u.id GROUP BY u.id`. Only a stored table's `PRIMARY KEY` counts,
+each of its columns grouped by itself. A `UNIQUE` column, part of a composite
+key, an expression over the key (`GROUP BY id + 0`), or a view or derived
+table leaves the other columns ungrouped (42803).
+
 Beyond the classic five:
 
 - `string_agg(text, delimiter)` joins non-NULL values; each value after
@@ -894,7 +902,7 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
 
   In an aggregate query's select list, `HAVING` or `ORDER BY`, a
   subquery reads the grouped columns, those named by themselves in
-  `GROUP BY` (a per-group lookup:
+  `GROUP BY` or depending on a grouped primary key (a per-group lookup:
   `SELECT x, (SELECT count(*) FROM u WHERE u.x = t.x) FROM t GROUP BY x`).
   Any other column of the aggregate query is Postgres's 42803,
   `subquery uses ungrouped column "t.n" from outer query`.

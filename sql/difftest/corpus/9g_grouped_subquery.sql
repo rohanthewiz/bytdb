@@ -70,9 +70,8 @@ select n from gs group by x;
 
 -- @bytdb: an ungrouped reference fails when it evaluates, not when the query is parsed, so one that never evaluates does not fail (docs/gotchas.md)
 select x, (select gs.n from gs2 where false) from gs group by x;
--- @todo N-106: a primary-key column in GROUP BY does not make the table's other columns readable
+-- A grouped primary key makes the table's other columns readable (N-106).
 select k, (select gs.n) from gs group by k;
--- @todo N-106: a primary-key column in GROUP BY does not make the table's other columns readable
 select k, n from gs group by k;
 -- @todo N-105: an aggregate whose arguments are all outer columns belongs to the outer query
 select x, (select sum(gs.n)) from gs group by x;
