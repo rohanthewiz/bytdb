@@ -322,6 +322,9 @@ func describeCore(lk tableLookup, st *Select, note func(any, bytdb.ColType), res
 				if l, ok := w.Offset.(*ExLit); ok {
 					note(l.Val, bytdb.TInt)
 				}
+				if l, ok := w.Arg.(*ExLit); ok && w.Win == WinNtile {
+					note(l.Val, bytdb.TInt) // ntile's bucket count (N-104)
+				}
 				if l, ok := w.Default.(*ExLit); ok {
 					note(l.Val, exprType(sc, w.Arg))
 				}

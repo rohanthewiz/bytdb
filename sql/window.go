@@ -49,14 +49,15 @@ func hasWindow(s *Select) bool {
 // resultType is the type of a window function's output column.
 func (w *ExWindow) resultType(sc *scope) bytdb.ColType {
 	switch w.Win {
-	case WinRowNumber, WinRank, WinDenseRank:
-		return bytdb.TInt // ranking functions count rows
+	case WinRowNumber, WinRank, WinDenseRank, WinNtile:
+		return bytdb.TInt // ranking functions count rows; ntile numbers buckets
+	case WinPercentRank, WinCumeDist:
+		return bytdb.TFloat // fractions of the partition, double precision as in Postgres
 	case WinLag, WinLead, WinFirstValue, WinLastValue, WinNthValue:
 		return exprType(sc, w.Arg) // value functions surface another row's Arg
 	}
-	switch w.Agg {
-	case AggCount:
-		return bytdb.TInt
+	if t, ok := w.Agg.fixedType(); ok {
+		return t // count, string_agg, array_agg, bool_and/or, every (N-104)
 	}
 	if w.Arg != nil {
 		// SUM/AVG by the accumulator's rule (numeric over integers and
@@ -90,8 +91,18 @@ func windowText(w *ExWindow) string {
 			b.WriteString(", ")
 			b.WriteString(exprText(w.Default))
 		}
+		if w.Sep != nil {
+			b.WriteString(", ")
+			b.WriteString(exprText(w.Sep))
+		}
 	}
-	b.WriteString(") OVER (")
+	b.WriteString(")")
+	if w.Filter != nil {
+		b.WriteString(" FILTER (WHERE ")
+		b.WriteString(exprText(w.Filter))
+		b.WriteString(")")
+	}
+	b.WriteString(" OVER (")
 	sep := ""
 	if len(w.Partition) > 0 {
 		txts := make([]string, len(w.Partition))
@@ -373,6 +384,12 @@ func (q *aggQuery) rewriteWindow(w *ExWindow) (*ExWindow, error) {
 		return nil, err
 	}
 	if c.Default, err = q.rewrite(w.Default); err != nil {
+		return nil, err
+	}
+	if c.Sep, err = q.rewrite(w.Sep); err != nil {
+		return nil, err
+	}
+	if c.Filter, err = q.rewrite(w.Filter); err != nil {
 		return nil, err
 	}
 	c.Partition = make([]Expr, len(w.Partition))
@@ -695,6 +712,33 @@ func assignWindow(env *exEnv, sc *scope, w *ExWindow, fs frameSpec, wi int, base
 		return nil
 	case WinLag, WinLead:
 		return assignLagLead(env, w, base, idxs, wi, winvals)
+	case WinNtile:
+		return assignNtile(env, w, base, idxs, wi, winvals)
+	case WinPercentRank, WinCumeDist:
+		// Both read the row's peer group (rows tying on the window ORDER
+		// BY; the whole partition without one) and ignore the frame, as
+		// in Postgres:
+		//
+		//	percent_rank = (rank - 1) / (rows - 1), 0 for a one-row partition
+		//	cume_dist    = (rows up to the last peer of this row) / rows
+		//
+		// rank is the peer group's first position, 1-based.
+		groups, groupOf, err := peerGroups(env, w, base, idxs)
+		if err != nil {
+			return err
+		}
+		total := float64(len(idxs))
+		for n, ri := range idxs {
+			g := groups[groupOf[n]]
+			if w.Win == WinCumeDist {
+				winvals[ri][wi] = float64(g.hi) / total
+			} else if len(idxs) > 1 {
+				winvals[ri][wi] = float64(g.lo) / (total - 1)
+			} else {
+				winvals[ri][wi] = 0.0
+			}
+		}
+		return nil
 	}
 
 	// Frame-sensitive: FIRST_VALUE/LAST_VALUE/NTH_VALUE and aggregate
@@ -713,6 +757,57 @@ func assignWindow(env *exEnv, sc *scope, w *ExWindow, fs frameSpec, wi int, base
 		return assignValueFrame(env, w, fr, base, idxs, wi, winvals)
 	}
 	return assignAggFrame(env, sc, w, fr, base, idxs, wi, winvals)
+}
+
+// assignNtile fills ntile(n) for one sorted partition: the rows split
+// into n buckets numbered from 1, as evenly as they go, the first
+// rows%n buckets taking one row more than the rest (Postgres's
+// window_ntile). n is read once, at the partition's first row, so
+// ntile(id) over (order by id) is ntile(1) for the whole partition, as
+// in Postgres. A NULL n makes every row NULL; n < 1 is Postgres's
+// "argument of ntile must be greater than zero" (22014). More buckets
+// than rows numbers the rows 1..rows. The frame is ignored.
+//
+//	7 rows, ntile(3):  rows/n = 2, rows%n = 1 ─▶  1 1 1 | 2 2 | 3 3
+func assignNtile(env *exEnv, w *ExWindow, base [][]any, idxs []int, wi int, winvals [][]any) error {
+	if len(idxs) == 0 {
+		return nil
+	}
+	nv, err := evalOn(env, w.Arg, base[idxs[0]])
+	if err != nil {
+		return err
+	}
+	if nv == nil {
+		for _, ri := range idxs {
+			winvals[ri][wi] = nil
+		}
+		return nil
+	}
+	n, ok := nv.(int64)
+	if !ok {
+		return serr.New("argument of ntile must be an integer")
+	}
+	if n <= 0 {
+		return serr.New("argument of ntile must be greater than zero")
+	}
+	rows := int64(len(idxs))
+	per, extra := rows/n, rows%n
+	bucket, left := int64(1), per
+	if extra > 0 {
+		left++ // bucket 1 is one of the larger ones
+	}
+	for _, ri := range idxs {
+		if left == 0 {
+			bucket++
+			left = per
+			if bucket <= extra {
+				left++
+			}
+		}
+		winvals[ri][wi] = bucket
+		left--
+	}
+	return nil
 }
 
 // assignLagLead fills LAG/LEAD values for one sorted partition. Both
@@ -1580,9 +1675,14 @@ func assignAggFrame(env *exEnv, sc *scope, w *ExWindow, fr *framer, base [][]any
 		tot = sumArgType(w.Agg, argType, int8Expr(sc.colLookup(), w.Arg))
 	}
 	intSum, numArg := intSumType(tot), tot == bytdb.TNumeric
+	// The parts past the classic five (N-104), shared by every
+	// accumulator this window makes: FILTER gates each frame row,
+	// string_agg's delimiter evaluates per row, and array_agg renders
+	// its elements by the argument's type, as in a group.
+	spec := &accumSpec{filter: w.Filter, sepEx: w.Sep, elemType: argType}
 	newAcc := func() *accum {
 		a := &accum{fn: w.Agg, ord: -1, argEx: w.Arg, intSum: intSum, numArg: numArg, distinct: w.Distinct,
-			money: argType == bytdb.TMoney}
+			money: argType == bytdb.TMoney, spec: spec}
 		if a.distinct {
 			// Dedup state is per accumulation: the anchored fast path
 			// reuses one accumulator over a growing frame (its seen set

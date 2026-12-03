@@ -161,7 +161,10 @@ func TestValueWindowErrors(t *testing.T) {
 		{`select nth_value(age) over (order by age) from users`, "wrong number of arguments"},
 		{`select row_number(age) over () from users`, "wrong number of arguments"},
 		{`select lag(row_number() over ()) over () from users`, "cannot be nested"},
-		{`select lag(age, 'x') over (order by age) from users`, "offset must be an integer"},
+		// An untyped literal offset reads as integer (N-104), so 'x' is
+		// Postgres's input error, not the runtime check.
+		{`select lag(age, 'x') over (order by age) from users`, "invalid input syntax for type int"},
+		{`select lag(age, name) over (order by age) from users`, "offset must be an integer"},
 		{`select nth_value(age, 0) over (order by age) from users`, "greater than zero"},
 		{`select nth_value(age, name) over (order by age) from users`, "must be an integer"},
 	} {

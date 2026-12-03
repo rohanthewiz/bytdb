@@ -56,19 +56,6 @@ and N-049 are closed.
   would hit bytdb's emulated catalog (needs a pass with a psql 17
   client). `docs/gotchas.md` names the advertised version.
 
-- **N-104** · raised `2026-1202-1534-n101-srf-window-definition` · value low
-  **Window functions Postgres has and bytdb lacks.** `ntile(n)`,
-  `percent_rank()` and `cume_dist()` fail as a syntax error at "(",
-  which reads like a typo rather than a missing feature; Postgres 17 has
-  all three. Also `array_agg`, `string_agg` and the other aggregates past
-  the classic five are refused as window aggregates ("this aggregate form
-  is not supported as a window function"), which `docs/features.md`
-  documents. A fix for the first three would add them to the ranking
-  family in `assignWindow` (they read the partition size and peer
-  groups, which `peerGroups` already computes); the aggregates would need
-  their accumulators run over each row's frame, as `assignAggFrame` does
-  for the classic five. Found while probing N-101. No consumer has asked.
-
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -241,6 +228,33 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-104** · raised `2026-1202-1534-n101-srf-window-definition` · closed
+  2026-12-02, `2026-1202-2001-n103-n104-derived-tables-window-functions`. **ntile, percent_rank, cume_dist, and every aggregate
+  as a window function.** `ntile(n)` reads n once, at the partition's
+  first row (NULL makes the partition NULL; n < 1 is 22014, `argument of
+  ntile must be greater than zero`), and gives the first rows%n buckets
+  one row more, as `window_ntile` does. `percent_rank` and `cume_dist`
+  read the row's peer group, double precision. All three ignore the
+  frame. `string_agg`, `array_agg`, `bool_and/or`, `every` and `bit_*`
+  now run as windows, and `FILTER` works with `OVER`: `ExWindow` carries
+  `Sep` and `Filter` through the parser, walkExpr, binding, typing (with
+  the grouped form's argument checks and FILTER's boolean check), the
+  group-phase rewrite, the SRF check and EXPLAIN, and `assignAggFrame`
+  gives the frame accumulators the grouped form's spec. An ORDER BY
+  inside a window aggregate is still refused, with Postgres's own
+  wording. The integer window slots (LAG/LEAD's offset, NTH_VALUE's n,
+  ntile's count) now read an untyped literal as integer, as Postgres
+  does. That also fixed `lag(v, $1)` under pgx's simple protocol, which
+  sends a bound integer as `'2'` and got XX000 "window function offset
+  must be an integer" (checked against the HEAD build). `pg_proc` lists
+  the three new functions (`builtins_gen.go` regenerated against
+  `bytdb-pg17`). Checked with `sql/window_dist_test.go`, the new corpus
+  `9n_window_distribution.sql` against `bytdb-pg17`, FuzzExec seeds and a
+  60 s run, the full suites, and `/verify` 13/13. Two pinned tests
+  changed: TestAggregateErrors' window refusals became argument-check
+  cases, and `lag(age, 'x')` now fails as Postgres does (invalid input
+  syntax).
 
 - **N-103** · raised `2026-1202-1516-n083-srf-grouped-nested` · closed
   2026-12-02, `2026-1202-2001-n103-n104-derived-tables-window-functions`. **A derived table inside a subquery reads the

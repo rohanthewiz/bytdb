@@ -1783,16 +1783,45 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 	case *ExWindow:
 		c := *n
 		changed := false
-		for _, p := range []*Expr{&c.Arg, &c.Offset, &c.Default} {
+		var argT, sepT bytdb.ColType // an aggregate window's argument and delimiter types
+		for _, p := range []*Expr{&c.Arg, &c.Offset, &c.Default, &c.Sep, &c.Filter} {
 			if *p == nil {
 				continue
 			}
-			ne, _, err := t.expr(*p, ts)
+			ne, ot, err := t.expr(*p, ts)
 			if err != nil {
 				return nil, "", err
 			}
+			switch p {
+			case &c.Arg:
+				argT = ot
+			case &c.Sep:
+				sepT = ot
+			case &c.Filter:
+				if concrete(ot) && ot != bytdb.TBool {
+					return nil, "", serr.New("argument of FILTER must be type boolean, not type " + pgTypeName(ot))
+				}
+			}
+			// The integer slots — LAG/LEAD's offset, NTH_VALUE's n and
+			// ntile's bucket count (N-104) — read an untyped literal as
+			// integer, as Postgres does: lag(v, '2') and ntile('3')
+			// work there, and pgx's simple protocol sends a bound
+			// integer as such a literal.
+			if ot == tyUnknown && (p == &c.Offset || (p == &c.Arg && n.Win == WinNtile)) {
+				if ne, err = t.coerceTo(ne, bytdb.TInt); err != nil {
+					return nil, "", err
+				}
+			}
 			if ne != *p {
 				*p, changed = ne, true
+			}
+		}
+		// An aggregate window takes the arguments its grouped form takes
+		// (string_agg(int, ',') does not exist), checked here as the
+		// grouped form is, before any row runs (N-104).
+		if n.Agg != AggNone && n.Win == WinNone {
+			if err := aggArgCheck(n.Agg, argT, sepT); err != nil {
+				return nil, "", err
 			}
 		}
 		part, pc, err := t.exprs(n.Partition, ts)

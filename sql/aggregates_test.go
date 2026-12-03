@@ -148,15 +148,17 @@ func TestAggregateErrors(t *testing.T) {
 	d := openDB(t)
 	seedAggs(t, d)
 	for q, want := range map[string]string{
-		`select string_agg(n, ',') from a`:                                   "function string_agg(bigint, unknown) does not exist",
-		`select string_agg(s, 1) from a`:                                     "function string_agg(text, bigint) does not exist",
-		`select bool_and(n) from a`:                                          "function bool_and(bigint) does not exist",
-		`select array_agg(distinct g order by n) from a`:                     "must appear in argument list",
-		`select count(*) filter (where n) from a`:                            "argument of FILTER must be type boolean",
-		`select count(*) filter (where count(*) > 1) from a`:                 "not allowed in FILTER",
-		`select string_agg(s, ',' order by id) over () from a`:               "not implemented for window functions",
-		`select bool_or(b) over () from a`:                                   "not supported as a window function",
-		`select count(*) filter (where b) over () from a`:                    "not supported as a window function",
+		`select string_agg(n, ',') from a`:                     "function string_agg(bigint, unknown) does not exist",
+		`select string_agg(s, 1) from a`:                       "function string_agg(text, bigint) does not exist",
+		`select bool_and(n) from a`:                            "function bool_and(bigint) does not exist",
+		`select array_agg(distinct g order by n) from a`:       "must appear in argument list",
+		`select count(*) filter (where n) from a`:              "argument of FILTER must be type boolean",
+		`select count(*) filter (where count(*) > 1) from a`:   "not allowed in FILTER",
+		`select string_agg(s, ',' order by id) over () from a`: "not implemented for window functions",
+		// bool_or(b) OVER () and FILTER with OVER run since N-104
+		// (window_dist_test.go); the argument checks still apply.
+		`select string_agg(n, ',') over () from a`:                           "function string_agg(bigint, unknown) does not exist",
+		`select count(*) filter (where n) over () from a`:                    "argument of FILTER must be type boolean",
 		`select string_agg(string_agg(s, ','), ',') from a`:                  "cannot be nested",
 		`select array_agg(n order by count(*)) from a`:                       "cannot be nested",
 		`select array_agg(x) from (select '{a}'::text[] as x) t`:             "one-dimensional",

@@ -620,9 +620,10 @@ FROM emp GROUP BY dept
 
 `string_agg` and `array_agg` hold their inputs until the group closes,
 so the held values count against the result row cap like a `DISTINCT`
-set. The extended forms are not window functions here: `string_agg(...)
-OVER (...)`, `FILTER` with `OVER`, and an `ORDER BY` inside a window
-aggregate are refused.
+set. Every aggregate also runs as a window function, `FILTER` included
+(`string_agg(name, ', ') OVER (ORDER BY hired)`, `count(*) FILTER (WHERE
+remote) OVER (PARTITION BY dept)`); an `ORDER BY` inside a window
+aggregate is refused, as in Postgres.
 
 ### DISTINCT
 
@@ -644,8 +645,9 @@ the one-row rule). `SELECT ALL` parses as the explicit default;
 
 ### Window functions
 
-`ROW_NUMBER`, `RANK`, `DENSE_RANK`, the value family (`LAG`, `LEAD`,
-`FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`), and aggregate windows over
+`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE(n)`, `PERCENT_RANK`, `CUME_DIST`,
+the value family (`LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`),
+and aggregate windows (every aggregate, `FILTER` included) over
 `PARTITION BY ... ORDER BY ...`:
 
 ```sql

@@ -155,10 +155,11 @@
 // row instead of folding rows, so a query using one materializes its
 // post-filter rows, partitions them (GROUP BY's equivalence again),
 // sorts each partition by the window ORDER BY, and computes per row.
-// ROW_NUMBER, RANK, and DENSE_RANK rank; LAG, LEAD, FIRST_VALUE,
-// LAST_VALUE, and NTH_VALUE surface another row's value; and the
-// regular aggregates work as window aggregates (SUM(x) OVER ...,
-// DISTINCT arguments excluded). Frame-sensitive functions — the
+// ROW_NUMBER, RANK, and DENSE_RANK rank; NTILE, PERCENT_RANK, and
+// CUME_DIST place a row in its partition; LAG, LEAD, FIRST_VALUE,
+// LAST_VALUE, and NTH_VALUE surface another row's value; and every
+// aggregate works as a window aggregate (SUM(x) OVER ...,
+// string_agg(s, ',') FILTER (WHERE ...) OVER ...). Frame-sensitive functions — the
 // aggregates and FIRST/LAST/NTH_VALUE — evaluate over each row's
 // frame: an explicit ROWS, RANGE (offsets are distances on the sort
 // key), or GROUPS clause with optional EXCLUDE CURRENT ROW/GROUP/

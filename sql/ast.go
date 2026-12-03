@@ -397,6 +397,8 @@ func walkExpr(e Expr, visit func(Expr) bool) {
 		walkExpr(n.Arg, visit)
 		walkExpr(n.Offset, visit)
 		walkExpr(n.Default, visit)
+		walkExpr(n.Sep, visit)
+		walkExpr(n.Filter, visit)
 		for _, sub := range n.Partition {
 			walkExpr(sub, visit)
 		}
@@ -570,12 +572,18 @@ const (
 	WinFirstValue
 	WinLastValue
 	WinNthValue
+	// The distribution family (N-104): ranking-like, but read the
+	// partition's size. ntile's bucket count rides in Arg.
+	WinNtile
+	WinPercentRank
+	WinCumeDist
 )
 
 var winNames = map[string]WinFunc{
 	"row_number": WinRowNumber, "rank": WinRank, "dense_rank": WinDenseRank,
 	"lag": WinLag, "lead": WinLead,
 	"first_value": WinFirstValue, "last_value": WinLastValue, "nth_value": WinNthValue,
+	"ntile": WinNtile, "percent_rank": WinPercentRank, "cume_dist": WinCumeDist,
 }
 
 // winArity gives a window-only function's argument-count range. The
@@ -590,8 +598,10 @@ func winArity(f WinFunc) (lo, hi int) {
 		return 1, 1
 	case WinNthValue:
 		return 2, 2 // value, n
+	case WinNtile:
+		return 1, 1 // the bucket count
 	}
-	return 0, 0 // ranking family
+	return 0, 0 // ranking family, percent_rank, cume_dist
 }
 
 func (f WinFunc) name() string {
@@ -697,13 +707,19 @@ type WindowFrame struct {
 // with peer sharing. Ranking functions and LAG/LEAD ignore the frame
 // and address the whole partition, as in Postgres.
 type ExWindow struct {
-	Win       WinFunc
-	Agg       AggFunc // AggNone unless an aggregate window
-	Arg       Expr    // aggregate / value-function argument; nil for COUNT(*) and ranking fns
-	Offset    Expr    // LAG/LEAD offset (default 1) or NTH_VALUE's n; nil otherwise
-	Default   Expr    // LAG/LEAD out-of-partition fallback; nil means NULL
-	Star      bool    // COUNT(*) OVER (...)
-	Distinct  bool    // aggregate windows only: dedup within each row's frame
+	Win      WinFunc
+	Agg      AggFunc // AggNone unless an aggregate window
+	Arg      Expr    // aggregate / value-function argument, or ntile's bucket count; nil for COUNT(*) and ranking fns
+	Offset   Expr    // LAG/LEAD offset (default 1) or NTH_VALUE's n; nil otherwise
+	Default  Expr    // LAG/LEAD out-of-partition fallback; nil means NULL
+	Star     bool    // COUNT(*) OVER (...)
+	Distinct bool    // aggregate windows only: dedup within each row's frame
+	// Sep and Filter extend an aggregate window past the classic five
+	// (N-104): string_agg's delimiter, evaluated per row as in the
+	// grouped form, and FILTER (WHERE ...), which gates each frame row.
+	// nil when absent.
+	Sep       Expr
+	Filter    Expr
 	Partition []Expr
 	OrderBy   []OrderItem
 	Frame     *WindowFrame // nil: the default frame

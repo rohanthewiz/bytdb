@@ -69,6 +69,7 @@ func TestSQLStateMapping(t *testing.T) {
 		// Grouping errors (N-102), Postgres's wording.
 		{`column "t.n" must appear in the GROUP BY clause or be used in an aggregate function`, false, "42803"},
 		{`subquery uses ungrouped column "t.n" from outer query`, false, "42803"},
+		{"argument of ntile must be greater than zero", false, "22014"},
 		{"set-returning functions are not allowed in WHERE", false, "0A000"},
 		{"an aggregate whose arguments are all outer-query columns is not supported", false, "0A000"},
 		{"set-returning functions are not allowed in CASE", false, "0A000"},

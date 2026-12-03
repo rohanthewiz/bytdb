@@ -5162,12 +5162,14 @@ func (p *parser) primary() (Expr, error) {
 			if len(agg.OrderBy) > 0 {
 				return nil, serr.New("aggregate ORDER BY is not implemented for window functions")
 			}
-			if fn > AggMax || agg.Filter != nil {
-				// The window machinery implements the classic five.
-				return nil, serr.New("this aggregate form is not supported as a window function", "function", fn.name())
-			}
-			if agg.Arg != nil && hasWindowExpr(agg.Arg) {
-				return nil, serr.New("window function calls cannot be nested")
+			// Every aggregate runs as a window, FILTER included (N-104):
+			// the frame code feeds each frame's rows to the same
+			// accumulator a group uses. An ORDER BY inside the call is
+			// refused above, with Postgres's own wording.
+			for _, e := range []Expr{agg.Arg, agg.Sep, agg.Filter} {
+				if e != nil && hasWindowExpr(e) {
+					return nil, serr.New("window function calls cannot be nested")
+				}
 			}
 			// An aggregate directly inside a window aggregate is legal —
 			// SUM(SUM(x)) OVER (...) aggregates the groups' sums — so the
@@ -5176,7 +5178,8 @@ func (p *parser) primary() (Expr, error) {
 			// DISTINCT in an aggregate window dedups within each row's
 			// frame — a bytdb extension (Postgres does not implement it;
 			// DuckDB does).
-			w := &ExWindow{Agg: agg.Fn, Arg: agg.Arg, Star: agg.Star, Distinct: agg.Distinct}
+			w := &ExWindow{Agg: agg.Fn, Arg: agg.Arg, Star: agg.Star, Distinct: agg.Distinct,
+				Sep: agg.Sep, Filter: agg.Filter}
 			if agg.Arg == nil && !agg.Star {
 				w.Arg = &ExCol{Col: agg.Col}
 			}

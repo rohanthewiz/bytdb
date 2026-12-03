@@ -185,6 +185,8 @@ func sqlstate(msg string, hasPos bool) string {
 		msg == "zero raised to a negative power is undefined",
 		msg == "a negative number raised to a non-integer power yields a complex result":
 		return "2201F" // invalid_argument_for_power_function
+	case msg == "argument of ntile must be greater than zero":
+		return "22014" // invalid_argument_for_ntile_function (N-104)
 	case strings.HasPrefix(msg, "NUMERIC precision "), strings.HasPrefix(msg, "NUMERIC scale "):
 		return "22023" // invalid_parameter_value
 	// numeric NaN / ±Infinity cast to an integer type (N-051): Postgres

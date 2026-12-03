@@ -307,7 +307,7 @@ func srfNesting(e Expr) error {
 // srf_window.go), so it is allowed, subject to srfNesting's checks of
 // those expressions.
 func windowSRF(w *ExWindow) error {
-	if exprHasSRF(w.Arg) || exprHasSRF(w.Offset) || exprHasSRF(w.Default) {
+	if exprHasSRF(w.Arg) || exprHasSRF(w.Offset) || exprHasSRF(w.Default) || exprHasSRF(w.Sep) || exprHasSRF(w.Filter) {
 		return errSRFInside("window function calls cannot contain set-returning function calls")
 	}
 	if w.Frame != nil && (exprHasSRF(w.Frame.Start.Offset) || exprHasSRF(w.Frame.End.Offset)) {

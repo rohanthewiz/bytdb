@@ -146,6 +146,10 @@ func FuzzExec(f *testing.F) {
 		// of an aggregate over outer columns only.
 		`SELECT id, (SELECT sum(u.tid * t.age) FILTER (WHERE u.label <> t.name) FROM u), (SELECT max(t.bal) FROM u) FROM t`,
 		`SELECT name, (SELECT count(*) OVER () + t.age FROM u GROUP BY tid HAVING sum(id) > t.id - 5 LIMIT 1) FROM t GROUP BY name, age, id`,
+		// N-104: ntile/percent_rank/cume_dist and every aggregate as a
+		// window, FILTER and a per-row delimiter included.
+		`SELECT ntile(age % 5 + 1) OVER (PARTITION BY ok ORDER BY bal), percent_rank() OVER w, cume_dist() OVER w, string_agg(name, label) FILTER (WHERE ok) OVER w, array_agg(born) OVER (ORDER BY at ROWS 1 PRECEDING), bit_xor(age) OVER () FROM t, u WINDOW w AS (ORDER BY name)`,
+		`SELECT name, ntile(2) OVER (ORDER BY count(*)), bool_and(ok) OVER (), every(sum(age) > 1) OVER (ORDER BY name RANGE UNBOUNDED PRECEDING) FROM t GROUP BY name, ok`,
 		// N-103: derived tables inside subqueries reading the outer row
 		// (deferred CTEs), nested, in a UNION arm, typed per run.
 		`SELECT id, (SELECT count(*) FROM (SELECT u.label FROM u WHERE u.tid = t.id UNION ALL SELECT t.name) s), EXISTS (SELECT 1 FROM (SELECT * FROM (SELECT u.id FROM u WHERE u.id > t.age - 40) a) b) FROM t`,

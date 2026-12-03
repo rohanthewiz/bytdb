@@ -785,6 +785,8 @@ func bindExpr(e Expr, b *binder) Expr {
 		c.Arg = bindExpr(n.Arg, b)
 		c.Offset = bindExpr(n.Offset, b)
 		c.Default = bindExpr(n.Default, b)
+		c.Sep = bindExpr(n.Sep, b)
+		c.Filter = bindExpr(n.Filter, b)
 		c.Partition = make([]Expr, len(n.Partition))
 		for i, e := range n.Partition {
 			c.Partition[i] = bindExpr(e, b)
