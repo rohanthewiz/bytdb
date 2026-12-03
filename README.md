@@ -12,6 +12,60 @@ pgx, `database/sql`, and GORM connect and just work.
 It occupies the SQLite niche — one file, one process, zero ops — but
 speaks the Postgres dialect your tools already know.
 
+## How it fits together
+
+```mermaid
+flowchart TB
+    app["Your Go application"]
+    shell["bytdb shell"]
+    pgc["psql · pgx · GORM ·<br/>any Postgres client"]
+
+    drv["stdlib<br/>database/sql driver"]
+    wire["pgwire server · bytdbd<br/>Postgres protocol 3.0<br/>SCRAM-SHA-256 · TLS"]
+
+    subgraph SQL ["sql — the Postgres dialect"]
+        direction LR
+        parse["lexer + parser"] --> plan["planner<br/>predicate pushdown<br/>index choice"] --> exec["executor<br/>joins · windows<br/>CTEs · aggregates"]
+        syscat["pg_catalog ·<br/>information_schema<br/>(virtual tables)"] -.-> exec
+    end
+
+    subgraph ENG ["bytdb engine — the relational layer"]
+        direction LR
+        rel["catalog · tables<br/>indexes · constraints<br/>sequences · views"] --> txn["transactions<br/>snapshot reads<br/>single writer or OCC"] --> tup["tuple<br/>order-preserving<br/>key encoding"]
+    end
+
+    subgraph KV ["btypedb — one ordered key space"]
+        direction LR
+        cow["copy-on-write B-tree<br/>in memory<br/>O(1) snapshots"] <--> wal[("WAL file<br/>fsync before ack<br/>optional AES-256-GCM")]
+    end
+
+    subgraph REPL ["replication — optional"]
+        direction LR
+        rep["replicate<br/>async log shipping<br/>point-in-time restore"] --> s3[("S3-compatible<br/>object store")]
+    end
+
+    app -->|"database/sql"| drv
+    app -->|"bsql.New(e)"| SQL
+    app -->|"engine API"| ENG
+    shell --> SQL
+    pgc -->|"TCP · unix socket"| wire
+    drv --> SQL
+    wire --> SQL
+    SQL --> ENG
+    ENG --> KV
+    KV -.->|"tails the log"| REPL
+```
+
+Every path ends in the same place. The `sql` package turns statements
+into engine calls; the engine turns tables, rows, and indexes into
+ranges of **one ordered key space**; and btypedb keeps that key space
+in memory behind a single write-ahead-log file. Go code can enter at
+any layer — the `database/sql` driver, the `sql` package directly, or
+the engine API for ordered scans SQL doesn't express — while Postgres
+clients come in over the wire. The [Architecture](#architecture)
+section below walks the layers bottom up, and
+[docs/architecture.md](docs/architecture.md) goes deeper.
+
 ## The niche
 
 bytdb is for **a single Go process that owns a memory-sized relational
