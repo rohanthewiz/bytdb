@@ -3,65 +3,65 @@
     "target": "bytdb-always",
     "note": "embedded, SyncAlways (fsync per commit)",
     "us_per_op": {
-      "insert_batch": 6.61992,
-      "insert_point": 3938.793,
-      "read_point": 5.572,
-      "scan_agg": 26666.95,
-      "update_point": 3988.2674
+      "insert_batch": 4.93121,
+      "insert_point": 2336.0166,
+      "read_point": 3.0378,
+      "scan_agg": 11661.85,
+      "update_point": 2117.5888
     }
   },
   {
     "target": "bytdb-lazy",
     "note": "embedded, SyncEverySecond",
     "us_per_op": {
-      "insert_batch": 1.9874,
-      "insert_point": 18.8046,
-      "read_point": 5.23725,
-      "scan_agg": 26405.35,
-      "update_point": 23.5682
+      "insert_batch": 1.63411,
+      "insert_point": 13.4656,
+      "read_point": 2.5187,
+      "scan_agg": 10465.95,
+      "update_point": 18.0254
     }
   },
   {
     "target": "bytdb-pgwire",
     "note": "pgwire TCP loopback, SyncEverySecond",
     "us_per_op": {
-      "insert_batch": 2.13821,
-      "insert_point": 57.8334,
-      "read_point": 39.5591,
-      "scan_agg": 26843,
-      "update_point": 59.018
+      "insert_batch": 1.75046,
+      "insert_point": 41.0472,
+      "read_point": 25.53565,
+      "scan_agg": 10576.55,
+      "update_point": 47.2834
     }
   },
   {
     "target": "postgres",
     "note": "Postgres 16, Docker, PGDATA on tmpfs",
     "us_per_op": {
-      "insert_batch": 3.38802,
-      "insert_point": 186.2272,
-      "read_point": 182.2758,
-      "scan_agg": 4374.15,
-      "update_point": 186.696
+      "insert_batch": 3.05132,
+      "insert_point": 110.5662,
+      "read_point": 115.10415,
+      "scan_agg": 3575,
+      "update_point": 119.6796
     }
   },
   {
     "target": "duckdb",
     "note": "in-memory, database/sql driver",
     "us_per_op": {
-      "insert_batch": 10.3823,
-      "insert_point": 153.3794,
-      "read_point": 98.42165,
-      "scan_agg": 337.7,
-      "update_point": 143.071
+      "insert_batch": 8.09709,
+      "insert_point": 114.0684,
+      "read_point": 73.08445,
+      "scan_agg": 220.9,
+      "update_point": 89.7508
     }
   },
   {
     "target": "redis",
     "note": "local server, default persistence (RDB), pipelined batch",
     "us_per_op": {
-      "insert_batch": 1.22088,
-      "insert_point": 31.838,
-      "read_point": 28.9061,
-      "update_point": 28.951
+      "insert_batch": 0.85887,
+      "insert_point": 87.8306,
+      "read_point": 86.3663,
+      "update_point": 88.4958
     }
   }
 ]

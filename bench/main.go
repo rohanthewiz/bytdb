@@ -45,9 +45,15 @@ const (
 	nPointUpdate = 5_000
 	nAggReps     = 20
 
-	pgAddr     = "127.0.0.1:54329"
-	redisAddr  = "127.0.0.1:63799"
-	pgwireAddr = "127.0.0.1:55433"
+	pgAddr    = "127.0.0.1:54329"
+	redisAddr = "127.0.0.1:63799"
+	// The in-process pgwire listener deliberately avoids 55433: that is
+	// the difftest reference Postgres 17 container's host port
+	// (bytdb-pg17), which is often left running. Docker binds the
+	// wildcard address, so a 127.0.0.1 listen on the same port can
+	// still succeed on macOS — and the bench would then race the
+	// container for connections instead of failing loudly.
+	pgwireAddr = "127.0.0.1:55439"
 )
 
 // workload names, in report order.

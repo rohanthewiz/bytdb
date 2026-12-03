@@ -78,16 +78,6 @@ and N-049 are closed.
   mid-query, `.shell` (`cmd /C`), `.edit` (notepad by default), and that
   the console is sane after exit.
 
-- **N-109** · raised `2026-1203-0834-benchmark-rerun-m3-readme-refresh` · value low
-  **Re-run the `bench/run.sh` latency suite on the M3 and refresh its docs.**
-  The README's two tables (head-to-head and OCC self-comparison) and
-  `docs/concurrency.md` were re-measured on the Apple M3 on 2026-12-03, but
-  `docs/benchmarks.md` (latency and throughput tables, "Environment: Apple
-  M1 Pro") and the "~5 µs" point-read figure in `docs/index.md` still come
-  from the 2026-08-05 M1 Pro run. Needs Docker (tmpfs Postgres on :54329)
-  and redis-server; `bench/go.mod` may need `GOWORK=off go mod tidy` first
-  if its bytdb pin is stale. Measurement and number updates only.
-
 ## Roadmap
 
 Wanted, but not soon. Promote an item to Open when the thing it waits for
@@ -239,6 +229,16 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-109** · raised `2026-1203-0834-benchmark-rerun-m3-readme-refresh` · closed
+  2026-12-03, `2026-1203-0847-latency-suite-rerun-m3`. **`bench/run.sh` latency suite
+  re-run on the Apple M3; `docs/benchmarks.md` and `docs/index.md` refreshed.**
+  Run twice back to back (agreed within a few percent; `SyncAlways` fsync
+  2.7 vs 2.3 ms). Published: embedded point read 2.5 µs, pgwire 25.5 µs,
+  scan aggregate 10.5 ms (was 26.4 ms on the M1 Pro), Postgres 16.6 tmpfs
+  115 µs reads, Redis 7.2.6 86 µs (host-sensitive: `redis-benchmark -c 1`
+  confirms ~80 µs here). The harness pgwire listener moved off :55433 (the
+  difftest `bytdb-pg17` port) to :55439; the Redis row label corrected to
+  "no persistence" to match `run.sh`.
 - **N-104** · raised `2026-1202-1534-n101-srf-window-definition` · closed
   2026-12-02, `2026-1202-2001-n103-n104-derived-tables-window-functions`. **ntile, percent_rank, cume_dist, and every aggregate
   as a window function.** `ntile(n)` reads n once, at the partition's
