@@ -360,11 +360,17 @@ func describeCore(lk tableLookup, st *Select, note func(any, bytdb.ColType), res
 		noteWin(o.Ex)
 	}
 	if st.isAggregate() {
-		q, err := resolveAgg(sc, st, false)
+		// The star expansion execution does (N-107), so the described
+		// columns are the ones the rows carry.
+		est, err := expandAggStars(sc, st)
 		if err != nil {
 			return err
 		}
-		q.resultCols(st, res)
+		q, err := resolveAgg(sc, est, false)
+		if err != nil {
+			return err
+		}
+		q.resultCols(est, res)
 		return nil
 	}
 	_, _, err = projectSelect(sc, st, res)

@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-108
+**Next ID:** N-109
 
 ## Open
 
@@ -91,20 +91,19 @@ and N-049 are closed.
   their accumulators run over each row's frame, as `assignAggFrame` does
   for the classic five. Found while probing N-101. No consumer has asked.
 
-- **N-107** · raised `2026-1202-1914-n106-n105-group-by-pk-outer-aggregates` · value medium
-  **`*` and `t.*` are refused in an aggregate query.** `select u.*,
-  count(o.oid) from u left join o on o.uid = u.id group by u.id` fails
-  with "t.* is not allowed in an aggregate query" (and `select * from u
-  group by id` with "SELECT * is not allowed ..."), where Postgres 17
-  expands the star and, since N-106, every expanded column is readable
-  through the grouped primary key. It is the shape ActiveRecord and
-  similar ORMs emit for "the parent row plus a count". Postgres expands
-  the star first and then applies the usual check, so `select * from u
-  group by name` is 42803 for `u.id`. A fix would expand stars into
-  plain column items before `resolveAgg` (and wherever the aggregate
-  path reads `s.Items`: `resultCols`, `aggOutputNames`, describe, the
-  window-over-groups path, EXPLAIN), so GROUP BY and ORDER BY positions
-  count the expanded columns. Found while doing N-106.
+- **N-108** · raised `2026-1202-1930-n107-n108-n100-stars-jsonb-range` · value medium
+  **A bare `*` beside other select items does not parse.** `select *,
+  count(*) over () as total from t limit 10` (the usual "page plus total
+  count" query), `select *, 1 from t` and `select 1, * from t` all fail
+  with `syntax error at or near ","` (or `"*"`). Postgres 17 accepts a
+  bare `*` anywhere in the select list. The parser takes `*` only as the
+  whole list (`Select.Star`, `parser.go` near `acceptOp("*")`), and
+  `t.*` is the only star item form. A fix would parse a bare `*` as a
+  star item (`SelectItem{Star: true}` with no table) and teach every
+  consumer that reads star items to expand it over every FROM table:
+  `projectSelect` (`case it.Star: // t.*`), `expandAggStars`, the window
+  paths, typecheck, `colneed` (it already turns masks off for any star),
+  DISTINCT's alignment checks, and Describe. Found while doing N-107.
 
 ## Validate
 
@@ -278,6 +277,24 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-107** · raised `2026-1202-1914-n106-n105-group-by-pk-outer-aggregates` · closed
+  2026-12-02, `2026-1202-1930-n107-n108-n100-stars-jsonb-range`. **`*` and `t.*` work in an aggregate query.**
+  `select u.*, count(o.oid) from u left join o on o.uid = u.id group by
+  u.id` and `select * from u group by id` now answer as Postgres 17
+  does, and `select * from u group by name` is 42803 for `u.id`.
+  `expandAggStars` (agg.go) expands every star into table-qualified
+  column items before `resolveAgg`, in `execSelectAgg`,
+  `execSelectAggWindow`, describe and EXPLAIN, so GROUP BY and ORDER BY
+  positions count the expanded columns, and the described columns match
+  the rows. resolveAgg's own star refusals stay as a backstop.
+  `TestSQLJoinErrors` pinned the old blanket refusal with `o.* ... group
+  by o.id`, which is valid now; it uses `group by o.user_id` instead.
+  Checked with `sql/group_star_test.go` (values with column names,
+  errors, Describe, EXPLAIN), the new corpus `9j_aggregate_star.sql`
+  against `bytdb-pg17`, FuzzExec seeds and a 45 s run, the full suites,
+  and `/verify` 13/13 (field names checked in both modes). Raised N-108
+  (bare `*` beside other items).
 
 - **N-106** · raised `2026-1202-1857-n102-grouped-subquery` · closed
   2026-12-02, `2026-1202-1914-n106-n105-group-by-pk-outer-aggregates`. **GROUP BY a primary key makes the table's other

@@ -249,7 +249,7 @@ func TestSQLJoinErrors(t *testing.T) {
 		`select * from users join users on users.id = users.id`,                                     // dup table, no alias
 		`select * from users u join orders o on u.id = x.id`,                                        // unknown alias in ON
 		`select u.name from users u join orders o on u.id = c.user_id join orders c on c.id = o.id`, // ON sees later table
-		`select o.* from users u join orders o on u.id = o.user_id group by o.id`,                   // t.* in aggregate
+		`select o.* from users u join orders o on u.id = o.user_id group by o.user_id`,              // t.* with ungrouped columns (o.id by the key since N-107)
 	} {
 		if _, err := d.Exec(q); err == nil {
 			t.Errorf("Exec(%q): expected error", q)

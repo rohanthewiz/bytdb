@@ -261,7 +261,11 @@ func (x *explainer) coreNodeInner(s *Select) (*planNode, int, error) {
 		if err != nil {
 			return nil, 0, err
 		}
-		q, err := resolveAgg(fp.sc, s, false) // validate as execution would
+		es, err := expandAggStars(fp.sc, s) // N-107, as execution expands
+		if err != nil {
+			return nil, 0, err
+		}
+		q, err := resolveAgg(fp.sc, es, false) // validate as execution would
 		if err != nil {
 			return nil, 0, err
 		}
@@ -292,13 +296,13 @@ func (x *explainer) coreNodeInner(s *Select) (*planNode, int, error) {
 		// window's definition expands the group rows between the two
 		// (N-101), and the select list's calls that read its columns
 		// no longer expand above.
-		if hasWindow(s) {
+		if hasWindow(es) {
 			below := 0
-			if in := q.windowSRFs(s); in != nil {
+			if in := q.windowSRFs(es); in != nil {
 				below = in.levels()
 				q.matchWindowInputs(in)
 			}
-			return windowNode(s, projectSetNodes(agg, below)), q.srfLevels(), nil
+			return windowNode(es, projectSetNodes(agg, below)), q.srfLevels(), nil
 		}
 		return agg, q.srfLevels(), nil
 	}

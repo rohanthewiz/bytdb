@@ -680,6 +680,62 @@ func aggItemExpr(it SelectItem) (Expr, error) {
 	return itemToExpr(it), nil
 }
 
+// expandAggStars returns s with every star in its select list — SELECT
+// * and t.* — expanded into one plain column item per column, in the
+// order a non-aggregate SELECT projects them (each FROM table's columns
+// in declared order), or s itself when it has none (N-107). count(*)
+// is an aggregate, not a star item, and stays.
+//
+// Postgres expands a star before it checks grouping, so each expanded
+// column must be grouped like any named one: select * from users group
+// by id works through the primary key (N-106), select * from users group
+// by name is 42803 for users.id. GROUP BY and ORDER BY positions count
+// the expanded columns (select * ... group by 1 groups by the first).
+// Every aggregate entry point (execSelectAgg, execSelectAggWindow,
+// describe, EXPLAIN) expands before resolveAgg and resultCols, which
+// read s.Items; resolveAgg still refuses a star that reaches it.
+//
+// Each column is named table-qualified, so it resolves to its own
+// table's ordinal whatever else is in FROM; a derived table that
+// repeats a column name makes that name ambiguous, as it does when the
+// query names it.
+func expandAggStars(sc *scope, s *Select) (*Select, error) {
+	isStar := func(it SelectItem) bool { return it.Star && it.Agg == AggNone }
+	if !s.Star && !slices.ContainsFunc(s.Items, isStar) {
+		return s, nil
+	}
+	cols := func(st scopeTable, out []SelectItem) []SelectItem {
+		for _, c := range st.desc.Columns {
+			out = append(out, SelectItem{Col: ColRef{Table: st.name, Name: c.Name}})
+		}
+		return out
+	}
+	c := *s
+	c.Star = false
+	c.Items = nil
+	if s.Star {
+		if len(sc.tables) == 0 {
+			return nil, serr.New("SELECT * requires a FROM clause")
+		}
+		for _, st := range sc.tables {
+			c.Items = cols(st, c.Items)
+		}
+		return &c, nil
+	}
+	for _, it := range s.Items {
+		if !isStar(it) {
+			c.Items = append(c.Items, it)
+			continue
+		}
+		st, err := sc.table(it.Col.Table)
+		if err != nil {
+			return nil, err
+		}
+		c.Items = cols(st, c.Items)
+	}
+	return &c, nil
+}
+
 // resolveAgg validates the aggregate query against the FROM scope and
 // rewrites its expressions into group-key and accumulator references
 // (positional row reads instead when rowMode is set — see aggQuery).
@@ -1669,6 +1725,9 @@ func (d *DB) execSelectAgg(s *Select) (*Result, error) {
 	err := d.read(func(tx *bytdb.Txn) error {
 		fp, err := prepareFrom(d.lookup(tx.TableShared), s.From, s.Where)
 		if err != nil {
+			return err
+		}
+		if s, err = expandAggStars(fp.sc, s); err != nil { // N-107
 			return err
 		}
 		fp.readColumnsOf(s) // scans decode only what s can read (D-39)

@@ -582,7 +582,10 @@ group): `SELECT u.id, u.name, count(o.id) FROM users u JOIN orders o ON
 o.user_id = u.id GROUP BY u.id`. Only a stored table's `PRIMARY KEY` counts,
 each of its columns grouped by itself. A `UNIQUE` column, part of a composite
 key, an expression over the key (`GROUP BY id + 0`), or a view or derived
-table leaves the other columns ungrouped (42803).
+table leaves the other columns ungrouped (42803). `*` and `t.*` expand into
+their columns first, as in Postgres, so `SELECT u.*, count(o.id) FROM users u
+LEFT JOIN orders o ON o.user_id = u.id GROUP BY u.id` works, and `GROUP BY 1`
+counts the expanded columns.
 
 Beyond the classic five:
 

@@ -408,6 +408,9 @@ func (d *DB) execSelectAggWindow(s *Select) (*Result, error) {
 		if err != nil {
 			return err
 		}
+		if s, err = expandAggStars(fp.sc, s); err != nil { // N-107
+			return err
+		}
 		fp.readColumnsOf(s) // scans decode only what s can read (D-39)
 		sc := fp.sc
 		// As execSelectAgg: a correlated subquery's outer references
