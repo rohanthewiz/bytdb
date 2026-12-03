@@ -56,19 +56,6 @@ and N-049 are closed.
   would hit bytdb's emulated catalog (needs a pass with a psql 17
   client). `docs/gotchas.md` names the advertised version.
 
-- **N-100** · raised `2026-1202-1457-n099-jsonb-numeric-equality` · value low
-  **jsonb accepts numbers outside numeric's range.**
-  `'1e999999999'::jsonb` is stored here, and Postgres 17 refuses it with
-  `value overflows numeric format` (22003). Probed on `bytdb-pg17`:
-  `1e131071` is accepted and `1e131072` refused, and `1e-16383` accepted
-  and `1e-16384` refused. `CanonJSONB` keeps each number's text
-  (`json.Number`) and never checks its magnitude. A fix would check each
-  number token's exponent-adjusted magnitude in `CanonJSONB` (input
-  only, since rows already stored can't be re-checked). The key form
-  (`jsonb.Doc.Key`) already copies a number with an exponent of more than
-  9 digits as written, so no stored value breaks equality. Found while
-  doing N-099.
-
 - **N-103** · raised `2026-1202-1516-n083-srf-grouped-nested` · value low
   **A derived table inside a subquery cannot read the outer query.**
   `select x, (select count(*) from (select t2.n from t t2 where t2.x =
@@ -263,6 +250,33 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-100** · raised `2026-1202-1457-n099-jsonb-numeric-equality` · closed
+  2026-12-02, `2026-1202-1930-n107-n108-n100-stars-jsonb-range`. **jsonb refuses numbers outside numeric's
+  range.** `'1e131072'::jsonb`, `'{"a": [1e-16384]}'` and the like are now
+  `value overflows numeric format` (22003), as in Postgres 17, on every
+  write and cast path (`CanonJSONB` walks the decoded document). The check
+  reads the limits off the text (`jsonNumberOverflows`, types.go) rather
+  than building a 131072-digit value. Three limits apply: the exponent
+  past INT_MAX/2, the scale as written past 16383 (trailing zeros count,
+  so `1.0e-16383` and `100e-16385` overflow), and more than 131072 integer
+  digits. 28 boundary cases were probed on `bytdb-pg17`. Probing turned up
+  three related bugs, fixed here: `decimal.Parse` refused a zero with a
+  large exponent (`'0e131073'::numeric` is 0 in Postgres; new
+  `decimal.MaxExponent`); `jsonb_typeof`/`jsonb_array_length` decoded
+  numbers as float64 and failed past 1e308 with "invalid input syntax";
+  and a zero with a positive exponent printed as written past the ±1000
+  output bound (now `0`). The decimal `FuzzParseString` harness also
+  failed on `nAn` (NaN + -NaN is NaN, not 0, since N-051); it now skips
+  non-finite values, and the crasher is kept as a seed. Checked with
+  `jsonb_range_test.go` (the 28 cases, nested too; text check against
+  `decimal.Parse`; a differential fuzz `FuzzJSONNumberRange`, 40 s),
+  `TestParseZeroExponent`, `sql/jsonb_range_test.go`, the new corpus
+  `9l_jsonb_number_range.sql` against `bytdb-pg17`, the full suites,
+  short runs of `FuzzJSONBCanon`, `FuzzFormatJSONB` and `FuzzParseString`,
+  and `/verify` 18/18 (wire 22003, a bound parameter too). Rows stored
+  before the check keep their text. `docs/gotchas.md` notes that `json`,
+  an alias here, takes the same range.
 
 - **N-108** · raised `2026-1202-1930-n107-n108-n100-stars-jsonb-range` · closed 2026-12-02, `2026-1202-1930-n107-n108-n100-stars-jsonb-range`.
   **A bare `*` beside other select items parses.** `select *, count(*)

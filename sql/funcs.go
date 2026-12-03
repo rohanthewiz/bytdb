@@ -652,9 +652,15 @@ func init() {
 			return best, nil
 		}
 	}
+	// jsonbParse decodes a jsonb value for the functions that inspect
+	// its shape. Numbers stay json.Number: jsonb holds any number
+	// numeric can (up to 1e131071, N-100), and decoding into float64
+	// failed past 1e308 with a misleading "invalid input syntax".
 	jsonbParse := func(v any) (any, error) {
+		dec := json.NewDecoder(strings.NewReader(str(v)))
+		dec.UseNumber()
 		var doc any
-		if err := json.Unmarshal([]byte(str(v)), &doc); err != nil {
+		if err := dec.Decode(&doc); err != nil {
 			return nil, serr.New("invalid input syntax for type json")
 		}
 		return doc, nil
@@ -1457,7 +1463,7 @@ func init() {
 				return "array", nil
 			case string:
 				return "string", nil
-			case float64:
+			case json.Number, float64:
 				return "number", nil
 			case bool:
 				return "boolean", nil

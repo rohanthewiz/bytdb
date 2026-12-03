@@ -98,6 +98,12 @@ const (
 	// MaxIntDigits bounds the digits before the decimal point
 	// (Postgres's NUMERIC_WEIGHT_MAX × DEC_DIGITS, about 131072).
 	MaxIntDigits = 131072
+	// MaxExponent bounds an input exponent: numeric_in refuses one
+	// past INT_MAX/2 with "value overflows numeric format" before
+	// looking at the digits, so it caps even a zero's (0e1073741823 is
+	// 0, 0e1073741824 overflows). Smaller exponents are then bounded by
+	// MaxIntDigits and MaxScale, which a zero has no integer digits for.
+	MaxExponent = math.MaxInt32 / 2
 	// MaxPrecision is the largest precision numeric(p, s) accepts
 	// (Postgres's NUMERIC_MAX_PRECISION).
 	MaxPrecision = 1000
@@ -399,6 +405,9 @@ scan:
 			}
 			return Decimal{}, ErrSyntax
 		}
+		if e > MaxExponent || e <= -MaxExponent {
+			return Decimal{}, ErrOverflow // numeric_in's own exponent bound
+		}
 		exp = e
 	}
 	// value = coef × 10^(exp - frac). A positive net exponent folds into
@@ -424,6 +433,11 @@ scan:
 		return Decimal{}, ErrSyntax
 	}
 	if net > 0 {
+		// A zero has no integer digits however large its exponent
+		// ('0e131073' is 0 in Postgres): only MaxExponent bounds it.
+		if coef.Sign() == 0 {
+			return Decimal{}, nil
+		}
 		if net > MaxIntDigits {
 			return Decimal{}, ErrOverflow
 		}

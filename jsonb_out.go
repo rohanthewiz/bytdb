@@ -535,6 +535,14 @@ func appendJSONBExpNumber(dst []byte, text, exp string) []byte {
 	// zeros stripped. More than 9 digits is past any int32 exponent and
 	// so past the bound, without risking Atoi's overflow.
 	mag := strings.TrimLeft(strings.TrimLeft(exp, "+-"), "0")
+	// A zero raised by any exponent is 0 with no digits to expand
+	// (0e131073 prints 0, as in Postgres), so the bound does not apply;
+	// decimal.Parse returns it without building anything (N-100).
+	if !strings.HasPrefix(exp, "-") && strings.Trim(text[:len(text)-len(exp)-1], "-0.") == "" {
+		if d, err := decimal.Parse(text); err == nil {
+			return d.AppendText(dst)
+		}
+	}
 	if len(mag) > 9 {
 		return append(dst, text...)
 	}

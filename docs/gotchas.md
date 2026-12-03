@@ -182,7 +182,9 @@ Deliberate Postgres *divergences* to know about:
   input text reads as UTC.
 - **`JSON` is an alias for `JSONB`.** Documents canonicalize on write
   (compact, keys sorted) — Postgres's verbatim-text `json` behavior (key
-  order, duplicate keys, whitespace) is not preserved.
+  order, duplicate keys, whitespace) is not preserved. A `json` value also
+  takes jsonb's number range: `'1e131072'::json` is refused with 22003,
+  where Postgres's `json` keeps any number's text.
 - **jsonb is stored compact but printed as Postgres prints it.** The stored
   value is compact text with keys sorted lexically and numbers kept as
   written (`{"a":2,"bb":1,"c":1e3}`). Wherever a jsonb becomes text (the
@@ -192,7 +194,8 @@ Deliberate Postgres *divergences* to know about:
   keys by length then bytes, and numbers as numeric prints them. The Go
   API's query results carry the stored compact text (as a `bytdb.JSONB`);
   `bytdb.FormatJSONB` renders it. A number with an exponent past ±1000
-  prints as written rather than expanding to a thousand-odd digits.
+  prints as written rather than expanding to a thousand-odd digits (a
+  zero prints `0` whatever its positive exponent, as in Postgres).
 - **jsonb compares numbers by value, as Postgres does** (N-099):
   `'1.0'::jsonb = '1'::jsonb`, `'[1e3]' = '[1000]'`, `'-0' = '0'`, and a
   jsonb primary key, unique constraint, join, `DISTINCT`, `GROUP BY` or

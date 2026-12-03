@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rohanthewiz/bytdb/decimal"
 	"github.com/rohanthewiz/serr"
 )
 
@@ -631,6 +632,9 @@ func CanonJSONB(s string) (string, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return "", serr.New("invalid input syntax for type json", "value", s)
 	}
+	if err := checkJSONNumbers(v); err != nil {
+		return "", err
+	}
 	var buf strings.Builder
 	enc := json.NewEncoder(&buf)
 	// Postgres does not HTML-escape <, > and & inside jsonb text, and
@@ -642,4 +646,78 @@ func CanonJSONB(s string) (string, error) {
 	// Encode terminates the stream with a newline; the canonical value
 	// must not carry it (it would leak into '=' comparisons).
 	return strings.TrimSuffix(buf.String(), "\n"), nil
+}
+
+// checkJSONNumbers refuses a document holding a number Postgres's
+// numeric cannot represent (N-100): jsonb_in reads every number through
+// numeric_in, so '1e131072'::jsonb is "value overflows numeric format"
+// (22003) there, and was stored here as written. Only input is checked;
+// rows stored before the check keep their text.
+func checkJSONNumbers(v any) error {
+	switch n := v.(type) {
+	case json.Number:
+		if jsonNumberOverflows(string(n)) {
+			return serr.New("value overflows numeric format", "value", string(n))
+		}
+	case []any:
+		for _, e := range n {
+			if err := checkJSONNumbers(e); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		for _, e := range n {
+			if err := checkJSONNumbers(e); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// jsonNumberOverflows reports whether numeric_in would refuse a JSON
+// number token with "value overflows numeric format". It reads the
+// limits off the text rather than building the value (decimal.Parse
+// would materialize 1e131071 as a 131072-digit integer only to drop
+// it), applying numeric_in's three checks, probed on postgres:17:
+//
+//   - the exponent itself: past decimal.MaxExponent either way (even
+//     for a zero: 0e1073741824);
+//   - the scale as written, digits after the point less the exponent,
+//     trailing zeros included: over decimal.MaxScale (1e-16384,
+//     1.0e-16383 and 100e-16385 all overflow);
+//   - the integer digits, counted from the first nonzero digit and
+//     shifted by the exponent: over decimal.MaxIntDigits (1e131072,
+//     10e131071). A zero has none, so 0e131073 is 0.
+//
+// s is a token encoding/json accepted, so it matches JSON's grammar
+// -?(0|[1-9]d*)(.d+)?([eE][+-]?d+)?, and the only ParseInt failure
+// left is range.
+func jsonNumberOverflows(s string) bool {
+	mant, expText := s, ""
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		mant, expText = s[:i], s[i+1:]
+	}
+	mant = strings.TrimPrefix(mant, "-")
+	intPart, frac := mant, ""
+	if i := strings.IndexByte(mant, '.'); i >= 0 {
+		intPart, frac = mant[:i], mant[i+1:]
+	}
+	exp := int64(0)
+	if expText != "" {
+		e, err := strconv.ParseInt(expText, 10, 64)
+		if err != nil || e > decimal.MaxExponent || e <= -decimal.MaxExponent {
+			return true
+		}
+		exp = e
+	}
+	if int64(len(frac))-exp > decimal.MaxScale {
+		return true
+	}
+	digits := intPart + frac
+	first := strings.IndexFunc(digits, func(r rune) bool { return r != '0' })
+	if first < 0 {
+		return false // a zero: no integer digits
+	}
+	return int64(len(intPart)-first)+exp > decimal.MaxIntDigits
 }

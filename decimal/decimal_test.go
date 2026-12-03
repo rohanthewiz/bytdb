@@ -246,7 +246,12 @@ func FuzzParseString(f *testing.F) {
 		if back.String() != d.String() || back.Cmp(d) != 0 {
 			t.Fatalf("%q → %s → %s", s, d, back)
 		}
-		// Arithmetic identities that must hold exactly.
+		// Arithmetic identities that must hold exactly — for finite
+		// values: since N-051 Parse reads NaN and ±Infinity ("nAn"),
+		// and NaN + -NaN is NaN, Infinity + -Infinity NaN.
+		if !d.IsFinite() {
+			return
+		}
 		if sum, err := d.Add(d.Neg()); err == nil && !sum.IsZero() {
 			t.Fatalf("%s + -%s = %s", d, d, sum)
 		}
@@ -254,4 +259,22 @@ func FuzzParseString(f *testing.F) {
 			t.Fatalf("Normalize changed the value: %s → %s", d, n)
 		}
 	})
+}
+
+// A zero takes any exponent up to numeric_in's own bound (INT_MAX/2):
+// it has no integer digits to overflow (N-100). Postgres 17's verdicts.
+func TestParseZeroExponent(t *testing.T) {
+	for in, ok := range map[string]bool{
+		"0e131073": true, "0.000e500000": true, "-0e200000": true, "0e1073741823": true,
+		"0e1073741824": false, "1e1073741823": false, "0e-1073741823": false, "0e-16384": false,
+	} {
+		d, err := Parse(in)
+		if (err == nil) != ok {
+			t.Errorf("%s: err %v, want ok %v", in, err, ok)
+			continue
+		}
+		if ok && d.String() != "0" {
+			t.Errorf("%s: %s, want 0", in, d.String())
+		}
+	}
 }
