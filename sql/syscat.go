@@ -813,16 +813,25 @@ var sysTables = map[string]*sysTableDef{
 	// collation) and has no CREATE COLLATION. Postgres's own
 	// collations live in pg_catalog, which \dO hides, so \dO prints an
 	// empty list there too. The columns after collnamespace are \dO's
-	// (N-091); colliculocale is the Postgres 16 name psql uses against
-	// the version bytdb advertises (17 renamed it colllocale).
+	// (N-091), in Postgres 17's order.
+	//
+	// Locale column: 17 renamed colliculocale to colllocale, and psql
+	// picks the name by server_version_num. bytdb advertises 17
+	// (N-081), so psql 17 and later read colllocale; psql 15 and 16
+	// (still the default client on common LTS distributions) read
+	// colliculocale. Both are here, the 16 name trailing, so either
+	// client's \dO runs. Real Postgres 17 has only the new name, so
+	// `SELECT *` here shows one extra column; nothing compares it.
 	"pg_catalog.pg_collation": {
 		desc: sysDesc("pg_collation",
 			sysCol("oid", bytdb.TInt), sysCol("collname", bytdb.TString),
 			sysCol("collnamespace", bytdb.TInt), sysCol("collowner", bytdb.TInt),
 			sysCol("collprovider", bytdb.TString), sysCol("collisdeterministic", bytdb.TBool),
 			sysCol("collencoding", bytdb.TInt), sysCol("collcollate", bytdb.TString),
-			sysCol("collctype", bytdb.TString), sysCol("colliculocale", bytdb.TString),
-			sysCol("collicurules", bytdb.TString), sysCol("collversion", bytdb.TString)),
+			sysCol("collctype", bytdb.TString), sysCol("colllocale", bytdb.TString),
+			sysCol("collicurules", bytdb.TString), sysCol("collversion", bytdb.TString),
+			// The Postgres 16 name of colllocale, for psql 15/16.
+			sysCol("colliculocale", bytdb.TString)),
 	},
 	"pg_catalog.pg_constraint": {
 		byVersion: true,
@@ -991,22 +1000,30 @@ var sysTables = map[string]*sysTableDef{
 			sysCol("prrelid", bytdb.TInt), sysCol("prqual", bytdb.TString),
 			sysCol("prattrs", bytdb.TString)),
 	},
+	// pg_database: the one database. Its locale column has both names,
+	// as pg_collation's does: datlocale is Postgres 17's, which psql 17
+	// and later read against the version bytdb advertises (N-081), and
+	// daticulocale (trailing) is 16's, which psql 15 and 16 read for \l.
 	"pg_catalog.pg_database": {
 		desc: sysDesc("pg_database",
 			sysCol("oid", bytdb.TInt), sysCol("datname", bytdb.TString),
 			sysCol("datdba", bytdb.TInt), sysCol("encoding", bytdb.TInt),
 			sysCol("datlocprovider", bytdb.TString), sysCol("datcollate", bytdb.TString),
-			sysCol("datctype", bytdb.TString), sysCol("daticulocale", bytdb.TString),
+			sysCol("datctype", bytdb.TString), sysCol("datlocale", bytdb.TString),
 			// datacl is aclitem[] in Postgres; text[] here like relacl,
 			// so \l's array_length/array_to_string see an array.
 			sysCol("daticurules", bytdb.TString), sysCol("datacl", bytdb.TTextArray),
 			sysCol("datistemplate", bytdb.TBool), sysCol("datallowconn", bytdb.TBool),
 			// \l+ joins pg_tablespace on dattablespace for its
 			// Tablespace column (N-089).
-			sysCol("dattablespace", bytdb.TInt)),
+			sysCol("dattablespace", bytdb.TInt),
+			// The Postgres 16 name of datlocale, for psql 15/16.
+			sysCol("daticulocale", bytdb.TString)),
 		rows: func(*DB) [][]any {
+			// Both locale columns are NULL: a libc ("c") database has
+			// no provider locale, in Postgres as here.
 			return [][]any{{int64(1), sysDatabase, int64(10), int64(6), "c",
-				"C", "C", nil, nil, nil, false, true, oidPGDefaultTablespace}}
+				"C", "C", nil, nil, nil, false, true, oidPGDefaultTablespace, nil}}
 		},
 	},
 	// pg_tablespace lists the two tablespaces every Postgres cluster

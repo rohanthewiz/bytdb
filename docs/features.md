@@ -1170,8 +1170,8 @@ SET NAMES 'UTF8';  SET ROLE admin;  SET SESSION AUTHORIZATION 'alice';  -- remem
 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY;  -- inside a block
 SET default_transaction_read_only = on;  -- blocks begin READ ONLY; autocommit writes refused
 RESET search_path;  RESET ALL;
-SHOW server_version;               -- 16.0 (bytdb)
-SHOW server_version_num;           -- 160000
+SHOW server_version;               -- 17.0 (bytdb)
+SHOW server_version_num;           -- 170000
 SHOW ALL;
 DISCARD ALL;                       -- a pool's reset: SET state, prepared statements,
                                    -- advisory locks, lastval/currval

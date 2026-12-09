@@ -226,7 +226,7 @@ func TestSessionFunctions(t *testing.T) {
 	s.SetBackendPID(4242)
 	for q, want := range map[string]string{
 		`select pg_backend_pid()`:                                                            "4242",
-		`select current_setting('server_version_num')`:                                       "160000",
+		`select current_setting('server_version_num')`:                                       "170000",
 		`select current_setting('Application_Name')`:                                         "",
 		`select current_setting('app.nope', true)`:                                           "<nil>",
 		`select current_setting('transaction_isolation')`:                                    "serializable",

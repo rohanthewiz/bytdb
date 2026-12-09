@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-110
+**Next ID:** N-112
 
 ## Open
 
@@ -44,17 +44,20 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-081** · raised `2026-1201-2357-n069-interval-infinity-pg17` · value low
-  **`server_version` still says 16.** bytdb advertises `16.0 (bytdb)`
-  / `server_version_num` 160000 (`sql/vars.go`), while the difftest
-  corpus and interval semantics now target Postgres 17 (N-069).
-  **Question for the user:** advertise 17 (`17.0 (bytdb)`, 170000)?
-  For: version-sniffing clients then expect 17's interval infinity,
-  which works now. Against: they may also assume 17-only features
-  bytdb lacks (MERGE … RETURNING, JSON_TABLE, SQL/JSON constructors),
-  and psql/pgAdmin choose catalog queries by version, so 17's queries
-  would hit bytdb's emulated catalog (needs a pass with a psql 17
-  client). `docs/gotchas.md` names the advertised version.
+- **N-110** · raised `2026-1209-1305-n081-server-version-17` · value low
+  **psql 17's `\dP+`, `\dA+` and `\dconfig+` fail against bytdbd.** Found
+  by the N-081 sweep (100 meta-commands, psql 17.11 and 16.15), the same at
+  advertised version 16 and 17. `\dP+` is a syntax error (`want ')', got
+  'pg_catalog'`) at `LATERAL (SELECT pg_catalog.pg_size_pretty(sum(CASE
+  WHEN ppt.isleaf AND ppt.level = 1 THEN pg_catalog.pg_table_size(ppt.relid)
+  ELSE 0 END)) AS dps, ... FROM pg_catalog.pg_partition_tree(c.oid) ppt) s`,
+  comma-joined after two LEFT JOINs; not yet narrowed to which construct
+  fails, and `pg_partition_tree` may be missing too. `\dA+` reads
+  `pg_am.amhandler` (regproc in Postgres), which bytdb's pg_am lacks.
+  `\dconfig+` LEFT JOINs `pg_catalog.pg_parameter_acl`, which does not
+  exist (an empty catalog would do, `paracl` as text[] like the other
+  ACLs). Get each query with `psql -E` against a scratch bytdbd and add it
+  to `sql/testdata/psql17_catalog_lists.sql`.
 
 ## Validate
 
@@ -157,6 +160,18 @@ arrives.
   refusal. **Trigger:** someone needs an outer-level aggregate inside a
   subquery.
 
+- **N-111** · raised `2026-1209-1305-n081-server-version-17` · value low
+  **pg_dump cannot dump a bytdb database.** pg_dump 17 (`-s`) stops at its
+  first catalog query, `SELECT x.tableoid, x.oid, x.extname, ... FROM
+  pg_extension x JOIN pg_namespace n ON n.oid = x.extnamespace`: bytdb's
+  pg_extension has no `tableoid`. Found during N-081, the same at advertised
+  version 16 and 17. That column is a one-line fix (as on the N-091
+  catalogs), but pg_dump reads dozens of catalogs after it, so expect a run
+  of gaps like N-089's and N-091's. Nobody routes around this today: the
+  CLI's `.dump` (`docs/cli.md`) writes a portable SQL script. **Trigger:**
+  someone needs Postgres's own tooling to move data out of bytdb, or a tool
+  that shells out to pg_dump.
+
 ## Non-goals
 
 *Restored 2026-10-03 by `/next-list` after commit `dd7a25d` deleted this
@@ -228,6 +243,33 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-081** · raised `2026-1201-2357-n069-interval-infinity-pg17` · closed
+  2026-12-09, `2026-1209-1305-n081-server-version-17`. **bytdb advertises
+  Postgres 17: `17.0 (bytdb)`, `server_version_num` 170000** (was 16).
+  The user chose 17 and asked that
+  16's catalog column names stay as aliases. Evidence came first: two scratch
+  bytdbd builds, one reporting 16 and one reporting 17, each swept with psql
+  17 over 100 meta-commands (plain and `+` forms). psql sent different
+  queries for only five: `\l`, `\l+`, `\dO`, `\dO+` and `\dRs+`. `\dRs+`
+  adds `pg_subscription.subfailover`, which bytdb already had. `\l` and `\dO`
+  read 17's renamed `pg_database.datlocale` and `pg_collation.colllocale` and
+  failed. Both catalogs now carry the 17 name in 17's position and the 16 name
+  (`daticulocale`, `colliculocale`) as a trailing column, so psql 15 and 16
+  (16 is Ubuntu 24.04's default client) still run `\l` and `\dO`. Against the
+  rebuilt bytdbd, psql 17.11 and psql 16.15 each pass 93 of 100, the same as
+  before. Four of the remaining seven are psql's "Did not find any ..." exits
+  for empty `+` listings; the other three are older gaps, now N-110.
+  Interactive psql 16 prints its "server major version 17" warning, as it
+  would against a real 17. pg_dump 17 fails the same way at both versions
+  (N-111). The case against 17 proved weak: bytdb already lacks MERGE (a 15
+  feature) and the SQL/JSON constructors and IS JSON (16 features), so
+  reporting 16 already overstated what bytdb supports. Tests:
+  `sql/psql_test.go` runs `\l` and `\l+` in both spellings;
+  `sql/testdata/psql17_catalog_lists.sql`
+  recaptures `\dO`, `\dO+` and `\dRs+` at 17 and keeps their 16 forms as
+  "(psql 16)" blocks (59 blocks); `sessinfo_test` expects 170000.
+  `docs/gotchas.md` and `docs/features.md` name 17.
 
 - **N-109** · raised `2026-1203-0834-benchmark-rerun-m3-readme-refresh` · closed
   2026-12-03, `2026-1203-0847-latency-suite-rerun-m3`. **`bench/run.sh` latency suite

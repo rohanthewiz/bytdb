@@ -1,10 +1,15 @@
 -- psql 17's catalog queries for the meta-commands that list object
 -- kinds bytdb does not have (N-091), verbatim as `psql -E` printed them
--- against bytdbd, which advertises server version 16. Each block is
+-- against bytdbd. They were captured while bytdb advertised server
+-- version 16; it advertises 17 since N-081, and the three that psql 17
+-- sends differently to a 17 server (\dO, \dO+ and \dRs+) are
+-- recaptured. Each one's 16 form follows it as "<cmd> (psql 16)": what
+-- psql 15 and 16 send, which must keep working. Each block is
 -- one meta-command's first query: "-- @cmd" names the command and
 -- "-- @cols" lists the column headers psql prints, as Postgres 17
--- returns them for the same query (\dO's are hand-copied: the query
--- reads colliculocale, which 17 renamed). TestPsqlCatalogLists runs
+-- returns them for the same query (the "(psql 16)" \dO blocks' headers
+-- are hand-copied: they read colliculocale, which 17 renamed colllocale,
+-- so they fail on Postgres 17 itself). TestPsqlCatalogLists runs
 -- every block against a database with a table, an index, a view and a
 -- sequence, and expects the headers and no rows, except where a block
 -- says otherwise: "-- @row" lines are the exact rows (cells joined by
@@ -440,6 +445,25 @@ SELECT
   CASE c.collprovider WHEN 'd' THEN 'default' WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS "Provider",
   c.collcollate AS "Collate",
   c.collctype AS "Ctype",
+  c.colllocale AS "Locale",
+  c.collicurules AS "ICU Rules",
+  CASE WHEN c.collisdeterministic THEN 'yes' ELSE 'no' END AS "Deterministic?"
+FROM pg_catalog.pg_collation c, pg_catalog.pg_namespace n
+WHERE n.oid = c.collnamespace
+      AND n.nspname <> 'pg_catalog'
+      AND n.nspname <> 'information_schema'
+      AND c.collencoding IN (-1, pg_catalog.pg_char_to_encoding(pg_catalog.getdatabaseencoding()))
+  AND pg_catalog.pg_collation_is_visible(c.oid)
+ORDER BY 1, 2;
+
+-- @cmd \dO (psql 16)
+-- @cols Schema|Name|Provider|Collate|Ctype|Locale|ICU Rules|Deterministic?
+SELECT
+  n.nspname AS "Schema",
+  c.collname AS "Name",
+  CASE c.collprovider WHEN 'd' THEN 'default' WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS "Provider",
+  c.collcollate AS "Collate",
+  c.collctype AS "Ctype",
   c.colliculocale AS "Locale",
   c.collicurules AS "ICU Rules",
   CASE WHEN c.collisdeterministic THEN 'yes' ELSE 'no' END AS "Deterministic?"
@@ -780,6 +804,32 @@ pg_catalog.obj_description(e.oid, 'pg_event_trigger') as "Description"
 FROM pg_catalog.pg_event_trigger e ORDER BY 1
 
 -- @cmd \dRs+
+-- @cols Name|Owner|Enabled|Publication|Binary|Streaming|Two-phase commit|Disable on error|Origin|Password required|Run as owner?|Failover|Synchronous commit|Conninfo|Skip LSN
+SELECT subname AS "Name"
+,  pg_catalog.pg_get_userbyid(subowner) AS "Owner"
+,  subenabled AS "Enabled"
+,  subpublications AS "Publication"
+, subbinary AS "Binary"
+, (CASE substream
+    WHEN 'f' THEN 'off'
+    WHEN 't' THEN 'on'
+    WHEN 'p' THEN 'parallel'
+   END) AS "Streaming"
+, subtwophasestate AS "Two-phase commit"
+, subdisableonerr AS "Disable on error"
+, suborigin AS "Origin"
+, subpasswordrequired AS "Password required"
+, subrunasowner AS "Run as owner?"
+, subfailover AS "Failover"
+,  subsynccommit AS "Synchronous commit"
+,  subconninfo AS "Conninfo"
+, subskiplsn AS "Skip LSN"
+FROM pg_catalog.pg_subscription
+WHERE subdbid = (SELECT oid
+                 FROM pg_catalog.pg_database
+                 WHERE datname = pg_catalog.current_database())ORDER BY 1;
+
+-- @cmd \dRs+ (psql 16)
 -- @cols Name|Owner|Enabled|Publication|Binary|Streaming|Two-phase commit|Disable on error|Origin|Password required|Run as owner?|Synchronous commit|Conninfo|Skip LSN
 SELECT subname AS "Name"
 ,  pg_catalog.pg_get_userbyid(subowner) AS "Owner"
@@ -859,6 +909,26 @@ FROM pg_catalog.pg_user_mappings um
 ORDER BY 1, 2;
 
 -- @cmd \dO+
+-- @cols Schema|Name|Provider|Collate|Ctype|Locale|ICU Rules|Deterministic?|Description
+SELECT
+  n.nspname AS "Schema",
+  c.collname AS "Name",
+  CASE c.collprovider WHEN 'd' THEN 'default' WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS "Provider",
+  c.collcollate AS "Collate",
+  c.collctype AS "Ctype",
+  c.colllocale AS "Locale",
+  c.collicurules AS "ICU Rules",
+  CASE WHEN c.collisdeterministic THEN 'yes' ELSE 'no' END AS "Deterministic?",
+  pg_catalog.obj_description(c.oid, 'pg_collation') AS "Description"
+FROM pg_catalog.pg_collation c, pg_catalog.pg_namespace n
+WHERE n.oid = c.collnamespace
+      AND n.nspname <> 'pg_catalog'
+      AND n.nspname <> 'information_schema'
+      AND c.collencoding IN (-1, pg_catalog.pg_char_to_encoding(pg_catalog.getdatabaseencoding()))
+  AND pg_catalog.pg_collation_is_visible(c.oid)
+ORDER BY 1, 2;
+
+-- @cmd \dO+ (psql 16)
 -- @cols Schema|Name|Provider|Collate|Ctype|Locale|ICU Rules|Deterministic?|Description
 SELECT
   n.nspname AS "Schema",

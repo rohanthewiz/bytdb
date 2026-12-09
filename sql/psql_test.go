@@ -11,7 +11,11 @@ import (
 
 // The queries psql 17 actually sends for \dt, \d, \d <name>, and
 // (further down) \l+, \dp, \dx, \db+, \dn+, \d <sequence>, \sv and \dT
-// against a v16 server, verbatim; `psql -E` prints them. The listings
+// against bytdb, verbatim; `psql -E` prints them. Most were captured
+// while bytdb advertised 16; since it advertises 17 (N-081) psql 17
+// sends the same text for all of them except \l and \dO, whose locale
+// column 17 renamed, and those are recaptured (with the 16 form kept
+// as a variant, for psql 15/16 clients). The listings
 // of object kinds bytdb has none of (\df, \do, \dC, ... N-091) live in
 // testdata/psql17_catalog_lists.sql, run by TestPsqlCatalogLists. They exercise the whole expression
 // language at once: CASE, IN, regex operators, OPERATOR()/COLLATE,
@@ -245,21 +249,28 @@ ORDER BY 1`)
 		t.Fatalf("got %v", res.Rows)
 	}
 
-	// \l: E'\n' strings and array functions over NULL.
-	res = exec(t, d, `SELECT
+	// \l: E'\n' strings and array functions over NULL. psql 17 reads
+	// the locale as datlocale against a server reporting 17 (N-081);
+	// psql 15 and 16 read the old name, daticulocale, which bytdb keeps
+	// so their \l still runs. Both spellings must work.
+	const listDBs = `SELECT
   d.datname as "Name",
   pg_catalog.pg_get_userbyid(d.datdba) as "Owner",
   pg_catalog.pg_encoding_to_char(d.encoding) as "Encoding",
   CASE d.datlocprovider WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS "Locale Provider",
   d.datcollate as "Collate",
   d.datctype as "Ctype",
-  d.daticulocale as "Locale",
+  d.datlocale as "Locale",
   d.daticurules as "ICU Rules",
   CASE WHEN pg_catalog.array_length(d.datacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(d.datacl, E'\n') END AS "Access privileges"
 FROM pg_catalog.pg_database d
-ORDER BY 1`)
-	if len(res.Rows) != 1 || res.Rows[0][0] != "bytdb" || res.Rows[0][3] != "libc" {
-		t.Fatalf("got %v", res.Rows)
+ORDER BY 1;`
+	for _, q := range []string{listDBs, strings.Replace(listDBs, "d.datlocale", "d.daticulocale", 1)} {
+		res = exec(t, d, q)
+		if len(res.Rows) != 1 || res.Rows[0][0] != "bytdb" || res.Rows[0][3] != "libc" ||
+			res.Rows[0][6] != nil {
+			t.Fatalf("got %v for\n%s", res.Rows, q)
+		}
 	}
 }
 
@@ -274,14 +285,17 @@ ORDER BY 1`)
 
 func TestPsqlListDatabasesVerbose(t *testing.T) {
 	d := openDB(t)
-	res := exec(t, d, `SELECT
+	// psql 17's query against a server reporting 17 (N-081) reads
+	// datlocale; psql 15 and 16 send the same text with daticulocale,
+	// the column's Postgres 16 name, which bytdb keeps for them.
+	const q17 = `SELECT
   d.datname as "Name",
   pg_catalog.pg_get_userbyid(d.datdba) as "Owner",
   pg_catalog.pg_encoding_to_char(d.encoding) as "Encoding",
   CASE d.datlocprovider WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS "Locale Provider",
   d.datcollate as "Collate",
   d.datctype as "Ctype",
-  d.daticulocale as "Locale",
+  d.datlocale as "Locale",
   d.daticurules as "ICU Rules",
   CASE WHEN pg_catalog.array_length(d.datacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(d.datacl, E'\n') END AS "Access privileges",
   CASE WHEN pg_catalog.has_database_privilege(d.datname, 'CONNECT')
@@ -293,11 +307,14 @@ func TestPsqlListDatabasesVerbose(t *testing.T) {
   pg_catalog.shobj_description(d.oid, 'pg_database') as "Description"
 FROM pg_catalog.pg_database d
   JOIN pg_catalog.pg_tablespace t on d.dattablespace = t.oid
-ORDER BY 1;`)
+ORDER BY 1;`
 	want := [][]any{{"bytdb", "bytdb", "UTF8", "libc", "C", "C", nil, nil, nil,
 		"0 bytes", "pg_default", nil}}
-	if !reflect.DeepEqual(res.Rows, want) {
-		t.Fatalf("got %v", res.Rows)
+	for _, q := range []string{q17, strings.Replace(q17, "d.datlocale", "d.daticulocale", 1)} {
+		res := exec(t, d, q)
+		if !reflect.DeepEqual(res.Rows, want) {
+			t.Fatalf("got %v for\n%s", res.Rows, q)
+		}
 	}
 }
 
@@ -520,7 +537,7 @@ func TestPsqlCatalogLists(t *testing.T) {
 		return strings.Join(cells, "|")
 	}
 	if len(blocks) < 50 {
-		t.Fatalf("parsed %d blocks; the file has 55", len(blocks))
+		t.Fatalf("parsed %d blocks; the file has 59", len(blocks))
 	}
 	for _, b := range blocks {
 		q := strings.TrimSpace(b.sql.String())

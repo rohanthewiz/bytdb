@@ -424,9 +424,16 @@ Easy to confuse:
   override. The file begins with a magic + format-version header;
   pre-header files still open and are upgraded on their next
   compaction.
-- **`server_version` is advertised as `16.0 (bytdb)`** — version-sniffing
-  clients will believe they talk to Postgres 16. Features they then assume may
-  not exist (see the table above).
+- **`server_version` is advertised as `17.0 (bytdb)`** (`server_version_num`
+  170000) — version-sniffing clients will believe they talk to Postgres 17,
+  the version bytdb's behavior is checked against. Features they then assume
+  may not exist (see the table above): MERGE (Postgres 15) and the SQL/JSON
+  constructors (16) are absent, as are 17's JSON_TABLE and MERGE … RETURNING.
+  psql 17 and later, and psql 15 and 16, can all run `\l` and `\dO`: the
+  catalogs carry both 17's `datlocale`/`colllocale` and 16's
+  `daticulocale`/`colliculocale`. An interactive psql 16 still warns at
+  startup ("psql major version 16, server major version 17. Some psql
+  features might not work."), as it would against a real Postgres 17.
 - **Auth is trust by default** — bind to loopback or a trusted network, or
   configure SCRAM-SHA-256 and TLS (both supported; see
   [Encryption & Security](security.md)).

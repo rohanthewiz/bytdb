@@ -18,7 +18,18 @@ import (
 // wire at startup, by SHOW server_version, and (with a "PostgreSQL "
 // prefix) by version(). The numeric prefix keeps drivers' version
 // parsing working; the suffix keeps it honest about what is serving.
-const ServerVersion = "16.0 (bytdb)"
+//
+// Postgres 17 since N-081 (was 16), matching the rest of bytdb's
+// reference: the difftest corpus, interval semantics (N-069) and the
+// built-in catalog (builtins_gen.go) all come from Postgres 17.
+// Clients pick catalog queries by this number (it must agree with
+// server_version_num below), so the emulated catalogs carry 17's
+// column names. A psql 17 sweep of 100 meta-commands sent different
+// queries to 16 and to 17 only for \l, \dO and \dRs+: \dRs+ adds
+// pg_subscription.subfailover, which was already there, and \l and \dO
+// read 17's renamed pg_database.datlocale and pg_collation.colllocale.
+// syscat.go keeps the 16 names too, so psql 15 and 16 still work.
+const ServerVersion = "17.0 (bytdb)"
 
 // showDefaults are the parameters SHOW can always answer, with the
 // values the wire server also reports at startup. A Session's SET
@@ -46,7 +57,8 @@ var showDefaults = map[string]string{
 	// no roles (every session acts as a superuser), no lock or idle
 	// timeouts unless the server sets them. application_name is filled
 	// from the connection's startup parameters.
-	"server_version_num":                  "160000",
+	// Must name the same major version as ServerVersion.
+	"server_version_num":                  "170000",
 	"application_name":                    "",
 	"lock_timeout":                        "0",
 	"idle_in_transaction_session_timeout": "0",
