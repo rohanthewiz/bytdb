@@ -1,0 +1,479 @@
+# Plan: bytdb reliability and performance audit (`neon-relia-perf`)
+
+- **Created:** 2026-12-10
+- **Baseline:** `bytdb` `b245bcb` (branch `roh/neon-perf-relia`, main at `b245bcb`); ~76.6k non-test Go LoC across root engine, `tuple/`, `decimal/`, `interval/`, `jsonb/`, `citext/`, `sql/`, `pgwire/`, `stdlib/`, `replicate/` (`s3/`), `pgwire/cmd/bytdbd/`, `pgwire/cmd/bytdb/`.
+- **Methodology:** Four parallel full-source audits (core engine + data types, SQL frontend + built-ins + syscat, SQL planner + executor + session, wire + stdlib + replication + CLI/daemon) combined with live `go test -benchmem` and `pprof` CPU/allocation profiling across 10 core benchmarks, followed by direct line-by-line verification of every finding against current source.
+- **ID scheme:** Items are numbered `NP-01` … `NP-50` so they do not collide with `N-xxx` in `ai_docs/todo/next-list.md` or `D-xx` in `ai_docs/todo/2026-1109-deep-look-remediation-plan.md`.
+- **Effort scale:** **S** = under half a day, **M** = 1–2 days, **L** = 3–5 days.
+
+---
+
+## Executive Summary
+
+| Phase | Theme | Items | Effort | Highest-impact outcomes |
+|---|---|---:|---|---|
+| **1** | Critical crashes, deadlocks, data loss & security | `NP-01`–`NP-09` (9) | M–L | Fixes permanent row corruption on `1e-16383` numeric, `replicate.assemble` deadlock on cancel, `bytdbd` broken graceful shutdown, `pgwire` `WaitGroup` race, extended-protocol batch atomicity, `stdlib` wrong-key bypass, and OCC counter resurrection |
+| **2** | Remote process kills, panics & DoS/OOM bombs | `NP-10`–`NP-19` (10) | M–L | Closes fatal stack overflows (`EXPLAIN`, `DEFAULT`), 400-byte `4^N`/`2^N` AST/parser hangs, 30-byte `numeric`/`bit`/`jsonb`/`repeat`/`lpad` OOM & panic bombs, 12-byte 2.6 MiB wire `Bind` DoS, 8 unchecked type-assertion panics, and uninterruptible O(N²) loops |
+| **3** | Silent wrong results, txn & isolation correctness | `NP-20`–`NP-29` (10) | L | Fixes `ALTER TABLE IF EXISTS` / `nextval` read-only bypasses, ambiguous inner columns resolving outward, cross-type numeric hash-join/DISTINCT misses, `ADD CHECK` untyped backfill, `HAVING` stripping `FILTER`/`ORDER BY`, `SELECT DISTINCT` dropping `NULLS FIRST/LAST`, calendar-month window corruption, `ON CONFLICT` coercion misses, forward-scan SERIALIZABLE over-claiming, and bare-DB `txid`/advisory-lock races |
+| **4** | Wire, driver, replication & CLI hardening | `NP-30`–`NP-36` (7) | M–L | Hardens `pgwire` shutdown deadlines / `r.bad` / portal lifecycle / binary date-timestamp overflow, `stdlib` `ResetSession` & `±infinity` scanning, S3 retries & resumable `Restore`, `ListenUnix`, `bytdb` dollar-quotes & `.describe` |
+| **5** | Core engine & tuple hot-path performance | `NP-37`–`NP-41` (5) | M–L | Zero-decode/re-encode `rowFromIndexEntry`, eliminates `coerce`/`normalizeFloat` boxing, SIMD `scanEscaped`, skip unneeded PK decode + borrowed scan rows, lock-free descriptor cache, fixes O(N²) `FormatJSONB` |
+| **6** | SQL planner & executor performance | `NP-42`–`NP-47` (6) | L | Eliminates 44–94% of hash-join/`GROUP BY` allocs, O(N) sliding window frames & 1× `orderVals`, `foldCastPred` + `bytea`/`IS NULL` pushdown, pre-bound `*ExCol`, cached `zoneLocation`/`LIKE`/`tableChecks`, fixes `s.sdb` dropping `cat`/`parses`, `O(T²·I)` `pg_indexes`, and prepared point-select overhead |
+| **7** | Wire, driver, replication & CLI performance | `NP-48`–`NP-50` (3) | M | Eliminates `readBody` 3-alloc/728 B tax per frame, streaming wire `SELECT` (37.8 MB → ~64 KB on 100k-row scans), S3 `MaxIdleConnsPerHost: 16` + 4× less `Get` RAM churn, batched `.import` |
+| **8** | Verification, fuzzing & benchmark gates | Gate | M | Regression tests + `-race` + fuzz corpus + `sql/difftest` vs Postgres 17 + `benchstat` before/after |
+
+### Baseline: What Held Up Well (Excluded from Scope)
+
+- **Core storage/WAL & parse-cache immutability:** Copy-on-write AST discipline in `parseCache` (`maxCachedQueryLen = 8 KiB`), OCC retry reset in `DB.run`, `scanProbes` reverse key order, `inListSet` NULL handling, and `tuple` canonical encodings for `Interval`/`CIText`/`JSONB`/`Decimal` (single-type) all verified clean.
+- **Documented non-goals deliberately excluded:** Items settled in `docs/gotchas.md` and `ai_docs/todo/next-list.md` (e.g., `N-005` embedded `ErrTxConflict` raw return, `N-006`/`N-007` correlated subquery decorrelation/memo scope, `N-008` unindexed FK child scans, `N-010`/`N-011` multi-action `ALTER`, `N-045` typed-tree caching on prepared statements, `N-052` `round(int)` type, non-transactional DDL, `SET LOCAL` folding to session scope).
+- **Profiling caveat (`../btypedb` via `go.work`):** Local `go test` runs resolve `github.com/rohanthewiz/btypedb` to `../btypedb` via `go.work`. In our M1 Pro benchmark run, `btypedb` exhibited `dbState.copy` and `RWMutex` contention on `BenchmarkDLEngineGetParallel` (1,256 ns vs ~200 ns documented for `btypedb v0.11.0` in N-046). All performance findings below strictly target `bytdb`'s own profiled CPU/allocation hotspots, not `btypedb` internals.
+
+### Live Benchmark & `pprof` Baseline (Apple M1 Pro, `go1.26.1`)
+
+| Benchmark | Measured | B/op | allocs/op | Top `bytdb`-owned `pprof` hotspots |
+|---|---:|---:|---:|---|
+| `BenchmarkDLCountSum100k` | 16.1 ms | 9.61 MB | 299,874 | `decodeRowCols` (38.3% allocs, 35.2% CPU) + `tuple.decodeOne` (35.7% allocs — decodes unused PK `id`!) |
+| `BenchmarkDLGroupBy100k` | 29.1 ms | 20.87 MB | 747,407 | `aggScanGroups.func1` (44.5% cum allocs: `keyVals` + `hashKey` + `AppendUint64` per row) + `decodeRowCols` (34.8%) |
+| `BenchmarkDLStringAgg100k` | 46.1 ms | 41.99 MB | 1,037,361 | `aggScanGroups.func1` (45.6%) + `decodeRowCols` (33.4%) + `accum.collect` (14.7% buffering `[]aggItem`) |
+| `BenchmarkDLHashJoin` | 38.7 ms | 32.75 MB | 987,139 | `hashJoinKey` (44.7% cum allocs: `ks`, `int64→float64` `normalizeFloat`, `AppendUint64`, `string(kb)`) + `decodeRowCols` (25.0%) |
+| `BenchmarkDLIndexNLJoin` | 72.3 ms | 35.95 MB | 1,092,210 | `decodeRowCols`/`decodeOne` (46.3%) + `rowKey` (9.3%) + `coercePK` (8.6%) + `coerce` (5.2%) + forward-scan overrun decode |
+| `BenchmarkDLPointSelectPrepared` | 2.94 µs | 4,552 B | 74 | `prepareFrom` (20.1%) + `buildScope` (13.1%) + `planScanOrdered` (9.0%) + `Txn.table`/`descKey` (7.7%) + `conjuncts` (5.4%) + `newSubMemo` (4.8%) |
+| `BenchmarkDLCatalogAttributes200` | 172.8 µs | 86.9 KB | 6,260 | **`hashJoinKey` = 94.24% of ALL allocations** (47.9M / 50.8M objects) & 25.7% CPU |
+| `BenchmarkDLEngineGetParallel` | 1,256 ns | 671 B | 17 | `descKey` (28.6% allocs) + `decodeRowCols` (12.6%) + `coercePK`/`coerce` (12.5%) + `cacheMu.RLock` contention |
+| `BenchmarkDLWireScan100kText` | 51.4 ms | 37.78 MB | 799,867 | Full 100k-row `[][]any` materialization before first byte sent (`decodeOne` 54.3% + `sortOffsetProject` 13.5% + `decodeRowCols` 13.0%) + 34.8% CPU in TCP flush wait |
+
+---
+
+## Decisions Needed Before Starting
+
+| # | Question | Recommendation |
+|---|---|---|
+| **Q1** | `pgwire` `Execute` with `maxRows > 0` (`NP-30`): implement portal suspension or return `0A000`? | **Implement portal suspension** (store `res *sql.Result` + `cursor` on `portal`, emit `PortalSuspended` `'s'`). `bytdb` already materializes `res.Rows`, so this is ~60 lines and unblocks JDBC `setFetchSize` / asyncpg / psycopg3 cursors without double-execution. (Rejecting with `0A000` is the smaller S-sized alternative if preferred.) |
+| **Q2** | `stdlib` `ResetSession` (`NP-33`): reset all session state (`SET`, advisory locks, `lastval`/`currval`) when a pooled connection is reused? | **Yes.** Add a fast `Session.Reset()` (no-op fast path when nothing was set, otherwise matching `DISCARD ALL`). Leaving `default_transaction_read_only`, `statement_timeout`, or advisory locks across pool borrows violates `database/sql` expectations. |
+| **Q3** | `stdlib` `convert()` for `±infinity` `date`/`timestamp` (`NP-33`): return `"infinity"`/`"-infinity"` string or return a scan error? | **Return `"infinity"` / `"-infinity"` string.** Matches `lib/pq` / `pgx` text fallback: scanning into `string` or custom `sql.Scanner` succeeds cleanly, while scanning into `time.Time` fails loudly instead of silently producing year `5881580`. |
+| **Q4** | `IS [NOT] DISTINCT FROM` & `[NOT] BETWEEN [SYMMETRIC]` (`NP-11`): dedicated AST nodes vs capping total parser AST nodes only? | **Dedicated AST nodes** (`ExDistinct`, `ExBetween`) plus a total parser AST node budget as defense-in-depth. Dedicated nodes fix both the `4^N` DAG DoS and volatile `nextval()` 2×–4× double-evaluation cleanly. |
+| **Q5** | Wire streaming `SELECT` (`NP-49`): add an internal streaming callback (`ExecSelectStream`) for non-sorting/non-window/non-aggregate `SELECT`s? | **Yes, in Phase 7.** Keeps `Exec` returning `*Result` unchanged for embedded callers while cutting 100k-row wire scan peak memory from 37.8 MB to ~64 KB and overlapping DB scan with TCP I/O. |
+
+---
+
+## Phase 1 — Critical Crashes, Deadlocks, Data Loss & Security
+
+Fix first. Every item here is an active data-corruption, permanent-hang, silent-data-loss, or security bug.
+
+### NP-01 · `tuple.scanDecimal` rejects valid `MaxScale` (16383) decimals with odd digit counts — permanent row corruption · **S**
+- **Where:** `tuple/tuple.go:311-318, 441-445`
+- **Mechanism:** `decimal.Parse("1e-16383")` is valid (`scale == 16383`). `appendDecimal` encodes its 1-digit mantissa `"1"` as one padded base-100 pair (`10`) with `exp = -16382`; `Insert` succeeds and commits. On read or skip, `scanDecimal` checks `own := 2*len(sc.pairs) - sc.exp > decimal.MaxScale` (`2*1 - (-16382) = 16384 > 16383`) and permanently fails `Get`, `Scan`, `ScanWith` (even with `Cols` skipping the column!), `Update`, indexed `Delete`, and `CreateIndex` with `"tuple: decimal element out of range"`.
+- **Repro:** `e.Insert("t", 1, decimal.MustParse("1e-16383"))` → succeeds; next `e.Get("t", 1)` or `e.Scan("t")` fails forever.
+- **Fix:** Compute exact significant digit count in `scanDecimal`:
+  ```go
+  nd := 2 * len(sc.pairs)
+  if len(sc.pairs) > 0 && ((sc.pairs[len(sc.pairs)-1]^sc.inv)-1)%10 == 0 {
+      nd--
+  }
+  if own := nd - sc.exp; sc.exp > decimal.MaxIntDigits || own > decimal.MaxScale { ... }
+  ```
+
+### NP-02 · Unreachable `errSeqReset` branch in `counterAlloc.reserveLocked` resurrects reset/dropped identity counters in OCC mode · **S**
+- **Where:** `seqalloc.go:245-282`; `identity.go:294-306`
+- **Mechanism:** Line 249 checks `if raw, ok := tx.Get(key); !ok && owner != nil`, making `else if a.existed { return errSeqReset }` (line 265) **completely dead** for every identity column (which passes non-nil `identityOwner`). When `TRUNCATE t RESTART IDENTITY` commits and deletes the counter key, any concurrent draw before `flushSeqInvalidations()` hits `!ok && owner != nil`, sees table `t` still exists, skips `errSeqReset`, and writes the old watermark + 32 back to KV — erasing `RESTART IDENTITY`. Likewise, `identityOwner` only checks table existence, not column existence, resurrecting an orphaned counter key after `DROP COLUMN`.
+- **Fix:** Check `if !ok` first: if `a.existed { return errSeqReset }`, then run `if owner != nil`. Pass `colID` into `identityOwner(e, desc, c.ID)` to also verify `ord := d.colOrdinalByID(colID); ord >= 0 && d.Columns[ord].Identity`.
+
+### NP-03 · Permanent deadlock & goroutine leak in `replicate.assemble()` on context cancellation · **S**
+- **Where:** `replicate/restore.go:309-348`
+- **Mechanism:** When `ctx` cancels while the dispatcher is waiting at `select { case slots <- struct{}{}: case <-ctx.Done(): }`, the dispatcher sends `results[i] <- fetched{err: ctx.Err()}` and **returns without pushing to `slots`**. The writer receives `f := <-results[i]` (line 342) and unconditionally executes `<-slots` (line 343). If `ctx` was already canceled at `i == 0` (or earlier chunks already drained `slots`), `<-slots` **blocks forever**! Additionally, early returns never wait for in-flight fetch goroutines (up to 6 × 8 MiB buffers).
+- **Fix:** Track whether a slot was acquired on `fetched` (or release `<-slots` only inside a worker `defer` / pair slot release with `if f.acquired { <-slots }`), and wait on a `sync.WaitGroup` in `defer` after `cancel()` so no background `store.Get` goroutines outlive `assemble()`.
+
+### NP-04 · Silent data loss on `btypedb.ErrEpochChanged` during `Replicator.ShipNow()` and `Close()` final flush · **S**
+- **Where:** `replicate/replicator.go:250-255, 303-316, 340-346`
+- **Mechanism:** When compaction flips the log epoch between `LogState()` and `ReadLogRange()`, `shipLocked` returns `nil` ("next ship rolls the generation"). `ShipNow` clears `LastError` and stamps `LastShipTime = now` even though zero bytes shipped. During `Close()`'s final flush (`Run` line 251), there *is* no next tick — `Close()` returns `nil` and silently drops all uncommitted-to-S3 writes.
+- **Fix:** On `errors.Is(err, btypedb.ErrEpochChanged)`, loop back to re-read `LogState()` and roll the generation inside the same `shipLocked` call (bounded to e.g. 3 consecutive epoch flips before returning an error).
+
+### NP-05 · `pruneListed` deletes `.wlog` chunks before `manifest.json` and trusts presence of broken manifests · **S**
+- **Where:** `replicate/replicator.go:532-568`
+- **Mechanism:** Lexicographic S3 listing puts `0000...wlog` before `manifest.json`. `pruneListed` deletes all chunks first and `manifest.json` last; a mid-prune failure leaves a zombie manifested generation with missing chunks. Worse, `newestManifested` only checks whether `manifest.json` is present in `byGen[g]`, not whether `g` has a contiguous chunk chain — so a broken newer generation causes pruning to delete the only intact older generation, leaving the replica permanently unrestorable (`ErrIncompleteReplica`).
+- **Fix:** Delete `manifest.json` **first** before deleting any `.wlog` chunk of a pruned generation. Protect the newest generation that has *both* a manifest *and* a valid `contiguousChain(byGen[g])` (and verify against its manifest size if it is the sole candidate).
+
+### NP-06 · `bytdbd` graceful shutdown exits and closes replicator & engine while `srv.Shutdown` is still draining active queries · **S**
+- **Where:** `pgwire/cmd/bytdbd/main.go:226, 237, 315-365`
+- **Mechanism:** On `SIGTERM`/`SIGINT`, the signal goroutine calls `srv.Shutdown(ctx)`, which immediately closes the listener (`ln.Close()`). That unblocks `srv.ListenAndServe(*addr)` in `main()`, which returns `nil` and **immediately runs `defer repl.Close()` and `defer e.Close()` without waiting for `srv.Shutdown(ctx)` to finish draining active connections**. Also leaks `unixLn` if TCP fails to bind, and `metricsSrv.Close()` does not wait for in-flight `/metrics`/`/healthz` handlers touching `e`.
+- **Fix:** Coordinate shutdown completion via a `shutdownDone` channel (or run `ListenAndServe` in a goroutine and drive shutdown in `main()`), enforcing strict order: (1) `srv.Shutdown(ctx)` (all PG queries drained), (2) `metricsSrv.Shutdown(ctx)`, (3) `repl.Close()` (final flush sees every committed write), (4) `e.Close()`. Ensure startup failure closes `unixLn`.
+
+### NP-07 · `pgwire.Server.Serve` vs `Shutdown` `sync.WaitGroup` race & post-close connection execution · **S**
+- **Where:** `pgwire/pgwire.go:465-500, 534-570`
+- **Mechanism:** `Serve` neither checks `s.closed` inside `s.mu.Lock()` after `Accept()` nor calls `s.wg.Add(1)` while holding `s.mu`. A connection accepted right before `ln.Close()` can race `s.wg.Wait()` in `Shutdown` (causing a `sync.WaitGroup` panic or running `c.run()` against an already-closed `Engine` after `Shutdown` returns `nil`).
+- **Fix:** Inside `s.mu.Lock()` in `Serve`: check `if s.closed { s.mu.Unlock(); nc.Close(); return nil }` and call `s.wg.Add(1)` before `s.mu.Unlock()`.
+
+### NP-08 · `stdlib` allows opening an already-open encrypted database with the WRONG encryption key · **S**
+- **Where:** `stdlib/stdlib.go:296, 306, 480-490`
+- **Mechanism:** `ParseDSN` sets `"encryption_key=set"` in `cfg.signature` for every encrypted DSN. A second `sql.Open` on the same path with a different/wrong key matches `sh.signature == cfg.signature`, increments `sh.refs`, and receives full decrypted access to the open engine.
+- **Fix:** Store `keyHash [32]byte` (SHA-256 of the 32-byte key) + `hasKey bool` on `Config` and `shared` (never printed in logs/errors) and verify equality with `subtle.ConstantTimeCompare` in `acquire()`.
+
+### NP-09 · `pgwire` `moreBeforeSync()` breaks extended-protocol batch atomicity on TCP/`4 KiB` buffer boundaries and breaks OCC retries on `Execute`+`Close`+`Sync` · **M**
+- **Where:** `pgwire/conn.go:765-774, 1018-1020`
+- **Mechanism:** `moreBeforeSync()` checks `c.r.Buffered() == 0` (on a 4 KiB `bufio.Reader`) and `b[0] != msgSync && b[0] != msgFlush`.
+  1. A multi-statement `pgx.Batch` with a `> 4 KiB` parameter or a TCP packet boundary after `Execute 1` sees `Buffered() == 0` → statement 1 commits in autocommit even if statement 2 fails before `Sync`.
+  2. `Flush` (`'H'`) does not end an implicit transaction in Postgres protocol 3.0, yet `b[0] != msgFlush` breaks atomicity mid-pipeline.
+  3. Drivers pipelining `[Parse][Bind][Execute][Close][Sync]` for a *single* statement see `b[0] == msgClose` → spuriously opens an implicit transaction, disabling OCC autocommit conflict retries!
+- **Fix:** Invert the sense of peeking so it is a *safe optimization*, never a correctness gate: default extended `Execute` to an implicit transaction (committed/rolled back at `Sync`) **unless** `c.r.Buffered() > 0` proves the remaining pipeline before `Sync` contains only non-executing messages (`msgSync`, or `msgClose` followed by `msgSync`) and no prior `Execute` already armed an implicit transaction.
+
+---
+
+## Phase 2 — Remote Process Kills, Panics & DoS/OOM Bombs
+
+Defenses against tiny malicious or accidental inputs that terminate the server or bypass admission controls.
+
+### NP-10 · Unbounded parser recursion → fatal Go stack overflow (`EXPLAIN`, `DEFAULT`) · **S**
+- **Where:** `sql/parser.go:666-723` (`explainStmt`), `sql/parser.go:1304-1315` (`defaultLiteral`)
+- **Mechanism:** `explainStmt()` recurses into `p.statement()` without `p.enter()`/`p.leave()`; `defaultLiteral()` recurses on `(` without `p.enter()`/`p.leave()`. Repeating `EXPLAIN` or `DEFAULT ((((...` crashes the process with an unrecoverable Go stack overflow.
+- **Fix:** Guard `explainStmt` (or reject nested `EXPLAIN`, matching Postgres) and `defaultLiteral` (iterative paren counter or `p.enter()`/`p.leave()`).
+
+### NP-11 · Exponential AST DAG blowup (`4^N` / `2^N`) in ~400 bytes of SQL + volatile double-evaluation · **M**
+- **Where:** `sql/parser.go:4539-4581` (`betweenTail`), `5973-5992` (`isDistinct`), `5914-5943` (`rowInTail`); `sql/typecheck.go:2412-2414` (`citextRewrite` `translate`)
+- **Mechanism:** Chaining `1 BETWEEN SYMMETRIC 1 AND 2` 15 times (~400 B, depth ~45 ≪ 1000) embeds `e` 4× per step → `4^15 = 1.07 billion` logical AST paths; chaining `IS DISTINCT FROM` 35 times yields `2^35` paths; `rowInTail` duplicates `row` K× per nesting level; `citextRewrite` duplicates `translate` args 2× per level. Downstream recursive passes (`bindExpr`, `typer`, `evalEx`, `walkExpr`) traverse every path independently, hanging CPU/OOM — and `nextval('s') BETWEEN 1 AND 10` draws from the sequence 2×–4× per row.
+- **Fix:** Introduce dedicated `ExBetween` and `ExDistinct` AST nodes (evaluated once per operand; see Q4), implement `translate~ci` directly in `funcs.go`, and enforce a per-statement AST node budget in the parser/typer (rejecting with `54001 statement too complex`).
+
+### NP-12 · Exponential `O(2^N)` parser backtracking & leaked synthetic CTEs in `sqlFuncForm` · **S**
+- **Where:** `sql/parser.go:6118-6199`
+- **Mechanism:** `position(...)`, `substring(...)`, and `overlay(...)` parse arg 1 and then rewind `p.i = save` on comma-form calls without rewinding `p.ctes`/`p.nDerived`, causing `funcCall` to re-parse arg 1 a second time. Nesting `substring(substring(...))` 30 deep (~400 B) takes `2^30` parses; a derived table inside arg 1 leaks duplicate `*derived*` CTEs into `Select.With`.
+- **Fix:** Parse the first argument once inside `funcCall` (or return the parsed first `Expr` from `sqlFuncForm` on fallback) and dispatch on the next token (`,`/`)` vs `from`/`for`/`in`/`placing`).
+
+### NP-13 · `Decimal` `int32` wraparound panics, `::numeric(1e9, 1e9)` OOM, and `uint16` scale corruption · **S**
+- **Where:** `decimal/decimal.go:223-228, 296-301, 1150-1232, 1281-1293, 1470-1587`; `sql/parser.go:1712-1746`; `numeric.go:84-88`
+- **Mechanism:**
+  1. `Decimal.Round(math.MinInt32)` / `Trunc` computes `int32(d.scale - scale)` → negative index into `pow10u64`/`pow10Table` → panic.
+  2. `numericMods()` skips upper bounds on `(p, s)`, so `SELECT 1::numeric(1000000000, 1000000000)` calls `pow10(1e9)` → instant OOM; `FromInt64(1).Round(70000)` silently truncates `uint16(70000)` in `tuple.go:322`.
+  3. `FromMantissa`/`FromMantissaU64` call `pow10(-own)` *before* checking `exp > MaxIntDigits` or `scale <= MaxScale`.
+  4. `decimal.New(nil, 0)` panics; `coerceNumeric` accepts unbounded `*big.Int`s that commit undecodable rows.
+- **Fix:** Enforce `1 <= prec <= decimal.MaxPrecision` (1000) and `-1000 <= scale <= 1000` in `numericMods()` and `castToNumeric`. In `rescale`/`FitTypmod`: use `int64` subtraction, clamp positive `scale` to `MaxScale`, short-circuit to `0` when `-int64(scale) > int64(d.IntDigits())`, guard `pow10(n < 0)`. Validate bounds *before* `pow10` in `FromMantissa*`, handle `nil` in `New`, and check `IntDigits() <= MaxIntDigits` in `coerceNumeric`.
+
+### NP-14 · `BitsShift` panic on `math.MinInt64`, `IntToBits` panic on `n < 0`, and `::bit(1e10)` OOM bomb · **S**
+- **Where:** `bits.go:104-140, 201-213`; `sql/parser.go:1857-1871`; `ddl.go:129`
+- **Mechanism:** `BitsShift(a, math.MinInt64, true)` negates `MinInt64` back to `MinInt64` → negative slice index panic (`SELECT B'1010' << (-9223372036854775808)`). `IntToBits(v, -1)` panics in `b.Grow(-1)`. `bitLength()` / `FitBits` / `IntToBits` have no upper bound (`SELECT '1'::bit(10000000000)` allocates 10 GB).
+- **Fix:** In `BitsShift`, check `if n <= -l || n >= l` *before* negating `n`. Return `""` in `IntToBits` for `n <= 0`. Enforce a maximum bit length (e.g. `maxBitLen = 1 << 20` or configurable cap) in `bitLength`, `validMaxLen`, `FitBits`, and `IntToBits`.
+
+### NP-15 · JSONB `big.Rat` OOM, ISO 8601 interval `O(N^2)` DoS, & `FailingRowDetail` bytea amplification · **S**
+- **Where:** `sql/jsonb_ops.go:37-50, 466-476`; `interval/parse.go:1172-1208`; `detail.go:115-138`
+- **Mechanism:**
+  1. `SELECT '1e9999999999' @> '1'` passes raw strings into `jsonbEqual`, which calls `new(big.Rat).SetString(...)` → materializes `10^(10^10)` → instant OOM.
+  2. `interval.Parse("P" + strings.Repeat("1D", 100_000))` runs `strings.ToLower(s[i:])` on the entire remaining tail per field in `strtodPrefix` → ~10 GB allocations.
+  3. `FailingRowDetail` runs full `hex.EncodeToString` / `FormatJSONB` on a 100 MB `bytea` before truncating to 64 bytes.
+- **Fix:** Replace `big.Rat.SetString` in `jsonbEqual` with `jsonb.Doc.Key()` / `decimal.Parse` (or normalized scientific-string compare, zero `big.Int` allocs). Inspect only `s[i:min(len(s), i+8)]` in `strtodPrefix`. Pre-slice `[]byte` to `min(len(x), detailFieldMax/2+1)` in `FailingRowDetail`.
+
+### NP-16 · String memory bombs & `repeat()` `int64` overflow panic · **S**
+- **Where:** `sql/funcs.go:591-617, 938, 1024-1027`; `sql/format.go:44, 183-271`; `sql/regexp_funcs.go:596-610`
+- **Mechanism:**
+  1. `repeat('ab', 4611686018427387904)`: `int64(len(s))*n` overflows to `MinInt64 <= 1<<28`, bypassing the cap and panicking in `strings.Repeat`.
+  2. `lpad('a', 10000000000)` allocates 40 GB `[]rune`; `format(repeat('%1$s', 1e5), repeat('a', 1e5))`, `replace`, and `regexp_replace` have no cumulative output cap.
+- **Fix:** Check `len(s) > 0 && n > maxStringBytes/int64(len(s))` in `repeat`; enforce a shared `maxStringBytes` cumulative output cap in `lpad`/`rpad`, `format`, `replace` (pre-checking count), and `regexp_replace`.
+
+### NP-17 · Runtime panics via unsound `unifyTypes` + unchecked type assertions, & `NormalizeValue` typed-nil panic · **M**
+- **Where:** `sql/typecheck.go:2138-2152`; `sql/funcs.go:1265, 1276, 1296, 1310, 1315, 1318, 1321, 1345`; `embed_api.go:45-66`
+- **Mechanism:**
+  1. `unifyTypes` picks the first concrete branch of `CASE`/`COALESCE`/`GREATEST`/`LEAST` without validating compatibility or inserting casts. `SELECT justify_days(COALESCE(NULL::interval, 'x'::text))` passes typecheck as `TInterval`, evaluates to `"x"`, and panics on `a[0].(bytdb.Interval)` (same for `cash_words`, `get_bit`, `set_bit`, `bit_count`, `justify_hours`, `justify_interval`, `make_interval`). Also `CASE WHEN cond THEN DATE ... ELSE TIMESTAMP ... END` leaks raw microseconds into a `TDate` column.
+  2. `NormalizeValue` checks `case driver.Valuer:` before `reflect.Pointer` nil check: passing `(*sql.NullString)(nil)` panics on `x.Value()`. Also unbounded recursion on cyclic pointers causes stack overflow.
+- **Fix:** Make `unifyTypes` validate branch compatibility (rejecting incompatible types as Postgres does) and insert casts for compatible widening (`date→timestamp`, `int→numeric→float`, `citext→text`). Convert all 8 unchecked assertions in `funcs.go` to comma-ok error checks. In `NormalizeValue`, check nil pointer before `driver.Valuer` and cap indirection depth.
+
+### NP-18 · `pgwire` 2.6 MiB alloc per 12-byte `Bind`, `decodeNumericBinary` `O(N^2)` DoS, & `appendNumericBinary` `int16` overflow · **S**
+- **Where:** `pgwire/conn.go:782-786, 856-869`; `pgwire/numeric.go:78-156, 169-242`
+- **Mechanism:**
+  1. `bind()` and `parse()` allocate slices from wire `u16` counts *before* checking `len(r.b)` → 12-byte frame triggers ~2.6 MiB of heap allocs.
+  2. `decodeNumericBinary` runs an `O(ndigits²)` `big.Int` loop (up to 32,767 iterations) *before* checking `places` range bounds.
+  3. `appendNumericBinary` casts `uint16(int16(ngroups))` on valid `Decimal`s with `32769` groups (`10^131071 + 0.0001`), writing `-32767` onto the wire.
+- **Fix:** Validate counts against remaining `len(r.b)` before `make()` in `parse`/`bind`. Check `places`/weight bounds *before* building `coef` in `decodeNumericBinary`, add an `int64` fast path for `ndigits <= 4`, and use sub-quadratic `SetString` for large `ndigits`. Range-check `ngroups` and `weight` in `appendNumericBinary`.
+
+### NP-19 · Missing `ctx.Err()` cancellation & `rowBudget`/`backfillLimit` enforcement · **M**
+- **Where:** `sql/join.go:727-731, 961-963, 1003-1007`; `sql/window.go:617-637, 1704-1751`; `sql/exec.go:1327-1449, 1589-1670, 1747-1787, 2149-2204, 2299-2320`; `sql/agg.go:173, 389`; `sql/fk.go:108-112, 205-256`; `sql/expr.go:2212-2236`; `index.go:74-150`; `fk.go:24-36, 148-212`
+- **Mechanism:**
+  - **Cancellation blind spots:** Virtual-table joins (`WITH a, b ... CROSS JOIN`), skewed hash-join buckets, sliding/`EXCLUDE` window frames, bulk `INSERT`/`UPDATE`/`DELETE`/FK cascades, `VACUUM (VERIFY)`, and `dedupRows` never poll `ctx.Err()`, allowing runaway queries to bypass `statement_timeout` and `CancelRequest` (and hold the global writer lock in single-writer mode).
+  - **Memory-guard blind spots:** `agg.go` checks `budget.check` per group independently (50k groups × 500 items = 25M items with zero checks); `CreateIndexSpec` ignores `backfillLimit` and holds full `row.Vals` for every row; `AddForeignKey` ignores `CheckMemory`/`backfillLimit`; plain `DELETE`, `fkAfterDelete`, `execUpdate` (`sets`), and `runScalarSub` (`DISTINCT OFFSET`) omit budget checks.
+- **Fix:** Poll `ctx.Err()` every 1024 iterations across those loops; track a statement-wide `totalHeld` (and byte budget for `string_agg`/`array_agg`) across groups in `aggQuery`; enforce `backfillLimit` + periodic `CheckMemory` in `CreateIndexSpec`/`AddForeignKey` (and drop `row.Vals` from `CreateIndexSpec.entries`); only retain tables with non-`CASCADE` FKs in `fkAfterDelete` (key columns only); charge `runScalarSub` `seen` and `DELETE` `pks`/`outs` against `budget`.
+
+---
+
+## Phase 3 — Silent Wrong Results, Transaction & Isolation Correctness
+
+### NP-20 · `*AlterIfExists` & sequence-writing `SELECT` bypass read-only/DDL guards; `BEGIN` inside implicit txn ignores `s.aborted`/modes · **S**
+- **Where:** `sql/session.go:340-411, 943-967`; `sql/sql.go:1227-1250`
+- **Mechanism:**
+  1. `isDDL` omits `*AlterIfExists` → `ALTER TABLE IF EXISTS` runs and commits DDL inside `BEGIN ... ROLLBACK` (under OCC) and inside `READ ONLY` transactions!
+  2. `isWrite` returns `false` for `*Select` even when `selectWritesSequences(s)` is true → `SELECT nextval('s')` mutates sequences under `default_transaction_read_only = on` and `BEGIN; SET TRANSACTION READ ONLY;`.
+  3. Inside an implicit transaction, `BEGIN` clears `s.implicit = false` and returns `nil` even if `s.aborted == true` (wedging the connection instead of `25P02`) or if `BEGIN READ ONLY` / `SERIALIZABLE` was requested.
+- **Fix:** Unwrap `*AlterIfExists` in `isDDL`/`isWrite`; return `selectWritesSequences(s)` for `*Select` in `isWrite`; check `if s.aborted` before clearing `s.implicit` and honor/validate `tc.ReadOnly`/`tc.Isolation`.
+
+### NP-21 · `lookupVal`, `decorrelate`, `decorrelateSelect`, and `corrTemplate` ignore `scope.claims(c)` · **S**
+- **Where:** `sql/expr.go:123-141, 2443-2477`; `sql/corrsub.go:210-247`; `sql/subselect.go:241-284`
+- **Mechanism:** When an inner subquery column is ambiguous (`u JOIN v` both having `x`), `e.sc.resolve(c)` returns an error, but none of these four functions check `e.sc.claims(c)` before climbing to the outer scope — silently evaluating `outer_t.x` instead of raising `"column reference \"x\" is ambiguous"`.
+- **Fix:** Stop outward resolution and return `err` whenever `e.sc.claims(c)` is true (matching `scope.resolveIn` at `join.go:204-217`).
+
+### NP-22 · Cross-type numeric mismatch in `hashJoinKey` & `hashKey` causes silent missed joins and duplicate `DISTINCT`/`GROUP BY` rows · **M**
+- **Where:** `sql/join.go:548-587`; `sql/hashkey.go:57-101`; `sql/typecheck.go:2062-2152`
+- **Mechanism:** `CASE`/`COALESCE` branches mix runtime Go types (`int64`, `Decimal`, `float64`) under one declared type (`TNumeric` or `TFloat`) because `coerceTo` only converts `tyUnknown`. `hashJoinKey` folds `int64→float64` (`tagFloat`) while leaving `Decimal` as `tagDecimal` → silent missed join matches (`WITH a AS (SELECT CASE WHEN i=1 THEN 1 ELSE 1.5 END k ...) JOIN (SELECT 1.0 k)` returns 0 rows!). `hashNorm` fails to reconcile non-integral `Decimal("1.5")` vs `float64(1.5)` → `SELECT DISTINCT` returns 2 rows for `1.5`.
+- **Fix:** In `typecheck.go` (`caseExpr`, `coalesce`, `greatest`/`least`), wrap narrower branches in explicit `ExCast`s to the unified type (matching Postgres). As defense-in-depth (and for `NP-44`), fold `Decimal` via `d.Float64()` (and `nanKey` for NaN) in `hashJoinKey` — bucket collisions are safely re-verified by `ON`/`WHERE`.
+
+### NP-23 · Constraint & `ON CONFLICT` coercion ordering bugs (`ADD CHECK`, `CHECK`, `ON CONFLICT`) · **M**
+- **Where:** `sql/check.go:62-70, 183-226`; `sql/exec.go:1348-1350, 1399-1416, 1620-1636`; `sql/upsert.go:180-212, 294-305`
+- **Mechanism:**
+  1. `ALTER TABLE ... ADD CHECK` (`execAddConstraint`) calls `validateCheckExpr`, which discards `typeRowExpr`'s typed AST, then evaluates the raw untyped expression on existing rows (`d >= '2020-01-01'` fails; `ts::date` compares raw microseconds; `m1 / m2` does integer division).
+  2. `CHECK` on non-identity `INSERT`/`UPDATE`/`DO UPDATE` evaluates *before* engine column coercion (`NUMERIC(5,2)` rounding, `VARCHAR(n)` trimming, `INTERVAL` typmod), letting `1.004` pass `CHECK (n = 1.004)` and commit `1.00` (failing `VACUUM (VERIFY)`!).
+  3. `ON CONFLICT` probes pre-coercion values and compares `CIText` vs `string` case-sensitively (`exec.go:483`), so `INSERT INTO t VALUES (2, upper('abc')) ON CONFLICT (u) DO NOTHING` misses the conflict and fails with a duplicate-key error (same for `NUMERIC(5,2)` `1.004` vs `1.00` and `VARCHAR(3)` `'abc   '` vs `'abc'`).
+- **Fix:** Return the typed `Expr` from `validateCheckExpr` and evaluate it in `execAddConstraint`. Expose/apply full column coercion (`bytdb.CoerceRow`) prior to `up.conflict`, and evaluate `checkRow` on `stored.Vals` uniformly after `InsertReturning`/`UpdateReturning` (relying on txn rollback on error, matching the existing `drawsIdentity` path and eliminating temporary row clones).
+
+### NP-24 · Three silent wrong-result SQL bugs: `HAVING` stripping `FILTER`/`ORDER BY`/`Sep`, `DISTINCT` dropping `NULLS FIRST/LAST`, and calendar-month window corruption · **S**
+- **Where:** `sql/parser.go:4149-4157`; `sql/exec.go:1991-2029`; `sql/window.go:1722-1735`
+- **Mechanism:**
+  1. `simpleItem` converts `*ExAgg` to legacy `SelectItem` checking `n.Arg == nil && !n.Distinct` instead of `n.plainAgg()`, silently stripping `FILTER (WHERE ...)`, `ORDER BY`, and `string_agg` `Sep` in `HAVING`!
+  2. `resolveQualifiedOrder` in `SELECT DISTINCT` rewrites qualified `ORDER BY t.x ASC NULLS FIRST` into a positional `OrderItem` without copying `Nulls: o.Nulls`.
+  3. `assignAggFrame`'s `UNBOUNDED PRECEDING` fast path assumes `hi` never decreases, which is false for `TIMESTAMP` with calendar-month `INTERVAL` `RANGE` offsets (`2024-03-30 12:00 - 1 mon` = `Feb 29 12:00` > `2024-03-31 00:00 - 1 mon` = `Feb 29 00:00`), leaking out-of-frame rows into the aggregate.
+- **Fix:** Use `n.plainAgg()` in `simpleItem`; copy `Nulls: o.Nulls` in `resolveQualifiedOrder`; in `assignAggFrame` reset `acc = newAcc(); done = 0` whenever `hi < done`.
+
+### NP-25 · Type/expression wrong results & integer overflows (`IN`/`ANY`/`CASE` typing, casts, `substring`/`overlay`, `citext` `string_agg` sep) · **M**
+- **Where:** `sql/typecheck.go:1952-1960, 1998-2025, 2083-2093`; `sql/expr.go:1377-1393, 1517-1521, 1910`; `sql/funcs.go:436, 521-532, 864, 1410`; `sql/parser.go:3692-3701`; `sql/agg.go:369-375`
+- **Mechanism:**
+  1. `typer.in` discards `nl` from `cmpPair` (`d IN (TIMESTAMP ...)` compares days to micros → FALSE); `typer.anyAll` and `typer.caseExpr` miss `date→timestamp` casts and `tyUnknown` LHS coercion.
+  2. `::bool` (`castVal` → `coerceLit`) passes arbitrary non-strings (`1.5`, `now()`, `jsonb`) straight through as `TBool`. `castValFrom` allows casting `date`/`timestamp` to `numeric`/`money`/`bit`, leaking raw epoch integers.
+  3. `from + n` overflows signed `int64` in `substring` (`substring('abc', 1, MaxInt64)` → `""`) and `overlay`; `intArg` truncates `float64` without range check and rejects `Decimal`; `to_timestamp(1e20)` overflows `int64`; `setval(..., MaxInt64)` wraps to `MinInt64`; `signedInt` rejects `MinInt64` in sequence DDL; `accum.collect` rejects `bytdb.CIText` delimiter in `string_agg` despite `aggArgCheck` permitting it.
+- **Fix:** Unify operand types cleanly in `typer.in`/`anyAll`/`caseExpr`; whitelist `::bool` and temporal target casts in `castVal`/`castValFrom`; use overflow-safe arithmetic in `substring`/`overlay`/`to_timestamp`/`setval`/`signedInt`; handle `Decimal` in `intArg` and `bytdb.CIText` in `accum.collect`.
+
+### NP-26 · Engine identity, read-only `Txn`, closed `Txn`, & OCC same-txn restart correctness · **M**
+- **Where:** `dml.go:128-135, 237-255, 354, 434-447`; `identity.go:56-100, 416-428`; `seq.go:116-283`; `seqobj.go:276-392`; `txn.go:724-745`
+- **Mechanism:**
+  1. `fillIdentity` bumps explicit counters *before* `coerceRow`/`enforceIntWidth`/uniqueness checks: one failed `Insert("t", 100000, "x")` into a `smallint` identity column bumps the counter to `100001`, permanently bricking future auto-draws (same for `MaxInt64` on `bigint`).
+  2. `updateRow` lacks `if !tx.Writable()`, so a read-only `Txn.Update` durably advances identity counters in OCC mode before failing; read-only `Update`/`Delete` on missing rows return `(false, nil)`.
+  3. All 7 sequence methods on `Txn` omit `t.open()` (`t.done`) checks, allowing mutations or returning bogus `"relation does not exist"` / `(0, false, nil)` on closed transactions.
+  4. Same-txn `Truncate(..., true)` or `RestartIdentity` followed by `Insert` in OCC mode draws from the stale allocator before commit-time invalidation, causing later PK collisions.
+- **Fix:** Defer explicit identity bumps in `insertRow` until after `coerceRow` and uniqueness probes pass (matching `updateRow`); guard `updateRow`/`deleteRow` with `!tx.Writable()`; add `t.open()`/`t.done` checks to all 7 `Txn` sequence methods; route same-txn post-restart/truncate draws through `t.ids` before flushing on commit.
+
+### NP-27 · Forward bounded scans omit `ScanOptions.To` → SERIALIZABLE false conflicts (`40001`) and wasted overrun-row decodes · **S**
+- **Where:** `sql/exec.go:102-106`; `dml.go:494-527`; `index.go:317-347`; `txn.go:873-891`
+- **Mechanism:** `scanPlanOne` only populates `opts.To, opts.ToIncl = p.revEnd()` when `p.reverse == true`. Every forward bounded scan (`WHERE user_id = 1`, `WHERE id >= 10 AND id < 20`) passes `To: nil`, causing `scanRows`/`scanIndexRows` to call `markReadRange(v, start, END_OF_TABLE/INDEX)` — falsely conflicting concurrent `SERIALIZABLE` writes to completely disjoint keys (`user_id = 999999`)! It also forces every forward secondary-index probe (including every outer row of `BenchmarkDLIndexNLJoin`) to fetch and decode one extra non-matching row past the upper bound before `stopped()` rejects it.
+- **Fix:** Add `toIncl bool` handling to `scanRows`/`scanIndexRows` (matching `scanRowsRev`/`scanIndexRowsRev`: `if toIncl { end = string(tuple.PrefixEnd([]byte(end))) }`) and set `opts.To, opts.ToIncl = p.revEnd()` on forward scans whenever `len(p.stops) > 0` (keeping `stopped()` only if needed or removing redundant forward overrun).
+
+### NP-28 · Data race on `sessState.txidTx`/`txid` and cross-goroutine `pg_advisory_xact_lock` corruption on bare `*sql.DB` · **S**
+- **Where:** `sql/sessinfo.go:35-54, 184-189, 229-231, 432-442`; `sql/sql.go:569-572, 844-848`
+- **Mechanism:** Concurrent goroutines calling `db.Exec` on a bare `*sql.DB` share one `d.ss`. `txid_current()` reads/writes `ss.txidTx`/`ss.txid` unsynchronized (Go `-race` violation). `endXact()` does `Load() > 0` then `Store(0)` then `releaseOwner(d.ss, false, true)` — an unrelated goroutine finishing an autocommit query drops another goroutine's active xact advisory lock, or clobbers `xactHeld` to `0` and leaks the lock forever.
+- **Fix:** Give each autocommit `run()` on a bare `*sql.DB` (`d.ss.ses == nil`) its own ephemeral xact owner + `txid` state, and use `Swap(0) > 0` in `endXact()`.
+
+### NP-29 · Core type, DDL, view, and subquery-cache correctness bundle · **M**
+- **Where:** `jsonb/jsonb.go:200-236`; `interval/parse.go:1115-1124`; `alter.go:122-145, 671-704`; `ddl.go:332-365`; `fk.go:67-85, 117-142`; `sql/subcache.go:162-171`; `sql/views.go:107-186, 214-229, 426-458`; `sql/sql.go:1019-1026, 1227-1250`
+- **Items:**
+  1. `jsonb.appendNumKey`: check all-zero mantissa *before* `len(ed) > 9` so `'0e1000000000'::jsonb = '0'::jsonb` holds and unique indexes don't admit duplicates.
+  2. `interval/parse.go:1120`: fix basic ISO 8601 `PT010203.5` fractional seconds (`adjustFractMicros(fval, MicrosPerSecond, itm)`, not `1`).
+  3. `AlterColumnType`: re-validate `Default` when narrowing `IntBytes`; format `TTimestamp`/`TDate` (and quote non-finite floats/decimals) in `castDefault`.
+  4. `backfillIdentity`: validate `len(keys)` against `col.IntBytes` (`MaxInt16`/`MaxInt32`).
+  5. `AddForeignKey`: shadow/clone `fk` inside OCC retry closure; reject duplicate `RefCols` in `uniqueKeyCovers`.
+  6. `RenameTable`: guard or rewrite table-qualified columns in stored `CHECK` constraints so renames don't brick writes.
+  7. `subqueryLocalOnly`: mark volatile/stateful functions (`currval`, `lastval`, `gen_random_uuid`, `random`, `clock_timestamp`, `pg_advisory_*`, `set_config`, `current_setting`) non-cacheable.
+  8. Views: detect sequence-writing views before choosing `ReadTxn`; use shared `collectFromTables` for `UPDATE FROM`/`DELETE USING` (walking `FuncArgs` and not colliding function names); skip materializing CTE-shadowed views; validate `CREATE VIEW` statically (like `staticView`) instead of executing the full query.
+
+---
+
+## Phase 4 — Wire, Driver, Replication & CLI Hardening
+
+### NP-30 · `pgwire` protocol, shutdown-deadline, portal-lifecycle & SCRAM hardening · **M**
+- **Where:** `pgwire/conn.go:185-215, 269-315, 328, 366-371, 432-438, 476-504, 552-556, 812-816, 877-945, 949-1047, 1129-1142, 1241-1275`; `pgwire/pgwire.go:210`; `pgwire/auth.go:156, 363-366, 405-426`
+- **Fixes:**
+  1. Disable `stallWriter`'s 60s override (`c.inSession = false`) during `terminateForShutdown` and idle-timeout `FATAL` flushes (keep 1s cap). Re-check `c.srv.shuttingDown.Load()` after arming deadlines in `startup()` and `armBodyDeadline()`.
+  2. Check `if r.bad` in `simpleQuery`, `describe`, `execute`, `closeTarget`. Implement portal suspension (`maxRows > 0`, per Q1) or return `0A000`.
+  3. Clear `c.portals` at transaction end (`TxIdle` at `Sync` / `COMMIT` / `ROLLBACK`), reject duplicate named portal (`42P03`), and clone `bytea`/`uuid` params so idle portals never pin 50 MiB `readBody` slices.
+  4. Check `!slices.Equal(res.Types, pt.prep.info.Types)` at `conn.go:1039`; call `c.revalidate(p, false)` in `bind()` and detect inferred parameter type changes in `revalidate`.
+  5. Break out of `sendDataRows` immediately if `c.w.Write(buf)` errors (stop encoding millions of rows on a broken pipe); set `failed = true` in `simpleQuery` if `sendDataRows` fails; fix `parse()` error `base` offset for leading whitespace and trailing semicolon before comments.
+  6. Keep `nextPID` positive and collision-free in `s.backends`; send `FATAL` (not `ERROR`) on `ApplyStartupParams` failure; cap pre-auth `GSSENC`/`SSLRequest` retries; reject non-empty SCRAM `authzid` and unknown `m=` attributes.
+
+### NP-31 · `pgwire` binary/text value codec overflow & validation fixes · **S**
+- **Where:** `pgwire/values.go:314-343, 466-609, 681-741`
+- **Fixes:**
+  1. Add signed overflow & Postgres range checks to `timestampFromWire`, `timestampToWire`, `dateFromWire`, `dateToWire` so extreme finite dates/timestamps cannot wrap into or past `±Infinity` sentinels.
+  2. Enforce `int2`/`int4`/`float4` bounds in text param decode and map `strconv.ErrRange` to `22003`; validate/canonicalize `oidTextArray`/`oidJSON`/`oidJSONB` at `Bind`; check `elemOID` & `len(raw) == 12` for `ndim == 0` and `p == len(raw)` for `ndim == 1` in `decodeTextArrayBinary`.
+
+### NP-32 · `Describe`, `ORDER BY $1`, and `EXPLAIN` parity · **S**
+- **Where:** `sql/describe.go:89-213`; `sql/params.go:109-111, 637-641`; `sql/explain.go:54-60, 100-122, 240-260`
+- **Fixes:**
+  1. Use `targetName(st.Table, st.Alias)` + `st.From`/`st.Using` in `Describe` and `EXPLAIN` for `UPDATE`/`DELETE`, and handle `Insert.Query` (`INSERT ... SELECT`) in both.
+  2. Handle `OrderBy[i].IsLit` in `noteSelectVals` and `bindSelect` (fixing `ORDER BY $1`).
+
+### NP-33 · `stdlib` pool isolation, `BeginTx` guard, `±infinity` conversion, & DSN canonicalization · **S**
+- **Where:** `stdlib/stdlib.go:265-377, 644-655, 756-814, 1044-1117`
+- **Fixes:**
+  1. `ResetSession`: after `ROLLBACK`, call fast `c.sess.Reset()` (resetting `SET` vars, advisory locks, and sequence state; per Q2).
+  2. `BeginTx`: refuse if `c.sess.Status() != bsql.TxIdle` instead of silently ignoring requested isolation/`ReadOnly` on an open raw `BEGIN`.
+  3. `convert()`: handle `TimestampInfinity`/`DateInfinity` (return `"infinity"`/`"-infinity"`, per Q3), promote `int64` for `TFloat`, and handle untyped `bytdb.JSONB`.
+  4. `CheckNamedValue`: pass `time.Time` directly (consistent with `sql.NullTime`). Reject duplicate query keys (`len(vals[name]) > 1`) and canonicalize defaults in `ParseDSN`.
+
+### NP-34 · Replication & S3 production resilience · **M**
+- **Where:** `replicate/s3/s3.go:41-55, 148-251, 309-318`; `replicate/restore.go:92-99, 104, 128-143, 246-251, 299-300`; `replicate/replicator.go:241-289, 338, 391, 442`
+- **Fixes:**
+  1. Add bounded exponential-backoff retry (3–4 attempts with jitter) in `s3.Client` for `408`/`429`/`5xx`/transient network errors; apply `opContext` timeout **per `ListObjectsV2` page**; set `CheckRedirect: func(...) error { return http.ErrUseLastResponse }`; drain `List` response bodies; sort SigV4 query params by `(encodedKey, encodedVal)`.
+  2. `Restore`: make `loadManifest` 404 retryable; on mid-`assemble` 404, re-list and **resume from offset `total`** instead of discarding GB already written; create temp file with mode `0o600`; reject negative hex offsets (`start < 0`) and invalid manifests (`man.Size <= 0 || man.Generation != gen`).
+  3. `Replicator`: shutdown final flush skips pruning, pending deletes, and merging; guard `Start()`/`Close()` with a mutex; perform an initial ship on startup (or immediately on first tick=0); check `ctx.Err()` inside delete loops.
+
+### NP-35 · `bytdbd` daemon & `bytdb` CLI hardening · **M**
+- **Where:** `pgwire/pgwire.go:401-424`; `pgwire/cmd/bytdbd/main.go`, `replication.go`, `reload.go`; `pgwire/cmd/bytdb/scan.go`, `dot.go`, `main.go`, `shell.go`, `importcsv.go`
+- **Fixes:**
+  1. `ListenUnix`: only unlink an existing socket on `errors.Is(err, syscall.ECONNREFUSED)`.
+  2. `bytdbd`: validate `-replicate-interval > 0` and `-compact-growth-pct >= 0`; track `ConsecutiveErrors`/`LastProgressTime` on `replicate.Status` for accurate `/healthz`; refuse wiping all users on SIGHUP reload of an empty auth file.
+  3. `bytdb` CLI: support `$$...$$`/`$tag$...$tag$` in `scan.go`; run `.describe`'s fallback via `s.db.Exec` so mistyping `\d foo` never aborts an open `BEGIN`; handle batch SIGINT cleanly through `s.close()` instead of raw `os.Exit(130)`; call `expandHome` in `.backup`; surface `s.outFile.Close()` errors; reject duplicate CSV target columns in `.import`.
+
+### NP-36 · Edge-case reliability polish bundle · **S**
+- **Where & fixes:**
+  - `sql/check.go:78-120`: reject `*ExWindow` and SRFs in `validateRowExpr` (`CHECK` / `USING`).
+  - `sql/expr.go:614-640`: don't `TrimSpace` quoted array elements; reject unclosed quotes in `parseArrayLiteral`.
+  - `sql/lexer.go:298-307`: reject NUL bytes in `E'\0'`/`E'\x00'` and octal values `> 0377`.
+  - `sql/funcs.go`: preserve `±Infinity` in `timezone()`/`toChar()`, handle BC years in `toChar` `YY`, reject UTF-16 surrogates in `chr()`, fix `ascii(U+FFFD)`, fix `sign('NaN'::float8)`.
+  - `sql/parser.go:3364`: check `setEx[col]` alongside `set[col]` for `UPDATE SET col = DEFAULT`.
+  - `sql/typecheck.go:1895`: type `ExWindow` using the typed copy `&c` (with empty-scope fallback when no `FROM`).
+  - `sql/syscat.go:571`: reuse one `Views()` snapshot in `pg_class`; handle `*exRow` in `walkExpr`/`bindExpr`.
+  - `engine.go:1268`: add `e.checkReentrantWrite("compact")` to `Engine.Compact`.
+  - `seqalloc.go:340`: drop empty `counterAlloc` on error in `bumpCounterAllocTo`.
+  - `seqobj.go` / `engine.go`: check `SeqDesc.FormatVersion <= descFormatVersion` and propagate `Sequences()` decode errors.
+  - `index.go:79`: reject creating an index named `PKConstraintName(old.Name)` (or colliding constraint name).
+  - `numeric.go:226`: reject negative `IntervalTypmod` in `validTypmod`.
+  - `types.go:282`: apply `splitZoneName(s)` in `ParseDate`.
+  - `memguard.go:219`: initialize `lastForcedGC` to `-int64(memForceGCInterval)` so forced recovery GC works in the first second after process start.
+
+---
+
+## Phase 5 — Core Engine & Tuple Hot-Path Performance
+
+Directly targets the highest-leverage `pprof` CPU & allocation hotspots in `bytdb` and `tuple`.
+
+### NP-37 · Zero-decode/re-encode `rowFromIndexEntry` + `tuple.SkipOne(data, desc)` · **S**
+- **Where:** `index.go:437-473`; `tuple/tuple.go:659-690`
+- **Profile evidence:** `BenchmarkDLIndexNLJoin` (72.3 ms, 1.09M allocs — `rowKey` 9.3%, `decodeOne` 26.7%). Every index entry decodes & discards indexed columns, decodes the PK into `[]any`, re-encodes the exact same raw PK bytes into `rk`, then decodes the PK a 3rd time.
+- **Fix:** Add `tuple.SkipOne(data []byte, desc bool)` (zero-alloc descending skip). In `rowFromIndexEntry`, skip the fixed 18-byte `(tableID, indexID)` header, skip `len(idx.Cols)` elements with `SkipOne`, validate PK arity by skipping `len(desc.PKCols)` elements over the remaining raw `pkBytes` (`data` or `val`), and build `rk` by appending `pkBytes` directly onto `appendTablePrefix(stackBuf[:0], desc.ID)`.
+
+### NP-38 · Eliminate hot-path boxing (`coerce`, `normalizeFloat`), SIMD `scanEscaped`/`appendEscaped`, `DecodeInt`, & skip unneeded PK decode · **M**
+- **Where:** `dml.go:683-898, 916-1083`; `tuple/tuple.go:192-270, 518-527, 743-771, 923-933`; `engine.go:1511-1525`
+- **Profile evidence:**
+  - `dml.go:coerce`: 3.5–5.2% of ALL allocs across `engget`/`nljoin`/`insidx`/`wire` because `case int64: return n, nil` (and `float64`/`string`/`[]byte`) re-boxes into a fresh heap `any` instead of `return v, nil`.
+  - `tuple.normalizeFloat`: **5.5–14.8% of ALL allocs** in `join`/`syscat` because `normalizeFloat(f) (any, error)` re-boxes every `float64`!
+  - `decodeRowCols` + `tuple.decodeOne`: **74.0% of ALL allocs** in `BenchmarkDLCountSum100k` (299,874 allocs = 100k `[]any` + **100k unneeded PK `id` boxings** + 100k `amount` boxings!).
+  - `tuple.scanEscaped`: 2.4–3.0% flat CPU scanning byte-by-byte.
+- **Fix:**
+  1. Return `v, nil` in `dml.go:coerce` whenever the input already has the canonical Go type.
+  2. Handle `nil`, `bool`, `int64`, `float64`, `string`, `[]byte` directly in `tuple.appendVals` (avoiding `normalize`/`normalizeFloat` boxing altogether).
+  3. Use SIMD `bytes.IndexByte` in `tuple.scanEscaped`, and `slices.Grow` + zero-escape fast path (`bytes.IndexByte(s, 0) < 0`) in `tuple.appendEscaped`.
+  4. Add `tuple.DecodeInt` for `decodeRowCols`'s column-ID tag loop, skip the constant 18-byte `(tableID, indexID)` key prefix directly (avoiding `[]byte(key)` escape where possible), and **skip decoding PK columns when `need != nil && !need[pkOrd]`** (removes 100k allocs / 33% from `BenchmarkDLCountSum100k` alone — note: ensure callers that rely on PK columns, such as `stopped()` or `DELETE`/`UPDATE`, include them in `need` or leave `need == nil`).
+  5. Pre-size `encodeRowValue` (`make([]byte, 0, len(desc.Columns)*16)`), use `tuple.AppendInt` + single-val `AppendOneValue`, add `rowKeyFromRow` (eliminating `pkValues`), coerce+encode directly into a stack `[64]byte` in `fullPKKey` (eliminating `coercePK`'s `[]any` slice), and use a stack `[18]byte` in `tablePrefix`/`indexPrefix`.
+
+### NP-39 · Caller-reusable row scratch buffer (`ScanOptions.ReuseBuf` / borrowed scan rows) · **M**
+- **Where:** `dml.go:521, 588, 1026-1083`; `txn.go:835-910`; `sql/exec.go`, `sql/agg.go`, `sql/join.go`
+- **Profile evidence:** `decodeRowCols` `make([]any, len(desc.Columns))` accounts for **38.3% of allocs in `BenchmarkDLCountSum100k`** (100k allocs) and **13–20% across `grp`, `join`, `nljoin`, `wire`**.
+- **Fix:** Add an opt-in `ReuseVals bool` (or internal `decodeRowInto(desc, key, val, need, dst []any)`) on `ScanOptions` for streaming consumers that do not retain `row.Vals` past the callback (single-table `aggScanGroups`, `topN` rejected rows, filtered-out rows before retention, and Phase 7's streaming wire scan; clearing `dst` between rows). Cuts `BenchmarkDLCountSum100k` allocations by another ~100k (down ~67% total with `NP-38`!).
+
+### NP-40 · Lock-free descriptor cache (`atomic.Pointer`), pointer-identity blob check, 1-alloc `descKey`, & `ReferencingFKsShared` · **S**
+- **Where:** `engine.go:679-680, 1368-1397, 1530-1532`; `fk.go:251-278`; `drop.go:192-213`; `txn.go:662-693`
+- **Profile evidence:** `descKey` is **28.6% of all allocs** in `BenchmarkDLEngineGetParallel` (and 12.4% in `BenchmarkDLInsertIndexed`), and `e.cacheMu.RLock()` bounces a shared cache line across cores on every one-shot `Get`. `Txn.ReferencingFKs` deep-clones every child `TableDesc` on every `UPDATE`/`DELETE` even though SQL FK checks are read-only.
+- **Fix:** Build `descKey` with a stack buffer + `appendIndexPrefix` + `AppendString`; store `descCache` in a copy-on-write `atomic.Pointer[map[string]descCacheEntry]` (lock-free reads); fast-path `unsafe.SliceData(ent.blob) == unsafe.SliceData(blob)` before `bytes.Equal`; add `descFromBlob` so `referencingFKs`/`DropTables` don't discard `Ascend`'s blob and re-fetch; add `Txn.ReferencingFKsShared` for read-only SQL FK callers.
+
+### NP-41 · Core algorithmic & DDL/memguard wins (`FormatJSONB` `O(N^2)`, DDL backfills, `memGuard`, OCC `NextVal`) · **M**
+- **Where:** `jsonb_out.go:230-304`; `ddl.go:285-365, 582-605`; `fk.go:154-210`; `index.go:114-149`; `memguard.go:173-240`; `embed_api.go:360-376`; `types.go:134-140`; `engine.go:611-638`; `dml.go:261-267`
+- **Fixes:**
+  1. `jsonb_out.go`: sort object member spans before rendering so nested out-of-order JSONB documents render in `O(N log K)` instead of `O(N^2)` (eliminating 1.5 GB copies on deep 130 KB docs).
+  2. `columnHasNoNulls`: walk with `DecodeInt`+`Skip` (0 allocs/row); `backfillColumn`/`backfillIdentity`: pre-encode constant suffix once and size output slice once; pass `need` masks in `CreateIndexSpec`/`validateExistingRefs`.
+  3. `memGuard`: stack `[2]metrics.Sample` + `sampling.CompareAndSwap(false, true)` singleflight in `resample`.
+  4. `Engine.NextVal`/`SetVal`: bypass empty `WriteTxn` in OCC mode (matching `Engine.NextSeq`).
+  5. `updateRow`: skip `slices.Clone(oldRow.Vals)` when `len(desc.Indexes) == 0` and use a `uint64` bitmask for `touched` when `<= 64` columns; fast-dispatch `ParseTimestamp` layouts; keep `ordByName` even when `maxID > 4096`.
+
+---
+
+## Phase 6 — SQL Planner & Executor Performance
+
+### NP-42 · Zero-alloc hash keys in `HashJoin` & `GROUP BY` + ungrouped fast path + streaming `string_agg` · **M**
+- **Where:** `sql/join.go:565-587, 943-1008`; `sql/agg.go:348-394, 1559-1660`; `sql/hashkey.go`
+- **Profile evidence:**
+  - `hashJoinKey` = **94.24% of all allocs & 25.7% CPU in `BenchmarkDLCatalogAttributes200`**, and **44.7% of all allocs in `BenchmarkDLHashJoin`**.
+  - `aggScanGroups.func1` = **44.5% of all allocs in `BenchmarkDLGroupBy100k`**.
+  - `accum.collect` = **14.7% of all allocs in `BenchmarkDLStringAgg100k`**.
+- **Fix:**
+  1. `hashStep`: reuse scratch `ks []any` and `kb []byte` on `joinRun`, append via `hashJoinKeyInto(buf[:0], ...)`, and look up `ht[string(kb)]` inline at the probe site (Go zero-alloc map-lookup intrinsic!). Add specialized `map[int64][][]any` / `map[string][][]any` fast paths for 1-column `TInt`/`TString` joins.
+  2. `aggScanGroups`: fast-path `q.grouping == 0` (single `*group` outside loop, zero map lookups/allocs); for `q.grouping > 0`, reuse scratch `keyVals` + `kb` and clone only on `!ok` (new group), plus specialized `map[int64]*group` / `map[string]*group` for 1-column `int64`/`string` `GROUP BY` (sorting final keys at end).
+  3. `accum.collect`: when `a.fn == AggStringAgg && len(spec.order) == 0`, append directly into a per-group `strings.Builder` instead of buffering `[]aggItem` (halving peak memory and eliminating `aggItem` slice growth).
+
+### NP-43 · Window execution overhaul: 1× `orderVals`, dense-slice sort, reused `exEnv`, & O(N) sliding frames · **M–L**
+- **Where:** `sql/window.go:617-735, 1054-1110, 1695-1785`
+- **Mechanism:** `sortPartition` evaluates `w.OrderBy` (then discards it), sorts with 2 hash-map lookups per comparator call (`map[int][]any`), and `assignWindow`/`peerGroups`/`newFramer` re-evaluate `w.OrderBy` a 2nd and 3rd time. `assignAggFrame` heap-copies `re := *env` per frame-row and recomputes sliding/`EXCLUDE` frames from scratch in O(N×W) / O(N²).
+- **Fix:** Evaluate `w.OrderBy` once into a flat `[][]any` slice, sort a flat index+vals slice, pass precomputed values downstream, and reuse one `re := *env`. Add O(N) incremental sliding frames & O(1) `EXCLUDE CURRENT ROW`/`GROUP` for exact invertible aggregates (`COUNT`, exact `SUM`/`AVG`, `BIT_XOR`, `BOOL_AND`/`BOOL_OR`) and monotonic deque for `MIN`/`MAX`.
+
+### NP-44 · Planner & join-strategy upgrades (`foldCastPred`, `bytea`/`IS NULL` pushdown, smaller build side, `TNumeric` hash joins) · **M**
+- **Where:** `sql/typecheck.go:1287-1291`; `sql/plan.go:118-140, 368-421`; `sql/join.go:484-557`; `sql/corrsub.go:96-178`
+- **Fixes:**
+  1. Extend `foldCastPred` to fold constant casts for all indexable types (`WHERE id = 5::int4`, `WHERE name = 'a'::text`, `WHERE price = 9.99::numeric` stop falling back to full table scans!).
+  2. Add `TBytes` (`bytea` PK/index!) and `OpIsNull` pushdown in `planScan`, and tighten multiple `lo`/`hi` bounds on the same column instead of keeping only the first.
+  3. In `chooseHashJoin`: add `TNumeric` to `hashCompatible` (with `NP-22`'s `Decimal→float64` bucket key), `continue` past an incompatible secondary key instead of bailing to O(N×M) nested loop, pick the smaller side as build table for unindexed 2-table `INNER JOIN`, and cache uncorrelated `hashes[k]` across outer rows in `corrsub.go`.
+
+### NP-45 · Expression & built-in function hot paths (`*exOrd`, `zoneLocation`, `LIKE`, `regexp`, `jsonb`, `toChar`) · **M**
+- **Where:** `sql/expr.go:123-141, 152, 247, 785-866, 1729`; `sql/funcs.go:351-375, 970-982, 1444, 1454-1472, 1956-2148`; `sql/jsonb_ops.go:106-160, 329-345`; `sql/regexp_funcs.go:145-153, 595-645`; `sql/lexer.go:130, 241`
+- **Fixes:**
+  1. Bind `*ExCol` → `*exOrd` once per statement after `buildScope` (eliminates per-row `scope.resolve` string scans across `Cond`, `SELECT` exprs, `ORDER BY`, `UPDATE SET`, `CASE`, windows).
+  2. Cache `*time.Location` in `zoneLocation` (bounded map/LRU of 512 entries — eliminates per-row `/usr/share/zoneinfo` disk syscalls, 200–1000× speedup on `AT TIME ZONE`).
+  3. Fast-path common `LIKE`/`ILIKE` patterns (`exact`, `prefix`, `suffix`, `contains`) without RE2; replace global `clear(patCache.m)` with bounded eviction; cache `replace~ci`/`split_part~ci` (or ASCII fast path).
+  4. In `regexp_funcs.go`: compile `shifted` lazily (only when `startByte > 0`), cache `*pgRegexp` in `patCache`, and pass `limit` (`1` or `n`) to `FindAllStringSubmatchIndex`.
+  5. O(1) first-byte `jsonb_typeof` (~25,000× on 10 KB docs); collapse chained `->`/`->>` into one walk; memoize constant RHS JSONB/paths in `subMemo`.
+  6. `utf8.RuneCountInString(s)` in `length()` (zero alloc); stack `[4]any` args in `evalEx`; remove `map[bool]string` + `fmt.Fprintf` in `toChar` (and cache parsed format tokens); lookup table in `translateRunes`; zero-alloc unescaped `scanQuoted` and `strings.Builder` in `lexer.go`.
+
+### NP-46 · Caching, catalog, & multicore concurrency scalability (`s.sdb`, `parseCache`, `pg_indexes`, `tableChecks`) · **M**
+- **Where:** `sql/session.go:849-850`; `sql/parsecache.go:38, 65-72`; `sql/syscat_more.go:396-409, 452`; `sql/syscat_psql.go:97-189`; `sql/check.go:130-151`; `sql/exec.go:1103-1136`; `sql/views.go:153, 380`
+- **Fixes:**
+  1. Copy `cat: s.db.cat, parses: s.db.parses` onto `s.sdb` in `session.go:849` (fixes O(T²) catalog regression inside `BEGIN ... COMMIT`!).
+  2. Replace exclusive `sync.Mutex` on `parseCache` hits with `sync.RWMutex` + SIEVE/clock visited bit (or 16-way sharding) so concurrent reads don't serialize on every query.
+  3. Factor `formatIndexDef(desc, ix, 0)` so `pg_indexes` is `O(T·I)` instead of `O(T²·I)`; compute `d.liveParams()` once outside `pg_settings`'s loop; memoize immutable built-in catalogs (`pg_proc`, `pg_operator`, `pg_cast`, `pg_amop`, `pg_amproc`, `pg_description`) with `sync.OnceValue`.
+  4. Cache parsed/typed `tableChecks` and constant `columnDefaults` per `*TableDesc` (version-invalidated); route `materializeView`/`staticView` through `dw.parse` (`parseCache`).
+
+### NP-47 · Executor streaming, FK fast paths, & prepared point-select allocation trim · **M**
+- **Where:** `sql/fk.go:31-66, 104-169, 266-318`; `sql/exec.go:619-623, 1589-1645, 1862-1968`; `sql/agg.go:1780-1812`; `sql/sql.go`, `sql/join.go`, `sql/plan.go`
+- **Profile evidence:** `BenchmarkDLPointSelectPrepared` takes **74 allocs / 4,552 B/op** (`prepareFrom` 20.1%, `buildScope` 13.1%, `planScanOrdered` 9.0%, `conjuncts` 5.4%, `newSubMemo` 4.8%).
+- **Fixes:**
+  1. Precompute FK ordinals + reuse one rebound `*plan` (or direct `tx.Get` for PK parents) per FK per statement instead of calling `planScan`+`tableEnv`+`newSubMemo` per row; skip redundant parent re-check on `DELETE`.
+  2. Stream `SELECT DISTINCT` into `seen` inside `runJoin` (early exit on `LIMIT`); stop `UNION ALL ... LIMIT` after satisfying limit; replace `map[*group][]any` in `execSelectAgg` with flat slice + `topN` when `Limit >= 0`.
+  3. Only call `budget.check(top.held())` when `top.add` grows the heap (fixes per-row `CheckMemory()` when `OFFSET+LIMIT` is 0 or a multiple of 1024); reuse `pk` slice and compact `[][]any` in `execUpdate`.
+  4. Trim prepared point-select allocations: lazily allocate `subMemo` maps only when a subquery executes (saves 3 map allocs on every non-subquery statement); add a fast 1-table path in `prepareFrom`/`buildScope`/`planScanOrdered` + lazy `Txn.descs` map (single-slot cache for 1-table txns).
+
+---
+
+## Phase 7 — Wire, Driver, Replication & CLI Performance
+
+### NP-48 · `pgwire` per-frame allocation, deadline, & accept-path optimization · **M**
+- **Where:** `pgwire/proto.go:126-155`; `pgwire/conn.go:269-315, 856-916, 1169-1218, 1283-1299`; `pgwire/pgwire.go:465-498`; `pgwire/values.go:249, 643-740`; `types.go:206-239`
+- **Mechanism & Fixes:**
+  1. `readBody` currently allocates 3 heap objects (~728 B) per 5-byte frame because `bytes.Buffer.ReadFrom` grows by `MinRead = 512`. Add a reusable `conn.readBuf` (capped at 64 KiB) using `io.ReadFull` for `n <= readBodyPrealloc`, keeping `bytes.Buffer`+`io.CopyN` only for `n > readBodyPrealloc` (cuts ~15–20 allocs / ~4 KiB per extended query).
+  2. Skip redundant `SetReadDeadline` calls in `conn.run()` when `c.r.Buffered() > 0` (arm only before a real network read — cuts 8–10 timer/netpoll updates per pipelined extended query!).
+  3. Move 64 KiB `bufio.Writer`, `NewSession()`, map allocations, and `newCancelSecret()` outside `s.mu` (and defer 64 KiB writer + session until auth succeeds).
+  4. Reuse `conn.sendBuf` / stack buffers for `ready`, `sendCommandComplete`, `sendRowDescription`, `bind`; append directly into `dst` in `encodeTextArrayBinary`; avoid running `strconv.AppendFloat` twice per ordinary float in `types.go:AppendFloat`.
+
+### NP-49 · Streaming wire result delivery for non-sorting `SELECT`s · **M**
+- **Where:** `pgwire/conn.go:743-748, 1024-1046`; `sql/session.go`, `sql/exec.go`
+- **Profile evidence:** `BenchmarkDLWireScan100kText` allocates **37.78 MB / 800k objects** building `res.Rows` (`[][]any`) before writing byte 1 to TCP, serializing DB scan (21.7% CPU) and TCP flush (34.8% CPU) instead of overlapping them.
+- **Fix:** Add an internal `Session.ExecStmtStream(ctx, st, args, onHeader, onRow)` path for streaming `SELECT`s (no `ORDER BY` needing sort, no window, no `DISTINCT`/setop requiring full materialization, no `UNION`). Emit `RowDescription` on first row (or header callback), encode each borrowed row directly into `c.rowBuf` → `c.w` (64 KiB `bufio.Writer`), and fall back to materialized `ExecStmtCtx` for all other statements. Target: 37.8 MB → ~64 KB peak heap and ~2× throughput on large wire scans.
+
+### NP-50 · S3, `stdlib`, and CLI performance wins · **S**
+- **Where:** `replicate/s3/s3.go:41-55, 157-171`; `replicate/merge.go:126-143`; `stdlib/stdlib.go:477-499, 665, 975`; `pgwire/cmd/bytdb/importcsv.go`, `render.go`, `schema.go`
+- **Fixes:**
+  1. `s3.Client`: set `MaxIdleConnsPerHost: 16` (so all 6 `Restore` workers reuse persistent TLS connections); pre-allocate `Get` buffer from `resp.ContentLength` when `> 0` (4× less allocation churn on 8 MiB chunks).
+  2. `replicate/merge.go`: trim leading `full: true` chunks from `r.chunks` so `mergeableRun` stays O(tiers).
+  3. `stdlib`: replace global `enginesMu` hold across `bytdb.Open`/`Close` with per-path open/close synchronization; guard `bsql.SplitScript(query)` with `strings.IndexByte(query, ';') >= 0`; clear `r.vals[r.i] = nil` as `rows.Next` advances.
+  4. `bytdb` CLI: in `.import`, read at most 2 rows (not 10,001) when target table exists, cap sample by 16 MiB for new tables, and batch multi-row prepared `INSERT`s (100–250 rows/stmt, falling back to row-by-row on error for exact line numbers); stream `render.go` exporters via `bufio.Writer`; pre-compile `orderViews` regexes O(V).
+
+---
+
+## Phase 8 — Verification, Fuzzing & Benchmark Gates
+
+Every PR lands with its own verification before moving to the next phase:
+
+1. **Regression tests (Phases 1–4):**
+   - Port each reliability finding's minimal repro into its owning package's `*_test.go`.
+   - Deadlock/hang tests (`NP-03`, `NP-06`, `NP-07`, `NP-11`, `NP-12`, `NP-19`) MUST run inside goroutines with bounded timeouts so regressions fail fast instead of hanging CI.
+   - Run `go test -race -count=1 ./...` across root, `./pgwire`, `./stdlib`, `./replicate`, `./tuple`, `./decimal`, `./interval`, `./jsonb` (both in workspace and with `GOWORK=off` once pins match).
+2. **Fuzz corpus expansion (Phase 2):**
+   - Seed `FuzzParse` / `FuzzExec` with chained `EXPLAIN`, deep `DEFAULT (((...)))`, chained `BETWEEN SYMMETRIC` / `IS DISTINCT FROM`, nested `substring(...)`, extreme `::numeric(p,s)` / `::bit(n)`, `repeat`/`lpad` overflow cases, and `COALESCE(NULL::interval, 'x')`.
+   - Seed `FuzzTupleOrder` with `1e-16383`, `5e-16383`, `123e-16383`, and `0e1000000000` JSONB; seed `pgwire` fuzzing with truncated `Bind`/`Execute`/`Describe`/`Close` frames and extreme binary `numeric`/`timestamp`/`date` values.
+3. **Postgres 17 differential suite (`sql/difftest/`, Phase 3):**
+   - Add corpus files covering `HAVING` with `FILTER`/`ORDER BY`, `SELECT DISTINCT ... ORDER BY t.x NULLS FIRST`, calendar-month `INTERVAL` `RANGE` windows, `ON CONFLICT` with `citext`/`numeric(p,s)`/`varchar(n)`, `CASE`/`COALESCE` cross-type joins and `DISTINCT`, `IN`/`ANY` `date` vs `timestamp`, `EXPLAIN`/`Describe` on `UPDATE ... FROM` / `DELETE ... USING`, and `ORDER BY $1`.
+4. **Performance gates (`benchstat`, Phases 5–7):**
+   - Capture before/after `benchstat` (`-count=6`) on all existing `BenchmarkDL*` benchmarks across root, `./sql`, and `./pgwire`.
+   - Add targeted benchmarks for previously unmeasured paths fixed here: sliding & `EXCLUDE` window frames, `AT TIME ZONE` over 10k rows, `LIKE` prefix/contains over 100k rows, `BYTEA` PK point lookup, 10k-row FK-checked `INSERT`, `pg_indexes` on 200 tables, and `pgwire` pipelined extended-query loop.
+   - Expected target improvements on existing benchmarks:
+     - `BenchmarkDLCountSum100k`: ~300k → **~100k allocs** (3× fewer) and ~25–40% faster.
+     - `BenchmarkDLGroupBy100k`: ~747k → **~250k allocs** (3× fewer) and ~35–50% faster.
+     - `BenchmarkDLHashJoin` & `BenchmarkDLCatalogAttributes200`: **~50–90% fewer allocs** and ~2–4× faster.
+     - `BenchmarkDLIndexNLJoin`: **~40–60% fewer allocs** and ~1.8–2.5× faster.
+     - `BenchmarkDLPointSelectPrepared`: **74 → ~25–35 allocs** and ~30–45% faster.
+     - `BenchmarkDLWireScan100kText`: **37.8 MB → ~64 KB peak heap** and ~1.5–2× faster.
