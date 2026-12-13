@@ -1734,9 +1734,19 @@ func assignAggFrame(env *exEnv, sc *scope, w *ExWindow, fr *framer, base [][]any
 	}
 	if fr.fs.start == BoundUnboundedPreceding {
 		acc := newAcc()
-		done := 0 // rows accumulated so far; hi never decreases
+		done := 0 // rows accumulated so far: the frame is idxs[0:done]
 		for n, ri := range idxs {
 			_, hi := fr.bounds(n)
+			// hi is non-decreasing for nearly every frame, which makes
+			// this loop O(rows) overall. Calendar arithmetic breaks that:
+			// under RANGE ... 1 mon PRECEDING over timestamps,
+			// 2024-03-30 12:00 - 1 mon = 02-29 12:00 but the next row's
+			// 2024-03-31 00:00 - 1 mon = 02-29 00:00, so the frame end
+			// moves back. Aggregates cannot remove rows, so start over
+			// (NP-24): kept as-is, rows past the new end leaked in.
+			if hi < done {
+				acc, done = newAcc(), 0
+			}
 			for ; done < hi; done++ {
 				if err := add(acc, idxs[done]); err != nil {
 					return err

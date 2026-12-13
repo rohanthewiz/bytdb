@@ -119,8 +119,17 @@ func scanPlanOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env 
 	// entry bound (revEnd), and from — the forward entry — becomes where
 	// the engine stops descending. Both edges are then key bounds, so no
 	// stop checks run per row.
+	//
+	// A forward scan takes the same key bound (NP-27). Without it the
+	// engine walked, and in SERIALIZABLE mode claimed, everything from
+	// the entry key to the end of the table or index: WHERE user_id = 1
+	// read-conflicted with a concurrent write of user_id = 999999 (a
+	// false 40001), and every bounded probe decoded one row past its
+	// region for stopped() to reject — once per outer row of an index
+	// nested-loop join. The stop checks stay as a cheap backstop; with
+	// the key bound in place they never fire before the scan ends.
 	opts := bytdb.ScanOptions{Index: p.index, From: p.from, Reverse: p.reverse, Cols: p.cols}
-	if p.reverse {
+	if p.reverse || len(p.stops) > 0 {
 		opts.To, opts.ToIncl = p.revEnd()
 	}
 	seq := tx.ScanWith(table, opts)
@@ -755,15 +764,21 @@ func sortOffsetProject(res *Result, rows [][]any, keys []sortKey, proj []projEnt
 	}
 }
 
-// satAdd adds two non-negative int64s, saturating at MaxInt64. The
+// satAdd is a + b clamped to the int64 range instead of wrapping. The
 // collection cutoff above is OFFSET+LIMIT; huge (but individually
 // valid) values would wrap that sum negative and silently truncate
-// the result after the first row.
+// the result after the first row. substring and overlay use it for
+// position arithmetic on user-supplied counts, which may be negative
+// (NP-25).
 func satAdd(a, b int64) int64 {
-	if a > math.MaxInt64-b {
+	c := a + b
+	switch {
+	case b > 0 && c < a:
 		return math.MaxInt64
+	case b < 0 && c > a:
+		return math.MinInt64
 	}
-	return a + b
+	return c
 }
 
 type sortKey struct {
@@ -1399,6 +1414,18 @@ func (d *DB) execInsert(s *Insert) (*Result, error) {
 			if vals, err = resolveExprValues(venv, vals); err != nil {
 				return err
 			}
+			// CHECK constraints and the ON CONFLICT probe must see the row
+			// as it will be stored: numeric(5,2) rounds 1.004 to 1.00,
+			// varchar(n) trims pad spaces, citext compares caselessly. Run
+			// on the raw values, CHECK (n = 1.004) passed a row stored as
+			// 1.00 and a citext conflict was missed, ending in a duplicate-
+			// key error (NP-23). Only tables that need it pay for the
+			// extra pass; the engine's own coercion is idempotent on it.
+			if (up != nil || env != nil) && len(vals) == len(desc.Columns) {
+				if vals, err = bytdb.CoerceValues(desc, vals); err != nil {
+					return err
+				}
+			}
 			// Arity mismatches skip the conflict probe too and fall
 			// through to the engine's error.
 			if up != nil && len(vals) == len(desc.Columns) {
@@ -1695,6 +1722,12 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 				// not the expressions' raw text.
 				for col := range setEx {
 					nv[setOrds[col]] = set[col]
+				}
+				// Judge the row as stored (typmod rounding, length trim),
+				// not as assigned — see the insert path (NP-23).
+				nv, err := bytdb.CoerceValues(desc, nv)
+				if err != nil {
+					return err
 				}
 				if err := checkRow(env, desc, checks, nv); err != nil {
 					return err
@@ -2112,6 +2145,7 @@ func resolveQualifiedOrder(s *Select, cols []string) []OrderItem {
 			order[idx] = OrderItem{
 				SelectItem: SelectItem{IsLit: true, Lit: int64(pos + 1)},
 				Desc:       o.Desc,
+				Nulls:      o.Nulls, // NULLS FIRST/LAST survives the rewrite (NP-24)
 			}
 		}
 	}

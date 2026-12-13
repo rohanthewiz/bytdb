@@ -148,6 +148,26 @@ func numberEnd(s string, i int) int {
 
 func isDigit(c byte) bool { return '0' <= c && c <= '9' }
 
+// allDigitsZero reports whether s holds only '0' digits ("" counts).
+func allDigitsZero(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+// allDigits reports whether s holds only decimal digits.
+func allDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isDigit(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // appendNumKey appends the key form of one number token:
 //
 //	sign      '-' unless the value is zero
@@ -203,6 +223,13 @@ func appendNumKey(dst []byte, tok string) []byte {
 		}
 		ed := t[k:]
 		if len(ed) > 9 {
+			// Zero is zero at any exponent: 0e1000000000 must key as
+			// "0", or it compared unequal to 0 and a unique index took
+			// both (NP-29). Only a nonzero mantissa is kept as written.
+			if allDigitsZero(intPart) && allDigitsZero(frac) && len(intPart)+len(frac) > 0 &&
+				allDigits(ed) {
+				return append(dst, '0')
+			}
 			return append(dst, tok...)
 		}
 		for _, c := range []byte(ed) {

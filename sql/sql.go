@@ -842,6 +842,13 @@ func (d *DB) relationExists(name string) bool {
 // when it is safe to (see autocommitRetries).
 func (d *DB) run(st Statement, args []any) (*Result, error) {
 	if d.tx == nil {
+		// On a bare DB the statement gets its own state for its
+		// transaction-level locks and txid (NP-28; sessState.base).
+		if ss := d.stmtState(); ss != nil {
+			dw := *d
+			dw.ss = ss
+			d = &dw
+		}
 		// An autocommit statement is its own transaction, so its
 		// transaction-level advisory locks end with it.
 		defer d.endXact()
@@ -1020,7 +1027,9 @@ func (d *DB) dispatch(st Statement, args []any) (*Result, error) {
 		if err := sysWriteGuard(s.To); err != nil {
 			return nil, err
 		}
-		if err := d.e.RenameTable(s.Table, s.To); err != nil {
+		// The table's CHECK texts follow the rename (NP-29; see
+		// requalifyCheck).
+		if err := d.e.RenameTableWith(s.Table, s.To, requalifyCheck); err != nil {
 			return nil, err
 		}
 		return &Result{}, nil
@@ -1227,7 +1236,8 @@ func (d *DB) dispatch(st Statement, args []any) (*Result, error) {
 		if d.tx == nil && (selectWritesSequences(s) || len(s.With) > 0 || len(s.Union) > 0 || d.usesViews(s)) {
 			var res *Result
 			txnRun := d.e.ReadTxn
-			if selectWritesSequences(s) {
+			// A view that draws from a sequence writes too (NP-29).
+			if selectWritesSequences(s) || d.viewsWriteSequences(s) {
 				txnRun = func(fn func(*bytdb.Txn) error) error { return d.e.WriteTxnCtx(d.stmtCtx(), fn) }
 				if d.serial {
 					txnRun = func(fn func(*bytdb.Txn) error) error {
@@ -1284,7 +1294,7 @@ func (d *DB) dispatch(st Statement, args []any) (*Result, error) {
 			d.seq.reset()
 		}
 		if s.What == "all" {
-			d.adv.releaseOwner(d.ss, true, false)
+			d.adv.releaseOwner(d.ss.sessionOwner(), true, false)
 		}
 		return &Result{Tag: command(s)}, nil
 	case *Deallocate:

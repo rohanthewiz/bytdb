@@ -48,9 +48,43 @@ type sessState struct {
 	// last transaction end, so ending a transaction that took none —
 	// nearly every one — skips the shared lock table entirely: one
 	// atomic load per autocommit statement instead of a shared mutex.
-	// Atomic because a bare DB's one state is shared by every goroutine
-	// that calls Exec.
+	// Atomic out of caution; since NP-28 each bare-DB statement has a
+	// state of its own (see base), so no two goroutines share one.
 	xactHeld atomic.Int32
+	// base is set on the per-statement state a bare DB (no Session)
+	// gives each autocommit statement, and points at the DB's shared
+	// state (NP-28). A bare *sql.DB is called from many goroutines at
+	// once, and they used to share one state: txid_current()'s memo was
+	// a data race, one goroutine's statement end released another's
+	// pg_advisory_xact_lock mid-statement, and two goroutines' xact
+	// locks on one key both "succeeded" as the same reentrant owner.
+	// Now transaction-level locks and the txid memo belong to the
+	// statement, which is what a transaction is on a bare DB; session-
+	// level locks still belong to the DB (sessionOwner), so
+	// pg_advisory_lock in one Exec and pg_advisory_unlock in another
+	// pair up as before. Like separate pooled connections in Postgres,
+	// a statement's xact lock and the DB's session lock on one key are
+	// different holders.
+	base *sessState
+}
+
+// sessionOwner is the owner of session-level advisory locks: the DB's
+// shared state for a bare-DB statement (see base), else ss itself.
+func (ss *sessState) sessionOwner() *sessState {
+	if ss.base != nil {
+		return ss.base
+	}
+	return ss
+}
+
+// stmtState gives a bare-DB autocommit statement its own state (see
+// sessState.base); nil when d belongs to a Session or the statement
+// runs in a block, whose state already is the transaction's.
+func (d *DB) stmtState() *sessState {
+	if d.tx != nil || d.ss == nil || d.ss.ses != nil || d.ss.base != nil {
+		return nil
+	}
+	return &sessState{pid: d.ss.pid, base: d.ss}
 }
 
 // localPIDs numbers sessions that no wire server names. Starting high
@@ -182,8 +216,9 @@ func (l *advLocks) dropIfFree(k advKey, h *advHold) {
 // endXact releases d's session's transaction-level advisory locks: at
 // the end of an autocommit statement (DB.run) and when a block ends.
 func (d *DB) endXact() {
-	if d.adv != nil && d.ss != nil && d.ss.xactHeld.Load() > 0 {
-		d.ss.xactHeld.Store(0)
+	// Swap, not Load then Store: the check and the reset are one step,
+	// so a hold counted between them is never zeroed unreleased.
+	if d.adv != nil && d.ss != nil && d.ss.xactHeld.Swap(0) > 0 {
 		d.adv.releaseOwner(d.ss, false, true)
 	}
 }
@@ -222,7 +257,11 @@ func advisoryFunc(xact, try bool) func(env *exEnv, args []any) (any, error) {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		got, err := env.d.adv.acquire(ctx, k, env.d.ss, xact, !try)
+		owner := env.d.ss
+		if !xact {
+			owner = owner.sessionOwner() // the DB's, on a bare DB (NP-28)
+		}
+		got, err := env.d.adv.acquire(ctx, k, owner, xact, !try)
 		if err != nil {
 			return nil, err
 		}
@@ -372,10 +411,10 @@ func registerSessionFuncs() {
 			if err != nil {
 				return nil, err
 			}
-			return env.d.adv.release(k, env.d.ss), nil
+			return env.d.adv.release(k, env.d.ss.sessionOwner()), nil
 		}},
 		"pg_advisory_unlock_all": {min: 0, max: 0, ret: bytdb.TString, envEval: func(env *exEnv, a []any) (any, error) {
-			env.d.adv.releaseOwner(env.d.ss, true, false)
+			env.d.adv.releaseOwner(env.d.ss.sessionOwner(), true, false)
 			return "", nil
 		}},
 		"pg_backend_pid": {min: 0, max: 0, ret: bytdb.TInt, envEval: func(env *exEnv, a []any) (any, error) {
@@ -434,8 +473,14 @@ func registerSessionFuncs() {
 			if env.d.tx != nil && ss.txidTx == env.d.tx {
 				return ss.txid, nil
 			}
+			// A bare-DB statement's own state (NP-28) is the statement's
+			// transaction, with or without an engine Txn (a FROM-less
+			// SELECT has none): every call in it answers one id.
+			if ss.base != nil && ss.txid != 0 {
+				return ss.txid, nil
+			}
 			id := 1000 + txids.Add(1)
-			if env.d.tx != nil {
+			if env.d.tx != nil || ss.base != nil {
 				ss.txidTx, ss.txid = env.d.tx, id
 			}
 			return id, nil

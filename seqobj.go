@@ -274,6 +274,9 @@ func (e *Engine) Sequence(name string) *SeqDesc {
 // Sequence resolves a sequence object from the transaction's
 // snapshot, nil when absent.
 func (t *Txn) Sequence(name string) *SeqDesc {
+	if t.done { // a closed transaction has no snapshot to read (NP-26)
+		return nil
+	}
 	desc, _ := seqDescIn(t.tx, name)
 	return desc
 }
@@ -345,6 +348,14 @@ func stepSeq(d *SeqDesc, name string) (int64, error) {
 // the engine's non-transactional allocator — the value is never rolled
 // back and CACHE batches durable writes — matching Postgres nextval.
 func (t *Txn) NextVal(name string) (int64, error) {
+	// Every sequence method checks for a finished transaction first, as
+	// the table methods do: under concurrent writes the draw goes
+	// straight to the engine allocator, so a closed Txn could still
+	// draw, and in serialized mode a closed one reported a bogus
+	// "relation does not exist" (NP-26).
+	if err := t.open("nextval"); err != nil {
+		return 0, err
+	}
 	if t.e.occ {
 		if !t.tx.Writable() {
 			return 0, serr.Wrap(btypedb.ErrTxNotWritable, "op", "nextval", "sequence", name)
@@ -373,6 +384,9 @@ func (t *Txn) NextVal(name string) (int64, error) {
 // takes effect immediately and survives a rollback, as Postgres
 // documents for setval.
 func (t *Txn) SetVal(name string, v int64, called bool) error {
+	if err := t.open("setval"); err != nil { // see NextVal
+		return err
+	}
 	if t.e.occ {
 		if !t.tx.Writable() {
 			return serr.Wrap(btypedb.ErrTxNotWritable, "op", "setval", "sequence", name)

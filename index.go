@@ -270,7 +270,7 @@ func (e *Engine) ScanIndex(table, index string, from, to []any) iter.Seq2[Row, e
 			yield(Row{}, serr.New("no such index", "table", table, "index", index))
 			return
 		}
-		scanIndexRows(t.tx, desc, idx, from, to, nil)(yield)
+		scanIndexRows(t.tx, desc, idx, from, to, false, nil)(yield)
 	}
 }
 
@@ -345,7 +345,7 @@ func scanIndexRowsRev(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any,
 // serves both the entry scan and the entry -> row lookups, so it must
 // be a snapshot or transaction (never the bare DB, whose iteration
 // holds a read lock that the inner lookups would re-enter).
-func scanIndexRows(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, need []bool) iter.Seq2[Row, error] {
+func scanIndexRows(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, toIncl bool, need []bool) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
 		prefix := indexPrefix(desc.ID, idx.ID)
 		start := string(prefix)
@@ -361,6 +361,9 @@ func scanIndexRows(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, ne
 			if end, err = indexBound(desc, idx, prefix, to); err != nil {
 				yield(Row{}, err)
 				return
+			}
+			if toIncl { // include to's whole prefix group (NP-27)
+				end = string(tuple.PrefixEnd([]byte(end)))
 			}
 		}
 		// See scanRows on why the full claim is marked (serializable).

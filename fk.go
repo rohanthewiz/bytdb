@@ -34,6 +34,15 @@ func (e *Engine) AddForeignKey(table string, fk FKDesc, validateRows bool) error
 		return serr.New("unsupported ON DELETE action", "table", table, "action", fk.OnDelete)
 	}
 	err := e.alterDesc(table, func(tx *btypedb.Tx[string, []byte], old *TableDesc) (*TableDesc, error) {
+		// The closure re-runs on an OCC conflict, and it rewrites
+		// RefTable and fills RefCols from the parent's key. Writing
+		// those into the captured fk made a retry start from the first
+		// attempt's results — a default RefCols resolved against a
+		// primary key a concurrent DDL then replaced (NP-29). Each
+		// attempt works on its own copy, slices included.
+		fk := fk
+		fk.Cols = slices.Clone(fk.Cols)
+		fk.RefCols = slices.Clone(fk.RefCols)
 		// hasConstraint counts a legacy long constraint name as taking
 		// its truncation (N-063).
 		if old.hasConstraint(fk.Name) {
@@ -119,6 +128,12 @@ func uniqueKeyCovers(d *TableDesc, cols []string) bool {
 	for _, c := range cols {
 		want[c] = true
 	}
+	// A repeated referenced column is never a key: REFERENCES p (a, a)
+	// collapsed to {a} and matched a unique index on a alone (NP-29).
+	// Postgres refuses the list the same way.
+	if len(want) != len(cols) {
+		return false
+	}
 	sameSet := func(ords []int) bool {
 		if len(ords) != len(want) {
 			return false
@@ -154,7 +169,7 @@ func validateExistingRefs(tx *btypedb.Tx[string, []byte], child, parent *TableDe
 		refOrds[i] = parent.ColIndex(name)
 	}
 	keys := map[string]bool{}
-	for row, err := range scanRows(tx, parent, nil, nil, nil) {
+	for row, err := range scanRows(tx, parent, nil, nil, false, nil) {
 		if err != nil {
 			return err
 		}
@@ -180,7 +195,7 @@ func validateExistingRefs(tx *btypedb.Tx[string, []byte], child, parent *TableDe
 			}
 		}
 	}
-	for row, err := range scanRows(tx, child, nil, nil, nil) {
+	for row, err := range scanRows(tx, child, nil, nil, false, nil) {
 		if err != nil {
 			return err
 		}

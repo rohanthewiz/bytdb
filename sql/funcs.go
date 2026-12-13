@@ -449,7 +449,9 @@ func overlayType(f *funcCall) (bytdb.ColType, error) {
 // is at least 1; a tail before the start of s keeps all of s).
 func spliceOverlay[T any](s, r []T, from, n int64) []T {
 	head := min(from-1, int64(len(s)))
-	tail := max(min(from-1+n, int64(len(s))), 0)
+	// satAdd: from-1+n wrapped for a huge (or hugely negative) count,
+	// keeping the whole tail instead of none of it (NP-25).
+	tail := max(min(satAdd(from-1, n), int64(len(s))), 0)
 	out := make([]T, 0, int(head)+len(r)+len(s)-int(tail))
 	out = append(out, s[:head]...)
 	out = append(out, r...)
@@ -534,6 +536,11 @@ func init() {
 		}
 		return fmt.Sprint(v)
 	}
+	// intArg reads an integer argument. An integral float64 or numeric
+	// is accepted; one beyond int64 is "integer out of range" — int64(f)
+	// of an out-of-range float is implementation-defined in Go (it came
+	// back as MinInt64), and numeric arguments used to be refused
+	// outright (NP-25).
 	intArg := func(v any) (int64, error) {
 		switch n := v.(type) {
 		case int64:
@@ -542,7 +549,19 @@ func init() {
 			if n != math.Trunc(n) {
 				return 0, serr.New("integer argument expected", "value", fmt.Sprint(n))
 			}
+			if n < -(1<<63) || n >= 1<<63 {
+				return 0, serr.New("integer out of range", "value", fmt.Sprint(n))
+			}
 			return int64(n), nil
+		case bytdb.Decimal:
+			if !n.IsFinite() || !n.IsInteger() {
+				return 0, serr.New("integer argument expected", "value", n.String())
+			}
+			i, ok := n.Int64()
+			if !ok {
+				return 0, serr.New("integer out of range", "value", n.String())
+			}
+			return i, nil
 		}
 		return 0, serr.New("integer argument expected", "value", fmt.Sprint(v))
 	}
@@ -890,7 +909,10 @@ func init() {
 				if n < 0 {
 					return nil, serr.New("negative substring length not allowed")
 				}
-				end = min(from+n, end)
+				// Saturating: from+n overflowed for a huge length and
+				// wrapped negative, so substring('abc', 2, MaxInt64) was
+				// '' instead of 'bc' (NP-25).
+				end = min(satAdd(from, n), end)
 			}
 			from = max(from, 1)
 			if from >= end {
@@ -1513,6 +1535,14 @@ func init() {
 			}
 			if math.IsInf(x, -1) {
 				return int64(bytdb.TimestampNegInfinity), nil
+			}
+			// Postgres's timestamp range, 4714-11-24 BC to 294276 AD, in
+			// Unix seconds (float8_timestamptz's bound check). Beyond it
+			// x*1e6 left int64 — 1e20 came back as the infinity sentinel
+			// (NP-25).
+			const minSecs, maxSecs = -210866803200, 9224318016000
+			if x < minSecs || x >= maxSecs {
+				return nil, serr.New(`timestamp out of range: "` + bytdb.FormatFloat(x) + `"`)
 			}
 			return int64(math.Round(x * 1e6)), nil
 		}},

@@ -125,7 +125,7 @@ func insertRow(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc 
 	if !tx.Writable() {
 		return nil, btypedb.ErrTxNotWritable
 	}
-	vals, drawn, err := fillIdentity(e, tx, ids, desc, vals)
+	vals, drawn, bumps, err := fillIdentity(e, tx, ids, desc, vals)
 	if err != nil {
 		return nil, err
 	}
@@ -188,6 +188,13 @@ func insertRow(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc 
 		}
 		entries[i] = entry{ek, ev}
 	}
+	// The row is valid and its keys are free: only now may an explicit
+	// identity value move its counter (NP-26; see fillIdentity).
+	for _, b := range bumps {
+		if err := bumpIdentity(e, tx, ids, desc, b.c, b.next); err != nil {
+			return nil, err
+		}
+	}
 	for _, en := range entries {
 		if err := tx.Set(en.key, en.val); err != nil {
 			return nil, err
@@ -235,6 +242,14 @@ func (e *Engine) Update(table string, pkVals []any, set map[string]any) (bool, e
 // so any error leaves the transaction unmutated. A missing row is
 // (nil, false, nil), not an error. ids is as for insertRow.
 func updateRow(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc *TableDesc, pkVals []any, set map[string]any) ([]any, bool, error) {
+	// Refused up front, as insertRow does: under concurrent writes the
+	// identity bump below is a durable engine write of its own, so a
+	// read-only Update used to advance the counter before failing at
+	// tx.Set — and on a missing row it reported (false, nil) instead of
+	// the read-only error (NP-26).
+	if !tx.Writable() {
+		return nil, false, btypedb.ErrTxNotWritable
+	}
 	oldKey, err := fullPKKey(desc, pkVals)
 	if err != nil {
 		return nil, false, err
@@ -432,6 +447,11 @@ func (e *Engine) Delete(table string, pkVals ...any) (bool, error) {
 
 // deleteRow stages the removal of one row and its index entries in tx.
 func deleteRow(tx *btypedb.Tx[string, []byte], desc *TableDesc, pkVals []any) (bool, error) {
+	// A read-only Delete of a missing row reported (false, nil); it is
+	// the read-only error whatever the row's state (NP-26).
+	if !tx.Writable() {
+		return false, btypedb.ErrTxNotWritable
+	}
 	key, err := fullPKKey(desc, pkVals)
 	if err != nil {
 		return false, err
@@ -486,12 +506,12 @@ func (e *Engine) ScanRange(table string, fromPK, toPK []any) iter.Seq2[Row, erro
 			yield(Row{}, err)
 			return
 		}
-		scanRows(t.tx, desc, fromPK, toPK, nil)(yield)
+		scanRows(t.tx, desc, fromPK, toPK, false, nil)(yield)
 	}
 }
 
 // scanRows iterates a table's rows from any kv view.
-func scanRows(v kvView, desc *TableDesc, fromPK, toPK []any, need []bool) iter.Seq2[Row, error] {
+func scanRows(v kvView, desc *TableDesc, fromPK, toPK []any, toIncl bool, need []bool) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
 		prefix := tablePrefix(desc.ID)
 		start := string(prefix)
@@ -507,6 +527,9 @@ func scanRows(v kvView, desc *TableDesc, fromPK, toPK []any, need []bool) iter.S
 			if end, err = boundKey(desc, prefix, toPK); err != nil {
 				yield(Row{}, err)
 				return
+			}
+			if toIncl { // include toPK's whole prefix group (NP-27)
+				end = string(tuple.PrefixEnd([]byte(end)))
 			}
 		}
 		// The whole [start, end) claim is marked even if the consumer
@@ -623,6 +646,33 @@ func coerceRow(desc *TableDesc, vals []any) ([]any, error) {
 		if c := &desc.Columns[i]; cv == nil && (desc.isPK(i) || c.NotNull || c.Identity) {
 			return nil, notNullErr(desc, c.Name, out)
 		}
+	}
+	return out, nil
+}
+
+// CoerceValues coerces a full-width row the way an insert or update
+// would store it — column type, VARCHAR(n) length, numeric(p, s)
+// rounding, integer width, interval modifiers — without the NOT NULL
+// checks (a NULL identity column is a draw still to come) and without
+// writing anything. The SQL layer judges CHECK constraints and probes
+// ON CONFLICT arbiters on these values, so 1.004 into numeric(5,2) is
+// judged as the 1.00 it becomes and upper('abc') into citext probes as
+// citext (neon-relia-perf NP-23). It returns a new slice; vals is not
+// modified. Coercing an already-coerced value is a no-op, so the write
+// that follows coerces the same row to the same result.
+func CoerceValues(desc *TableDesc, vals []any) ([]any, error) {
+	if len(vals) != len(desc.Columns) {
+		return nil, serr.New("wrong number of values",
+			"table", desc.Name, "want", fmt.Sprint(len(desc.Columns)), "got", fmt.Sprint(len(vals)))
+	}
+	out := make([]any, len(vals))
+	for i, v := range vals {
+		c := &desc.Columns[i]
+		cv, err := coerceColumn(v, c)
+		if err != nil {
+			return nil, serr.Wrap(err, "table", desc.Name, "column", c.Name)
+		}
+		out[i] = cv
 	}
 	return out, nil
 }

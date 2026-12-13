@@ -211,20 +211,14 @@ func collectStmtTables(st Statement, out map[string]bool) {
 		}
 		collectItemsTables(s.RetItems, out)
 	case *Update:
-		for _, f := range s.From {
-			out[f.Table] = true
-			collectBoolTables(f.On, out)
-		}
+		collectFromTables(s.From, out, nil)
 		for _, ex := range s.SetEx {
 			collectExprTables(ex, out)
 		}
 		collectBoolTables(s.Where, out)
 		collectItemsTables(s.RetItems, out)
 	case *Delete:
-		for _, f := range s.Using {
-			out[f.Table] = true
-			collectBoolTables(f.On, out)
-		}
+		collectFromTables(s.Using, out, nil)
 		collectBoolTables(s.Where, out)
 		collectItemsTables(s.RetItems, out)
 	case *Explain:
@@ -233,63 +227,157 @@ func collectStmtTables(st Statement, out map[string]bool) {
 }
 
 func collectSelTables(s *Select, out map[string]bool) {
-	for _, c := range s.With {
-		collectSelTables(c.Sel, out)
-	}
-	for _, f := range s.From {
-		if f.Table != "" && f.FuncArgs == nil {
-			out[f.Table] = true
+	collectSelTablesIn(s, out, nil)
+}
+
+// collectSelTablesIn is collectSelTables under the CTE names visible
+// from an enclosing query (shadow). A FROM name that a visible CTE
+// defines reads the CTE, not a relation, so it is not collected: WITH v
+// AS (...) SELECT * FROM v used to materialize a view also named v —
+// all its work wasted, and any error it raised failing a statement
+// that never read it (NP-29). A CTE body sees only the CTEs before it
+// (a non-recursive CTE cannot read itself), so its own name inside its
+// body still means the relation.
+func collectSelTablesIn(s *Select, out map[string]bool, shadow map[string]bool) {
+	if len(s.With) > 0 {
+		inner := make(map[string]bool, len(shadow)+len(s.With))
+		for k := range shadow {
+			inner[k] = true
 		}
-		collectBoolTables(f.On, out)
-		for _, a := range f.FuncArgs {
-			collectExprTables(a, out)
+		for _, c := range s.With {
+			collectSelTablesIn(c.Sel, out, inner)
+			inner[c.Name] = true
 		}
+		shadow = inner
 	}
-	collectBoolTables(s.Where, out)
-	collectBoolTables(s.Having, out)
-	collectItemsTables(s.Items, out)
+	collectFromTables(s.From, out, shadow)
+	collectBoolTablesIn(s.Where, out, shadow)
+	collectBoolTablesIn(s.Having, out, shadow)
+	collectItemsTablesIn(s.Items, out, shadow)
 	for _, g := range s.GroupBy {
-		collectExprTables(g.Ex, out)
+		collectExprTablesIn(g.Ex, out, shadow)
 	}
 	for _, o := range s.OrderBy {
-		collectExprTables(o.Ex, out)
+		collectExprTablesIn(o.Ex, out, shadow)
 	}
 	for _, arm := range s.Union {
-		collectSelTables(arm.Sel, out)
+		collectSelTablesIn(arm.Sel, out, shadow)
+	}
+}
+
+// collectFromTables collects a FROM (or UPDATE ... FROM, DELETE ...
+// USING) list's relation names, its ON conditions' subqueries, and the
+// subqueries in its set-returning functions' arguments. A function item
+// names a function, not a relation: UPDATE ... FROM generate_series(...)
+// used to collect "generate_series" as a table and skip its arguments
+// (NP-29). SELECT, UPDATE and DELETE share it so they cannot drift.
+func collectFromTables(from []FromItem, out map[string]bool, shadow map[string]bool) {
+	for _, f := range from {
+		if f.Table != "" && f.FuncArgs == nil && !shadow[f.Table] {
+			out[f.Table] = true
+		}
+		collectBoolTablesIn(f.On, out, shadow)
+		for _, a := range f.FuncArgs {
+			collectExprTablesIn(a, out, shadow)
+		}
 	}
 }
 
 func collectItemsTables(items []SelectItem, out map[string]bool) {
+	collectItemsTablesIn(items, out, nil)
+}
+
+func collectItemsTablesIn(items []SelectItem, out map[string]bool, shadow map[string]bool) {
 	for _, it := range items {
-		collectExprTables(it.Ex, out)
+		collectExprTablesIn(it.Ex, out, shadow)
 	}
 }
 
 func collectBoolTables(e BoolExpr, out map[string]bool) {
+	collectBoolTablesIn(e, out, nil)
+}
+
+func collectBoolTablesIn(e BoolExpr, out map[string]bool, shadow map[string]bool) {
 	switch n := e.(type) {
 	case *Cond:
-		collectExprTables(n.Ex, out)
+		collectExprTablesIn(n.Ex, out, shadow)
 	case *Not:
-		collectBoolTables(n.Expr, out)
+		collectBoolTablesIn(n.Expr, out, shadow)
 	case *And:
 		for _, sub := range n.Exprs {
-			collectBoolTables(sub, out)
+			collectBoolTablesIn(sub, out, shadow)
 		}
 	case *Or:
 		for _, sub := range n.Exprs {
-			collectBoolTables(sub, out)
+			collectBoolTablesIn(sub, out, shadow)
 		}
 	}
 }
 
 func collectExprTables(e Expr, out map[string]bool) {
+	collectExprTablesIn(e, out, nil)
+}
+
+func collectExprTablesIn(e Expr, out map[string]bool, shadow map[string]bool) {
 	walkExpr(e, func(sub Expr) bool {
 		if s, ok := sub.(*ExSub); ok {
-			collectSelTables(s.Sel, out)
+			collectSelTablesIn(s.Sel, out, shadow)
 			return false
 		}
 		return true
 	})
+}
+
+// viewsWriteSequences reports whether any view the statement reads, at
+// any depth, calls nextval or setval. Reading such a view writes, so
+// the statement needs a writable transaction: it used to get the read
+// snapshot every view-reading SELECT gets, and failed (NP-29).
+func (d *DB) viewsWriteSequences(st Statement) bool {
+	if !d.e.HasViews() {
+		return false
+	}
+	names := map[string]bool{}
+	collectStmtTables(st, names)
+	seen := map[string]bool{}
+	var walk func(name string, depth int) bool
+	walk = func(name string, depth int) bool {
+		if seen[name] || depth >= maxViewDepth {
+			return false
+		}
+		seen[name] = true
+		if _, shadowed := d.vtabs[name]; shadowed {
+			return false
+		}
+		vd := d.e.View(name)
+		if vd == nil {
+			return false
+		}
+		vst, err := Parse(vd.Query)
+		if err != nil {
+			return false // materialization reports it
+		}
+		sel, ok := vst.(*Select)
+		if !ok {
+			return false
+		}
+		if selectWritesSequences(sel) {
+			return true
+		}
+		inner := map[string]bool{}
+		collectSelTables(sel, inner)
+		for n := range inner {
+			if walk(n, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	for name := range names {
+		if walk(name, 0) {
+			return true
+		}
+	}
+	return false
 }
 
 // usesViews reports whether the statement references any view — the
@@ -421,8 +509,16 @@ func (d *DB) staticView(name string, depth int) (*DB, error) {
 	return &out, nil
 }
 
-// execCreateView validates the view by running its body once (which
-// also proves any referenced views resolve) and stores the text.
+// execCreateView validates the view statically — parsed, typed and
+// described against the catalog, with referenced views described the
+// same way — and stores the text.
+//
+// It used to run the body once. Postgres never does: a view over a
+// large join was computed in full just to be discarded, a body calling
+// nextval was refused (the run was read-only) or would have drawn, and
+// one that fails only on data (select 1/0) could not be created at all
+// (NP-29). Typing and describing check what running did: every name
+// resolves, every operator exists, the output columns are known.
 func (d *DB) execCreateView(s *CreateView) (*Result, error) {
 	st, err := Parse(s.Query)
 	if err != nil {
@@ -435,7 +531,7 @@ func (d *DB) execCreateView(s *CreateView) (*Result, error) {
 		return nil, serr.New("there is no parameter $"+strconv.Itoa(n),
 			"hint", "a view body cannot use placeholders")
 	}
-	dv, err := d.withViews(st)
+	dv, err := d.staticViews(st)
 	if err != nil {
 		return nil, err
 	}
@@ -444,8 +540,15 @@ func (d *DB) execCreateView(s *CreateView) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	res, err := dv.execSelectWith(sel)
+	// The body's CTEs, described statically, on a side copy (as
+	// staticView does for a stored view).
+	cteDW, err := dv.staticWith(sel)
 	if err != nil {
+		return nil, err
+	}
+	res := &Result{}
+	if err := describeSelect(cteDW.lookup(cteDW.e.TableShared), sel,
+		func(any, bytdb.ColType) {}, res); err != nil {
 		return nil, err
 	}
 	if err := checkViewColumnNames(res.Cols); err != nil {

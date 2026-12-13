@@ -395,6 +395,10 @@ func (a *accum) collect(env *exEnv, v any) error {
 		case nil: // a NULL delimiter joins with nothing, as in Postgres
 		case string:
 			it.sep = x
+		case bytdb.CIText:
+			// aggArgCheck admits a citext delimiter (citext casts to
+			// text implicitly in Postgres); it was refused here (NP-25).
+			it.sep = string(x)
 		default:
 			return serr.New("string_agg requires a text delimiter", "got", fmt.Sprintf("%T", sep))
 		}

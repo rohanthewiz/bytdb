@@ -36,7 +36,7 @@ func resolveChecks(ct *CreateTable, cols []bytdb.Column) ([]bytdb.CheckDesc, err
 	}
 	out := make([]bytdb.CheckDesc, len(ct.Checks))
 	for i, ck := range ct.Checks {
-		if err := validateCheckExpr(sc, ck.Ex); err != nil {
+		if _, err := validateCheckExpr(sc, ck.Ex); err != nil {
 			return nil, err
 		}
 		name := ck.Name
@@ -58,15 +58,17 @@ func resolveChecks(ct *CreateTable, cols []bytdb.Column) ([]bytdb.CheckDesc, err
 
 // validateCheckExpr enforces what a check expression may contain:
 // columns of its own table, literals, and row-level operations — no
-// aggregates, subqueries, or placeholders.
-func validateCheckExpr(sc *scope, ex Expr) error {
+// aggregates, subqueries, or placeholders — and returns it typed
+// against the table.
+func validateCheckExpr(sc *scope, ex Expr) (Expr, error) {
 	if err := validateRowExpr(sc, ex, "check constraints", "check constraint"); err != nil {
-		return err
+		return nil, err
 	}
 	// Type it now so a comparison Postgres has no operator for is
-	// refused at CREATE/ADD, not on the first insert.
-	_, err := typeRowExpr(sc, ex)
-	return err
+	// refused at CREATE/ADD, not on the first insert. ADD CHECK
+	// evaluates the typed tree against existing rows; the stored text
+	// is retyped the same way (tableChecks) for later writes.
+	return typeRowExpr(sc, ex)
 }
 
 // validateRowExpr is the shared rule for expressions evaluated against
@@ -186,7 +188,13 @@ func (d *DB) execAddConstraint(s *AddConstraint) (*Result, error) {
 		return nil, noSuchTable(s.Table)
 	}
 	sc := &scope{tables: []scopeTable{{name: s.Table, desc: desc}}, width: len(desc.Columns)}
-	if err := validateCheckExpr(sc, s.Check.Ex); err != nil {
+	// The typed tree, not the parsed one: untyped, d >= '2020-01-01'
+	// compared a date with a string and failed, ts::date compared raw
+	// microseconds, and m1 / m2 on money did integer division — so the
+	// validation scan judged existing rows differently from the writes
+	// that would later be judged by the retyped stored text (NP-23).
+	typed, err := validateCheckExpr(sc, s.Check.Ex)
+	if err != nil {
 		return nil, err
 	}
 	name := s.Check.Name
@@ -206,10 +214,10 @@ func (d *DB) execAddConstraint(s *AddConstraint) (*Result, error) {
 	// transaction in the environment.
 	env := &exEnv{d: d, sc: sc}
 	rowEnv := *env // reused across the validation scan; only .row varies
-	err := d.e.AddCheck(s.Table, bytdb.CheckDesc{Name: name, Expr: s.Check.Text},
+	err = d.e.AddCheck(s.Table, bytdb.CheckDesc{Name: name, Expr: s.Check.Text},
 		func(row bytdb.Row) error {
 			rowEnv.row = row.Vals
-			t, err := evalTruth(&rowEnv, s.Check.Ex)
+			t, err := evalTruth(&rowEnv, typed)
 			if err != nil {
 				return serr.Wrap(err, "constraint", name)
 			}
@@ -317,4 +325,40 @@ func (d *DB) checkColumnUnmentioned(table, col, verb string) error {
 		}
 	}
 	return nil
+}
+
+// requalifyCheck rewrites a stored CHECK text for a table renamed from
+// one name to another: every qualifier naming the old table — an
+// identifier, quoted or not, followed by "." — is replaced by the new
+// name, quoted as needed; the rest of the text is kept byte for byte.
+// A check can name no other table (validateRowExpr), so any such
+// qualifier is the table's own. The token's span runs from its start to
+// the ".", so a quoted spelling ("Old"."a") is replaced whole.
+func requalifyCheck(text, from, to string) (string, error) {
+	toks, err := lex(text)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	last := 0
+	for i := 0; i+1 < len(toks); i++ {
+		t, next := toks[i], toks[i+1]
+		if (t.kind != tIdent && t.kind != tQIdent) || t.text != from ||
+			next.kind != tOp || next.text != "." {
+			continue
+		}
+		// Not the column part of a qualified name (x.t.a): the token
+		// before must not be a ".".
+		if i > 0 && toks[i-1].kind == tOp && toks[i-1].text == "." {
+			continue
+		}
+		b.WriteString(text[last:t.pos])
+		b.WriteString(quoteIdent(to))
+		last = next.pos
+	}
+	if last == 0 {
+		return text, nil
+	}
+	b.WriteString(text[last:])
+	return b.String(), nil
 }

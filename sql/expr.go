@@ -131,10 +131,22 @@ func (d *DB) intervalStyle() interval.Style {
 	return d.ss.ses.IntervalStyle()
 }
 
+// lookupVal resolves c against the environment chain, innermost scope
+// first, and returns its value in the current row (or group).
+//
+// The climb outward happens only when a level does not claim the
+// reference at all. A level that claims it but cannot resolve it —
+// "x" named by two joined tables, or "u.nosuch" — ends the search with
+// that level's error, as Postgres's name resolution does; climbing on
+// would silently bind an outer query's x instead of reporting the
+// ambiguity (scope.resolveIn makes the same stop).
 func (env *exEnv) lookupVal(c ColRef) (any, error) {
 	var firstErr error
 	for e := env; e != nil; e = e.outer {
 		ord, err := e.sc.resolve(c)
+		if err != nil && e.sc.claims(c) {
+			return nil, err
+		}
 		if err == nil {
 			if e.gkeys != nil {
 				return e.groupColVal(ord)
@@ -1477,9 +1489,11 @@ func castValFrom(env *exEnv, v any, from bytdb.ColType, typ string) (any, error)
 			}
 			return int64(0), nil
 		}
-	case (to == bytdb.TInt || to == bytdb.TFloat) && temporalType(from):
-		// Postgres has no cast from date or timestamp to a number; the
-		// runtime value would silently be the day or microsecond count.
+	case temporalType(from) && (numericType(to) || to == bytdb.TMoney || bitType(to) || to == bytdb.TBool):
+		// Postgres has no cast from date or timestamp to a number, money,
+		// a bit string or a boolean; the runtime value would silently be
+		// the day or microsecond count (numeric, money and bit joined
+		// int/float8 here in NP-25).
 		return nil, serr.New("cannot cast type " + pgTypeName(from) + " to " + pgTypeName(to))
 	// money (N-053): its runtime value is cents, so a cast out of it
 	// must say what the cents mean. money -> numeric is the amount
@@ -1515,6 +1529,30 @@ func castValFrom(env *exEnv, v any, from bytdb.ColType, typ string) (any, error)
 }
 
 // --- casts ---
+
+// runtimeTypeName names a value's SQL type from its Go representation,
+// for cast errors raised where the static type is unknown. int64 is
+// reported as bigint, though it may stand for a date or timestamp — the
+// typed pass routes those through castValFrom, which knows better.
+func runtimeTypeName(v any) string {
+	switch v.(type) {
+	case int64:
+		return "bigint"
+	case float64:
+		return "double precision"
+	case bytdb.Decimal:
+		return "numeric"
+	case bytdb.Interval:
+		return "interval"
+	case bytdb.JSONB:
+		return "jsonb"
+	case []byte:
+		return "bytea"
+	case [16]byte:
+		return "uuid"
+	}
+	return fmt.Sprintf("%T", v)
+}
 
 // castVal applies E::type. Casts exist for catalog compatibility:
 // numbers and digit strings move between the integer/oid families,
@@ -1618,10 +1656,31 @@ func castVal(env *exEnv, v any, typ string) (any, error) {
 		}
 		return valText(v), nil
 	case "bool", "boolean":
-		if v == nil {
+		// Only the values Postgres has a boolean cast from: text input,
+		// an integer (nonzero is true), a jsonb boolean, a boolean.
+		// coerceLit passes every non-string through untouched, so 1.5,
+		// now() or a jsonb object came out typed boolean (NP-25).
+		switch x := v.(type) {
+		case nil:
 			return nil, nil
+		case bool:
+			return x, nil
+		case string:
+			return coerceLit(x, bytdb.TBool)
+		case bytdb.CIText:
+			return coerceLit(string(x), bytdb.TBool)
+		case int64:
+			return x != 0, nil
+		case bytdb.JSONB:
+			switch strings.TrimSpace(string(x)) {
+			case "true":
+				return true, nil
+			case "false":
+				return false, nil
+			}
+			return nil, serr.New("cannot cast jsonb value to type boolean")
 		}
-		return coerceLit(v, bytdb.TBool)
+		return nil, serr.New("cannot cast type " + runtimeTypeName(v) + " to boolean")
 	case "float", "float4", "float8", "real":
 		switch x := v.(type) {
 		case nil:
@@ -2008,11 +2067,13 @@ func evalFunc(env *exEnv, name string, args []any) (any, error) {
 			// information_schema and pg_get_serial_sequence report, and
 			// what pg_dump's setval lines name): move the column's counter
 			// so the next draw follows v, or is v when is_called is false.
-			next := v
+			// RestartIdentityAfter, not RestartIdentity(v+1): v+1 wraps
+			// at MaxInt64 (NP-25).
+			restart := env.tx.RestartIdentity
 			if called {
-				next = v + 1
+				restart = env.tx.RestartIdentityAfter
 			}
-			if err := env.tx.RestartIdentity(table, col, next); err != nil {
+			if err := restart(table, col, v); err != nil {
 				return nil, err
 			}
 			env.d.seq.record(identitySeqName(table, col), v)
@@ -2555,14 +2616,18 @@ func decorrelate(e BoolExpr, sc *scope) BoolExpr {
 	case nil:
 		return nil
 	case *Pred:
-		ok := n.Item.Agg == AggNone
-		if ok {
-			_, err := sc.resolve(n.Item.Col)
-			ok = err == nil
+		// A side counts as local when this scope resolves it or claims
+		// it without resolving it (ambiguous, or a missing column of an
+		// inner table): the latter stays a Pred so the subquery's own
+		// executor reports the error, rather than becoming a Cond that
+		// lookupVal would evaluate per outer row.
+		local := func(c ColRef) bool {
+			_, err := sc.resolve(c)
+			return err == nil || sc.claims(c)
 		}
+		ok := n.Item.Agg == AggNone && local(n.Item.Col)
 		if ok && n.RItem != nil {
-			_, err := sc.resolve(n.RItem.Col)
-			ok = err == nil
+			ok = local(n.RItem.Col)
 		}
 		if ok {
 			return n

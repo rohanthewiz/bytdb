@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/rohanthewiz/btypedb"
 	"github.com/rohanthewiz/serr"
@@ -53,9 +54,17 @@ func (d *TableDesc) hasIdentity() bool {
 // only mean the draw raced a concurrent counter reset or bump — under
 // concurrent writes, insertRow reports that as a retryable conflict
 // rather than a data error.
-func fillIdentity(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc *TableDesc, vals []any) (out []any, drawn []int, err error) {
+//
+// An explicit value is not applied to its counter here: it comes back
+// in bumps, which insertRow applies once the row has passed coercion
+// and the uniqueness probes. Bumping first let a failed insert move
+// the counter — Insert("t", 100000, ...) into a smallint identity
+// failed its width check yet left the counter at 100001, so every
+// later draw failed too (NP-26). Draws, unlike bumps, must happen
+// first: the drawn value is part of the row being checked.
+func fillIdentity(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc *TableDesc, vals []any) (out []any, drawn []int, bumps []identityBump, err error) {
 	if !desc.hasIdentity() || len(vals) != len(desc.Columns) {
-		return vals, nil, nil
+		return vals, nil, nil, nil
 	}
 	out = slices.Clone(vals)
 	for i := range desc.Columns {
@@ -67,6 +76,10 @@ func fillIdentity(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, de
 			var v uint64
 			var err error
 			switch {
+			case e.occ && ids.isOCCLocal(identitySeqKey(desc.ID, c.ID)):
+				// Restarted in this transaction: draw from its own
+				// record, not the allocator (see idCounters.occLocal).
+				v, err = nextFromCounter(tx, identitySeqKey(desc.ID, c.ID), 1, identityName(desc, c))
 			case e.occ:
 				v, err = e.allocCounter(identitySeqKey(desc.ID, c.ID), 1, identityName(desc, c), identityOwner(e, desc, c.ID))
 			case ids != nil:
@@ -75,11 +88,11 @@ func fillIdentity(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, de
 				v, err = nextFromCounter(tx, identitySeqKey(desc.ID, c.ID), 1, identityName(desc, c))
 			}
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			// The counter is unsigned but the column is int64.
 			if v > math.MaxInt64 {
-				return nil, nil, serr.New("identity column exhausted",
+				return nil, nil, nil, serr.New("identity column exhausted",
 					"table", desc.Name, "column", c.Name)
 			}
 			out[i] = int64(v)
@@ -88,21 +101,29 @@ func fillIdentity(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, de
 		}
 		cv, err := coerce(out[i], TInt)
 		if err != nil {
-			return nil, nil, serr.Wrap(err, "table", desc.Name, "column", c.Name)
+			return nil, nil, nil, serr.Wrap(err, "table", desc.Name, "column", c.Name)
 		}
 		if n := cv.(int64); n >= 0 {
-			if err := bumpIdentity(e, tx, ids, desc, c, uint64(n)+1); err != nil {
-				return nil, nil, err
-			}
+			bumps = append(bumps, identityBump{c: c, next: uint64(n) + 1})
 		}
 	}
-	return out, drawn, nil
+	return out, drawn, bumps, nil
+}
+
+// identityBump is an explicit identity value's pending counter move:
+// the counter is raised to next (never lowered) once the insert has
+// passed every check (see fillIdentity).
+type identityBump struct {
+	c    *Column
+	next uint64
 }
 
 // bumpIdentity raises column c's counter to at least next, through the
 // same three routes as a draw in fillIdentity.
 func bumpIdentity(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc *TableDesc, c *Column, next uint64) error {
 	switch {
+	case e.occ && ids.isOCCLocal(identitySeqKey(desc.ID, c.ID)):
+		return bumpCounterTo(tx, identitySeqKey(desc.ID, c.ID), next, identityName(desc, c))
 	case e.occ:
 		return e.bumpCounterAllocTo(identitySeqKey(desc.ID, c.ID), next, identityName(desc, c), identityOwner(e, desc, c.ID))
 	case ids != nil:
@@ -154,6 +175,43 @@ func identityName(desc *TableDesc, c *Column) string { return desc.Name + "." + 
 // under it, so the map needs no lock.
 type idCounters struct {
 	m map[idCounterKey]*idCounter
+
+	// occLocal (concurrent-writes mode only) lists the counter keys, or
+	// key prefixes, this transaction has rewritten — RestartIdentity,
+	// setval on an identity sequence, TRUNCATE ... RESTART IDENTITY.
+	// Those writes live in the transaction until commit, while ordinary
+	// draws come from the engine-wide allocator, which still holds the
+	// pre-restart position: TRUNCATE t RESTART IDENTITY; INSERT drew
+	// 101, and after commit the restarted counter handed out 1..101
+	// again into the same table (NP-26). A counter listed here is drawn
+	// and bumped through the transaction's own record instead; commit
+	// publishes it and invalidates the allocator (dirtySeqPrefixes),
+	// which then re-anchors on the stored value. If an allocator
+	// reserved past it meanwhile, both wrote the counter key, and
+	// write-write validation fails this transaction rather than letting
+	// a value be issued twice.
+	occLocal []string
+}
+
+// markOCCLocal records a counter key or prefix the transaction rewrote
+// (see occLocal).
+func (ic *idCounters) markOCCLocal(keyOrPrefix string) {
+	ic.occLocal = append(ic.occLocal, keyOrPrefix)
+}
+
+// isOCCLocal reports whether a counter key falls under a rewrite this
+// transaction made (see occLocal). nil-safe: one-shot writes have no
+// idCounters.
+func (ic *idCounters) isOCCLocal(key string) bool {
+	if ic == nil {
+		return false
+	}
+	for _, p := range ic.occLocal {
+		if strings.HasPrefix(key, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // idCounterKey names one identity counter without building its kv key,
@@ -404,6 +462,33 @@ func identityCol(desc *TableDesc, table, column string) (*Column, error) {
 // the commit and the flush can repeat a restarted value, and the
 // uniqueness probe turns that into a retryable conflict (drawnRaced).
 func (t *Txn) RestartIdentity(table, column string, next int64) error {
+	// MINVALUE is always 1 for a bytdb identity, and int64 caps the
+	// top, so only the bottom can be violated here.
+	if next < 1 {
+		return serr.New("RESTART value ("+fmtInt(next)+") cannot be less than MINVALUE (1)",
+			"table", table, "column", column)
+	}
+	return t.setIdentityCounter(table, column, uint64(next))
+}
+
+// RestartIdentityAfter positions the identity counter so the next draw
+// follows last, as setval(seq, last) (is_called true) does. It is
+// RestartIdentity(last+1) except at last = MaxInt64: last+1 wraps in
+// int64 (setval(..., 9223372036854775807) used to fail with a
+// "RESTART value (-9223372036854775808)" error), while the uint64
+// counter holds 2^63, which the next draw reports as "identity column
+// exhausted" — the column has reached its maximum, as Postgres's
+// nextval would report (NP-25).
+func (t *Txn) RestartIdentityAfter(table, column string, last int64) error {
+	if last < 0 {
+		return serr.New("setval: value "+fmtInt(last)+" is out of bounds for sequence (1..9223372036854775807)",
+			"table", table, "column", column)
+	}
+	return t.setIdentityCounter(table, column, uint64(last)+1)
+}
+
+// setIdentityCounter overwrites the identity counter's next value.
+func (t *Txn) setIdentityCounter(table, column string, next uint64) error {
 	desc, err := t.desc(table)
 	if err != nil {
 		return err
@@ -412,23 +497,18 @@ func (t *Txn) RestartIdentity(table, column string, next int64) error {
 	if err != nil {
 		return err
 	}
-	// MINVALUE is always 1 for a bytdb identity, and int64 caps the
-	// top, so only the bottom can be violated here.
-	if next < 1 {
-		return serr.New("RESTART value ("+fmtInt(next)+") cannot be less than MINVALUE (1)",
-			"table", table, "column", column)
-	}
 	key := identitySeqKey(desc.ID, c.ID)
 	// The record is overwritten below; a cached entry flushed after it
 	// would put the old position back (see idCounters).
 	t.ids.forget(desc.ID, c.ID)
-	if err := t.tx.Set(key, binary.BigEndian.AppendUint64(nil, uint64(next))); err != nil {
+	if err := t.tx.Set(key, binary.BigEndian.AppendUint64(nil, next)); err != nil {
 		return serr.Wrap(err, "op", "restart identity", "table", table, "column", column)
 	}
 	if t.e.occ {
 		// A full key works as a prefix: invalidation is always safe,
 		// so matching a neighbour's key too would only burn its cache.
 		t.dirtySeqPrefixes = append(t.dirtySeqPrefixes, key)
+		t.ids.markOCCLocal(key) // later draws in this txn follow the restart
 	}
 	return nil
 }

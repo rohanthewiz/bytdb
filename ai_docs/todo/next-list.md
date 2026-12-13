@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-113
+**Next ID:** N-115
 
 ## Open
 
@@ -70,6 +70,24 @@ and N-049 are closed.
   in Phase 2, worth keeping in mind: CREATE INDEX deliberately has no
   backfill row cap (memory-ceiling polls instead, so load-then-index keeps
   working); DELETE's collected keys now count against MaxResultRows.
+  *Phase 3 (NP-20..29) done 2026-12-13 (`2026-1213-1429-neon-phase3-correctness`)*, with two plan items declined after checking them
+  against Postgres: NP-29 (2), the ISO 8601 basic-format fraction, ports
+  Postgres's own `AdjustFractMicroseconds(fval, 1, ...)` (see N-114),
+  and NP-29 (7), because Postgres evaluates an uncorrelated subquery
+  once per statement (InitPlan), volatile functions included, so the
+  subquery memo is right to cache `random()` and the like. NP-22's root
+  cause had already been closed by NP-17's `widenBranch`. Next is Phase
+  4 (NP-30..36).
+
+- **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
+  **A subquery's name errors only surface when a row is evaluated.**
+  `select (select nosuch from e) from t` returns NULL when `e` is empty
+  (and the same for an ambiguous column, now that NP-21 stops it
+  resolving outward); Postgres refuses both at parse/analysis. The
+  subquery bodies are prepared lazily per run, so nothing resolves them
+  when no row reaches them. Fix: resolve each subquery's references
+  against its scope when the enclosing statement is typed or prepared,
+  so the error comes at statement start whatever the data.
 
 ## Validate
 
@@ -92,6 +110,15 @@ and N-049 are closed.
   Terminal and in a plain `cmd.exe` console, check prompt editing, Ctrl-C
   mid-query, `.shell` (`cmd /C`), `.edit` (notepad by default), and that
   the console is sane after exit.
+
+- **N-114** · raised `2026-1213-1429-neon-phase3-correctness` · value low
+  **Check `'PT010203.5'::interval` against psql.** bytdb gives
+  `01:02:03` (the fraction lost) because `interval/parse.go`'s basic
+  hhmmss branch calls `adjustFractMicros(fval, 1, itm)`, ported from
+  Postgres's `DecodeISO8601Interval`, where `AdjustFractMicroseconds(fval,
+  1, itm_in)` appears to drop it the same way. The neon plan (NP-29 (2))
+  called it a bug; kept for parity until a Postgres 17 run settles it.
+  If Postgres prints `01:02:03.5`, use `MicrosPerSecond`.
 
 ## Roadmap
 

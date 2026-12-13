@@ -183,6 +183,45 @@ func (s *Session) EndImplicit() error {
 	return tx.Commit()
 }
 
+// beginOverImplicit runs a BEGIN that arrives while the unit's implicit
+// block is open. Explicit transaction control takes the block over (as
+// in Postgres): BEGIN makes it an ordinary block the unit's end will
+// not commit.
+//
+// A failed implicit block refuses the BEGIN (25P02) and stays implicit,
+// so the unit's end rolls it back; clearing the flag first would have
+// turned it into an aborted explicit block that outlives the unit and
+// wedges the connection until a ROLLBACK nobody knows to send.
+//
+// The block already exists, so BEGIN's access mode and isolation level
+// apply the way SET TRANSACTION would — which is how Postgres applies
+// them too: READ ONLY always takes; READ WRITE on a read-only block and
+// a different level after the block's first query are refused with
+// SET TRANSACTION's own errors (and fail the block).
+func (s *Session) beginOverImplicit(tc *TxnControl) (*Result, error) {
+	if s.aborted {
+		return nil, serr.New("current transaction is aborted, " +
+			"commands ignored until end of transaction block")
+	}
+	switch {
+	case tc.ReadOnly:
+		if _, err := s.setTxnReadOnly(&SetVar{Name: "transaction_read_only", Value: "on"}); err != nil {
+			return nil, err
+		}
+	case tc.ReadWrite:
+		if _, err := s.setTxnReadOnly(&SetVar{Name: "transaction_read_only", Value: "off"}); err != nil {
+			return nil, err
+		}
+	}
+	if tc.Isolation != "" && tc.Isolation != s.txIso {
+		if _, err := s.setTxnIso(&SetVar{Name: "transaction_isolation", Value: tc.Isolation}); err != nil {
+			return nil, err
+		}
+	}
+	s.implicit = false
+	return &Result{}, nil
+}
+
 // beginImplicit opens the unit's implicit block, as BEGIN would.
 func (s *Session) beginImplicit(ctx context.Context) error {
 	if _, err := s.txnControl(ctx, &TxnControl{Kind: TxnBegin, Tag: "BEGIN"}); err != nil {
@@ -339,13 +378,12 @@ func (s *Session) runCtx(ctx context.Context, st Statement, args []any) (*Result
 	}
 	if tc, ok := st.(*TxnControl); ok {
 		if s.implicit {
-			// Explicit transaction control takes the implicit block over
-			// (as in Postgres): BEGIN makes it an ordinary block the unit's
-			// end will not commit; COMMIT/ROLLBACK end it here.
-			s.implicit = false
 			if tc.Kind == TxnBegin {
-				return &Result{}, nil
+				return s.beginOverImplicit(tc)
 			}
+			// COMMIT/ROLLBACK end the implicit block here, as they would
+			// an explicit one.
+			s.implicit = false
 		}
 		return s.txnControl(ctx, tc)
 	}
@@ -378,7 +416,7 @@ func (s *Session) runCtx(ctx context.Context, st Statement, args []any) (*Result
 	if s.tx == nil && s.defReadOnly && isWrite(st) {
 		// default_transaction_read_only: an autocommit statement is a
 		// transaction of its own, and it starts read-only.
-		return nil, serr.New("cannot execute " + command(st) + " in a read-only transaction")
+		return nil, readOnlyRefusal(st)
 	}
 	if sv, ok := st.(*ShowVar); ok {
 		// SHOW reads the session's SET state over the defaults; the
@@ -406,8 +444,7 @@ func (s *Session) runCtx(ctx context.Context, st Statement, args []any) (*Result
 	}
 	if s.readOnly && isWrite(st) {
 		s.aborted = true
-		return nil, serr.New("cannot execute " + command(st) +
-			" in a read-only transaction")
+		return nil, readOnlyRefusal(st)
 	}
 	// The block is about to touch data (even a failed statement may
 	// have read), which closes the SET TRANSACTION window for good.
@@ -939,8 +976,14 @@ func isVacuum(st Statement) bool {
 	return ok
 }
 
-// isDDL reports whether st changes the schema.
+// isDDL reports whether st changes the schema. ALTER TABLE IF EXISTS
+// is judged by the action it wraps: the wrapper only adds an existence
+// check, so leaving it unclassified let the action run (and commit its
+// own schema transaction) inside a block or a READ ONLY transaction.
 func isDDL(st Statement) bool {
+	if ai, ok := st.(*AlterIfExists); ok {
+		return isDDL(ai.Stmt)
+	}
 	switch st.(type) {
 	case *CreateTable, *DropTable, *AddColumn, *DropColumn,
 		*RenameTable, *RenameColumn, *AlterColumnDefault, *AlterColumnNotNull,
@@ -958,10 +1001,33 @@ func isDDL(st Statement) bool {
 // blocks (and rolls back with them), unlike bytdb DDL. ALTER COLUMN
 // ... RESTART is the same kind of write: it moves an identity counter
 // in the statement's transaction and leaves the schema alone.
+//
+// A SELECT that calls nextval or setval writes too — drawing a value
+// updates the sequence record — so default_transaction_read_only and
+// READ ONLY blocks refuse it, as Postgres does.
 func isWrite(st Statement) bool {
-	switch st.(type) {
+	switch st := st.(type) {
 	case *Insert, *Update, *Delete, *Truncate, *AlterColumnRestart:
 		return true
+	case *AlterIfExists:
+		return isWrite(st.Stmt)
+	case *Select:
+		return selectWritesSequences(st)
 	}
 	return isDDL(st)
+}
+
+// readOnlyRefusal is Postgres's error for a write attempted in a
+// read-only transaction. A sequence-writing SELECT names the function
+// ("cannot execute nextval() in a read-only transaction"), since the
+// statement itself is not what Postgres reports as the write.
+func readOnlyRefusal(st Statement) error {
+	what := command(st)
+	if sel, ok := st.(*Select); ok {
+		what = "nextval()"
+		if !selectCallsFunc(sel, "nextval") {
+			what = "setval()"
+		}
+	}
+	return serr.New("cannot execute " + what + " in a read-only transaction")
 }

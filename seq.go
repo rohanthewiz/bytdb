@@ -114,6 +114,9 @@ func (e *Engine) NextSeq(name string) (uint64, error) {
 // mode the draw is non-transactional and survives a rollback (the
 // value is burned — Postgres sequence semantics).
 func (t *Txn) NextSeq(name string) (uint64, error) {
+	if err := t.open("next sequence value"); err != nil { // see NextVal
+		return 0, err
+	}
 	if t.e.occ {
 		if !t.tx.Writable() {
 			return 0, serr.Wrap(btypedb.ErrTxNotWritable, "op", "next sequence value", "sequence", name)
@@ -164,6 +167,9 @@ func (e *Engine) SetSeq(name string, next uint64) error {
 // (see Engine.SetSeq). In concurrent-writes mode it takes effect
 // immediately and survives a rollback, like Postgres setval.
 func (t *Txn) SetSeq(name string, next uint64) error {
+	if err := t.open("set sequence"); err != nil { // see NextVal
+		return err
+	}
 	if t.e.occ {
 		if !t.tx.Writable() {
 			return serr.Wrap(btypedb.ErrTxNotWritable, "op", "set sequence", "sequence", name)
@@ -214,6 +220,9 @@ func (e *Engine) PeekSeq(name string) (next uint64, ok bool, err error) {
 // engine-level, so this reports the live allocator state, not the
 // snapshot.
 func (t *Txn) PeekSeq(name string) (next uint64, ok bool, err error) {
+	if err := t.open("peek sequence"); err != nil { // see NextVal
+		return 0, false, err
+	}
 	if t.e.occ {
 		return t.e.PeekSeq(name)
 	}
@@ -269,6 +278,9 @@ func (e *Engine) DeleteSeq(name string) (existed bool, err error) {
 // Engine.DeleteSeq). In concurrent-writes mode the delete takes effect
 // immediately and survives a rollback.
 func (t *Txn) DeleteSeq(name string) (existed bool, err error) {
+	if err := t.open("delete sequence"); err != nil { // see NextVal
+		return false, err
+	}
 	if t.e.occ {
 		if !t.tx.Writable() {
 			return false, serr.Wrap(btypedb.ErrTxNotWritable, "op", "delete sequence", "sequence", name)

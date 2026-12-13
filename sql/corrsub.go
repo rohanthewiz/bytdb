@@ -220,6 +220,13 @@ func corrTemplate(n *Pred, sc *scope, env *exEnv) (corrSpec, bool) {
 	}
 	_, lErr := sc.resolve(n.Item.Col)
 	_, rErr := sc.resolve(n.RItem.Col)
+	// A side this scope claims but cannot resolve (ambiguous) is not an
+	// outer reference: templating it would bind the enclosing query's
+	// column of that name. Leave the predicate to the Cond, whose
+	// lookupVal reports the ambiguity.
+	if (lErr != nil && sc.claims(n.Item.Col)) || (rErr != nil && sc.claims(n.RItem.Col)) {
+		return corrSpec{}, false
+	}
 	switch {
 	case lErr == nil && rErr != nil && resolvesOutward(n.RItem.Col, env):
 		return corrSpec{item: n.Item, op: n.Op, ref: n.RItem.Col}, true

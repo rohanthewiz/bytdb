@@ -140,6 +140,13 @@ func (e *Engine) AlterColumnType(table, column string, ch ColumnTypeChange) erro
 				if err := checkIntWidth(tx, old, ord, &newCol); err != nil {
 					return nil, serr.Wrap(err, "table", table, "column", column)
 				}
+				// The default narrows with the column: bigint DEFAULT
+				// 3000000000 altered to integer kept a default every
+				// later insert relying on it would fail (NP-29), where
+				// Postgres casts the default and refuses the ALTER.
+				if err := checkDefaultWidth(&newCol); err != nil {
+					return nil, serr.Wrap(err, "table", table, "column", column)
+				}
 			}
 			return next, nil
 		}
@@ -630,6 +637,19 @@ func castToText(v any, t ColType) (string, error) {
 // default.go reads back — then evaluated under the new column as a
 // final check, so a default the engine could not later apply never
 // gets stored.
+// checkDefaultWidth refuses an integer column's constant default that
+// its (narrowed) width cannot hold, with the width's own range error.
+// Volatile markers and non-constant defaults are left alone.
+func checkDefaultWidth(col *Column) error {
+	if col.Default == "" {
+		return nil
+	}
+	// columnDefaultValue coerces onto col, width included, so a default
+	// the narrowed column cannot hold fails right there.
+	_, err := columnDefaultValue(col, time.Now().UTC())
+	return err
+}
+
 func castDefault(oldCol, newCol *Column) (string, error) {
 	fail := func(cause error) error {
 		err := serr.New(`default for column "`+oldCol.Name+`" cannot be cast automatically to type `+
@@ -677,15 +697,37 @@ func castDefault(oldCol, newCol *Column) (string, error) {
 	}
 	switch x := v.(type) {
 	case int64:
-		out = strconv.FormatInt(x, 10)
+		// A date or timestamp default is written as its text, quoted,
+		// as Postgres stores it: the bare day or microsecond count read
+		// back the same here but showed as 19723 in column_default and
+		// pg_get_expr (NP-29).
+		switch newCol.Type {
+		case TDate:
+			out = "'" + FormatDate(x) + "'"
+		case TTimestamp:
+			out = "'" + FormatTimestamp(x) + "'"
+		default:
+			out = strconv.FormatInt(x, 10)
+		}
 	case float64:
 		out = strconv.FormatFloat(x, 'g', -1, 64)
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			// NaN and the infinities have no bare literal form; quoted
+			// they are float8 input ('NaN', 'Infinity', '-Infinity').
+			out = "'" + FormatFloat(x) + "'"
+		}
 	case bool:
 		out = strconv.FormatBool(x)
 	case string:
 		out = "'" + strings.ReplaceAll(x, "'", "''") + "'"
 	case Decimal:
 		out = x.String() // read back exactly by decodeDefaultLiteral
+		if !x.IsFinite() {
+			// float8 'NaN' DEFAULT altered to numeric failed here: the
+			// bare word NaN is not a literal; quoted it is numeric input
+			// (NP-29).
+			out = "'" + out + "'"
+		}
 	case Interval:
 		out = "'" + x.String() + "'" // interval text has no quotes to escape
 	case CIText:

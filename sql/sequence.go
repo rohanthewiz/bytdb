@@ -216,6 +216,21 @@ func seqByArg(env *exEnv, v any) (string, error) {
 // a query must run in a writable transaction even though it is a
 // SELECT, since drawing a value writes the sequence record.
 func selectWritesSequences(s *Select) bool {
+	return selectCalls(s, func(name string) bool { return name == "nextval" || name == "setval" })
+}
+
+// selectCallsFunc reports whether the SELECT calls the named function
+// anywhere selectWritesSequences looks (used to name the function in a
+// read-only refusal).
+func selectCallsFunc(s *Select, fn string) bool {
+	return selectCalls(s, func(name string) bool { return name == fn })
+}
+
+// selectCalls walks every expression of the SELECT — CTEs, items,
+// ORDER BY, GROUP BY, WHERE, HAVING, ON, FROM function arguments,
+// subqueries and UNION arms — and reports whether any function call
+// satisfies match.
+func selectCalls(s *Select, match func(string) bool) bool {
 	if s == nil {
 		return false
 	}
@@ -223,56 +238,56 @@ func selectWritesSequences(s *Select) bool {
 	// (SELECT ...) alias) lower to synthetic CTEs at parse — so a
 	// nextval inside either must make the whole statement writable too.
 	for _, c := range s.With {
-		if selectWritesSequences(c.Sel) {
+		if selectCalls(c.Sel, match) {
 			return true
 		}
 	}
 	for _, it := range s.Items {
-		if exprWritesSequences(it.Ex) {
+		if exprCalls(it.Ex, match) {
 			return true
 		}
 	}
 	for _, o := range s.OrderBy {
-		if exprWritesSequences(o.Ex) {
+		if exprCalls(o.Ex, match) {
 			return true
 		}
 	}
 	for _, g := range s.GroupBy {
-		if exprWritesSequences(g.Ex) {
+		if exprCalls(g.Ex, match) {
 			return true
 		}
 	}
-	if boolWritesSequences(s.Where) || boolWritesSequences(s.Having) {
+	if boolCalls(s.Where, match) || boolCalls(s.Having, match) {
 		return true
 	}
 	for _, f := range s.From {
-		if boolWritesSequences(f.On) {
+		if boolCalls(f.On, match) {
 			return true
 		}
 		for _, a := range f.FuncArgs {
-			if exprWritesSequences(a) {
+			if exprCalls(a, match) {
 				return true
 			}
 		}
 	}
 	for _, u := range s.Union {
-		if selectWritesSequences(u.Sel) {
+		if selectCalls(u.Sel, match) {
 			return true
 		}
 	}
 	return false
 }
 
-func exprWritesSequences(e Expr) bool {
+func exprCalls(e Expr, match func(string) bool) bool {
 	found := false
 	walkExpr(e, func(sub Expr) bool {
 		switch n := sub.(type) {
 		case *ExFunc:
-			if n.Name == "nextval" || n.Name == "setval" {
+			if match(n.Name) {
 				found = true
 			}
 		case *ExSub:
-			if selectWritesSequences(n.Sel) {
+			if selectCalls(n.Sel, match) {
 				found = true
 			}
 		}
@@ -281,19 +296,19 @@ func exprWritesSequences(e Expr) bool {
 	return found
 }
 
-func boolWritesSequences(b BoolExpr) bool {
+func boolCalls(b BoolExpr, match func(string) bool) bool {
 	switch n := b.(type) {
 	case *Pred:
-		return exprWritesSequences(n.Item.Ex) ||
-			(n.RItem != nil && exprWritesSequences(n.RItem.Ex))
+		return exprCalls(n.Item.Ex, match) ||
+			(n.RItem != nil && exprCalls(n.RItem.Ex, match))
 	case *Cond:
-		return exprWritesSequences(n.Ex)
+		return exprCalls(n.Ex, match)
 	case *Not:
-		return boolWritesSequences(n.Expr)
+		return boolCalls(n.Expr, match)
 	case *And:
-		return slices.ContainsFunc(n.Exprs, boolWritesSequences)
+		return slices.ContainsFunc(n.Exprs, func(x BoolExpr) bool { return boolCalls(x, match) })
 	case *Or:
-		return slices.ContainsFunc(n.Exprs, boolWritesSequences)
+		return slices.ContainsFunc(n.Exprs, func(x BoolExpr) bool { return boolCalls(x, match) })
 	}
 	return false
 }

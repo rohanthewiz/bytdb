@@ -3780,14 +3780,18 @@ func (p *parser) signedInt(clause string) (int64, error) {
 	if t.kind != tNumber {
 		return 0, p.unexpected("an integer after " + clause)
 	}
-	n, err := strconv.ParseInt(t.text, 10, 64)
+	// Parse with the sign attached: -9223372036854775808 is a valid
+	// bigint whose magnitude alone is not, so negating after parsing
+	// refused MINVALUE -9223372036854775808 (NP-25).
+	text := t.text
+	if neg {
+		text = "-" + text
+	}
+	n, err := strconv.ParseInt(text, 10, 64)
 	if err != nil {
-		return 0, serr.New(clause+" requires an integer", "got", t.text)
+		return 0, serr.New(clause+" requires an integer", "got", text)
 	}
 	p.advance()
-	if neg {
-		n = -n
-	}
 	return n, nil
 }
 
@@ -4240,7 +4244,11 @@ func simpleItem(e Expr) (SelectItem, bool) {
 	case *ExCol:
 		return SelectItem{Col: n.Col}, true
 	case *ExAgg:
-		if n.Arg == nil && !n.Distinct { // beyond the legacy shape: stays an expression
+		// Only a plain aggregate fits the legacy item: FILTER, an
+		// in-call ORDER BY and string_agg's separator have no slot in
+		// SelectItem, and converting dropped them silently — HAVING
+		// count(*) FILTER (WHERE ...) > 1 counted every row (NP-24).
+		if n.plainAgg() { // beyond the legacy shape: stays an expression
 			return SelectItem{Agg: n.Fn, Col: n.Col, Star: n.Star}, true
 		}
 	}

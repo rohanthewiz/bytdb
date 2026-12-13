@@ -358,6 +358,14 @@ func (e *Engine) backfillIdentity(tx *btypedb.Tx[string, []byte], desc *TableDes
 		keys = append(keys, k)
 		vals = append(vals, v)
 	}
+	// The last value drawn is len(keys): a smallint identity over
+	// 40,000 rows wrote values its column cannot hold, which then failed
+	// every update of those rows (NP-29). Checked before any write.
+	if n := len(keys); n > 0 {
+		if _, err := enforceIntWidth(int64(n), col); err != nil {
+			return serr.Wrap(err, "op", "backfill identity column", "table", desc.Name, "column", col.Name)
+		}
+	}
 	for i, k := range keys {
 		buf, err := tuple.Append(append([]byte(nil), vals[i]...), int64(col.ID), int64(i+1))
 		if err != nil {
@@ -634,7 +642,7 @@ func (e *Engine) AddCheck(table string, ck CheckDesc, validate func(Row) error) 
 		desc := old.clone()
 		desc.Checks = append(desc.Checks, ck)
 		if validate != nil {
-			for row, err := range scanRows(tx, old, nil, nil, nil) {
+			for row, err := range scanRows(tx, old, nil, nil, false, nil) {
 				if err != nil {
 					return nil, err
 				}
@@ -682,6 +690,17 @@ func (e *Engine) DropCheck(table, name string) (bool, error) {
 // a self-reference renames along. Views are not tracked: one whose
 // stored text names the old table fails at its next use.
 func (e *Engine) RenameTable(oldName, newName string) error {
+	return e.RenameTableWith(oldName, newName, nil)
+}
+
+// RenameTableWith is RenameTable with a rewriter for the table's CHECK
+// constraint texts, applied in the same DDL transaction: checks are
+// stored as SQL text, and one that qualifies its columns with the table
+// name (CHECK (t.a > 0)) stops resolving once the table is renamed —
+// every later write then failed (NP-29). The engine does not parse SQL,
+// so the SQL layer, which does, supplies rewrite(text, stored old name,
+// new name); nil leaves the texts alone.
+func (e *Engine) RenameTableWith(oldName, newName string, rewrite func(text, from, to string) (string, error)) error {
 	if newName == "" {
 		return serr.New("new table name is required", "table", oldName)
 	}
@@ -719,6 +738,19 @@ func (e *Engine) RenameTable(oldName, newName string) error {
 			if next.ForeignKeys[i].RefTable == stored { // self-reference follows
 				next.ForeignKeys[i].RefTable = newName
 			}
+		}
+		if rewrite != nil && len(next.Checks) > 0 {
+			// A fresh slice: next.Checks may share its array with the
+			// cached descriptor (clone is shallow for it).
+			checks := slices.Clone(next.Checks)
+			for i := range checks {
+				text, err := rewrite(checks[i].Expr, stored, newName)
+				if err != nil {
+					return serr.Wrap(err, "constraint", checks[i].Name)
+				}
+				checks[i].Expr = text
+			}
+			next.Checks = checks
 		}
 		if _, err := tx.Delete(descKey(stored)); err != nil {
 			return err

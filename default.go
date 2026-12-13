@@ -65,6 +65,17 @@ func columnDefaultValue(col *Column, now time.Time) (any, error) {
 	if err != nil {
 		return nil, serr.Wrap(err, "column", col.Name, "default", col.Default)
 	}
+	// The SQL layer stores a quoted literal as written, so float8
+	// DEFAULT 'NaN' arrives as the string "NaN", which coerce does not
+	// read into a float. Number input is what such a literal means for a
+	// number column: read it as numeric text (NaN, Infinity, 1.5), which
+	// coerce then lands on the column type. Without this, ALTER COLUMN
+	// TYPE could not carry the default over (NP-29).
+	if str, ok := v.(string); ok && (col.Type == TFloat || col.Type == TNumeric) {
+		if d, err := decimal.Parse(strings.TrimSpace(str)); err == nil {
+			v = d
+		}
+	}
 	cv, err := coerceColumn(v, col)
 	if err != nil {
 		return nil, serr.Wrap(err, "op", "coerce column default",

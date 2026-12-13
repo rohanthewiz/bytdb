@@ -741,6 +741,9 @@ func (t *Txn) Truncate(table string, restartIdentity bool) error {
 			// insertRow reports btypedb.ErrTxConflict — see drawnRaced —
 			// so nothing commits twice and the loser just retries.)
 			t.dirtySeqPrefixes = append(t.dirtySeqPrefixes, string(idPrefix))
+			// Draws in this transaction after the restart must start
+			// from 1, not the allocator's position (NP-26).
+			t.ids.markOCCLocal(string(idPrefix))
 		}
 	}
 	return nil
@@ -796,7 +799,7 @@ func (t *Txn) ScanRange(table string, fromPK, toPK []any) iter.Seq2[Row, error] 
 			yield(Row{}, err)
 			return
 		}
-		scanRows(t.tx, desc, fromPK, toPK, nil)(yield)
+		scanRows(t.tx, desc, fromPK, toPK, false, nil)(yield)
 	}
 }
 
@@ -814,7 +817,7 @@ func (t *Txn) ScanIndex(table, index string, from, to []any) iter.Seq2[Row, erro
 			yield(Row{}, serr.New("no such index", "table", table, "index", index))
 			return
 		}
-		scanIndexRows(t.tx, desc, idx, from, to, nil)(yield)
+		scanIndexRows(t.tx, desc, idx, from, to, false, nil)(yield)
 	}
 }
 
@@ -839,8 +842,9 @@ type ScanOptions struct {
 	Index string
 	// From and To bound the scan as ScanRange/ScanIndex's arguments do
 	// (nil is unbounded); with Reverse set they are ScanRangeRev/
-	// ScanIndexRev's, and ToIncl closes the upper bound over its prefix
-	// group.
+	// ScanIndexRev's. ToIncl closes the upper bound over its prefix
+	// group, in either direction: rows whose leading key columns equal
+	// To are included.
 	From, To []any
 	ToIncl   bool
 	Reverse  bool
@@ -874,7 +878,7 @@ func (t *Txn) ScanWith(table string, o ScanOptions) iter.Seq2[Row, error] {
 			if o.Reverse {
 				scanRowsRev(t.tx, desc, o.From, o.To, o.ToIncl, need)(yield)
 			} else {
-				scanRows(t.tx, desc, o.From, o.To, need)(yield)
+				scanRows(t.tx, desc, o.From, o.To, o.ToIncl, need)(yield)
 			}
 			return
 		}
@@ -886,7 +890,7 @@ func (t *Txn) ScanWith(table string, o ScanOptions) iter.Seq2[Row, error] {
 		if o.Reverse {
 			scanIndexRowsRev(t.tx, desc, idx, o.From, o.To, o.ToIncl, need)(yield)
 		} else {
-			scanIndexRows(t.tx, desc, idx, o.From, o.To, need)(yield)
+			scanIndexRows(t.tx, desc, idx, o.From, o.To, o.ToIncl, need)(yield)
 		}
 	}
 }

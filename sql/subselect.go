@@ -255,8 +255,11 @@ func decorrelateSelect(env *exEnv, d *DB, sel *Select) *Select {
 		if it.Ex != nil || it.IsLit || it.Star || it.Agg != AggNone {
 			return false
 		}
+		// Claimed-but-unresolved (ambiguous) stays a plain item so the
+		// subquery's executor reports it; only references this scope
+		// does not claim at all belong to an enclosing query.
 		_, err := sc.resolve(it.Col)
-		return err != nil
+		return err != nil && !sc.claims(it.Col)
 	}
 	for i, it := range sel.Items {
 		if outerCol(it) {

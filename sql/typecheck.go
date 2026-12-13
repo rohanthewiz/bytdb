@@ -1466,6 +1466,48 @@ func (t *typer) cmpPair(op PredOp, l Expr, lt bytdb.ColType, r Expr, rt bytdb.Co
 	return l, r, nil
 }
 
+// sharedOperand reconciles an operand compared against several others
+// — x in x IN (list), x op ANY (ARRAY[...]), a CASE operand against its
+// WHEN values — before each comparison is typed. cmpPair may convert
+// either side of one comparison, but x is evaluated once and shared, so
+// the conversions that touch the left side are decided here, for all
+// comparisons at once, and cmpPair then only ever converts the other
+// side (NP-25):
+//
+//   - an untyped x takes the common type of the concrete comparands
+//     ('2024-01-02' IN (d) is a date comparison; left as text it met
+//     the date's day count and failed with "text = int");
+//   - a date x facing any timestamp becomes a timestamp (d IN (ts)
+//     compared a day count with microseconds and was always false);
+//   - a citext x facing any text becomes text, as cmpPair would cast it
+//     for a single comparison (citext = text is text = text).
+//
+// When the comparands' types cannot be unified, x is left untyped as
+// before and each comparison judges it at run time.
+func (t *typer) sharedOperand(x Expr, xt bytdb.ColType, ets []bytdb.ColType) (Expr, bytdb.ColType, error) {
+	switch xt {
+	case tyUnknown:
+		ct, err := unifyTypes("IN", ets)
+		if err != nil || !concrete(ct) {
+			return x, xt, nil
+		}
+		nx, err := t.coerceTo(x, ct)
+		if err != nil {
+			return nil, "", err
+		}
+		return nx, ct, nil
+	case bytdb.TDate:
+		if slices.Contains(ets, bytdb.TTimestamp) {
+			return dateToTimestamp(x), bytdb.TTimestamp, nil
+		}
+	case bytdb.TCIText:
+		if slices.Contains(ets, bytdb.TString) {
+			return &ExCast{E: x, Type: "text", From: xt}, bytdb.TString, nil
+		}
+	}
+	return x, xt, nil
+}
+
 // between types E [NOT] BETWEEN [SYMMETRIC] Lo AND Hi as its two
 // comparisons, E >= Lo and E <= Hi, each resolved by cmpPair exactly as
 // the desugared ExCmp pair would be (SYMMETRIC's reversed pair compares
@@ -2049,30 +2091,34 @@ func (t *typer) exprs(in []Expr, ts *tscope) ([]Expr, bool, error) {
 	return out, true, nil
 }
 
-// in types x [NOT] IN (list): each untyped list element takes x's type,
-// a date element facing a timestamp x is cast to one, impossible
-// pairings are refused.
+// in types x [NOT] IN (list): x is reconciled with the whole list once
+// (sharedOperand), then each element against it as cmpPair would type
+// x = element — an untyped element takes x's type, a date element
+// facing a timestamp x is cast to one, impossible pairings are refused.
 func (t *typer) in(n *ExIn, ts *tscope) (Expr, bytdb.ColType, error) {
 	x, xt, err := t.expr(n.E, ts)
 	if err != nil {
+		return nil, "", err
+	}
+	elems := make([]Expr, len(n.List))
+	ets := make([]bytdb.ColType, len(n.List))
+	for i, el := range n.List {
+		if elems[i], ets[i], err = t.expr(el, ts); err != nil {
+			return nil, "", err
+		}
+	}
+	if x, xt, err = t.sharedOperand(x, xt, ets); err != nil {
 		return nil, "", err
 	}
 	list := n.List
 	changed := x != n.E
 	listCopied := false
 	for i, el := range n.List {
-		ne, et, err := t.expr(el, ts)
-		if err != nil {
-			return nil, "", err
-		}
+		ne, et := elems[i], ets[i]
 		if xt == tyUnknown && concrete(et) {
-			// '5' IN (1, 2): the list decides; leave x to the runtime.
-		} else if xt == bytdb.TTimestamp && et == bytdb.TDate {
-			ne = dateToTimestamp(ne)
-		} else if !(xt == bytdb.TDate && et == bytdb.TTimestamp) {
-			if _, ne, err = t.cmpPair(OpEQ, x, xt, ne, et); err != nil {
-				return nil, "", err
-			}
+			// '5' IN (1, 'a'::text): no common type; leave x to the runtime.
+		} else if _, ne, err = t.cmpPair(OpEQ, x, xt, ne, et); err != nil {
+			return nil, "", err
 		}
 		if ne != el {
 			if !listCopied {
@@ -2106,15 +2152,29 @@ func (t *typer) anyAll(n *ExAny, ts *tscope) (Expr, bytdb.ColType, error) {
 	case *ExArray:
 		elems := rn.Elems
 		changed := false
+		typed := make([]Expr, len(rn.Elems))
+		ets := make([]bytdb.ColType, len(rn.Elems))
 		for i, el := range rn.Elems {
-			ne, et, err := t.expr(el, ts)
-			if err != nil {
+			if typed[i], ets[i], err = t.expr(el, ts); err != nil {
 				return nil, "", err
 			}
+		}
+		// x is shared by every element comparison: reconcile it with the
+		// array's elements once (untyped, date vs timestamp, citext vs
+		// text), as in IN (NP-25).
+		if orderingOp(n.Op) {
+			if x, xt, err = t.sharedOperand(x, xt, ets); err != nil {
+				return nil, "", err
+			}
+		}
+		for i, el := range rn.Elems {
+			ne, et := typed[i], ets[i]
 			if orderingOp(n.Op) && et == tyUnknown && concrete(xt) {
 				if ne, err = t.coerceTo(ne, xt); err != nil {
 					return nil, "", err
 				}
+			} else if orderingOp(n.Op) && xt == bytdb.TTimestamp && et == bytdb.TDate {
+				ne = dateToTimestamp(ne)
 			}
 			if ne != el {
 				if !changed {
@@ -2191,18 +2251,40 @@ func (t *typer) caseExpr(n *ExCase, ts *tscope) (Expr, bytdb.ColType, error) {
 	}
 	whens := append([]ExWhen(nil), n.Whens...)
 	var branchTypes []bytdb.ColType
+	// With an operand, every WHEN value is compared to the one operand
+	// value: type the WHEN values first so the operand can be
+	// reconciled with all of them at once (sharedOperand) — a date
+	// operand against a timestamp WHEN compared a day count with
+	// microseconds, and an untyped operand never took the WHENs' type.
+	whenEx := make([]Expr, len(n.Whens))
+	whenTs := make([]bytdb.ColType, len(n.Whens))
 	for i, w := range n.Whens {
-		wh, wt, err := t.expr(w.When, ts)
+		var err error
+		if whenEx[i], whenTs[i], err = t.expr(w.When, ts); err != nil {
+			return nil, "", err
+		}
+	}
+	if n.Operand != nil {
+		op, opt, err := t.sharedOperand(c.Operand, ot, whenTs)
 		if err != nil {
 			return nil, "", err
 		}
+		if op != c.Operand {
+			c.Operand, ot, changed = op, opt, true
+		}
+	}
+	for i, w := range n.Whens {
+		wh, wt := whenEx[i], whenTs[i]
 		if n.Operand != nil {
 			if wt == tyUnknown && concrete(ot) {
+				var err error
 				if wh, err = t.coerceTo(wh, ot); err != nil {
 					return nil, "", err
 				}
 			} else if concrete(ot) && concrete(wt) {
-				if err := compatible("=", ot, wt, boundLit(wh)); err != nil {
+				if ot == bytdb.TTimestamp && wt == bytdb.TDate {
+					wh = dateToTimestamp(wh)
+				} else if err := compatible("=", ot, wt, boundLit(wh)); err != nil {
 					return nil, "", err
 				}
 			}

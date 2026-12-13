@@ -576,6 +576,18 @@ func hashJoinKey(vals []any, ord func(hashEqKey) int, keys []hashEqKey) (string,
 			if math.IsNaN(n) {
 				v = nanKey // NaN = NaN in SQL ordering semantics (cmpFloat)
 			}
+		case bytdb.Decimal:
+			// Numerics fold onto the same float64 line (NaN onto nanKey),
+			// so 1.5::numeric meets 1.5::float8 and 1 meets 1.0. Typing
+			// casts CASE/COALESCE branches to one type (NP-17/NP-22), so
+			// mixed runtime types under one column are not expected —
+			// this keeps a slip from turning into silently missed matches.
+			// Rounding only merges buckets; ON/WHERE re-verifies each row.
+			if n.IsNaN() {
+				v = nanKey
+			} else {
+				v = n.Float64()
+			}
 		}
 		ks[i] = v
 	}
