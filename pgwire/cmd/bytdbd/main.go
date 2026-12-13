@@ -36,6 +36,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -221,9 +222,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("bytdbd: %s", bytdb.ErrText(err))
 	}
-	// Closed on the way out of main — which the signal path below
-	// reaches too — so the engine's final flush and fsync always run.
-	defer e.Close()
+	var closeEngineOnce sync.Once
+	closeEngine := func() error {
+		var err error
+		closeEngineOnce.Do(func() { err = e.Close() })
+		return err
+	}
+	// Closed on the way out of main (or in strict order by serveAndShutdown),
+	// so the engine's final flush and fsync always run.
+	defer closeEngine()
 	e.SetMaxResultRows(*maxResultRows)
 	e.SetMaxTxnWrites(*maxTxnWrites)
 	e.SetMemoryCeiling(ceiling)
@@ -231,10 +238,17 @@ func main() {
 	// The replicator starts after the engine and closes before it (defers
 	// run in reverse), so its final ship sees every committed write.
 	var repl replication
+	var closeRepl func() error
 	if replStore != nil {
 		r := replicate.New(e, replStore, replicate.Options{Interval: *replicateInterval, Prefix: replLoc.prefix})
 		r.Start()
-		defer r.Close()
+		var closeReplOnce sync.Once
+		closeRepl = func() error {
+			var err error
+			closeReplOnce.Do(func() { err = r.Close() })
+			return err
+		}
+		defer closeRepl()
 		repl = replication{r: r, interval: *replicateInterval, started: time.Now()}
 		fmt.Printf("bytdbd: replicating to %s every %v\n", *replicateTo, *replicateInterval)
 	}
@@ -260,13 +274,40 @@ func main() {
 		}
 	}
 
+	// Bind listeners before starting background HTTP/signal loops so a bind
+	// failure cleanly unwinds through deferred replicator & engine closes
+	// without leaking any already-opened Unix socket.
+	var lns []net.Listener
+	var unixLn net.Listener
+	if *socketDir != "" {
+		if unixLn, err = pgwire.ListenUnix(*socketDir, socketPort); err != nil {
+			fmt.Fprintf(os.Stderr, "bytdbd: %s\n", serr.StringFromErr(err))
+			return
+		}
+		lns = append(lns, unixLn)
+		fmt.Printf("bytdbd: serving %s on %s\n", *dbPath, pgwire.SocketPath(*socketDir, socketPort))
+	}
+	if *addr != "" {
+		tcpLn, err := net.Listen("tcp", *addr)
+		if err != nil {
+			if unixLn != nil {
+				unixLn.Close()
+			}
+			fmt.Fprintf(os.Stderr, "bytdbd: %v\n", err)
+			return
+		}
+		lns = append(lns, tcpLn)
+		fmt.Printf("bytdbd: serving %s on %s (tls: %v, auth: %v)\n",
+			*dbPath, *addr, tlsConfig != nil, creds != nil)
+	}
+
 	// The metrics listener is separate from the wire-protocol one so a
 	// scraper never competes with clients for the connection cap, and
 	// so it can be bound to a private interface on its own. It is
 	// unauthenticated by design — the figures are operational, not
 	// data — which is why the flag has no default address: the
 	// operator chooses where it is reachable from.
-	var metricsSrv *http.Server
+	var shutdownMetrics func(context.Context) error
 	if *metricsAddr != "" {
 		mux := http.NewServeMux()
 		mux.Handle("/metrics", bytdb.MetricsHandler(e, func(w io.Writer) {
@@ -277,7 +318,8 @@ func main() {
 			repl.writeMetrics(w)
 		}))
 		mux.Handle("/healthz", healthHandler(e, repl))
-		metricsSrv = &http.Server{Addr: *metricsAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		metricsSrv := &http.Server{Addr: *metricsAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		shutdownMetrics = metricsSrv.Shutdown
 		go func() {
 			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				// Metrics are an aid, not the service: log and carry on
@@ -288,21 +330,11 @@ func main() {
 		fmt.Printf("bytdbd: metrics on http://%s/metrics\n", *metricsAddr)
 	}
 
-	// A signal must not kill the process outright: under a relaxed
-	// sync policy the engine buffers acknowledged writes, and only
-	// Close guarantees they reach disk. Closing the server makes
-	// ListenAndServe return nil, letting main unwind through the
-	// deferred e.Close.
-	//
-	// The shutdown is graceful (deep-look D-35): idle sessions end with
-	// FATAL 57P01, running statements get up to -shutdown-grace to finish
-	// and reply, and only then is anything still running canceled.
-	// Shutdown waits for every connection, so the deferred e.Close never
-	// runs under an executing statement. A second signal skips the wait.
 	// SIGHUP reloads the credentials file and the TLS key pair in place
 	// (reload.go); it never stops the server.
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
 	rc := reloadConfig{authFile: *authFile, tlsCert: *tlsCert, tlsKey: *tlsKey, creds: creds, srv: srv}
 	go func() {
 		for range hup {
@@ -312,55 +344,102 @@ func main() {
 		}
 	}()
 
+	// A signal must not kill the process outright: under a relaxed
+	// sync policy the engine buffers acknowledged writes, and only
+	// Close guarantees they reach disk.
+	//
+	// The shutdown is graceful (deep-look D-35) and strictly ordered
+	// (NP-06): (1) drain all PG connections via srv.Shutdown, (2) drain
+	// in-flight /metrics and /healthz handlers, (3) flush and close the
+	// replicator so its final ship sees every drained commit, (4) close
+	// the engine last. A second signal skips the grace wait.
 	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		s := <-sig
-		fmt.Printf("bytdbd: %s received, shutting down (grace %v)\n", s, *shutdownGrace)
-		if metricsSrv != nil {
-			metricsSrv.Close()
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), *shutdownGrace)
-		defer cancel()
-		go func() {
-			<-sig
-			fmt.Println("bytdbd: second signal, stopping now")
-			cancel()
-		}()
-		if err := srv.Shutdown(ctx); err != nil {
-			fmt.Printf("bytdbd: grace period over, canceled running statements: %v\n", err)
-		}
-	}()
+	defer signal.Stop(sig)
 
-	// The Unix socket opens after the engine, like the TCP listener, so
-	// a failure here still unwinds through the deferred e.Close. Each
-	// listener serves on its own goroutine; Close and Shutdown stop all.
-	var unixLn net.Listener
-	if *socketDir != "" {
-		if unixLn, err = pgwire.ListenUnix(*socketDir, socketPort); err != nil {
-			fmt.Fprintf(os.Stderr, "bytdbd: %s\n", serr.StringFromErr(err))
-			return
-		}
-		fmt.Printf("bytdbd: serving %s on %s\n", *dbPath, pgwire.SocketPath(*socketDir, socketPort))
+	serveAndShutdown(srv, lns, sig, *shutdownGrace, shutdownMetrics, closeRepl, closeEngine)
+}
+
+type serverRunner interface {
+	Serve(net.Listener) error
+	Shutdown(context.Context) error
+}
+
+// serveAndShutdown serves all listeners until a signal arrives on sig or any
+// listener exits with a fatal accept error, then shuts down in strict order:
+// (1) PG server (draining active queries), (2) metrics HTTP server,
+// (3) replicator (final flush sees every drained commit), (4) engine.
+func serveAndShutdown(
+	srv serverRunner,
+	lns []net.Listener,
+	sig <-chan os.Signal,
+	grace time.Duration,
+	shutdownMetrics func(context.Context) error,
+	closeRepl func() error,
+	closeEngine func() error,
+) {
+	serveErr := make(chan error, len(lns))
+	var serveWG sync.WaitGroup
+	for _, ln := range lns {
+		serveWG.Add(1)
+		go func(ln net.Listener) {
+			defer serveWG.Done()
+			if err := srv.Serve(ln); err != nil {
+				serveErr <- err
+			}
+		}(ln)
 	}
-	if *addr == "" {
-		if err := srv.Serve(unixLn); err != nil {
-			fmt.Fprintf(os.Stderr, "bytdbd: %v\n", err)
-		}
-		return
+
+	var firstSig os.Signal
+	select {
+	case firstSig = <-sig:
+		fmt.Printf("bytdbd: %s received, shutting down (grace %v)\n", firstSig, grace)
+	case err := <-serveErr:
+		fmt.Fprintf(os.Stderr, "bytdbd: %v\n", err)
 	}
-	if unixLn != nil {
+
+	ctx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	if firstSig != nil {
 		go func() {
-			if err := srv.Serve(unixLn); err != nil {
-				fmt.Fprintf(os.Stderr, "bytdbd: unix socket: %v\n", err)
+			select {
+			case <-sig:
+				fmt.Println("bytdbd: second signal, stopping now")
+				cancel()
+			case <-ctx.Done():
 			}
 		}()
 	}
-	fmt.Printf("bytdbd: serving %s on %s (tls: %v, auth: %v)\n",
-		*dbPath, *addr, tlsConfig != nil, creds != nil)
-	if err := srv.ListenAndServe(*addr); err != nil {
-		// Not Fatalf: the engine still needs its deferred Close.
-		fmt.Fprintf(os.Stderr, "bytdbd: %v\n", err)
+
+	if err := srv.Shutdown(ctx); err != nil {
+		fmt.Printf("bytdbd: grace period over, canceled running statements: %v\n", err)
+	}
+	serveWG.Wait()
+
+	if shutdownMetrics != nil {
+		mctx := ctx
+		var mcancel context.CancelFunc
+		if mctx.Err() != nil {
+			mctx, mcancel = context.WithTimeout(context.Background(), 2*time.Second)
+		}
+		if err := shutdownMetrics(mctx); err != nil {
+			log.Printf("bytdbd: metrics shutdown: %v", err)
+		}
+		if mcancel != nil {
+			mcancel()
+		}
+	}
+
+	if closeRepl != nil {
+		if err := closeRepl(); err != nil {
+			log.Printf("bytdbd: replicator close: %v", err)
+		}
+	}
+
+	if closeEngine != nil {
+		if err := closeEngine(); err != nil {
+			log.Printf("bytdbd: engine close: %v", err)
+		}
 	}
 }
 

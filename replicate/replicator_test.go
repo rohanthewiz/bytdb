@@ -2,12 +2,15 @@ package replicate
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -407,16 +410,27 @@ func TestPruneKeepsNewestManifestedGeneration(t *testing.T) {
 	store := newMemStore()
 	ctx := context.Background()
 
-	put := func(key string) {
+	put := func(key string, body ...byte) {
 		t.Helper()
-		if err := store.Put(ctx, key, []byte("x")); err != nil {
+		if len(body) == 0 {
+			body = []byte("x")
+		}
+		if err := store.Put(ctx, key, body); err != nil {
 			t.Fatal(err)
 		}
+	}
+	putManifest := func(gen string, size int64) {
+		t.Helper()
+		man, err := json.Marshal(generationManifest{Generation: gen, Size: size})
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(manifestKey("", gen), man...)
 	}
 	// genA: complete (chunk + manifest). genB, genC: partial ships that
 	// died before catching up (chunks only). genD is current.
 	put("gen/2026a/0000000000000000-0000000000000040.wlog")
-	put("gen/2026a/manifest.json")
+	putManifest("2026a", 0x40)
 	put("gen/2026b/0000000000000000-0000000000000010.wlog")
 	put("gen/2026c/0000000000000000-0000000000000008.wlog")
 
@@ -434,7 +448,7 @@ func TestPruneKeepsNewestManifestedGeneration(t *testing.T) {
 
 	// And an old unmanifested generation is still prunable once a newer
 	// manifested one exists: manifest genC, re-prune with a tight window.
-	put("gen/2026c/manifest.json")
+	putManifest("2026c", 0x08)
 	r.opt.RetainGenerations = 2 // keep only 1 prior by name (genC)
 	if err := r.pruneGenerations(ctx); err != nil {
 		t.Fatal(err)
@@ -445,4 +459,232 @@ func TestPruneKeepsNewestManifestedGeneration(t *testing.T) {
 	if keys, _ := store.List(ctx, "gen/2026c/"); len(keys) != 2 {
 		t.Fatalf("newest manifested generation was pruned (has %d objects, want 2)", len(keys))
 	}
+}
+
+// TestAssembleCancelDoesNotDeadlockOrLeak (NP-03): canceling ctx before or
+// during assemble must never block on <-slots and must wait for all in-flight
+// fetch goroutines to finish before returning.
+func TestAssembleCancelDoesNotDeadlockOrLeak(t *testing.T) {
+	// Case 1: pre-canceled context (used to block forever on <-slots at i == 0).
+	store := newMemStore()
+	chain := []chunkRef{
+		{key: "gen/g1/0000000000000000-0000000000000010.wlog", start: 0, end: 16},
+		{key: "gen/g1/0000000000000010-0000000000000020.wlog", start: 16, end: 32},
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := assemble(canceledCtx, store, "g1", chain, filepath.Join(t.TempDir(), "out.db"))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-canceled assemble err = %v, want context.Canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("assemble deadlocked on pre-canceled context")
+	}
+
+	// Case 2: cancellation mid-flight with blocked fetches must wait for
+	// every fetch goroutine to exit before assemble returns.
+	var inflight atomic.Int32
+	started := make(chan struct{}, restoreWorkers)
+	blockStore := &blockingGetStore{
+		memStore: store,
+		onGet: func(ctx context.Context, key string) ([]byte, error) {
+			inflight.Add(1)
+			defer inflight.Add(-1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			// Small delay after cancel to verify assemble waits via wg.Wait.
+			time.Sleep(25 * time.Millisecond)
+			return nil, ctx.Err()
+		},
+	}
+	bigChain := make([]chunkRef, restoreWorkers+4)
+	for i := range bigChain {
+		bigChain[i] = chunkRef{
+			key:   fmt.Sprintf("gen/g1/%016x-%016x.wlog", i*16, (i+1)*16),
+			start: int64(i * 16),
+			end:   int64((i + 1) * 16),
+		}
+	}
+	midCtx, midCancel := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := assemble(midCtx, blockStore, "g1", bigChain, filepath.Join(t.TempDir(), "out2.db"))
+		done2 <- err
+	}()
+	// Wait until at least one fetch is active, then cancel.
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no fetch goroutine started")
+	}
+	midCancel()
+	select {
+	case err := <-done2:
+		if err == nil {
+			t.Fatal("expected error from canceled assemble")
+		}
+		if n := inflight.Load(); n != 0 {
+			t.Fatalf("assemble returned with %d fetch goroutines still in flight", n)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("assemble deadlocked on mid-flight cancel")
+	}
+}
+
+type blockingGetStore struct {
+	*memStore
+	onGet func(ctx context.Context, key string) ([]byte, error)
+}
+
+func (b *blockingGetStore) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.onGet(ctx, key)
+}
+
+// TestShipNowRetriesOnEpochChanged (NP-04): when compaction flips the log
+// epoch between LogState and ReadLogRange, ShipNow must roll the generation
+// and finish shipping in the same call (so Close's final flush never drops
+// writes), and must return an error rather than nil if epoch flips persist.
+func TestShipNowRetriesOnEpochChanged(t *testing.T) {
+	store := newMemStore()
+	src := &flakyEpochSource{
+		flipsBeforeSuccess: 1,
+		payload:            []byte("committed-data-after-compaction"),
+	}
+	r := New(src, store, Options{
+		Interval: time.Hour,
+		Logf:     func(format string, args ...any) { t.Logf(format, args...) },
+	})
+	if err := r.ShipNow(context.Background()); err != nil {
+		t.Fatalf("ShipNow after single epoch flip: %v", err)
+	}
+	st := r.Status()
+	if st.Watermark != int64(len(src.payload)) || !st.Sealed {
+		t.Fatalf("after retry: watermark=%d sealed=%v, want %d true", st.Watermark, st.Sealed, len(src.payload))
+	}
+
+	// Persistent epoch flips past the bound must return an error, not nil.
+	src2 := &flakyEpochSource{
+		flipsBeforeSuccess: maxEpochFlips + 5,
+		payload:            []byte("never-settled"),
+	}
+	r2 := New(src2, newMemStore(), Options{
+		Interval: time.Hour,
+		Logf:     func(format string, args ...any) { t.Logf(format, args...) },
+	})
+	err := r2.ShipNow(context.Background())
+	if !errors.Is(err, btypedb.ErrEpochChanged) {
+		t.Fatalf("persistent epoch flips err = %v, want ErrEpochChanged", err)
+	}
+}
+
+type flakyEpochSource struct {
+	epoch              uint64
+	flipsBeforeSuccess int
+	flips              int
+	payload            []byte
+}
+
+func (s *flakyEpochSource) LogState() (uint64, int64, error) {
+	if s.epoch == 0 {
+		s.epoch = 1
+	}
+	return s.epoch, int64(len(s.payload)), nil
+}
+
+func (s *flakyEpochSource) ReadLogRange(epoch uint64, offset, maxBytes int64, dst io.Writer) (int64, error) {
+	if s.flips < s.flipsBeforeSuccess {
+		s.flips++
+		s.epoch++
+		return 0, btypedb.ErrEpochChanged
+	}
+	if epoch != s.epoch {
+		return 0, btypedb.ErrEpochChanged
+	}
+	end := min(offset+maxBytes, int64(len(s.payload)))
+	n, err := dst.Write(s.payload[offset:end])
+	return int64(n), err
+}
+
+// TestPruneManifestFirstAndSkipBrokenManifest (NP-05):
+// 1. Pruning a generation must delete manifest.json before any .wlog chunk.
+// 2. A newer generation with a manifest whose chunk chain is missing or short
+//    must not cause pruning to delete the only intact older generation.
+func TestPruneManifestFirstAndSkipBrokenManifest(t *testing.T) {
+	ctx := context.Background()
+	base := newMemStore()
+	var deleted []string
+	store := &recordingDeleteStore{
+		memStore: base,
+		onDelete: func(key string) error {
+			deleted = append(deleted, key)
+			return nil
+		},
+	}
+
+	putManifest := func(gen string, size int64) {
+		t.Helper()
+		man, err := json.Marshal(generationManifest{Generation: gen, Size: size})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := base.Put(ctx, manifestKey("", gen), man); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// genA: old, intact manifested generation (outside RetainGenerations window).
+	_ = base.Put(ctx, "gen/2026a/0000000000000000-0000000000000040.wlog", make([]byte, 0x40))
+	putManifest("2026a", 0x40)
+
+	// genB: old generation that will be pruned (manifest + 2 chunks).
+	_ = base.Put(ctx, "gen/2026b/0000000000000000-0000000000000010.wlog", make([]byte, 0x10))
+	_ = base.Put(ctx, "gen/2026b/0000000000000010-0000000000000020.wlog", make([]byte, 0x10))
+	putManifest("2026b", 0x40) // short of certified size -> broken, NOT protected!
+
+	// genC: newer generation in keep window, ALSO broken (manifest says 0x40, chunk only 0x10).
+	_ = base.Put(ctx, "gen/2026c/0000000000000000-0000000000000010.wlog", make([]byte, 0x10))
+	putManifest("2026c", 0x40)
+
+	r := &Replicator{store: store, opt: Options{
+		RetainGenerations: 2, // keep 1 prior (genC) + current (genD)
+		Logf:              func(format string, args ...any) { t.Logf(format, args...) },
+	}, gen: "2026d"}
+
+	if err := r.pruneGenerations(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// genA MUST survive because genB and genC are both short of their manifests.
+	if keys, _ := base.List(ctx, "gen/2026a/"); len(keys) != 2 {
+		t.Fatalf("intact older generation genA was pruned (has %d objects, want 2)", len(keys))
+	}
+	// genB MUST have been pruned with manifest.json deleted FIRST.
+	if len(deleted) != 3 {
+		t.Fatalf("deleted %v, want 3 keys from genB", deleted)
+	}
+	if deleted[0] != "gen/2026b/manifest.json" {
+		t.Fatalf("first deleted key = %q, want manifest.json before chunks (%v)", deleted[0], deleted)
+	}
+}
+
+type recordingDeleteStore struct {
+	*memStore
+	onDelete func(key string) error
+}
+
+func (s *recordingDeleteStore) Delete(ctx context.Context, key string) error {
+	if err := s.onDelete(key); err != nil {
+		return err
+	}
+	return s.memStore.Delete(ctx, key)
 }

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/rohanthewiz/btypedb"
 	"github.com/rohanthewiz/serr"
@@ -307,18 +308,29 @@ func assemble(ctx context.Context, store Storage, gen string, chain []chunkRef, 
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel() // stops the dispatcher and in-flight downloads on any early return
+	var wg sync.WaitGroup
+	defer func() {
+		cancel() // stops the dispatcher and in-flight downloads on any early return
+		wg.Wait()
+	}()
 	type fetched struct {
-		data []byte
-		err  error
+		data     []byte
+		err      error
+		acquired bool
 	}
 	results := make([]chan fetched, len(chain))
 	for i := range results {
 		results[i] = make(chan fetched, 1) // buffered: a fetch never blocks on an abandoned writer
 	}
 	slots := make(chan struct{}, restoreWorkers)
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for i, ref := range chain {
+			if ctx.Err() != nil {
+				results[i] <- fetched{err: ctx.Err()}
+				return
+			}
 			select {
 			case slots <- struct{}{}:
 			case <-ctx.Done():
@@ -328,11 +340,13 @@ func assemble(ctx context.Context, store Storage, gen string, chain []chunkRef, 
 				results[i] <- fetched{err: ctx.Err()}
 				return
 			}
+			wg.Add(1)
 			go func() {
+				defer wg.Done()
 				gctx, gcancel := opContext(ctx, defaultOpTimeout, defaultMinTransferRate, ref.end-ref.start)
 				defer gcancel()
 				data, err := store.Get(gctx, ref.key)
-				results[i] <- fetched{data, err}
+				results[i] <- fetched{data: data, err: err, acquired: true}
 			}()
 		}
 	}()
@@ -340,7 +354,9 @@ func assemble(ctx context.Context, store Storage, gen string, chain []chunkRef, 
 	var total int64
 	for i, ref := range chain {
 		f := <-results[i]
-		<-slots
+		if f.acquired {
+			<-slots
+		}
 		data, err := f.data, f.err
 		if err != nil {
 			discard()

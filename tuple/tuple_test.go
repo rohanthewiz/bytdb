@@ -754,3 +754,60 @@ func TestDecimalEncodeNoAlloc(t *testing.T) {
 		}
 	}
 }
+
+// TestDecimalMaxScaleOddDigits (NP-01): valid decimals at MaxScale (16383)
+// with an odd mantissa length carry a trailing zero pad digit in their final
+// base-100 pair. scanDecimal must subtract that pad digit instead of rejecting
+// them as out of range on Decode or Skip.
+func TestDecimalMaxScaleOddDigits(t *testing.T) {
+	cases := []string{
+		"1e-16383",
+		"-1e-16383",
+		"5e-16383",
+		"123e-16383",
+		"-123e-16383",
+		"12e-16383",
+	}
+	for _, s := range cases {
+		d := decimal.MustParse(s)
+
+		enc, err := Encode(d)
+		if err != nil {
+			t.Fatalf("Encode(%s): %v", s, err)
+		}
+		got, err := Decode(enc)
+		if err != nil {
+			t.Fatalf("Decode(Encode(%s)): %v", s, err)
+		}
+		if len(got) != 1 || got[0].(decimal.Decimal).Cmp(d) != 0 {
+			t.Fatalf("key round-trip %s: got %v", s, got)
+		}
+		if rest, err := Skip(enc); err != nil || len(rest) != 0 {
+			t.Fatalf("Skip(Encode(%s)): rest=%d err=%v", s, len(rest), err)
+		}
+
+		val, err := AppendValue(nil, d)
+		if err != nil {
+			t.Fatalf("AppendValue(%s): %v", s, err)
+		}
+		gotV, err := Decode(val)
+		if err != nil {
+			t.Fatalf("Decode(AppendValue(%s)): %v", s, err)
+		}
+		if len(gotV) != 1 || gotV[0].(decimal.Decimal).String() != d.String() {
+			t.Fatalf("value round-trip %s: got %v", s, gotV)
+		}
+		if rest, err := Skip(val); err != nil || len(rest) != 0 {
+			t.Fatalf("Skip(AppendValue(%s)): rest=%d err=%v", s, len(rest), err)
+		}
+
+		desc, err := AppendDesc(nil, d)
+		if err != nil {
+			t.Fatalf("AppendDesc(%s): %v", s, err)
+		}
+		gotD, restD, err := DecodeOne(desc, true)
+		if err != nil || len(restD) != 0 || gotD.(decimal.Decimal).Cmp(d) != 0 {
+			t.Fatalf("desc round-trip %s: got=%v rest=%d err=%v", s, gotD, len(restD), err)
+		}
+	}
+}

@@ -86,6 +86,10 @@ type conn struct {
 	// inErr: an extended-protocol message failed; per the protocol,
 	// discard everything until the client's Sync.
 	inErr bool
+
+	// implicitArmed: an Execute in the current extended-protocol Sync
+	// segment has armed an implicit transaction (cleared at Sync).
+	implicitArmed bool
 }
 
 // newCancelSecret draws the BackendKeyData secret. Failure of the
@@ -339,6 +343,7 @@ func (c *conn) run() (err error) {
 		case msgSync:
 			// The segment's implicit transaction, if one opened, commits
 			// here — or rolls back, if a statement in it failed.
+			c.implicitArmed = false
 			if err := c.sess.EndImplicit(); err != nil {
 				c.send(msgErrorResponse, errorBody(err, "", 0))
 			}
@@ -755,22 +760,44 @@ func (c *conn) simpleQuery(q string) {
 	c.ready()
 }
 
-// moreBeforeSync reports whether the client has already sent more
-// statement work behind the current Execute in this pipeline segment —
-// the next buffered message is anything but Sync (or Flush, after which
-// a client may wait for results before deciding). pgx.Batch writes the
-// whole segment at once, so its messages are buffered here; a lone
-// Execute is followed by its Sync. Only buffered bytes are inspected:
-// this never blocks on the network.
-func (c *conn) moreBeforeSync() bool {
-	if c.r.Buffered() == 0 {
+// loneExecuteBeforeSync reports whether the unread bytes already buffered
+// in c.r prove that the current Execute is the sole statement before the
+// next Sync: zero or more complete Close messages followed immediately by
+// Sync.
+//
+// This is strictly a safe optimization (letting single-statement extended
+// queries run in autocommit mode with OCC conflict retries), never a
+// correctness gate: when the buffer is empty (e.g. a TCP/4 KiB split),
+// truncated mid-message, or followed by Flush/Parse/Bind/Describe/Execute,
+// it returns false and Execute runs inside an implicit transaction that
+// Sync commits or rolls back (NP-09).
+func (c *conn) loneExecuteBeforeSync() bool {
+	n := c.r.Buffered()
+	if n == 0 {
 		return false
 	}
-	b, err := c.r.Peek(1)
+	buf, err := c.r.Peek(n)
 	if err != nil {
 		return false
 	}
-	return b[0] != msgSync && b[0] != msgFlush
+	for len(buf) > 0 {
+		switch buf[0] {
+		case msgSync:
+			return true
+		case msgClose:
+			if len(buf) < 5 {
+				return false
+			}
+			msgLen := binary.BigEndian.Uint32(buf[1:5])
+			if msgLen < 4 || uint64(msgLen)+1 > uint64(len(buf)) {
+				return false
+			}
+			buf = buf[1+int(msgLen):]
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // parse handles Parse: name, query, and optional parameter-type
@@ -1013,10 +1040,13 @@ func (c *conn) execute(r *rbuf) {
 		c.sendError(err, pt.prep.query, 0)
 		return
 	}
-	// A pipeline segment running more than one statement before its Sync
-	// is one implicit transaction (D-32); Sync ends it.
-	if c.moreBeforeSync() {
+	// Extended-protocol statements before Sync share one implicit
+	// transaction (D-32, NP-09) unless the buffered wire bytes prove this
+	// Execute is the sole statement before Sync (preserving autocommit
+	// OCC retries for single-statement [Parse][Bind][Execute][Close*][Sync]).
+	if !c.implicitArmed && !c.loneExecuteBeforeSync() {
 		c.sess.ArmImplicit()
+		c.implicitArmed = true
 	}
 	ctx := c.armCancel()
 	c.statActive(pt.prep.query)

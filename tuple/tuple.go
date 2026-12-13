@@ -435,11 +435,15 @@ func scanDecimal(data []byte, mask byte, withScale bool) (sc decScan, rest []byt
 	}
 	// The limits decimal.FromMantissa enforces, checked here so the
 	// build cannot fail: at most MaxIntDigits before the point, and a
-	// scale (own or displayed) of at most MaxScale. 2·len(pairs) bounds
-	// the digit count; the pad digit makes it at most one too high, which
-	// only matters right at the limit and errs toward refusing.
+	// scale (own or displayed) of at most MaxScale. Each pair holds two
+	// digits except an odd-length mantissa's final pair, whose low digit
+	// is a pad zero (a normalized mantissa never ends in zero).
 	if sc.pairs != nil {
-		if own := 2*len(sc.pairs) - sc.exp; sc.exp > decimal.MaxIntDigits || own > decimal.MaxScale {
+		nd := 2 * len(sc.pairs)
+		if len(sc.pairs) > 0 && ((sc.pairs[len(sc.pairs)-1]^sc.inv)-1)%10 == 0 {
+			nd--
+		}
+		if own := nd - sc.exp; sc.exp > decimal.MaxIntDigits || own > decimal.MaxScale {
 			return sc, nil, serr.New("tuple: decimal element out of range")
 		}
 	}

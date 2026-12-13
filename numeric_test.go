@@ -408,3 +408,56 @@ func TestNumericSpecialValues(t *testing.T) {
 		t.Errorf("infinity under a new typmod: %v", err)
 	}
 }
+
+// TestNumericMaxScaleOddDigitsEngine (NP-01): inserting 1e-16383 and
+// 123e-16383 must remain readable by Get, Scan, ScanWith (even when skipping
+// the column), Update, CreateIndex, and Delete.
+func TestNumericMaxScaleOddDigitsEngine(t *testing.T) {
+	e := openTestEngine(t)
+	if _, err := e.CreateTable("t", []bytdb.Column{
+		{Name: "id", Type: bytdb.TInt},
+		{Name: "v", Type: bytdb.TNumeric},
+		{Name: "tag", Type: bytdb.TString},
+	}, "id"); err != nil {
+		t.Fatal(err)
+	}
+	v1 := dec("1e-16383")
+	v2 := dec("123e-16383")
+	if err := e.Insert("t", int64(1), v1, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Insert("t", int64(2), v2, "b"); err != nil {
+		t.Fatal(err)
+	}
+	r, ok, err := e.Get("t", int64(1))
+	if err != nil || !ok {
+		t.Fatalf("Get(1): ok=%v err=%v", ok, err)
+	}
+	if d, ok := r.Decimal("v"); !ok || d.Cmp(v1) != 0 {
+		t.Fatalf("Get(1) v = %v, want %s", r.Col("v"), v1)
+	}
+	if _, err := e.CreateIndex("t", "idx_v", false, "v"); err != nil {
+		t.Fatalf("CreateIndex: %v", err)
+	}
+	var tags []string
+	if err := e.ReadTxn(func(tx *bytdb.Txn) error {
+		for r, err := range tx.ScanWith("t", bytdb.ScanOptions{Cols: []bool{false, false, true}}) {
+			if err != nil {
+				return err
+			}
+			tags = append(tags, r.Col("tag").(string))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ScanWith skipping v: %v", err)
+	}
+	if len(tags) != 2 {
+		t.Fatalf("ScanWith count = %d, want 2", len(tags))
+	}
+	if ok, err := e.Update("t", []any{int64(1)}, map[string]any{"tag": "a2"}); err != nil || !ok {
+		t.Fatalf("Update: ok=%v err=%v", ok, err)
+	}
+	if ok, err := e.Delete("t", int64(1)); err != nil || !ok {
+		t.Fatalf("Delete: ok=%v err=%v", ok, err)
+	}
+}

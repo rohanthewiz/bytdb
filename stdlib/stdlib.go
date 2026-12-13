@@ -50,6 +50,8 @@ package stdlib
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/hex"
@@ -187,6 +189,8 @@ type Config struct {
 	// compared without holding on to the closures. It never contains key
 	// material.
 	signature string
+	hasKey    bool
+	keyHash   [32]byte // SHA-256 of the 32-byte encryption key; never logged
 }
 
 // ParseDSN parses a bytdb DSN:
@@ -293,6 +297,8 @@ func ParseDSN(dsn string) (*Config, error) {
 					"bytes", strconv.Itoa(len(key)))
 			}
 			cfg.Options = append(cfg.Options, bytdb.WithEncryptionKey(key))
+			cfg.hasKey = true
+			cfg.keyHash = sha256.Sum256(key)
 			sig = append(sig, "encryption_key=set") // never the key itself
 
 		case "encryption_key_file":
@@ -301,6 +307,8 @@ func ParseDSN(dsn string) (*Config, error) {
 				return nil, err
 			}
 			cfg.Options = append(cfg.Options, bytdb.WithEncryptionKey(key))
+			cfg.hasKey = true
+			cfg.keyHash = sha256.Sum256(key)
 			// Same signature as an inline key: what matters for sharing an
 			// engine is that it is encrypted, and the key is never recorded.
 			sig = append(sig, "encryption_key=set")
@@ -444,6 +452,8 @@ type shared struct {
 	// which is also how release knows not to close what it does not own.
 	path      string
 	signature string // the option set path was opened with
+	hasKey    bool
+	keyHash   [32]byte
 
 	e  *bytdb.Engine
 	db *bsql.DB
@@ -485,6 +495,10 @@ func acquire(cfg *Config) (*shared, error) {
 			return nil, serr.New("database already open in this process with different options",
 				"path", abs, "open_with", orNone(sh.signature), "requested", orNone(cfg.signature))
 		}
+		if sh.hasKey != cfg.hasKey || (sh.hasKey && subtle.ConstantTimeCompare(sh.keyHash[:], cfg.keyHash[:]) != 1) {
+			return nil, serr.New("database already open in this process with a different encryption key",
+				"path", abs)
+		}
 		sh.refs++
 		return sh, nil
 	}
@@ -494,7 +508,15 @@ func acquire(cfg *Config) (*shared, error) {
 		return nil, serr.Wrap(err, "op", "open bytdb", "path", abs)
 	}
 	applySettings(e, cfg)
-	sh := &shared{path: abs, signature: cfg.signature, e: e, db: bsql.New(e), refs: 1}
+	sh := &shared{
+		path:      abs,
+		signature: cfg.signature,
+		hasKey:    cfg.hasKey,
+		keyHash:   cfg.keyHash,
+		e:         e,
+		db:        bsql.New(e),
+		refs:      1,
+	}
 	engines[abs] = sh
 	return sh, nil
 }

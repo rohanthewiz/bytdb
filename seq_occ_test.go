@@ -801,3 +801,84 @@ func TestOCCTruncateInsertRaceUniqueIndex(t *testing.T) {
 		seen[n] = true
 	}
 }
+
+// TestOCCIdentityCounterResetNotResurrected (NP-02): when TRUNCATE ...
+// RESTART IDENTITY deletes an identity counter key before the engine-level
+// allocator invalidation runs, reserveLocked must return errSeqReset and
+// re-anchor at 1 instead of resurrecting the stale watermark + seqAllocBatch.
+func TestOCCIdentityCounterResetNotResurrected(t *testing.T) {
+	e := openOCCEngine(t, filepath.Join(t.TempDir(), "test.db"))
+	defer e.Close()
+	occIDTable(t, e, "events")
+	desc := e.Table("events")
+	if desc == nil {
+		t.Fatal("events table missing")
+	}
+	idCol := &desc.Columns[0]
+	key := identitySeqKey(desc.ID, idCol.ID)
+
+	// Drain one full reservation batch so the next draw hits reserveLocked.
+	for range seqAllocBatch {
+		if err := e.Insert("events", nil, "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate TRUNCATE ... RESTART IDENTITY committing and deleting the
+	// counter key before flushSeqInvalidations runs.
+	if err := e.seqPut(func(tx *btypedb.Tx[string, []byte]) error {
+		_, err := tx.Delete(key)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	v, err := e.allocCounter(key, 1, identityName(desc, idCol), identityOwner(e, desc, idCol.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != 1 {
+		t.Fatalf("draw after concurrent key deletion = %d, want 1 (stale watermark resurrected)", v)
+	}
+}
+
+// TestOCCIdentityOwnerRejectsDroppedColumn (NP-02): dropping an identity
+// column while the table itself remains must prevent a stale descriptor from
+// resurrecting an orphaned counter key.
+func TestOCCIdentityOwnerRejectsDroppedColumn(t *testing.T) {
+	e := openOCCEngine(t, filepath.Join(t.TempDir(), "test.db"))
+	defer e.Close()
+	if _, err := e.CreateTable("items", []Column{
+		{Name: "id", Type: TInt},
+		{Name: "seq", Type: TInt, Identity: true},
+	}, "id"); err != nil {
+		t.Fatal(err)
+	}
+	staleDesc := e.Table("items")
+	if staleDesc == nil {
+		t.Fatal("items table missing")
+	}
+	seqCol := &staleDesc.Columns[1]
+	key := identitySeqKey(staleDesc.ID, seqCol.ID)
+
+	if err := e.DropColumn("items", "seq"); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := e.allocCounter(key, 1, identityName(staleDesc, seqCol), identityOwner(e, staleDesc, seqCol.ID))
+	if !errors.Is(err, btypedb.ErrTxConflict) {
+		t.Fatalf("allocCounter after DropColumn = %v, want ErrTxConflict", err)
+	}
+
+	// Verify no orphaned counter key was written to KV.
+	var exists bool
+	if err := e.kv.View(func(tx *btypedb.Tx[string, []byte]) error {
+		_, exists = tx.Get(key)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if exists {
+		t.Fatal("orphaned identity counter key was resurrected after DropColumn")
+	}
+}

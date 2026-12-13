@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -315,55 +316,71 @@ func (r *Replicator) ShipNow(ctx context.Context) error {
 	return err
 }
 
+const maxEpochFlips = 3
+
 func (r *Replicator) shipLocked(ctx context.Context) error {
-	epoch, size, err := r.src.LogState()
-	if err != nil {
-		return serr.Wrap(err, "op", "log state")
-	}
-
-	// A new process (gen == "") and a compaction (epoch moved) are the
-	// same event from the replica's viewpoint: prior offsets are void,
-	// start a fresh generation from zero. See btypedb's replication
-	// docs for why restart-from-zero is the correct crash-safe answer.
-	if r.gen == "" || epoch != r.epoch {
-		if err := r.rollGeneration(ctx, epoch); err != nil {
-			return err
-		}
-	}
-	r.setLag(size)
-
-	// Merged-away chunks whose grace period has passed. Before the ship
-	// loop rather than after, so a ship that fails part-way still makes
-	// this progress.
-	r.runPendingDeletes(ctx)
-
-	for r.watermark < size {
-		chunk := min(size-r.watermark, r.opt.MaxChunkBytes)
-		r.buf.Reset()
-		n, err := r.src.ReadLogRange(r.epoch, r.watermark, chunk, &r.buf)
-		if errors.Is(err, btypedb.ErrEpochChanged) {
-			return nil // compaction won the race; next ship rolls the generation
-		}
+	for attempt := 0; ; attempt++ {
+		epoch, size, err := r.src.LogState()
 		if err != nil {
-			return serr.Wrap(err, "op", "read log range", "from", fmt.Sprint(r.watermark))
+			return serr.Wrap(err, "op", "log state")
 		}
-		if n == 0 {
-			return nil // log ended early inside the range; nothing more to do
+
+		// A new process (gen == "") and a compaction (epoch moved) are the
+		// same event from the replica's viewpoint: prior offsets are void,
+		// start a fresh generation from zero. See btypedb's replication
+		// docs for why restart-from-zero is the correct crash-safe answer.
+		if r.gen == "" || epoch != r.epoch {
+			if err := r.rollGeneration(ctx, epoch); err != nil {
+				return err
+			}
 		}
-		key := r.chunkKey(r.gen, r.watermark, r.watermark+n)
-		opCtx, cancel := r.opCtx(ctx, n)
-		err = r.store.Put(opCtx, key, r.buf.Bytes())
-		cancel()
-		if err != nil {
-			// Watermark deliberately not advanced: the next ship
-			// re-reads and re-uploads the same immutable range, and an
-			// atomic PUT means a half-uploaded object can never exist.
-			return serr.Wrap(err, "op", "put chunk", "key", key)
-		}
-		r.chunks = append(r.chunks, shippedChunk{start: r.watermark, end: r.watermark + n,
-			full: n >= r.opt.MaxChunkBytes})
-		r.watermark += n
 		r.setLag(size)
+
+		// Merged-away chunks whose grace period has passed. Before the ship
+		// loop rather than after, so a ship that fails part-way still makes
+		// this progress.
+		r.runPendingDeletes(ctx)
+
+		epochChanged := false
+		for r.watermark < size {
+			chunk := min(size-r.watermark, r.opt.MaxChunkBytes)
+			r.buf.Reset()
+			n, err := r.src.ReadLogRange(r.epoch, r.watermark, chunk, &r.buf)
+			if errors.Is(err, btypedb.ErrEpochChanged) {
+				epochChanged = true
+				break
+			}
+			if err != nil {
+				return serr.Wrap(err, "op", "read log range", "from", fmt.Sprint(r.watermark))
+			}
+			if n == 0 {
+				return nil // log ended early inside the range; nothing more to do
+			}
+			key := r.chunkKey(r.gen, r.watermark, r.watermark+n)
+			opCtx, cancel := r.opCtx(ctx, n)
+			err = r.store.Put(opCtx, key, r.buf.Bytes())
+			cancel()
+			if err != nil {
+				// Watermark deliberately not advanced: the next ship
+				// re-reads and re-uploads the same immutable range, and an
+				// atomic PUT means a half-uploaded object can never exist.
+				return serr.Wrap(err, "op", "put chunk", "key", key)
+			}
+			r.chunks = append(r.chunks, shippedChunk{start: r.watermark, end: r.watermark + n,
+				full: n >= r.opt.MaxChunkBytes})
+			r.watermark += n
+			r.setLag(size)
+		}
+		if epochChanged {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if attempt+1 >= maxEpochFlips {
+				return serr.Wrap(btypedb.ErrEpochChanged, "op", "read log range", "attempts", fmt.Sprint(attempt+1))
+			}
+			continue
+		}
+		break
 	}
 
 	// Reaching here means the loop drained the log without returning
@@ -537,30 +554,65 @@ func (r *Replicator) pruneListed(ctx context.Context, byGen map[string][]string)
 		}
 	}
 	sortGenerations(gens)
-	newestManifested := ""
-	for _, g := range gens { // ascending: the last manifested one wins
-		for _, key := range byGen[g] {
-			if strings.HasSuffix(key, "/manifest.json") {
-				newestManifested = g
-				break
-			}
-		}
-	}
 	keep := r.opt.RetainGenerations - 1
 	if len(gens) <= keep {
 		return nil
+	}
+	// Protect the newest generation that is genuinely restorable: carries a
+	// manifest AND has a contiguous chunk chain from zero reaching its
+	// certified size. Scanning newest-first avoids loading older manifests
+	// once a valid newer generation is found.
+	newestManifested := ""
+	for i := len(gens) - 1; i >= 0; i-- {
+		g := gens[i]
+		keys := byGen[g]
+		if !slices.Contains(keys, manifestKey(r.opt.Prefix, g)) {
+			continue
+		}
+		chain, ok := contiguousChain(keys)
+		if !ok {
+			continue
+		}
+		man, err := loadManifest(ctx, r.store, r.opt.Prefix, g)
+		if err != nil {
+			var synErr *json.SyntaxError
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &synErr) || errors.As(err, &typeErr) {
+				continue // corrupt manifest; treat generation as unrestorable
+			}
+			return serr.Wrap(err, "op", "verify manifest before prune", "generation", g)
+		}
+		if man.Size <= 0 || chain[len(chain)-1].end < man.Size {
+			continue
+		}
+		newestManifested = g
+		break
 	}
 	var errs []error
 	for _, g := range gens[:len(gens)-keep] {
 		if g == newestManifested {
 			continue
 		}
-		for _, key := range byGen[g] {
-			if err := r.deleteKey(ctx, key); err != nil {
-				errs = append(errs, serr.Wrap(err, "key", key))
+		// Delete manifest.json first so a mid-prune failure never leaves a
+		// zombie manifested generation missing chunks.
+		mkey := manifestKey(r.opt.Prefix, g)
+		if slices.Contains(byGen[g], mkey) {
+			if err := r.deleteKey(ctx, mkey); err != nil {
+				errs = append(errs, serr.Wrap(err, "key", mkey))
+				continue
 			}
 		}
-		if len(errs) == 0 {
+		var genErrs []error
+		for _, key := range byGen[g] {
+			if key == mkey {
+				continue
+			}
+			if err := r.deleteKey(ctx, key); err != nil {
+				genErrs = append(genErrs, serr.Wrap(err, "key", key))
+			}
+		}
+		errs = append(errs, genErrs...)
+		if len(genErrs) == 0 {
 			r.opt.Logf("replicate: pruned generation %s (%d objects)", g, len(byGen[g]))
 		}
 	}

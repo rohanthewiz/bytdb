@@ -463,6 +463,11 @@ func (s *Server) Serve(ln net.Listener) error {
 		}
 		backoff = 0
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			nc.Close()
+			return nil
+		}
 		// The over-limit decision is made under the same lock that
 		// registers the connection, so racing accepts cannot both squeak
 		// under the cap. maxConns() folds in the default/unlimited policy.
@@ -495,8 +500,8 @@ func (s *Server) Serve(ln net.Listener) error {
 		c.overLimit = eff > 0 && len(s.conns) >= eff
 		s.conns[nc] = struct{}{}
 		s.backends[c.pid] = c
-		s.mu.Unlock()
 		s.wg.Add(1)
+		s.mu.Unlock()
 		go func() {
 			defer s.wg.Done()
 			defer func() {

@@ -11,6 +11,8 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -619,5 +621,301 @@ func TestShutdownGraceExpires(t *testing.T) {
 	}
 	if n := srv.ConnCount(); n != 0 {
 		t.Fatalf("%d connections left after Shutdown", n)
+	}
+}
+
+// TestExtendedBatchAtomicityNP09 (NP-09):
+//  1. A multi-statement pgx.Batch with a >4 KiB parameter (larger than
+//     bufio.Reader's default buffer) must still roll back statement 1 when
+//     statement 2 fails before Sync.
+//  2. A raw extended-protocol pipeline with Flush (and a TCP boundary)
+//     between Execute 1 and Execute 2 must keep statement 1 in the implicit
+//     transaction and roll it back when statement 2 fails before Sync.
+//  3. A single-statement [Parse][Bind][Execute][Close][Sync] pipeline under
+//     OCC must stay in autocommit (retaining OCC retries) rather than
+//     spuriously opening an implicit transaction.
+func TestExtendedBatchAtomicityNP09(t *testing.T) {
+	ctx := context.Background()
+	addr := startConfiguredServer(t, func(*pgwire.Server) {})
+	url := fmt.Sprintf("postgres://test@%s/test?sslmode=disable", addr)
+	c := connect(t, url)
+	mustExec(t, c, `create table items (id int primary key, body text)`)
+
+	// 1. pgx.Batch with a 12 KiB parameter in statement 1, duplicate PK in statement 2.
+	big := strings.Repeat("x", 12*1024)
+	b := &pgx.Batch{}
+	b.Queue(`insert into items values ($1, $2)`, int64(1), big)
+	b.Queue(`insert into items values ($1, $2)`, int64(1), "dup")
+	if err := c.SendBatch(ctx, b).Close(); err == nil {
+		t.Fatal("batch with duplicate PK succeeded")
+	}
+	var count int64
+	if err := c.QueryRow(ctx, `select count(*) from items`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("large-param batch leaked %d rows after rollback, want 0", count)
+	}
+
+	// 2. Raw extended protocol: [Parse 1][Bind 1][Execute 1][Flush] sent and
+	//    flushed completely in packet 1, then [Parse 2][Bind 2][Execute 2 (fail)][Sync]
+	//    in packet 2. Statement 1 must roll back at Sync.
+	nc, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	_ = nc.SetDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReader(nc)
+
+	// Send StartupMessage (protocol 3.0, user=test).
+	startupBody := []byte{0, 3, 0, 0}
+	startupBody = append(startupBody, "user\x00test\x00database\x00test\x00\x00"...)
+	var startupHdr [4]byte
+	binary.BigEndian.PutUint32(startupHdr[:], uint32(4+len(startupBody)))
+	if _, err := nc.Write(append(startupHdr[:], startupBody...)); err != nil {
+		t.Fatal(err)
+	}
+	readUntil := func(want byte) {
+		t.Helper()
+		for {
+			typ, err := br.ReadByte()
+			if err != nil {
+				t.Fatalf("read waiting for %q: %v", want, err)
+			}
+			var lb [4]byte
+			if _, err := io.ReadFull(br, lb[:]); err != nil {
+				t.Fatalf("read len waiting for %q: %v", want, err)
+			}
+			n := int(binary.BigEndian.Uint32(lb[:])) - 4
+			if n > 0 {
+				if _, err := io.CopyN(io.Discard, br, int64(n)); err != nil {
+					t.Fatalf("discard body waiting for %q: %v", want, err)
+				}
+			}
+			if typ == want {
+				return
+			}
+		}
+	}
+	readUntil('Z') // ReadyForQuery
+
+	wireFrame := func(typ byte, body []byte) []byte {
+		out := make([]byte, 1+4+len(body))
+		out[0] = typ
+		binary.BigEndian.PutUint32(out[1:5], uint32(4+len(body)))
+		copy(out[5:], body)
+		return out
+	}
+	parseMsg := func(q string) []byte {
+		body := append([]byte{0}, q...)
+		body = append(body, 0, 0, 0) // unnamed, 0 param types
+		return wireFrame('P', body)
+	}
+	bindMsg := func() []byte {
+		// unnamed portal, unnamed stmt, 0 fmt, 0 params, 0 res fmt
+		return wireFrame('B', []byte{0, 0, 0, 0, 0, 0, 0, 0})
+	}
+	execMsg := func() []byte {
+		// unnamed portal, maxRows=0
+		return wireFrame('E', []byte{0, 0, 0, 0, 0})
+	}
+
+	// Packet 1: INSERT row 42 + Flush (no Sync yet!).
+	var pkt1 []byte
+	pkt1 = append(pkt1, parseMsg(`insert into items values (42, 'from-flush')`)...)
+	pkt1 = append(pkt1, bindMsg()...)
+	pkt1 = append(pkt1, execMsg()...)
+	pkt1 = append(pkt1, wireFrame('H', nil)...) // Flush
+	if _, err := nc.Write(pkt1); err != nil {
+		t.Fatal(err)
+	}
+	// Wait for CommandComplete ('C') proving Execute 1 already finished with
+	// c.r.Buffered() == 0 and Flush delivered its reply before packet 2 was sent.
+	readUntil('C')
+
+	// Packet 2: failing statement (division by zero) + Sync.
+	var pkt2 []byte
+	pkt2 = append(pkt2, parseMsg(`select 1/0`)...)
+	pkt2 = append(pkt2, bindMsg()...)
+	pkt2 = append(pkt2, execMsg()...)
+	pkt2 = append(pkt2, wireFrame('S', nil)...) // Sync
+	if _, err := nc.Write(pkt2); err != nil {
+		t.Fatal(err)
+	}
+	readUntil('E') // ErrorResponse
+	readUntil('Z') // ReadyForQuery
+
+	if err := c.QueryRow(ctx, `select count(*) from items where id = 42`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("Flush-separated pipeline committed row 42 despite error before Sync (count=%d)", count)
+	}
+
+	// 3. Single-statement [Parse][Bind][Execute][Close][Sync] over TCP under OCC
+	//    completes cleanly and commits every statement (autocommit path; see
+	//    TestExecuteImplicitModeNP09 for the deterministic TxIdle assertion).
+	eOCC, err := bytdb.Open(filepath.Join(t.TempDir(), "occ.db"), bytdb.WithConcurrentWrites())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eOCC.Close()
+	srvOCC := pgwire.NewServer(bsql.New(eOCC))
+	lnOCC, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srvOCC.Serve(lnOCC)
+	defer srvOCC.Close()
+
+	occURL := fmt.Sprintf("postgres://test@%s/test?sslmode=disable", lnOCC.Addr().String())
+	cOCC := connect(t, occURL)
+	mustExec(t, cOCC, `create table ctr (id int primary key, n int)`)
+	mustExec(t, cOCC, `insert into ctr values (1, 0), (2, 0)`)
+
+	const workers = 2
+	const iters = 20
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := 1; w <= workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			conn, err := net.DialTimeout("tcp", lnOCC.Addr().String(), 2*time.Second)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+			r := bufio.NewReader(conn)
+			if _, err := conn.Write(append(startupHdr[:], startupBody...)); err != nil {
+				errCh <- err
+				return
+			}
+			waitZ := func() error {
+				for {
+					typ, err := r.ReadByte()
+					if err != nil {
+						return err
+					}
+					var lb [4]byte
+					if _, err := io.ReadFull(r, lb[:]); err != nil {
+						return err
+					}
+					n := int(binary.BigEndian.Uint32(lb[:])) - 4
+					var body []byte
+					if n > 0 {
+						body = make([]byte, n)
+						if _, err := io.ReadFull(r, body); err != nil {
+							return err
+						}
+					}
+					if typ == 'E' {
+						return fmt.Errorf("unexpected ErrorResponse: %q", string(body))
+					}
+					if typ == 'Z' {
+						return nil
+					}
+				}
+			}
+			if err := waitZ(); err != nil {
+				errCh <- err
+				return
+			}
+			var single []byte
+			single = append(single, parseMsg(fmt.Sprintf(`update ctr set n = n + 1 where id = %d`, id))...)
+			single = append(single, bindMsg()...)
+			single = append(single, execMsg()...)
+			single = append(single, wireFrame('C', []byte{'P', 0})...) // Close unnamed portal
+			single = append(single, wireFrame('S', nil)...)            // Sync
+			for range iters {
+				if _, err := conn.Write(single); err != nil {
+					errCh <- err
+					return
+				}
+				if err := waitZ(); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	var gotN int64
+	if err := cOCC.QueryRow(ctx, `select sum(n) from ctr`).Scan(&gotN); err != nil {
+		t.Fatal(err)
+	}
+	if gotN != workers*iters {
+		t.Fatalf("OCC [Execute][Close][Sync] total = %d, want %d", gotN, workers*iters)
+	}
+}
+
+// TestServeShutdownAcceptRace (NP-07): connections accepted concurrently
+// with Shutdown must never race s.wg.Add against s.wg.Wait or execute
+// against an engine closed after Shutdown returns.
+func TestServeShutdownAcceptRace(t *testing.T) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 25 {
+			e, err := bytdb.Open(filepath.Join(t.TempDir(), "race.db"))
+			if err != nil {
+				t.Errorf("Open: %v", err)
+				return
+			}
+			srv := pgwire.NewServer(bsql.New(e))
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				e.Close()
+				t.Errorf("Listen: %v", err)
+				return
+			}
+			addr := ln.Addr().String()
+			serveDone := make(chan struct{})
+			go func() {
+				defer close(serveDone)
+				_ = srv.Serve(ln)
+			}()
+
+			var dialWG sync.WaitGroup
+			for range 6 {
+				dialWG.Add(1)
+				go func() {
+					defer dialWG.Done()
+					for range 8 {
+						nc, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+						if err != nil {
+							return
+						}
+						_ = nc.Close()
+					}
+				}()
+			}
+
+			time.Sleep(2 * time.Millisecond)
+			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := srv.Shutdown(sctx); err != nil {
+				t.Errorf("Shutdown: %v", err)
+			}
+			cancel()
+			// Close the engine right after Shutdown returns: if any accepted
+			// conn leaked past Shutdown's WaitGroup, -race or engine checks fail.
+			if err := e.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			<-serveDone
+			dialWG.Wait()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("TestServeShutdownAcceptRace timed out")
 	}
 }

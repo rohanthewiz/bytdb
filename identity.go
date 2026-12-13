@@ -68,7 +68,7 @@ func fillIdentity(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, de
 			var err error
 			switch {
 			case e.occ:
-				v, err = e.allocCounter(identitySeqKey(desc.ID, c.ID), 1, identityName(desc, c), identityOwner(e, desc))
+				v, err = e.allocCounter(identitySeqKey(desc.ID, c.ID), 1, identityName(desc, c), identityOwner(e, desc, c.ID))
 			case ids != nil:
 				v, err = ids.draw(tx, desc, c)
 			default:
@@ -104,7 +104,7 @@ func fillIdentity(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, de
 func bumpIdentity(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc *TableDesc, c *Column, next uint64) error {
 	switch {
 	case e.occ:
-		return e.bumpCounterAllocTo(identitySeqKey(desc.ID, c.ID), next, identityName(desc, c), identityOwner(e, desc))
+		return e.bumpCounterAllocTo(identitySeqKey(desc.ID, c.ID), next, identityName(desc, c), identityOwner(e, desc, c.ID))
 	case ids != nil:
 		return ids.bump(tx, desc, c, next)
 	default:
@@ -285,13 +285,13 @@ func (ic *idCounters) peek(tableID uint64, colID uint32) (uint64, bool) {
 }
 
 // identityOwner returns the reservation guard for desc's identity
-// counters (see counterAlloc.reserveLocked): creating one is allowed
-// only while the table — this table, by ID, not a same-named successor
-// — still exists in the reservation's snapshot. Losing that race is
-// reported as the retryable conflict it is: the inserting transaction
-// cannot commit across the DROP anyway, and its retry sees the table
-// gone.
-func identityOwner(e *Engine, desc *TableDesc) func(kvView) error {
+// counter colID (see counterAlloc.reserveLocked): creating one is
+// allowed only while the table — this table, by ID, not a same-named
+// successor — and its identity column still exist in the reservation's
+// snapshot. Losing that race is reported as the retryable conflict it
+// is: the inserting transaction cannot commit across the DROP anyway,
+// and its retry sees the table or column gone.
+func identityOwner(e *Engine, desc *TableDesc, colID uint32) func(kvView) error {
 	return func(v kvView) error {
 		d, err := e.tableFromView(v, desc.Name)
 		if err != nil {
@@ -300,6 +300,11 @@ func identityOwner(e *Engine, desc *TableDesc) func(kvView) error {
 		if d == nil || d.ID != desc.ID {
 			return serr.Wrap(btypedb.ErrTxConflict,
 				"reason", "table was dropped concurrently", "table", desc.Name)
+		}
+		ord := d.colOrdinalByID(colID)
+		if ord < 0 || !d.Columns[ord].Identity {
+			return serr.Wrap(btypedb.ErrTxConflict,
+				"reason", "identity column was dropped concurrently", "table", desc.Name)
 		}
 		return nil
 	}

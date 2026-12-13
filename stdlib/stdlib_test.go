@@ -969,6 +969,65 @@ func TestEncryptionOptionApplies(t *testing.T) {
 	}
 }
 
+// TestEncryptionWrongKeyWhileAlreadyOpen (NP-08): a second sql.Open on an
+// already-open encrypted database must reject any wrong key (inline or file)
+// while still allowing sharing when the exact same key is presented.
+func TestEncryptionWrongKeyWhileAlreadyOpen(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "live.bytdb")
+	key1Hex := "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+	key2Hex := strings.Repeat("aa", 32)
+	key1File := filepath.Join(dir, "k1.key")
+	key2File := filepath.Join(dir, "k2.key")
+	if err := os.WriteFile(key1File, []byte(key1Hex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(key2File, []byte(key2Hex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	db1 := open(t, path+"?encryption_key="+key1Hex)
+	if _, err := db1.Exec("CREATE TABLE t (id int PRIMARY KEY, v text)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db1.Exec("INSERT INTO t VALUES (1, 'topsecret')"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wrong inline key while db1 is still open must fail and not leak keys.
+	wrong, err := sql.Open(DriverName, path+"?encryption_key="+key2Hex)
+	if err == nil {
+		err = wrong.Ping()
+		_ = wrong.Close()
+	}
+	if err == nil {
+		t.Fatal("second open with wrong inline key succeeded on already-open encrypted DB")
+	}
+	if strings.Contains(err.Error(), key1Hex) || strings.Contains(err.Error(), key2Hex) {
+		t.Fatalf("error leaked key material: %v", err)
+	}
+
+	// Wrong key file while db1 is still open must also fail.
+	wrongFile, err := sql.Open(DriverName, path+"?encryption_key_file="+key2File)
+	if err == nil {
+		err = wrongFile.Ping()
+		_ = wrongFile.Close()
+	}
+	if err == nil {
+		t.Fatal("second open with wrong key file succeeded on already-open encrypted DB")
+	}
+
+	// Same key via key file must share the open engine cleanly.
+	sameFile := open(t, path+"?encryption_key_file="+key1File)
+	var v string
+	if err := sameFile.QueryRow("SELECT v FROM t WHERE id = 1").Scan(&v); err != nil {
+		t.Fatalf("sharing with matching key file: %v", err)
+	}
+	if v != "topsecret" {
+		t.Fatalf("got %q, want topsecret", v)
+	}
+}
+
 // The pre-context driver interfaces are the ones database/sql never calls,
 // reachable only by a caller holding the driver itself. They still have to
 // work.

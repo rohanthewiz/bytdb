@@ -246,11 +246,17 @@ func (a *counterAlloc) reserveLocked(e *Engine, key string, floor uint64, what s
 	var base, wm uint64
 	err := e.seqPut(func(tx *btypedb.Tx[string, []byte]) error {
 		base = floor
-		if raw, ok := tx.Get(key); !ok && owner != nil {
-			if err := owner(tx); err != nil {
-				return err
+		raw, ok := tx.Get(key)
+		if !ok {
+			if a.existed {
+				return errSeqReset
 			}
-		} else if ok {
+			if owner != nil {
+				if err := owner(tx); err != nil {
+					return err
+				}
+			}
+		} else {
 			if len(raw) != 8 {
 				return serr.New("sequence value is corrupt",
 					"sequence", what, "len", fmt.Sprint(len(raw)))
@@ -262,8 +268,6 @@ func (a *counterAlloc) reserveLocked(e *Engine, key string, floor uint64, what s
 			if s > base {
 				base = s
 			}
-		} else if a.existed {
-			return errSeqReset
 		}
 		if base == math.MaxUint64 {
 			return serr.New("sequence exhausted", "sequence", what)
