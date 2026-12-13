@@ -271,7 +271,7 @@ func appendValue(dst []byte, v any, format int, t bytdb.ColType) ([]byte, error)
 			if format == fmtText {
 				return x.AppendText(dst), nil
 			}
-			return appendNumericBinary(dst, x), nil
+			return appendNumericBinary(dst, x)
 		}
 	case bytdb.TInterval:
 		if x, ok := v.(bytdb.Interval); ok {

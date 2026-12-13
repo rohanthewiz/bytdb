@@ -59,6 +59,11 @@ type IndexSpec struct {
 	IndexOnly bool
 }
 
+// indexMemCheckEvery is how many collected backfill entries pass
+// between memory-ceiling polls during an index build; CheckMemory is
+// cheap, so this only keeps it off every row.
+const indexMemCheckEvery = 1024
+
 // CreateIndexSpec registers the index spec describes and backfills it
 // from existing rows, atomically, as CreateIndex does.
 func (e *Engine) CreateIndexSpec(table string, spec IndexSpec) (*IndexDesc, error) {
@@ -111,10 +116,22 @@ func (e *Engine) CreateIndexSpec(table string, spec IndexSpec) (*IndexDesc, erro
 		// Backfill: collect entries in one stable pass over the rows,
 		// then write. The backfill and the descriptor commit atomically —
 		// either the index exists complete, or not at all.
+		//
+		// Memory (NP-19): an entry keeps the row's key, not its decoded
+		// values. Every row's values were held to the end only so a
+		// duplicate could be named — the whole table, decoded, for an
+		// error most builds never raise; the one row needed is re-read
+		// from its key then. The collection polls the memory ceiling as
+		// it grows, as the SQL layer's row sets do, rather than only
+		// once before the build. There is deliberately no row-count cap
+		// (the backfill limit ADD COLUMN ... DEFAULT honors): an index
+		// cannot be built in batches, and refusing CREATE INDEX over a
+		// large table would break the load-then-index pattern pg_restore
+		// and bulk loads depend on. The memory ceiling is the guard.
 		type entry struct {
-			key string
-			val []byte
-			row []any // the row's values, to name a duplicated key
+			key    string
+			val    []byte
+			rowKey string // the row's own key, to name a duplicated key
 		}
 		var entries []entry
 		prefix := tablePrefix(desc.ID)
@@ -122,6 +139,11 @@ func (e *Engine) CreateIndexSpec(table string, spec IndexSpec) (*IndexDesc, erro
 		for k, v := range tx.Ascend(string(prefix)) {
 			if k >= end {
 				break
+			}
+			if len(entries)%indexMemCheckEvery == indexMemCheckEvery-1 {
+				if err := e.CheckMemory(); err != nil {
+					return nil, err
+				}
 			}
 			// Decoded with old, not the clone: the rows' layout is the
 			// same, and old carries the ID->ordinal table the clone
@@ -135,13 +157,22 @@ func (e *Engine) CreateIndexSpec(table string, spec IndexSpec) (*IndexDesc, erro
 			if err != nil {
 				return nil, err
 			}
-			entries = append(entries, entry{ek, ev, row.Vals})
+			entries = append(entries, entry{ek, ev, k})
 		}
 		for _, en := range entries {
 			if idx.Unique && tx.Contains(en.key) {
 				// Postgres's wording for a unique build over duplicates,
-				// naming the key (N-073): Key (a)=(x) is duplicated.
-				return nil, duplicateKeyErr(desc, name, idx.Cols, en.row)
+				// naming the key (N-073): Key (a)=(x) is duplicated. The
+				// row is re-read and decoded for the message (see entry).
+				v, ok := tx.Get(en.rowKey)
+				if !ok {
+					return nil, serr.New("index backfill row vanished", "table", table, "index", name)
+				}
+				row, err := decodeRow(old, en.rowKey, v)
+				if err != nil {
+					return nil, err
+				}
+				return nil, duplicateKeyErr(desc, name, idx.Cols, row.Vals)
 			}
 			if err := tx.Set(en.key, en.val); err != nil {
 				return nil, err

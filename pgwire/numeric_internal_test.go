@@ -35,7 +35,7 @@ func TestNumericBinaryMatchesPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := hex.EncodeToString(appendNumericBinary(nil, d)); got != want {
+		if got := hex.EncodeToString(mustNumericBinary(nil, d)); got != want {
 			t.Errorf("encode %s = %s, want %s", in, got, want)
 		}
 		if got := hex.EncodeToString(appendNumericBinaryRef(nil, d)); got != want {
@@ -86,7 +86,7 @@ func TestNumericBinarySpecials(t *testing.T) {
 		{decimal.Inf(1), "00000000d0000020"},
 		{decimal.Inf(-1), "00000000f0000020"},
 	} {
-		if got := hex.EncodeToString(appendNumericBinary(nil, c.d)); got != c.wire {
+		if got := hex.EncodeToString(mustNumericBinary(nil, c.d)); got != c.wire {
 			t.Errorf("%s encodes as %s, want %s", c.d, got, c.wire)
 		}
 		raw, _ := hex.DecodeString(c.wire)
@@ -118,7 +118,7 @@ func BenchmarkAppendNumericBinary(b *testing.B) {
 	b.ReportAllocs()
 	buf := make([]byte, 0, 64)
 	for i := 0; b.Loop(); i++ {
-		buf = appendNumericBinary(buf[:0], numericBenchValues[i%len(numericBenchValues)])
+		buf = mustNumericBinary(buf[:0], numericBenchValues[i%len(numericBenchValues)])
 	}
 }
 
@@ -200,7 +200,7 @@ func appendNumericBinaryRef(dst []byte, d bytdb.Decimal) []byte {
 func checkNumericBinary(t *testing.T, d bytdb.Decimal) {
 	t.Helper()
 	prefix := []byte{0xAA, 0xBB, 0xCC}
-	got := appendNumericBinary(append([]byte(nil), prefix...), d)
+	got := mustNumericBinary(append([]byte(nil), prefix...), d)
 	want := appendNumericBinaryRef(append([]byte(nil), prefix...), d)
 	if !bytes.Equal(got, want) {
 		t.Fatalf("%s encodes as % x, reference % x", d, got, want)
@@ -276,9 +276,19 @@ func TestNumericBinaryNoAlloc(t *testing.T) {
 	if n := testing.AllocsPerRun(100, func() {
 		dst = dst[:0]
 		for _, d := range vals {
-			dst = appendNumericBinary(dst, d)
+			dst = mustNumericBinary(dst, d)
 		}
 	}); n != 0 {
 		t.Fatalf("appendNumericBinary allocated %v times per run", n)
 	}
+}
+
+// mustNumericBinary is appendNumericBinary for values that are known to
+// fit the binary format: a failure is a test bug.
+func mustNumericBinary(dst []byte, d bytdb.Decimal) []byte {
+	out, err := appendNumericBinary(dst, d)
+	if err != nil {
+		panic(err)
+	}
+	return out
 }

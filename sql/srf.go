@@ -494,6 +494,12 @@ func (c *srfCollect) rewrite(e Expr) (Expr, int) {
 		return &ExAny{Op: n.Op, L: rw(n.L), R: rw(n.R), All: n.All}, depth
 	case *ExIsNull:
 		return &ExIsNull{E: rw(n.E), Not: n.Not}, depth
+	case *ExBetween:
+		cp := *n
+		cp.E, cp.Lo, cp.Hi = rw(n.E), rw(n.Lo), rw(n.Hi)
+		return &cp, depth
+	case *ExDistinct:
+		return &ExDistinct{L: rw(n.L), R: rw(n.R), Not: n.Not}, depth
 	case *ExIn:
 		cp := &ExIn{E: rw(n.E), Not: n.Not, List: make([]Expr, len(n.List))}
 		for i, s := range n.List {

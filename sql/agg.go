@@ -91,6 +91,33 @@ type accum struct {
 	// nil for accumulators built outside accumFor (window frames).
 	spec  *accumSpec
 	items []aggItem // string_agg / array_agg inputs, in arrival order
+
+	// held is the query-wide count this accumulator charges what it
+	// holds to (aggQuery.held); nil outside an aggregate query (window
+	// frames, scalar subqueries), where the accumulator's own size is
+	// charged as before.
+	held *aggHeld
+}
+
+// aggHeld is a query-wide count of values held by aggregate
+// accumulators. Charging each accumulator's own size, as the budget
+// used to, never added the groups up: 50,000 groups of 500 string_agg
+// items is 25 million values, yet no single accumulator came near the
+// row cap, nor reached the 1024 entries between memory polls (NP-19).
+type aggHeld struct{ n int }
+
+// charge records one more held value (local is the accumulator's own
+// count) and checks the budget against the query-wide total when there
+// is one.
+func (a *accum) charge(env *exEnv, local int) error {
+	if env == nil {
+		return nil
+	}
+	if a.held != nil {
+		a.held.n++
+		local = a.held.n
+	}
+	return env.d.budget().check(local)
 }
 
 // emptySpec stands in for a nil spec: a call with no extended parts.
@@ -169,10 +196,8 @@ func (a *accum) add(env *exEnv, vals []any) error {
 		// is charged against the row cap and polls the memory ceiling;
 		// count(DISTINCT x) over a huge column grew it unbounded before
 		// (deep-look D-21).
-		if env != nil {
-			if err := env.d.budget().check(len(a.seen)); err != nil {
-				return err
-			}
+		if err := a.charge(env, len(a.seen)); err != nil {
+			return err
 		}
 	}
 	a.count++
@@ -385,10 +410,8 @@ func (a *accum) collect(env *exEnv, v any) error {
 	}
 	a.items = append(a.items, it)
 	a.sorted = false
-	if env != nil {
-		if err := env.d.budget().check(len(a.items)); err != nil {
-			return err
-		}
+	if err := a.charge(env, len(a.items)); err != nil {
+		return err
 	}
 	return nil
 }
@@ -560,6 +583,10 @@ type aggSortKey struct {
 // accumulator templates (one per distinct aggregate call anywhere in
 // the query), and the rewritten output, HAVING, and sort expressions.
 type aggQuery struct {
+	// held counts, across every group and call of this query, the
+	// values its accumulators hold in memory (DISTINCT sets and
+	// string_agg/array_agg items); see accum.charge.
+	held aggHeld
 	sc   *scope
 	keys []aggKey
 	// grouping is how many of keys the query wrote (GROUP BY as
@@ -644,6 +671,12 @@ func writeExprKey(b *strings.Builder, sc *scope, e Expr) error {
 		return list(fmt.Sprintf("any%d/%v", n.Op, n.All), n.L, n.R)
 	case *ExIsNull:
 		return list(fmt.Sprintf("isnull%v", n.Not), n.E)
+	case *ExBetween:
+		// The conversions follow from the operands' types, so the
+		// operands and flags identify the expression.
+		return list(fmt.Sprintf("between%v/%v", n.Not, n.Sym), n.E, n.Lo, n.Hi)
+	case *ExDistinct:
+		return list(fmt.Sprintf("distinct%v", n.Not), n.L, n.R)
 	case *ExIn:
 		return list(fmt.Sprintf("in%v", n.Not), append([]Expr{n.E}, n.List...)...)
 	case *ExCase:
@@ -1030,6 +1063,12 @@ func (q *aggQuery) rewrite(e Expr) (Expr, error) {
 	case *ExIsNull:
 		c := *n
 		return &c, sub(&c.E)
+	case *ExBetween:
+		c := *n
+		return &c, sub(&c.E, &c.Lo, &c.Hi)
+	case *ExDistinct:
+		c := *n
+		return &c, sub(&c.L, &c.R)
 	case *ExIn:
 		c := *n
 		c.List = slices.Clone(n.List)
@@ -1138,7 +1177,7 @@ func (q *aggQuery) accumFor(n *ExAgg) (int, error) {
 		// this query's rows: a wrong answer, so refuse it instead.
 		return 0, outerOnlyAggErr()
 	}
-	a := accum{fn: n.Fn, ord: -1, distinct: n.Distinct, spec: &accumSpec{}}
+	a := accum{fn: n.Fn, ord: -1, distinct: n.Distinct, spec: &accumSpec{}, held: &q.held}
 	key := "*"
 	var argType bytdb.ColType
 	switch {

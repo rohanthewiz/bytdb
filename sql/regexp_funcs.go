@@ -602,6 +602,12 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 			b.WriteString(s[last:m[0]])
 			expandPGRepl(&b, repl, s, m)
 			last = m[1]
+			// Every match appends the replacement, so a short pattern
+			// over a long input multiplies it; check the total as it
+			// grows (NP-16).
+			if b.Len() > maxStringBytes {
+				return nil, errStringTooLarge()
+			}
 			if n > 0 {
 				break
 			}

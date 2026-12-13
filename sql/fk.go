@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	"github.com/rohanthewiz/bytdb"
+	"github.com/rohanthewiz/serr"
 )
 
 // fkVerifyRow checks a stored child row's foreign keys: each fully
@@ -196,18 +197,38 @@ func fkChildCols(r *bytdb.FKRef) []string {
 //
 // Cascaded rows do not count toward the statement's RowsAffected and
 // do not appear in RETURNING, matching Postgres.
+//
+// Memory (NP-19): every cascaded row's old image used to be kept to the
+// end, for verification, even for tables no NO ACTION constraint
+// points at — a cascade through a large child table held all of it. A
+// level's rows are now kept only while they are needed: until their own
+// cascades have run, and to the end only when the table has a
+// non-cascade inbound constraint to verify. The rows held at once are
+// charged to a row budget, and the loops poll for cancellation.
 func (d *DB) fkAfterDelete(tx *bytdb.Txn, desc *bytdb.TableDesc, refs []bytdb.FKRef, rows [][]any) error {
 	type deleted struct {
-		desc *bytdb.TableDesc
-		refs []bytdb.FKRef // all inbound FKs of desc
-		rows [][]any       // old images of rows this statement removed
+		desc     *bytdb.TableDesc
+		refs     []bytdb.FKRef // all inbound FKs of desc
+		restrict []bytdb.FKRef // the non-cascade ones, verified at the end
+		rows     [][]any       // old images of rows this statement removed
 	}
-	pending := []deleted{{desc: desc, refs: refs, rows: rows}}
+	restrictOf := func(refs []bytdb.FKRef) []bytdb.FKRef {
+		var out []bytdb.FKRef
+		for _, r := range refs {
+			if r.FK.OnDelete != bytdb.FKCascade {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+	budget := d.budget()
+	held := len(rows) // rows in pending and done together
+	polls := 0
+	pending := []deleted{{desc: desc, refs: refs, restrict: restrictOf(refs), rows: rows}}
 	var done []deleted
 	for len(pending) > 0 {
 		cur := pending[0]
 		pending = pending[1:]
-		done = append(done, cur)
 		for _, r := range cur.refs {
 			if r.FK.OnDelete != bytdb.FKCascade {
 				continue
@@ -215,6 +236,9 @@ func (d *DB) fkAfterDelete(tx *bytdb.Txn, desc *bytdb.TableDesc, refs []bytdb.FK
 			childCols := fkChildCols(&r)
 			var childRows [][]any
 			for _, old := range cur.rows {
+				if err := pollCancel(d.ctx, &polls); err != nil {
+					return err
+				}
 				refVals, ok := fkRefTuple(cur.desc, r.FK.RefCols, old)
 				if !ok {
 					continue
@@ -224,6 +248,10 @@ func (d *DB) fkAfterDelete(tx *bytdb.Txn, desc *bytdb.TableDesc, refs []bytdb.FK
 					return err
 				}
 				childRows = append(childRows, got...)
+				held += len(got)
+				if err := budget.check(held); err != nil {
+					return serr.Wrap(err, "op", "cascade delete", "table", r.Child.Name)
+				}
 			}
 			if len(childRows) == 0 {
 				continue
@@ -232,24 +260,26 @@ func (d *DB) fkAfterDelete(tx *bytdb.Txn, desc *bytdb.TableDesc, refs []bytdb.FK
 			if err != nil {
 				return err
 			}
-			pending = append(pending, deleted{desc: r.Child, refs: childRefs, rows: childRows})
+			pending = append(pending, deleted{desc: r.Child, refs: childRefs,
+				restrict: restrictOf(childRefs), rows: childRows})
+		}
+		// Its cascades are done; keep the level only if a NO ACTION /
+		// RESTRICT constraint still has to be checked against it.
+		if len(cur.restrict) > 0 {
+			done = append(done, cur)
+		} else {
+			held -= len(cur.rows)
 		}
 	}
 	// End-of-statement verification of the non-cascade constraints.
 	// Cascade constraints need none: their referencing rows were just
 	// deleted, which is the enforcement.
 	for _, ds := range done {
-		var restrict []bytdb.FKRef
-		for _, r := range ds.refs {
-			if r.FK.OnDelete != bytdb.FKCascade {
-				restrict = append(restrict, r)
-			}
-		}
-		if len(restrict) == 0 {
-			continue
-		}
 		for _, old := range ds.rows {
-			if err := d.fkVerifyReferenced(tx, ds.desc, restrict, old); err != nil {
+			if err := pollCancel(d.ctx, &polls); err != nil {
+				return err
+			}
+			if err := d.fkVerifyReferenced(tx, ds.desc, ds.restrict, old); err != nil {
 				return err
 			}
 		}
@@ -273,7 +303,7 @@ func (d *DB) fkDeleteMatching(tx *bytdb.Txn, desc *bytdb.TableDesc, cols []strin
 		return nil, err
 	}
 	var rows [][]any
-	pks, err := collectPKs(d.ctx, tx, desc.Name, desc, pl, d.tableEnv(tx, desc.Name, desc), func(rowVals []any) {
+	pks, err := collectPKs(d.ctx, tx, desc.Name, desc, pl, d.tableEnv(tx, desc.Name, desc), d.budget(), func(rowVals []any) {
 		rows = append(rows, rowVals)
 	})
 	if err != nil {

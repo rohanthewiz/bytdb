@@ -97,7 +97,7 @@ func (e *Engine) AddForeignKey(table string, fk FKDesc, validateRows bool) error
 				fk.RefTable + `"`)
 		}
 		if validateRows {
-			if err := validateExistingRefs(tx, old, parent, &fk); err != nil {
+			if err := validateExistingRefs(tx, old, parent, &fk, e.CheckMemory); err != nil {
 				return nil, err
 			}
 		}
@@ -144,8 +144,11 @@ func uniqueKeyCovers(d *TableDesc, cols []string) bool {
 // validateExistingRefs checks every existing child row against the
 // parent within the DDL transaction. The parent's referenced tuples
 // are materialized into a set first, so the pass is one scan of each
-// table instead of a parent probe per child row.
-func validateExistingRefs(tx *btypedb.Tx[string, []byte], child, parent *TableDesc, fk *FKDesc) error {
+// table instead of a parent probe per child row. The set grows with
+// the parent, so it polls checkMem (the engine's memory ceiling) as it
+// grows: it was the one unpoliced in-memory set of ADD FOREIGN KEY
+// (NP-19).
+func validateExistingRefs(tx *btypedb.Tx[string, []byte], child, parent *TableDesc, fk *FKDesc, checkMem func() error) error {
 	refOrds := make([]int, len(fk.RefCols))
 	for i, name := range fk.RefCols {
 		refOrds[i] = parent.ColIndex(name)
@@ -171,6 +174,11 @@ func validateExistingRefs(tx *btypedb.Tx[string, []byte], child, parent *TableDe
 			return err
 		}
 		keys[string(kb)] = true
+		if len(keys)%indexMemCheckEvery == 0 {
+			if err := checkMem(); err != nil {
+				return serr.Wrap(err, "op", "add foreign key", "table", child.Name)
+			}
+		}
 	}
 	for row, err := range scanRows(tx, child, nil, nil, nil) {
 		if err != nil {

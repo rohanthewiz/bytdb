@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-112
+**Next ID:** N-113
 
 ## Open
 
@@ -58,6 +58,18 @@ and N-049 are closed.
   exist (an empty catalog would do, `paracl` as text[] like the other
   ACLs). Get each query with `psql -E` against a scratch bytdbd and add it
   to `sql/testdata/psql17_catalog_lists.sql`.
+
+- **N-112** · raised `2026-1213-0922-neon-phase2-dos-hardening` · value high
+  **Finish the `neon-relia-perf` plan: Phases 3–8 (NP-20 … NP-50 and the
+  verification gates).** Plan: `ai_docs/plans/neon-relia-perf.md`. Phase 1
+  (NP-01..09) landed in `de93906`; Phase 2 (NP-10..19) in this session.
+  Next is Phase 3, silent wrong results and transaction/isolation
+  correctness (NP-20..29), then wire/driver/replication hardening (4),
+  performance (5–7) and the benchstat/difftest/fuzz gates (8). Decisions
+  Q1–Q5 are taken at the plan's recommendations. Deviations already made
+  in Phase 2, worth keeping in mind: CREATE INDEX deliberately has no
+  backfill row cap (memory-ceiling polls instead, so load-then-index keeps
+  working); DELETE's collected keys now count against MaxResultRows.
 
 ## Validate
 

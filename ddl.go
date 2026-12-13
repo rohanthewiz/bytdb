@@ -140,6 +140,15 @@ func validMaxLen(c Column) error {
 	if c.MaxLen < 0 {
 		return serr.New("length limit must be positive", "column", c.Name)
 	}
+	if c.Type == TBit || c.Type == TVarBit {
+		typ := "bit"
+		if c.Type == TVarBit {
+			typ = "bit varying"
+		}
+		if err := CheckBitLen(c.MaxLen, typ); err != nil {
+			return serr.Wrap(err, "column", c.Name)
+		}
+	}
 	return nil
 }
 

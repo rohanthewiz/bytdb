@@ -237,6 +237,14 @@ func (in *winSRFInputs) match(e Expr) Expr {
 		c := *n
 		c.E = in.match(n.E)
 		return &c
+	case *ExBetween:
+		c := *n
+		c.E, c.Lo, c.Hi = in.match(n.E), in.match(n.Lo), in.match(n.Hi)
+		return &c
+	case *ExDistinct:
+		c := *n
+		c.L, c.R = in.match(n.L), in.match(n.R)
+		return &c
 	case *ExIn:
 		c := *n
 		c.E = in.match(n.E)

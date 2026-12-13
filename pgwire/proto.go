@@ -181,6 +181,21 @@ func (r *rbuf) u16() int {
 	return int(v)
 }
 
+// count reads a u16 element count for a list whose elements take at
+// least minSize bytes each, latching bad when the rest of the message
+// cannot hold that many. Callers size their slices from it, so a count
+// is checked before anything is allocated: a 12-byte Bind declaring
+// 65535 parameters, formats and result formats allocated ~2.6 MiB of
+// slices before the short read was noticed (NP-18).
+func (r *rbuf) count(minSize int) int {
+	n := r.u16()
+	if r.bad || n*minSize > len(r.b) {
+		r.bad = true
+		return 0
+	}
+	return n
+}
+
 func (r *rbuf) u32() uint32 {
 	if r.bad || len(r.b) < 4 {
 		r.bad = true

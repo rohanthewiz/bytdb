@@ -98,10 +98,27 @@ func firstChar(s string) string {
 	return s[:n]
 }
 
+// MaxBitLen is the largest length bit(n) / bit varying(n) may declare:
+// Postgres's limit (MaxAttrSize, 10 MiB, in bits), with its message.
+// A bit string is held one byte per bit, so an unbounded length was a
+// memory bomb: '1'::bit(10000000000) asked for a 10 GB pad (NP-14).
+const MaxBitLen = 83_886_080
+
+// CheckBitLen refuses a declared bit length past MaxBitLen.
+func CheckBitLen(n int, typ string) error {
+	if n > MaxBitLen {
+		return serr.New("length for type " + typ + " cannot exceed " + strconv.Itoa(MaxBitLen))
+	}
+	return nil
+}
+
 // FitBits applies an explicit cast's length: bit(n) pads with zeros on
 // the right or truncates to exactly n bits; bit varying(n) only
-// truncates. n <= 0 means no limit (varbit).
+// truncates. n <= 0 means no limit (varbit). Every declared length is
+// checked against MaxBitLen where it is parsed; n is clamped here as
+// well, since this function cannot fail and must never pad past it.
 func FitBits(bits string, n int, varying bool) string {
+	n = min(n, MaxBitLen)
 	switch {
 	case n <= 0:
 		return bits
@@ -128,8 +145,14 @@ func CheckBitsLen(bits string, n int, varying bool) error {
 }
 
 // IntToBits is int::bit(n): the low n bits of the two's-complement
-// value, sign-extended when n exceeds 64.
+// value, sign-extended when n exceeds 64. n <= 0 is the empty string
+// (it panicked in Builder.Grow), and n is clamped to MaxBitLen as in
+// FitBits.
 func IntToBits(v int64, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	n = min(n, MaxBitLen)
 	var b strings.Builder
 	b.Grow(n)
 	for i := n - 1; i >= 0; i-- {
@@ -199,12 +222,16 @@ func BitsNot(a string) string {
 // BitsShift is bits << n (left) or bits >> n: the length is kept, zeros
 // shift in, and a negative count shifts the other way.
 func BitsShift(a string, n int64, left bool) string {
+	// Shifting by the whole length or more, either way, clears every
+	// bit. The test comes before the negation: -MinInt64 overflows back
+	// to MinInt64, which then passed n >= l and sliced a[MinInt64:], a
+	// panic (B'1010' << -9223372036854775808; NP-14).
+	l := int64(len(a))
+	if n <= -l || n >= l {
+		return strings.Repeat("0", len(a))
+	}
 	if n < 0 {
 		left, n = !left, -n
-	}
-	l := int64(len(a))
-	if n >= l {
-		return strings.Repeat("0", len(a))
 	}
 	if left {
 		return a[n:] + strings.Repeat("0", int(n))

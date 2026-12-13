@@ -10,6 +10,7 @@ package sql
 // bytdb implementing every function they mention.
 
 import (
+	"context"
 	crand "crypto/rand"
 	"errors"
 	"fmt"
@@ -102,6 +103,16 @@ func (*exOrd) expr()      {}
 // intervalStyle is the IntervalStyle of the session the statement runs
 // in (N-069): postgres for a bare DB, which has no SET state, and for a
 // nil environment (casts evaluated with no row context).
+// ctx is the statement's cancellation scope for pollCancel: nil when
+// there is no env or DB (catalog-shape derivation, tests), which
+// pollCancel treats as uncancellable.
+func (env *exEnv) ctx() context.Context {
+	if env == nil || env.d == nil {
+		return nil
+	}
+	return env.d.ctx
+}
+
 func (env *exEnv) intervalStyle() interval.Style {
 	if env == nil {
 		return interval.StylePostgres
@@ -212,6 +223,10 @@ func evalEx(env *exEnv, e Expr) (any, error) {
 			return nil, err
 		}
 		return (v == nil) != n.Not, nil
+	case *ExBetween:
+		return evalBetween(env, n)
+	case *ExDistinct:
+		return evalDistinct(env, n)
 	case *ExIn:
 		return evalIn(env, n)
 	case *ExCase:
@@ -371,6 +386,94 @@ func evalEx(env *exEnv, e Expr) (any, error) {
 		return evalSubquery(env, n.Sel)
 	}
 	return nil, serr.New("unhandled expression kind")
+}
+
+// evalBetween evaluates E [NOT] BETWEEN [SYMMETRIC] Lo AND Hi with each
+// operand evaluated once (see ExBetween). The comparisons and their
+// three-valued combination are exactly those of the desugared form,
+// including its short circuit: the asymmetric form skips Hi when E < Lo
+// already decides it, as E >= Lo AND E <= Hi does.
+func evalBetween(env *exEnv, n *ExBetween) (any, error) {
+	v, err := evalEx(env, n.E)
+	if err != nil {
+		return nil, err
+	}
+	// vLo / vHi are E's value as each comparison sees it: converted by
+	// the typing pass's per-bound cast when it recorded one.
+	conv := func(c *ExCast) (any, error) {
+		if c == nil || v == nil {
+			return v, nil
+		}
+		return castValFrom(env, v, c.From, c.Type)
+	}
+	vLo, err := conv(n.LoConv)
+	if err != nil {
+		return nil, err
+	}
+	lo, err := evalEx(env, n.Lo)
+	if err != nil {
+		return nil, err
+	}
+	geLo, err := checkPred(vLo, OpGE, lo)
+	if err != nil {
+		return nil, err
+	}
+	if !n.Sym && geLo == triFalse {
+		return triVal(triFalse.notIf(n.Not)), nil
+	}
+	vHi, err := conv(n.HiConv)
+	if err != nil {
+		return nil, err
+	}
+	hi, err := evalEx(env, n.Hi)
+	if err != nil {
+		return nil, err
+	}
+	leHi, err := checkPred(vHi, OpLE, hi)
+	if err != nil {
+		return nil, err
+	}
+	in := geLo.and(leHi)
+	if n.Sym {
+		// The reversed bound order: E >= Hi AND E <= Lo.
+		geHi, err := checkPred(vHi, OpGE, hi)
+		if err != nil {
+			return nil, err
+		}
+		leLo, err := checkPred(vLo, OpLE, lo)
+		if err != nil {
+			return nil, err
+		}
+		in = in.or(geHi.and(leLo))
+	}
+	return triVal(in.notIf(n.Not)), nil
+}
+
+// evalDistinct evaluates L IS [NOT] DISTINCT FROM R, each operand once:
+// two NULLs are not distinct, one NULL is distinct from any value, and
+// two values compare with <> (= for NOT DISTINCT).
+func evalDistinct(env *exEnv, n *ExDistinct) (any, error) {
+	l, err := evalEx(env, n.L)
+	if err != nil {
+		return nil, err
+	}
+	r, err := evalEx(env, n.R)
+	if err != nil {
+		return nil, err
+	}
+	if l == nil || r == nil {
+		distinct := (l == nil) != (r == nil)
+		return distinct != n.Not, nil
+	}
+	op := OpNE
+	if n.Not {
+		op = OpEQ
+	}
+	t, err := checkPred(l, op, r)
+	if err != nil {
+		return nil, err
+	}
+	return triVal(t), nil
 }
 
 // evalTruth evaluates a boolean-typed expression to a truth value.
@@ -2213,6 +2316,7 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 		seen := map[string]bool{}
 		var vals []any
 		var evalErr error
+		budget := env.d.budget()
 		if !empty {
 			err = runJoin(env.tx, fp, sub, func(rowVals []any) bool {
 				rowEnv := *sub
@@ -2231,6 +2335,12 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 				}
 				seen[string(kb)] = true
 				vals = append(vals, v)
+				// A huge OFFSET keeps collecting up to OFFSET+2 distinct
+				// values, so the set is charged like any other in-memory
+				// row set (NP-19).
+				if evalErr = budget.check(len(vals)); evalErr != nil {
+					return false
+				}
 				return int64(len(vals)) < satAdd(sel.Offset, 2)
 			})
 		}
@@ -2542,7 +2652,7 @@ func exprType(sc *scope, e Expr) bytdb.ColType {
 		if lvl, ord, ok := sc.resolveOuter(n.Col); ok {
 			return sc.outers[lvl].column(ord).Type
 		}
-	case *ExCmp, *ExAny, *ExIsNull, *ExIn, *ExAnd, *ExOr, *ExNot:
+	case *ExCmp, *ExAny, *ExIsNull, *ExIn, *ExAnd, *ExOr, *ExNot, *ExBetween, *ExDistinct:
 		return bytdb.TBool
 	case *ExAgg:
 		if t, ok := n.Fn.fixedType(); ok { // count, the D-53 aggregates

@@ -806,7 +806,7 @@ func (c *conn) loneExecuteBeforeSync() bool {
 func (c *conn) parse(r *rbuf) {
 	name := r.cstr()
 	query := r.cstr()
-	n := r.u16()
+	n := r.count(4) // an OID is 4 bytes
 	oids := make([]uint32, n)
 	for i := range oids {
 		oids[i] = r.u32()
@@ -880,17 +880,20 @@ func declaredTypes(oids []uint32) []bytdb.ColType {
 func (c *conn) bind(r *rbuf) {
 	pname := r.cstr()
 	sname := r.cstr()
-	pformats := make([]int, r.u16())
+	// Every count is checked against the bytes left before its slice is
+	// made (rbuf.count): a format code is 2 bytes, a parameter at least
+	// its 4-byte length.
+	pformats := make([]int, r.count(2))
 	for i := range pformats {
 		pformats[i] = r.u16()
 	}
-	vals := make([][]byte, r.u16())
+	vals := make([][]byte, r.count(4))
 	nulls := make([]bool, len(vals))
 	for i := range vals {
 		v, ok := r.bytesN()
 		vals[i], nulls[i] = v, !ok
 	}
-	formats := make([]int, r.u16())
+	formats := make([]int, r.count(2))
 	for i := range formats {
 		formats[i] = r.u16()
 	}

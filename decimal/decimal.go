@@ -292,8 +292,11 @@ func (d Decimal) c() *big.Int {
 
 // New returns coef × 10^-scale. scale must be in [0, MaxScale]; New
 // copies coef (or reads it into the small form), so the caller may
-// reuse it.
+// reuse it. A nil coef is zero, as mk treats it (it panicked; NP-13).
 func New(coef *big.Int, scale int32) Decimal {
+	if coef == nil {
+		return Decimal{scale: scale}
+	}
 	if coef.IsInt64() {
 		return mkSmall(coef.Int64(), scale)
 	}
@@ -1163,6 +1166,26 @@ func (d Decimal) rescale(scale int32, round bool) Decimal {
 	if d.kind != finite {
 		return d
 	}
+	// Bound the requested scale before any arithmetic on it (NP-13).
+	// d.scale - scale was computed in int32, so round(x, -2147483648)
+	// wrapped to a negative digit count and indexed pow10u64 out of
+	// range (a panic); a huge positive scale padded with up to 2^31
+	// zeros, and one past MaxScale was silently truncated by the
+	// encoding's uint16 scale field (round(1, 70000) stored scale 4464).
+	//
+	//   - Above MaxScale no stored value can follow, so clamp there
+	//     (Postgres clamps round's scale, too).
+	//   - Rounding left of the point by more digits than d has before
+	//     it: |d| < 10^IntDigits ≤ 10^(-scale-1), less than half a unit
+	//     of 10^-scale, so the result is 0 whether rounding or
+	//     truncating. Answering directly keeps pow10 from building a
+	//     2-billion-digit power.
+	if scale > MaxScale {
+		scale = MaxScale
+	}
+	if scale < 0 && -int64(scale) > int64(d.IntDigits()) {
+		return Decimal{}
+	}
 	target := max(scale, 0)
 	if d.isSmall() {
 		if r, ok := d.rescaleSmall(scale, target, round); ok {
@@ -1476,12 +1499,15 @@ func FromMantissaU64(neg bool, mant uint64, nDigits, exp int, scale int32) (Deci
 		return d, nil
 	}
 	coef := new(big.Int).SetUint64(mant)
+	// The limits are checked before any power of ten is built: own and
+	// exp come from stored or wire bytes, and pow10(-own) for an exp of
+	// a billion was an instant out-of-memory (NP-13).
+	if own > MaxScale || exp > MaxIntDigits || scale > MaxScale {
+		return Decimal{}, ErrOverflow
+	}
 	if own < 0 {
 		coef.Mul(coef, pow10(-own))
 		own = 0
-	}
-	if own > MaxScale || exp > MaxIntDigits {
-		return Decimal{}, ErrOverflow
 	}
 	if int(scale) > own {
 		coef.Mul(coef, pow10(int(scale)-own))
@@ -1569,12 +1595,15 @@ func FromMantissa(neg bool, digits string, exp int, scale int32) (Decimal, error
 	}
 	// 0.digits × 10^exp = digits × 10^(exp - len(digits)).
 	own := len(digits) - exp // the minimal scale; negative means trailing zeros
+	// The limits are checked before any power of ten is built: own and
+	// exp come from stored or wire bytes, and pow10(-own) for an exp of
+	// a billion was an instant out-of-memory (NP-13).
+	if own > MaxScale || exp > MaxIntDigits || scale > MaxScale {
+		return Decimal{}, ErrOverflow
+	}
 	if own < 0 {
 		coef.Mul(coef, pow10(-own))
 		own = 0
-	}
-	if own > MaxScale || exp > MaxIntDigits {
-		return Decimal{}, ErrOverflow
 	}
 	if int(scale) > own {
 		coef.Mul(coef, pow10(int(scale)-own))

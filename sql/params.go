@@ -749,6 +749,14 @@ func bindExpr(e Expr, b *binder) Expr {
 		return &ExAny{Op: n.Op, L: bindExpr(n.L, b), R: bindExpr(n.R, b), All: n.All}
 	case *ExIsNull:
 		return &ExIsNull{E: bindExpr(n.E, b), Not: n.Not}
+	case *ExBetween:
+		// A struct copy keeps Not/Sym and the typing pass's per-bound
+		// conversions (LoConv/HiConv, immutable templates, safe to share).
+		c := *n
+		c.E, c.Lo, c.Hi = bindExpr(n.E, b), bindExpr(n.Lo, b), bindExpr(n.Hi, b)
+		return &c
+	case *ExDistinct:
+		return &ExDistinct{L: bindExpr(n.L, b), R: bindExpr(n.R, b), Not: n.Not}
 	case *ExIn:
 		c := &ExIn{E: bindExpr(n.E, b), Not: n.Not, List: make([]Expr, len(n.List))}
 		for i, s := range n.List {

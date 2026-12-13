@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"io"
 	"maps"
-	"math/big"
 	"strconv"
 	"strings"
 
@@ -434,10 +433,17 @@ func jsonbElemMatch(ae, be any) bool {
 }
 
 // jsonbEqual is structural equality of decoded documents. Numbers
-// compare numerically (big.Rat, exact at any magnitude), so 1 and 1.0
-// are equal inside containment, as they are under = on jsonb values
-// (bytdb.JSONB's comparison, N-099), though the canonical text keeps
-// their source spellings.
+// compare numerically, so 1 and 1.0 are equal inside containment, as
+// they are under = on jsonb values (bytdb.JSONB's comparison, N-099),
+// though the canonical text keeps their source spellings.
+//
+// The numeric comparison goes through the jsonb key form (Doc.Key):
+// one spelling per value, built from the token's digits and exponent
+// without ever materializing the value. It was big.Rat.SetString, which
+// expands the exponent: '1e9999999999' @> '1' tried to build a
+// ten-billion-digit integer, an instant out-of-memory (NP-15). The key
+// form keeps an exponent too long to expand as written, so such a
+// number still equals only itself.
 func jsonbEqual(a, b any) bool {
 	switch av := a.(type) {
 	case map[string]any:
@@ -468,12 +474,7 @@ func jsonbEqual(a, b any) bool {
 		if !ok {
 			return false
 		}
-		ar, aok := new(big.Rat).SetString(av.String())
-		br, bok := new(big.Rat).SetString(bv.String())
-		if aok && bok {
-			return ar.Cmp(br) == 0
-		}
-		return av == bv // unparseable numbers cannot come from valid JSON
+		return av == bv || bytdb.JSONB(av).Key() == bytdb.JSONB(bv).Key()
 	case string:
 		bv, ok := b.(string)
 		return ok && av == bv

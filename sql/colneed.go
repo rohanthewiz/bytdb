@@ -149,7 +149,7 @@ func (ns *nameSet) exprNames(e Expr) {
 			for _, o := range n.OrderBy {
 				ns.itemNames(o.SelectItem)
 			}
-		case *ExLit, *ExAnd, *ExOr, *ExNot, *ExCmp, *ExAny, *ExIsNull, *ExIn,
+		case *ExLit, *ExAnd, *ExOr, *ExNot, *ExCmp, *ExAny, *ExIsNull, *ExIn, *ExBetween, *ExDistinct,
 			*ExCase, *ExFunc, *ExCast, *ExIndex, *ExArray, *ExArith:
 		default:
 			ns.all = true // a node this walk does not know may hide references

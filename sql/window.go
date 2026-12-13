@@ -189,6 +189,12 @@ func rewriteWindows(e Expr, sc *scope, out *[]*ExWindow) Expr {
 		return &ExAny{Op: n.Op, L: rw(n.L), R: rw(n.R), All: n.All}
 	case *ExIsNull:
 		return &ExIsNull{E: rw(n.E), Not: n.Not}
+	case *ExBetween:
+		c := *n
+		c.E, c.Lo, c.Hi = rw(n.E), rw(n.Lo), rw(n.Hi)
+		return &c
+	case *ExDistinct:
+		return &ExDistinct{L: rw(n.L), R: rw(n.R), Not: n.Not}
 	case *ExIn:
 		c := &ExIn{E: rw(n.E), Not: n.Not, List: make([]Expr, len(n.List))}
 		for i, s := range n.List {
@@ -1692,7 +1698,14 @@ func assignAggFrame(env *exEnv, sc *scope, w *ExWindow, fr *framer, base [][]any
 		}
 		return a
 	}
+	// Recomputing frames (sliding bounds, EXCLUDE) is O(rows x frame)
+	// with no scan underneath to notice a cancel, so every
+	// accumulation step polls (NP-19).
+	ctx, polls := env.ctx(), 0
 	add := func(acc *accum, ri int) error {
+		if err := pollCancel(ctx, &polls); err != nil {
+			return err
+		}
 		re := *env
 		re.row = base[ri]
 		return acc.add(&re, base[ri])

@@ -22,6 +22,26 @@ import (
 // million-row-per-second scan notices a cancel within a millisecond.
 const cancelEvery = 256
 
+// pollCancel is the cancellation poll for executor loops that are not
+// table scans (joins over materialized rows, window frames, bulk DML,
+// dedup passes): each call counts one iteration in *n, and every
+// cancelEvery-th checks ctx (nil: uncancellable). Those loops do their
+// work between scans, so the scan-side polls in scanPlanOne never see
+// them, and a long one ran past statement_timeout and CancelRequest —
+// holding the writer lock, in single-writer mode (NP-19).
+func pollCancel(ctx context.Context, n *int) error {
+	if ctx == nil {
+		return nil
+	}
+	if *n++; *n%cancelEvery != 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return serr.Wrap(err, "state", "statement canceled")
+	}
+	return nil
+}
+
 // scanPlan yields the rows a plan matches, in the chosen path's key
 // order, within tx's snapshot. env supplies the evaluation
 // environment for any Cond leaves in the residual filter (nil when
@@ -192,6 +212,36 @@ func (t tri) not() tri {
 		return triTrue
 	}
 	return triUnknown
+}
+
+// notIf negates t when neg is set: the NOT of a [NOT] form.
+func (t tri) notIf(neg bool) tri {
+	if neg {
+		return t.not()
+	}
+	return t
+}
+
+// and is Kleene AND: false wins, then unknown.
+func (t tri) and(u tri) tri {
+	switch {
+	case t == triFalse || u == triFalse:
+		return triFalse
+	case t == triUnknown || u == triUnknown:
+		return triUnknown
+	}
+	return triTrue
+}
+
+// or is Kleene OR: true wins, then unknown.
+func (t tri) or(u tri) tri {
+	switch {
+	case t == triTrue || u == triTrue:
+		return triTrue
+	case t == triUnknown || u == triUnknown:
+		return triUnknown
+	}
+	return triFalse
 }
 
 // evalBool evaluates a boolean expression; leaf values each Pred or
@@ -1324,7 +1374,13 @@ func (d *DB) execInsert(s *Insert) (*Result, error) {
 				return serr.Wrap(err, "op", "insert", "table", s.Table)
 			}
 		}
+		polls := 0
 		for _, row := range rows {
+			// A bulk INSERT ... SELECT or a huge VALUES list writes from
+			// memory, with no scan to poll (NP-19).
+			if err := pollCancel(d.ctx, &polls); err != nil {
+				return err
+			}
 			vals := row
 			// s.Cols (not ords) is the column-list signal: DEFAULT VALUES
 			// parses as an empty list, where ords stays nil too.
@@ -1587,7 +1643,19 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 		// max(x) ...) + 1 produced 31, 32, 33 where Postgres gives 31,
 		// 31, 31.
 		sets := make([]map[string]any, len(rows))
+		// Both passes run from memory, so each polls for cancellation;
+		// pass 1 also charges its per-row SET maps to a budget, whose
+		// periodic memory-ceiling poll is the only check on them: the
+		// rows were charged as they were collected, but a wide SET
+		// list's maps can outweigh the rows themselves (NP-19).
+		polls, setBudget := 0, d.budget()
 		for i, rv := range rows {
+			if err := pollCancel(d.ctx, &polls); err != nil {
+				return err
+			}
+			if err := setBudget.check(i + 1); err != nil {
+				return serr.Wrap(err, "op", "update", "table", s.Table)
+			}
 			// SET expressions evaluate against the pre-update row (SET age
 			// = age + 1 reads the old age; Postgres semantics), then coerce
 			// string results to the column type exactly like a quoted
@@ -1636,6 +1704,9 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 		}
 		// Pass 2 writes.
 		for i, rv := range rows {
+			if err := pollCancel(d.ctx, &polls); err != nil {
+				return err
+			}
 			pk := make([]any, len(desc.PKCols))
 			for j, ord := range desc.PKCols {
 				pk[j] = rv[ord]
@@ -1748,7 +1819,7 @@ func (d *DB) execDelete(s *Delete) (*Result, error) {
 			if err != nil {
 				return err
 			}
-			pks, err = collectPKs(d.ctx, tx, s.Table, desc, pl, d.tableEnv(tx, name, desc), func(vals []any) {
+			pks, err = collectPKs(d.ctx, tx, s.Table, desc, pl, d.tableEnv(tx, name, desc), d.budget(), func(vals []any) {
 				if keepRows {
 					rows = append(rows, vals)
 				}
@@ -1761,16 +1832,26 @@ func (d *DB) execDelete(s *Delete) (*Result, error) {
 		// a subquery in it sees the statement's starting state: DELETE ...
 		// RETURNING (SELECT count(*) FROM t) reported the count after
 		// earlier rows were already gone (deep-look D-29).
+		// Both loops below run from memory, so they poll for
+		// cancellation themselves (NP-19). outs is as long as pks, which
+		// the budget has already admitted.
+		polls := 0
 		var outs [][]any
 		if ret != nil {
 			outs = make([][]any, len(pks))
 			for i := range pks {
+				if err := pollCancel(d.ctx, &polls); err != nil {
+					return err
+				}
 				if outs[i], err = ret.row(rows[i]); err != nil {
 					return err
 				}
 			}
 		}
 		for i, pk := range pks {
+			if err := pollCancel(d.ctx, &polls); err != nil {
+				return err
+			}
 			ok, err := tx.Delete(s.Table, pk...)
 			if err != nil {
 				return err
@@ -1811,9 +1892,14 @@ func (d *DB) tableEnv(tx *bytdb.Txn, table string, desc *bytdb.TableDesc) *exEnv
 
 // collectPKs materializes the primary keys of every row the plan
 // matches, calling keep with each full row along the way (DELETE ...
-// RETURNING retains them; a plain DELETE's keep is a no-op).
-func collectPKs(ctx context.Context, tx *bytdb.Txn, table string, desc *bytdb.TableDesc, pl *plan, env *exEnv, keep func([]any)) ([][]any, error) {
+// RETURNING retains them; a plain DELETE's keep is a no-op). The keys
+// are a row set held in memory until the deletes run, so they are
+// charged to budget like any other (NP-19); DELETE's budget skips the
+// memory-ceiling poll (DB.freeing), but the row cap still applies, as
+// it already did to DELETE ... USING's matched rows.
+func collectPKs(ctx context.Context, tx *bytdb.Txn, table string, desc *bytdb.TableDesc, pl *plan, env *exEnv, budget rowBudget, keep func([]any)) ([][]any, error) {
 	var pks [][]any
+	var capErr error
 	err := scanPlan(ctx, tx, table, pl, env, func(r bytdb.Row) bool {
 		pk := make([]any, len(desc.PKCols))
 		for i, ord := range desc.PKCols {
@@ -1821,8 +1907,12 @@ func collectPKs(ctx context.Context, tx *bytdb.Txn, table string, desc *bytdb.Ta
 		}
 		pks = append(pks, pk)
 		keep(r.Vals)
-		return true
+		capErr = budget.check(len(pks))
+		return capErr == nil
 	})
+	if err == nil {
+		err = capErr
+	}
 	return pks, err
 }
 
@@ -1898,7 +1988,7 @@ func (d *DB) execUnion(s *Select) (*Result, error) {
 		case SetIntersect, SetExcept:
 			// Set operations on whole rows, NULLs equal to NULLs as a
 			// set operation treats them (deep-look D-52).
-			if rows, err = intersectExcept(rows, armRes.Rows, arm.Op == SetIntersect, arm.All); err != nil {
+			if rows, err = intersectExcept(d.ctx, rows, armRes.Rows, arm.Op == SetIntersect, arm.All); err != nil {
 				return nil, err
 			}
 			continue
@@ -1911,7 +2001,7 @@ func (d *DB) execUnion(s *Select) (*Result, error) {
 			return nil, err
 		}
 		if !arm.All {
-			if rows, err = dedupRows(rows); err != nil {
+			if rows, err = dedupRows(d.ctx, rows); err != nil {
 				return nil, err
 			}
 		}
@@ -1954,7 +2044,7 @@ func (d *DB) execSelectDistinct(s *Select) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := dedupRows(res.Rows)
+	rows, err := dedupRows(d.ctx, res.Rows)
 	if err != nil {
 		return nil, err
 	}
@@ -2146,9 +2236,16 @@ func sortLimitRows(rows [][]any, keys []sortKey, offset, limit int64) [][]any {
 //	INTERSECT ALL  each left row while the right still has a copy (min of the counts)
 //	EXCEPT         distinct left rows that do not occur on the right
 //	EXCEPT ALL     each left row once the right's copies are used up (count difference)
-func intersectExcept(left, right [][]any, intersect, all bool) ([][]any, error) {
+//
+// Like dedupRows it hashes every row of materialized inputs with no
+// scan underneath, so it polls ctx for cancellation (NP-19).
+func intersectExcept(ctx context.Context, left, right [][]any, intersect, all bool) ([][]any, error) {
+	polls := 0
 	counts := make(map[string]int, len(right))
 	for _, r := range right {
+		if err := pollCancel(ctx, &polls); err != nil {
+			return nil, err
+		}
 		k, err := hashKey(r...)
 		if err != nil {
 			return nil, serr.Wrap(err, "op", "encode row for set operation")
@@ -2158,6 +2255,9 @@ func intersectExcept(left, right [][]any, intersect, all bool) ([][]any, error) 
 	var out [][]any
 	emitted := map[string]bool{}
 	for _, r := range left {
+		if err := pollCancel(ctx, &polls); err != nil {
+			return nil, err
+		}
 		kb, err := hashKey(r...)
 		if err != nil {
 			return nil, serr.Wrap(err, "op", "encode row for set operation")
@@ -2186,10 +2286,17 @@ func intersectExcept(left, right [][]any, intersect, all bool) ([][]any, error) 
 	return out, nil
 }
 
-func dedupRows(rows [][]any) ([][]any, error) {
+// dedupRows drops repeated rows in place (UNION, SELECT DISTINCT),
+// polling ctx as it goes: the rows are already materialized, so no scan
+// underneath would notice a cancel (NP-19).
+func dedupRows(ctx context.Context, rows [][]any) ([][]any, error) {
+	polls := 0
 	seen := make(map[string]bool, len(rows))
 	out := rows[:0]
 	for _, r := range rows {
+		if err := pollCancel(ctx, &polls); err != nil {
+			return nil, err
+		}
 		kb, err := hashKey(r...)
 		if err != nil {
 			return nil, serr.Wrap(err, "op", "encode row for dedup")
@@ -2283,6 +2390,7 @@ func (d *DB) VerifyChecks(tables ...string) ([]CheckViolation, error) {
 		tables = d.e.Tables()
 	}
 	var out []CheckViolation
+	vb := d.budget()
 	err := d.read(func(tx *bytdb.Txn) error {
 		for _, name := range tables {
 			desc := tx.TableShared(name)
@@ -2297,8 +2405,15 @@ func (d *DB) VerifyChecks(tables ...string) ([]CheckViolation, error) {
 				continue
 			}
 			env := d.tableEnv(tx, name, desc)
+			polls := 0
 			for row, err := range tx.Scan(name) {
 				if err != nil {
+					return err
+				}
+				// A raw engine scan, not scanPlan, so it polls for
+				// cancellation itself: VACUUM (VERIFY) over a large table
+				// ignored statement_timeout and CancelRequest (NP-19).
+				if err := pollCancel(d.ctx, &polls); err != nil {
 					return err
 				}
 				rowEnv := *env
@@ -2314,6 +2429,10 @@ func (d *DB) VerifyChecks(tables ...string) ([]CheckViolation, error) {
 							key[i] = row.Vals[ord]
 						}
 						out = append(out, CheckViolation{Table: name, Constraint: ck.name, Key: key})
+						// The findings are a row set held in memory too.
+						if err := vb.check(len(out)); err != nil {
+							return err
+						}
 					}
 				}
 			}

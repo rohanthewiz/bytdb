@@ -123,6 +123,15 @@ func FailingRowDetail(desc *TableDesc, vals []any) string {
 		if i < len(desc.Columns) {
 			t = desc.Columns[i].Type
 		}
+		// Only detailFieldMax bytes of the text survive, so a bytea is
+		// cut to the bytes those can show before it is hex-encoded: it
+		// rendered whole first, 200 MB of hex for a 100 MB value just to
+		// keep 64 bytes of it (NP-15). One byte more than fits keeps the
+		// clipped text — and its "..." — exactly what the full rendering
+		// would have produced. A UUID is short and renders whole.
+		if bs, ok := v.([]byte); ok && t != TUUID && len(bs) > detailFieldMax/2+1 {
+			v = bs[:detailFieldMax/2+1]
+		}
 		s := ValueOutText(v, t)
 		if len(s) > detailFieldMax {
 			cut := detailFieldMax

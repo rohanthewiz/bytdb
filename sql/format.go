@@ -38,10 +38,22 @@ import (
 	"github.com/rohanthewiz/serr"
 )
 
+// maxStringBytes caps the text one string function call may build:
+// repeat, lpad/rpad, format, replace and regexp_replace (NP-16). Each
+// can turn a short statement into an enormous allocation — lpad('a',
+// 10000000000) asked for 40 GB of runes — and the check must come
+// before the allocation, or count the output as it grows. Postgres's
+// own ceiling is its 1 GB varlena limit; 256 MiB keeps one call well
+// inside a server's memory while leaving any realistic value alone.
+const maxStringBytes = 1 << 28
+
+// errStringTooLarge is Postgres's refusal of an over-long result.
+func errStringTooLarge() error { return serr.New("requested length too large") }
+
 // formatMaxWidth caps a conversion's padding, as repeat caps its
 // output: format('%2000000000s', 'x') would otherwise allocate 2 GB
-// in one call. Postgres's own ceiling is its 1 GB string limit.
-const formatMaxWidth = 1 << 28
+// in one call.
+const formatMaxWidth = maxStringBytes
 
 // errFormatUnterminated is Postgres's error for a format string that
 // ends inside a specifier ('abc%', '%1$', '%-').
@@ -265,6 +277,13 @@ func formatText(f string, args []any) (string, error) {
 		}
 		if err := formatPad(&b, out, width, spec.minus); err != nil {
 			return "", err
+		}
+		// Each specifier's width is capped, but not their sum: a format
+		// string repeating %1$s a hundred thousand times over a 100 KB
+		// argument built 10 GB (NP-16). The total is checked as it grows,
+		// overshooting by at most one piece.
+		if b.Len() > maxStringBytes {
+			return "", errStringTooLarge()
 		}
 	}
 	return b.String(), nil

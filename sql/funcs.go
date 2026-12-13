@@ -112,6 +112,22 @@ func noFuncNames(name string, names ...string) error {
 }
 
 // Static type classes for argument checks.
+// argAs reads argument i as the Go type T a function's typing promised,
+// refusing anything else with an error rather than a panic. The typing
+// pass is the first line of defense, but a value whose runtime shape
+// disagrees with its static type — an unsound CASE/COALESCE result, a
+// value reaching the evaluator through a path the pass did not cover —
+// must never crash the process (NP-17).
+func argAs[T any](a []any, i int, fn string) (T, error) {
+	v, ok := a[i].(T)
+	if !ok {
+		var zero T
+		return zero, serr.New("function "+fn+" received an argument of the wrong type",
+			"arg", fmt.Sprint(i+1), "got", fmt.Sprintf("%T", a[i]))
+	}
+	return v, nil
+}
+
 func numericOrUnknown(t bytdb.ColType) bool {
 	return numericType(t) || t == tyUnknown || t == tyNull
 }
@@ -605,14 +621,27 @@ func init() {
 			if len(fill) == 0 {
 				return string(s), nil
 			}
-			padding := make([]rune, 0, int(n)-len(s))
-			for i := 0; len(padding) < int(n)-len(s); i++ {
-				padding = append(padding, fill[i%len(fill)])
+			// n is a character count from the query; it was allocated as
+			// a []rune before any check, so lpad('a', 10000000000) asked
+			// for 40 GB (NP-16). Refuse a length past the cap, then build
+			// the padding as bytes, checking the total as it grows (a
+			// multibyte fill makes it up to 4 bytes per character).
+			if n > maxStringBytes {
+				return nil, errStringTooLarge()
+			}
+			need := int(n) - len(s)
+			var padding strings.Builder
+			padding.Grow(need)
+			for i := 0; i < need; i++ {
+				padding.WriteRune(fill[i%len(fill)])
+				if padding.Len() > maxStringBytes {
+					return nil, errStringTooLarge()
+				}
 			}
 			if left {
-				return string(padding) + string(s), nil
+				return padding.String() + string(s), nil
 			}
-			return string(s) + string(padding), nil
+			return string(s) + padding.String(), nil
 		}
 	}
 	trimFn := func(l, r bool) func([]any) (any, error) {
@@ -932,10 +961,26 @@ func init() {
 			n = min(n, int64(len(r)))
 			return string(r[int64(len(r))-n:]), nil
 		}},
-		"btrim":   {min: 1, max: 2, typ: textArgs(bytdb.TString), eval: trimFn(true, true)},
-		"ltrim":   {min: 1, max: 2, typ: textArgs(bytdb.TString), eval: trimFn(true, false)},
-		"rtrim":   {min: 1, max: 2, typ: textArgs(bytdb.TString), eval: trimFn(false, true)},
-		"replace": {min: 3, max: 3, typ: textArgs(bytdb.TString), eval: func(a []any) (any, error) { return strings.ReplaceAll(str(a[0]), str(a[1]), str(a[2])), nil }},
+		"btrim": {min: 1, max: 2, typ: textArgs(bytdb.TString), eval: trimFn(true, true)},
+		"ltrim": {min: 1, max: 2, typ: textArgs(bytdb.TString), eval: trimFn(true, false)},
+		"rtrim": {min: 1, max: 2, typ: textArgs(bytdb.TString), eval: trimFn(false, true)},
+		"replace": {min: 3, max: 3, typ: textArgs(bytdb.TString), eval: func(a []any) (any, error) {
+			s, from, to := str(a[0]), str(a[1]), str(a[2])
+			// An empty search string leaves s as is, as Postgres's
+			// replace_text does; strings.ReplaceAll inserted the
+			// replacement between every character instead.
+			if from == "" {
+				return s, nil
+			}
+			// The output size is known before building it: refuse one
+			// past the cap rather than allocate it (NP-16).
+			if grow := len(to) - len(from); grow > 0 {
+				if cnt := strings.Count(s, from); int64(len(s))+int64(cnt)*int64(grow) > maxStringBytes {
+					return nil, errStringTooLarge()
+				}
+			}
+			return strings.ReplaceAll(s, from, to), nil
+		}},
 		// strpos is also POSITION(b IN a) — for bit strings too (N-053).
 		"strpos": {min: 2, max: 2, typ: bitOrText(textArgs(bytdb.TInt), bytdb.TInt), eval: func(a []any) (any, error) {
 			s, sub := str(a[0]), str(a[1])
@@ -971,8 +1016,37 @@ func init() {
 			if err != nil {
 				return nil, err
 			}
-			repl := str(a[2])
-			return re.ReplaceAllStringFunc(str(a[0]), func(m string) string { return pgRegexpRepl(repl, m) }), nil
+			repl, s := str(a[2]), str(a[0])
+			// Built by hand rather than ReplaceAllStringFunc so the
+			// output can be capped as it grows (NP-16).
+			var b strings.Builder
+			last := 0
+			for _, m := range re.FindAllStringIndex(s, -1) {
+				b.WriteString(s[last:m[0]])
+				b.WriteString(pgRegexpRepl(repl, s[m[0]:m[1]]))
+				last = m[1]
+				if b.Len() > maxStringBytes {
+					return nil, errStringTooLarge()
+				}
+			}
+			b.WriteString(s[last:])
+			return b.String(), nil
+		}},
+		// translate's citext version is the extension's
+		//
+		//   translate(translate(s, lower(f), t), upper(f), t)
+		//
+		// evaluated in one call. Spelling it as that nested tree (as
+		// citextRewrite once did) shared s and t between both calls: a
+		// citext translate nested N deep in s built a 2^N-path tree that
+		// every later pass walked path by path (NP-11).
+		"translate~ci": {min: 3, max: 3, ret: bytdb.TString, eval: func(a []any) (any, error) {
+			if a[0] == nil || a[1] == nil || a[2] == nil {
+				return nil, nil // strict, as translate is
+			}
+			from, to := str(a[1]), str(a[2])
+			inner := translateRunes(str(a[0]), strings.ToLower(from), to)
+			return translateRunes(inner, strings.ToUpper(from), to), nil
 		}},
 		"split_part~ci": {min: 3, max: 3, ret: bytdb.TString, eval: func(a []any) (any, error) {
 			n, err := intArg(a[2])
@@ -1021,8 +1095,11 @@ func init() {
 				return "", nil
 			}
 			s := str(a[0])
-			if int64(len(s))*n > 1<<28 {
-				return nil, serr.New("requested length too large")
+			// Divided rather than multiplied: len(s)*n overflowed int64
+			// for n near 2^62, wrapped negative, passed the cap, and
+			// strings.Repeat panicked (NP-16).
+			if len(s) > 0 && n > maxStringBytes/int64(len(s)) {
+				return nil, errStringTooLarge()
 			}
 			return strings.Repeat(s, int(n)), nil
 		}},
@@ -1262,7 +1339,10 @@ func init() {
 		// to_timestamp(seconds since the epoch).
 		// --- bit strings (N-053): the values are '0'/'1' text ---
 		"get_bit": {min: 2, max: 2, typ: bitFunc(bytdb.TInt, 1), eval: func(a []any) (any, error) {
-			b := a[0].(string)
+			b, err := argAs[string](a, 0, "get_bit")
+			if err != nil {
+				return nil, err
+			}
 			n, err := intArg(a[1])
 			if err != nil {
 				return nil, err
@@ -1273,7 +1353,10 @@ func init() {
 			return int64(b[n] - '0'), nil
 		}},
 		"set_bit": {min: 3, max: 3, typ: bitFunc(bytdb.TBit, 1, 2), eval: func(a []any) (any, error) {
-			b := a[0].(string)
+			b, err := argAs[string](a, 0, "set_bit")
+			if err != nil {
+				return nil, err
+			}
 			n, err := intArg(a[1])
 			if err != nil {
 				return nil, err
@@ -1293,7 +1376,11 @@ func init() {
 			return string(out), nil
 		}},
 		"bit_count": {min: 1, max: 1, typ: bitFunc(bytdb.TInt), eval: func(a []any) (any, error) {
-			return int64(strings.Count(a[0].(string), "1")), nil
+			b, err := argAs[string](a, 0, "bit_count")
+			if err != nil {
+				return nil, err
+			}
+			return int64(strings.Count(b, "1")), nil
 		}},
 
 		// --- money (N-053) ---
@@ -1307,18 +1394,34 @@ func init() {
 			}
 			return bytdb.TString, nil
 		}, eval: func(a []any) (any, error) {
-			return bytdb.MoneyWords(a[0].(int64)), nil
+			m, err := argAs[int64](a, 0, "cash_words")
+			if err != nil {
+				return nil, err
+			}
+			return bytdb.MoneyWords(m), nil
 		}},
 
 		// --- intervals (N-053) ---
 		"justify_days": {min: 1, max: 1, typ: intervalFunc, eval: func(a []any) (any, error) {
-			return a[0].(bytdb.Interval).JustifyDays()
+			iv, err := argAs[bytdb.Interval](a, 0, "justify_days")
+			if err != nil {
+				return nil, err
+			}
+			return iv.JustifyDays()
 		}},
 		"justify_hours": {min: 1, max: 1, typ: intervalFunc, eval: func(a []any) (any, error) {
-			return a[0].(bytdb.Interval).JustifyHours()
+			iv, err := argAs[bytdb.Interval](a, 0, "justify_hours")
+			if err != nil {
+				return nil, err
+			}
+			return iv.JustifyHours()
 		}},
 		"justify_interval": {min: 1, max: 1, typ: intervalFunc, eval: func(a []any) (any, error) {
-			return a[0].(bytdb.Interval).JustifyInterval()
+			iv, err := argAs[bytdb.Interval](a, 0, "justify_interval")
+			if err != nil {
+				return nil, err
+			}
+			return iv.JustifyInterval()
 		}},
 		// make_interval(years, months, weeks, days, hours, mins, secs):
 		// the parser fills every parameter (namedArgFuncs), so seven
@@ -1342,7 +1445,11 @@ func init() {
 		}, eval: func(a []any) (any, error) {
 			var ints [6]int64
 			for i := range min(len(a), 6) {
-				ints[i] = a[i].(int64)
+				n, err := argAs[int64](a, i, "make_interval")
+				if err != nil {
+					return nil, err
+				}
+				ints[i] = n
 			}
 			var secs float64
 			if len(a) == 7 {

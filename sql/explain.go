@@ -898,6 +898,25 @@ func exprText(e Expr) string {
 			return "(" + exprText(n.E) + " IS NOT NULL)"
 		}
 		return "(" + exprText(n.E) + " IS NULL)"
+	case *ExBetween:
+		// Shown as written rather than as the comparisons Postgres's
+		// ruleutils expands it to: the expansion repeats E (and, for
+		// SYMMETRIC, the bounds), so its text would grow 4x per nesting
+		// level, the very blowup the node exists to avoid.
+		kw := " BETWEEN "
+		if n.Not {
+			kw = " NOT BETWEEN "
+		}
+		if n.Sym {
+			kw += "SYMMETRIC "
+		}
+		return "(" + exprText(n.E) + kw + exprText(n.Lo) + " AND " + exprText(n.Hi) + ")"
+	case *ExDistinct:
+		kw := " IS DISTINCT FROM "
+		if n.Not {
+			kw = " IS NOT DISTINCT FROM "
+		}
+		return "(" + exprText(n.L) + kw + exprText(n.R) + ")"
 	case *ExIn:
 		txts := make([]string, len(n.List))
 		for i, le := range n.List {

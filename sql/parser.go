@@ -124,6 +124,66 @@ const maxParseDepth = 1000
 // of stack per walk at most.
 const maxExprDepth = 10_000
 
+// maxLogicalNodes bounds the logical size of an expression a desugaring
+// builds by referencing one parsed subtree several times: the number of
+// nodes a tree walk visits, counting a shared subtree once per
+// reference. Depth bounds do not catch such sharing — a (a, b) IN
+// ((...), (...)) list repeats the row once per entry, so nesting row
+// INs multiplies the walk per level while the depth stays small — and
+// every later pass (bind, type, eval) walks the shared DAG as a tree
+// (NP-11). One million nodes is far beyond any real expression.
+const maxLogicalNodes = 1 << 20
+
+// rowInBudget is the logical-size limit for a row IN lowered within a
+// statement of ntoks tokens: maxLogicalNodes plus a linear allowance
+// that a flat list, however long, stays under (its lowering costs about
+// two nodes per token).
+func rowInBudget(ntoks int) int64 { return maxLogicalNodes + 4*int64(ntoks) }
+
+// errTooComplex is the "statement too complex" refusal of an
+// expression past its logical-size budget (SQLSTATE 54001 over pgwire).
+func errTooComplex() error {
+	return serr.New("statement too complex: expression expands to more than "+
+		fmt.Sprint(maxLogicalNodes)+" nodes",
+		"hint", "avoid nesting row comparisons inside row IN lists")
+}
+
+// logicalSize is e's node count with shared subtrees counted once per
+// reference, saturating just past limit. memo holds each node's size,
+// so a DAG costs time linear in its distinct nodes, never in the
+// (possibly exponential) count it reports. Children are found through
+// walkExpr, so every node kind it knows is covered.
+func logicalSize(e Expr, limit int64, memo map[Expr]int64) int64 {
+	if e == nil {
+		return 0
+	}
+	if n, ok := memo[e]; ok {
+		return n
+	}
+	size := int64(1)
+	root := true
+	walkExpr(e, func(x Expr) bool {
+		if root {
+			root = false
+			return true // descend into e's direct children only
+		}
+		if size <= limit {
+			size += logicalSize(x, limit, memo)
+		}
+		return false
+	})
+	if r, ok := e.(*exRow); ok { // a row is not a walkExpr container
+		for _, el := range r.Elems {
+			if size <= limit {
+				size += logicalSize(el, limit, memo)
+			}
+		}
+	}
+	size = min(size, limit+1)
+	memo[e] = size
+	return size
+}
+
 // maxParamNumber bounds $n placeholders. 65535 is the wire protocol's
 // own ceiling (Bind carries the parameter count as an int16), so no
 // conforming client can bind more; see the tParam case in literal for
@@ -169,6 +229,13 @@ type parser struct {
 	// enclosing query's on return, so a subquery's windows never leak
 	// out and its ORDER BY still sees its core's.
 	windows map[string]*ExWindow
+
+	// noPosForm records the token positions where POSITION(a IN b) was
+	// tried and was not that form, so the ordinary-call re-parse does
+	// not try again (NP-12). Without it, each nested position(...) call
+	// re-parsed its argument once per enclosing attempt: 2^N parses for
+	// N levels in a few hundred bytes. Allocated on first use.
+	noPosForm map[int]bool
 }
 
 // enter counts one level of expression nesting, rejecting input past
@@ -710,6 +777,15 @@ func (p *parser) explainStmt() (Statement, error) {
 stmt:
 	if analyze {
 		return nil, serr.New("EXPLAIN ANALYZE is not supported")
+	}
+	// EXPLAIN EXPLAIN ... is a syntax error in Postgres. Rejecting it
+	// here also caps the recursion explainStmt -> statement ->
+	// explainStmt, which otherwise has no depth guard: a few hundred KiB
+	// of repeated EXPLAIN keywords would overflow the goroutine stack,
+	// which Go cannot recover from (NP-10). Only the four statement
+	// kinds below are explainable anyway, so nothing legal is lost.
+	if t := p.cur(); t.kind == tIdent && t.text == "explain" {
+		return nil, p.unexpected("SELECT, INSERT, UPDATE, or DELETE")
 	}
 	st, err := p.statement()
 	if err != nil {
@@ -1304,7 +1380,14 @@ func (p *parser) referencesClause(cols []string) (FKDef, error) {
 func (p *parser) defaultLiteral(col string) (any, error) {
 	// A parenthesized default, DEFAULT (0), is the same constant.
 	if p.acceptOp("(") {
+		// Each paren level recurses, so it is charged against the same
+		// maxParseDepth budget expressions use; without it DEFAULT
+		// ((((... overflows the stack fatally (NP-10).
+		if err := p.enter(); err != nil {
+			return nil, err
+		}
 		v, err := p.defaultLiteral(col)
+		p.leave()
 		if err != nil {
 			return nil, err
 		}
@@ -1658,7 +1741,9 @@ func bitCastSpec(typ string) (varying bool, n int, ok bool) {
 	}
 	if rest != "" {
 		v, err := strconv.Atoi(rest)
-		if err != nil {
+		if err != nil || v > bytdb.MaxBitLen {
+			// The parser refuses such a length (bitLength); a type
+			// string from elsewhere is not a bit cast at all.
 			return false, 0, false
 		}
 		n = v
@@ -1732,13 +1817,16 @@ func (p *parser) numericMods() (prec, scale int32, err error) {
 	if prec, err = num("a precision"); err != nil {
 		return 0, 0, err
 	}
-	if prec < 1 {
+	if err := checkNumericTypmod(prec, 0); err != nil {
 		// Postgres refuses numeric(0) at parse; the engine would read a
 		// zero precision as "unconstrained", so it must not get through.
-		return 0, 0, serr.New(fmt.Sprintf("NUMERIC precision %d must be between 1 and 1000", prec))
+		return 0, 0, err
 	}
 	if p.acceptOp(",") {
 		if scale, err = num("a scale"); err != nil {
+			return 0, 0, err
+		}
+		if err := checkNumericTypmod(prec, scale); err != nil {
 			return 0, 0, err
 		}
 	}
@@ -1865,6 +1953,9 @@ func (p *parser) bitLength() (int, error) {
 	n, err := strconv.Atoi(t.text)
 	if err != nil || n < 1 {
 		return 0, serr.New("length for type bit must be at least 1", "got", t.text)
+	}
+	if err := bytdb.CheckBitLen(n, "bit"); err != nil {
+		return 0, err
 	}
 	p.advance()
 	return n, p.expectOp(")")
@@ -4522,20 +4613,28 @@ func (p *parser) likeTail(e Expr, ilike, not bool) (Expr, error) {
 }
 
 // betweenTail parses what follows [NOT] BETWEEN [SYMMETRIC]: the two
-// bounds separated by AND. There is no BETWEEN node in the AST — the
-// form desugars to the comparisons it is defined as, so evaluation,
-// parameter binding, and CHECK-constraint validation all see plain
-// ExAnd/ExOr/ExCmp trees they already handle:
+// bounds separated by AND.
+//
+// When the operands it would duplicate are plain columns or literals,
+// the form desugars to the comparisons it is defined as, so the planner
+// still sees ExCmp leaves it can push into an index range scan, and
+// evaluation, parameter binding, and CHECK validation see plain
+// ExAnd/ExOr/ExCmp trees:
 //
 //	x BETWEEN a AND b      ->  x >= a AND x <= b
 //	x NOT BETWEEN a AND b  ->  x < a OR x > b
 //	SYMMETRIC              ->  in-range against (a,b) OR (b,a)
 //
+// Any other operand becomes one ExBetween node instead. Desugaring
+// references x twice (four times, and a and b twice each, under
+// SYMMETRIC); duplicating a leaf costs nothing, but duplicating a
+// subtree multiplies the logical tree per nesting level — a chain of
+// BETWEEN SYMMETRIC grew 4^N — and evaluates a volatile operand
+// (nextval) once per reference (NP-11).
+//
 // Both bounds parse at the additive level (like likeTail's pattern):
 // the separating AND must stay the boolean AND, exactly Postgres's
-// b_expr restriction. The operand expression x is shared by both
-// comparison nodes — safe because expressions here are pure, and
-// binding clones each reference independently.
+// b_expr restriction.
 func (p *parser) betweenTail(e Expr, not bool) (Expr, error) {
 	sym := p.acceptKw("symmetric")
 	if !sym {
@@ -4551,6 +4650,11 @@ func (p *parser) betweenTail(e Expr, not bool) (Expr, error) {
 	hi, err := p.exprOther()
 	if err != nil {
 		return nil, err
+	}
+	// Only e is duplicated by the asymmetric forms; SYMMETRIC also
+	// repeats both bounds.
+	if !dupSafe(e) || (sym && (!dupSafe(lo) || !dupSafe(hi))) {
+		return &ExBetween{E: e, Lo: lo, Hi: hi, Not: not, Sym: sym}, nil
 	}
 	// inRange is the ordered form: e >= lo AND e <= hi.
 	inRange := func(lo, hi Expr) Expr {
@@ -4578,6 +4682,18 @@ func (p *parser) betweenTail(e Expr, not bool) (Expr, error) {
 		}}, nil
 	}
 	return inRange(lo, hi), nil
+}
+
+// dupSafe reports whether a parsed operand may be referenced more than
+// once by a desugaring: a column reference or a literal (placeholders
+// included) is a leaf, so sharing it cannot multiply the tree, and
+// reading it twice has no side effect.
+func dupSafe(e Expr) bool {
+	switch e.(type) {
+	case *ExCol, *ExLit:
+		return true
+	}
+	return false
 }
 
 // exprList parses "( expr [, expr]* )".
@@ -5292,19 +5408,9 @@ func (p *parser) funcCall(name string) (Expr, error) {
 		return p.namedArgCall(f, params)
 	}
 	for {
-		var a Expr
-		if t := p.cur(); t.kind == tIdent && t.text == "select" {
-			p.advance()
-			st, err := p.subSelect()
-			if err != nil {
-				return nil, err
-			}
-			a = &ExSub{Sel: st.(*Select)}
-		} else {
-			var err error
-			if a, err = p.expression(); err != nil {
-				return nil, err
-			}
+		a, err := p.funcArg()
+		if err != nil {
+			return nil, err
 		}
 		f.Args = append(f.Args, a)
 		if !p.acceptOp(",") {
@@ -5312,6 +5418,35 @@ func (p *parser) funcCall(name string) (Expr, error) {
 		}
 	}
 	return f, p.expectOp(")")
+}
+
+// funcArg parses one positional argument of a call: an expression, or a
+// bare subquery.
+func (p *parser) funcArg() (Expr, error) {
+	if t := p.cur(); t.kind == tIdent && t.text == "select" {
+		p.advance()
+		st, err := p.subSelect()
+		if err != nil {
+			return nil, err
+		}
+		return &ExSub{Sel: st.(*Select)}, nil
+	}
+	return p.expression()
+}
+
+// funcCallRest finishes an ordinary call whose leading arguments a SQL
+// keyword form (sqlFuncForm) already parsed into f.Args: the rest of
+// the comma-separated list and the closing paren. It reports ok=true,
+// as sqlFuncForm's callers expect of a call it consumed.
+func (p *parser) funcCallRest(f *ExFunc) (Expr, bool, error) {
+	for p.acceptOp(",") {
+		a, err := p.funcArg()
+		if err != nil {
+			return nil, true, err
+		}
+		f.Args = append(f.Args, a)
+	}
+	return f, true, p.expectOp(")")
 }
 
 // namedArgFuncs are the functions called with named arguments (name =>
@@ -5936,6 +6071,15 @@ func (p *parser) rowInTail(row *exRow, not bool) (Expr, error) {
 	if err := p.expectOp(")"); err != nil {
 		return nil, err
 	}
+	// Every list entry's equality references the row's elements again
+	// (rowCompare shares them), so the lowered OR is a DAG whose walk
+	// grows with entries x row size, multiplied per nesting level.
+	// The budget grows with the statement's own length (a flat list
+	// costs a few nodes per token), so only multiplication trips it,
+	// never a long list.
+	if limit := rowInBudget(len(p.toks)); logicalSize(any, limit, map[Expr]int64{}) > limit {
+		return nil, errTooComplex()
+	}
 	if not {
 		return &ExNot{E: any}, nil
 	}
@@ -5961,34 +6105,13 @@ func isTruth(x Expr, want, not bool) Expr {
 	}
 }
 
-// isDistinct lowers a IS [NOT] DISTINCT FROM b: equality that treats two
-// NULLs as equal and a NULL against a value as different, never NULL.
-//
-//	a IS DISTINCT FROM b      CASE WHEN a IS NULL THEN b IS NOT NULL
-//	                               WHEN b IS NULL THEN true
-//	                               ELSE a <> b END
-//
-// (and the mirror for NOT DISTINCT). Both operands are evaluated twice;
-// a volatile one (nextval) would draw twice.
+// isDistinct builds a IS [NOT] DISTINCT FROM b: equality that treats
+// two NULLs as equal and a NULL against a value as different, never
+// NULL. It is one ExDistinct node, evaluating each operand once; it was
+// lowered to a CASE over IS NULL tests that referenced both operands
+// twice (see ExDistinct, NP-11).
 func isDistinct(a, b Expr, not bool) Expr {
-	if not {
-		return &ExCase{
-			Whens: []ExWhen{
-				{When: &ExIsNull{E: a}, Then: &ExIsNull{E: b}},
-				{When: &ExIsNull{E: b}, Then: &ExLit{Val: false}},
-			},
-			Else:      &ExCmp{Op: OpEQ, L: a, R: b},
-			OpLowered: true,
-		}
-	}
-	return &ExCase{
-		Whens: []ExWhen{
-			{When: &ExIsNull{E: a}, Then: &ExIsNull{E: b, Not: true}},
-			{When: &ExIsNull{E: b}, Then: &ExLit{Val: true}},
-		},
-		Else:      &ExCmp{Op: OpNE, L: a, R: b},
-		OpLowered: true,
-	}
+	return &ExDistinct{L: a, R: b, Not: not}
 }
 
 // typedLitTypes are the type names that may prefix a string constant as
@@ -6117,13 +6240,30 @@ func (p *parser) sqlFuncForm(name string) (Expr, bool, error) {
 		return &ExFunc{Name: "extract", Args: []Expr{&ExLit{Val: field}, x}}, true, p.expectOp(")")
 	case "position":
 		// The first operand is parsed below the comparison level, so its
-		// IN is the keyword, not an IN-list predicate.
+		// IN is the keyword, not an IN-list predicate. That level is why
+		// a miss must rewind rather than continue from the operand: in
+		// position(a = b, ...) the ordinary call's first argument is the
+		// whole comparison, which exprOther stopped short of. The rewind
+		// is made safe and cheap by two things (NP-12): the WITH entries
+		// a derived table in the operand hoisted are dropped, since the
+		// re-parse hoists them again, and the miss is remembered, so the
+		// re-parse (and every enclosing attempt's) goes straight to the
+		// ordinary call, keeping nested calls linear.
 		save := p.i
+		if p.noPosForm[save] {
+			return nil, false, nil
+		}
+		nctes, nDerived := len(p.ctes), p.nDerived
 		p.advance()
 		p.advance()
 		sub, err := p.exprOther()
 		if err != nil || !p.acceptKw("in") {
 			p.i = save
+			p.ctes, p.nDerived = p.ctes[:nctes], nDerived
+			if p.noPosForm == nil {
+				p.noPosForm = map[int]bool{}
+			}
+			p.noPosForm[save] = true
 			return nil, false, nil
 		}
 		s, err := p.expression()
@@ -6133,7 +6273,6 @@ func (p *parser) sqlFuncForm(name string) (Expr, bool, error) {
 		// "position" is strpos under the name the column takes (N-087).
 		return &ExFunc{Name: "position", Args: []Expr{s, sub}}, true, p.expectOp(")")
 	case "substring":
-		save := p.i
 		p.advance()
 		p.advance()
 		s, err := p.expression()
@@ -6156,8 +6295,12 @@ func (p *parser) sqlFuncForm(name string) (Expr, bool, error) {
 				return nil, true, err
 			}
 		default:
-			p.i = save // substring(s, a, n): the ordinary call
-			return nil, false, nil
+			// substring(s, a, n): the ordinary call, continued from the
+			// argument already parsed. Rewinding to re-parse it as a call
+			// (as this once did) parsed s twice per nesting level — 2^N
+			// for substring(substring(...)) — and hoisted any derived
+			// table in s twice (NP-12).
+			return p.funcCallRest(&ExFunc{Name: "substring", Args: []Expr{s}})
 		}
 		args := []Expr{s, from}
 		if count != nil {
@@ -6168,13 +6311,15 @@ func (p *parser) sqlFuncForm(name string) (Expr, bool, error) {
 		// OVERLAY(s PLACING r FROM n [FOR m]) (N-067); without PLACING
 		// it is the ordinary call overlay(s, r, n[, m]), which Postgres
 		// 14+ accepts too.
-		save := p.i
 		p.advance()
 		p.advance()
 		s, err := p.expression()
-		if err != nil || !p.acceptKw("placing") {
-			p.i = save
-			return nil, false, nil
+		if err != nil {
+			return nil, true, err
+		}
+		if !p.acceptKw("placing") {
+			// The ordinary call, continued from s (see substring).
+			return p.funcCallRest(&ExFunc{Name: "overlay", Args: []Expr{s}})
 		}
 		r, err := p.expression()
 		if err != nil {

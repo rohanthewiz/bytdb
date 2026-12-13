@@ -190,6 +190,46 @@ type ExIsNull struct {
 	Not bool
 }
 
+// ExBetween is E [NOT] BETWEEN [SYMMETRIC] Lo AND Hi, kept as one node
+// so E, Lo and Hi are each evaluated exactly once (NP-11).
+//
+// The parser used to desugar every BETWEEN into the comparisons it is
+// defined as (E >= Lo AND E <= Hi; SYMMETRIC tries both bound orders),
+// which references E two or four times. The references shared one
+// pointer, so the tree was really a DAG, but every later pass (bind,
+// type, eval, EXPLAIN) walks it as a tree: chaining BETWEEN SYMMETRIC
+// fifteen deep — about 400 bytes of SQL — made 4^15 paths and hung the
+// process, and a volatile operand (nextval) drew two to four times per
+// row. The parser still desugars when every duplicated operand is a
+// plain column or literal (betweenTail), so col BETWEEN a AND b keeps
+// its index range pushdown; this node carries every other shape.
+//
+//	asymmetric  E >= Lo AND E <= Hi
+//	SYMMETRIC   (E >= Lo AND E <= Hi) OR (E >= Hi AND E <= Lo)
+//	NOT         the three-valued negation of either
+//
+// LoConv and HiConv are set by the typing pass when comparing E with
+// that bound converts E first (a date E against a timestamp bound is
+// widened to timestamp; a citext E against a text bound is cast to
+// text). Each is a cast template whose E is nil: evaluation applies it
+// to E's single value, rather than wrapping E in a cast and evaluating
+// it once per bound. nil means E's value compares as is.
+type ExBetween struct {
+	E, Lo, Hi      Expr
+	Not, Sym       bool
+	LoConv, HiConv *ExCast
+}
+
+// ExDistinct is L IS [NOT] DISTINCT FROM R: equality that treats two
+// NULLs as equal and a NULL against a value as different, never NULL.
+// It was a CASE over IS NULL tests and a comparison, which referenced
+// each operand twice: a chain of 35 doubled to 2^35 paths, and nextval
+// drew twice (NP-11). As one node each operand is evaluated once.
+type ExDistinct struct {
+	L, R Expr
+	Not  bool
+}
+
 // ExIn is E [NOT] IN (list...).
 type ExIn struct {
 	E    Expr
@@ -368,6 +408,13 @@ func walkExpr(e Expr, visit func(Expr) bool) {
 		walkExpr(n.R, visit)
 	case *ExIsNull:
 		walkExpr(n.E, visit)
+	case *ExBetween:
+		walkExpr(n.E, visit)
+		walkExpr(n.Lo, visit)
+		walkExpr(n.Hi, visit)
+	case *ExDistinct:
+		walkExpr(n.L, visit)
+		walkExpr(n.R, visit)
 	case *ExIn:
 		walkExpr(n.E, visit)
 		for _, sub := range n.List {
@@ -415,24 +462,26 @@ func walkExpr(e Expr, visit func(Expr) bool) {
 	}
 }
 
-func (*ExLit) expr()    {}
-func (*ExCol) expr()    {}
-func (*ExAgg) expr()    {}
-func (*ExAnd) expr()    {}
-func (*ExOr) expr()     {}
-func (*ExNot) expr()    {}
-func (*ExCmp) expr()    {}
-func (*ExAny) expr()    {}
-func (*ExIsNull) expr() {}
-func (*ExIn) expr()     {}
-func (*ExCase) expr()   {}
-func (*ExFunc) expr()   {}
-func (*ExCast) expr()   {}
-func (*ExIndex) expr()  {}
-func (*ExArray) expr()  {}
-func (*ExWindow) expr() {}
-func (*ExArith) expr()  {}
-func (*ExSub) expr()    {}
+func (*ExLit) expr()      {}
+func (*ExCol) expr()      {}
+func (*ExAgg) expr()      {}
+func (*ExAnd) expr()      {}
+func (*ExOr) expr()       {}
+func (*ExNot) expr()      {}
+func (*ExCmp) expr()      {}
+func (*ExAny) expr()      {}
+func (*ExIsNull) expr()   {}
+func (*ExIn) expr()       {}
+func (*ExBetween) expr()  {}
+func (*ExDistinct) expr() {}
+func (*ExCase) expr()     {}
+func (*ExFunc) expr()     {}
+func (*ExCast) expr()     {}
+func (*ExIndex) expr()    {}
+func (*ExArray) expr()    {}
+func (*ExWindow) expr()   {}
+func (*ExArith) expr()    {}
+func (*ExSub) expr()      {}
 
 // walkPreds visits every leaf predicate in the tree.
 func walkPreds(e BoolExpr, visit func(*Pred) error) error {

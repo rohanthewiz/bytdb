@@ -15,6 +15,7 @@ package sql
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -129,6 +130,11 @@ func castToNumeric(v any, typ string) (any, error) {
 	if !ok {
 		return d, nil
 	}
+	// The parser bounds a written typmod already; a cast type string
+	// from anywhere else gets the same check before FitTypmod uses it.
+	if err := checkNumericTypmod(prec, scale); err != nil {
+		return nil, err
+	}
 	c := bytdb.Column{Type: bytdb.TNumeric, Precision: prec, Scale: scale}
 	r, err := d.FitTypmod(c.Precision, c.Scale)
 	if err != nil {
@@ -171,6 +177,23 @@ func specialToIntErr(d bytdb.Decimal, castType string) error {
 		target = "smallint"
 	}
 	return serr.New("cannot convert " + what + " to " + target)
+}
+
+// checkNumericTypmod applies Postgres's bounds on numeric(p, s):
+// 1 <= p <= 1000 and -1000 <= s <= 1000, with its messages. The engine
+// checks column definitions the same way (Column validation); this is
+// for the cast path, which never builds a Column. An unbounded cast
+// typmod was a remote out-of-memory: 1::numeric(1000000000, 1000000000)
+// rounded to a billion places, building 10^1000000000 (NP-13).
+func checkNumericTypmod(prec, scale int32) error {
+	if prec < 1 || prec > decimal.MaxPrecision {
+		return serr.New(fmt.Sprintf("NUMERIC precision %d must be between 1 and %d", prec, decimal.MaxPrecision))
+	}
+	if scale < -decimal.MaxPrecision || scale > decimal.MaxPrecision {
+		return serr.New(fmt.Sprintf("NUMERIC scale %d must be between %d and %d",
+			scale, -decimal.MaxPrecision, decimal.MaxPrecision))
+	}
+	return nil
 }
 
 // numericCastMods reads the modifier out of a cast type string

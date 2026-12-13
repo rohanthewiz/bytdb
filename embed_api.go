@@ -43,9 +43,35 @@ var ErrUnsupportedValue = errors.New("unsupported value type")
 // calls it only when a value does not fit its column as is, so the
 // common path pays nothing for the reflection.
 func NormalizeValue(v any) (any, error) {
-	switch x := v.(type) {
+	return normalizeValue(v, 0)
+}
+
+// maxNormalizeDepth bounds how many pointers and driver.Valuer results
+// NormalizeValue follows. Real values need two or three (a *NullString,
+// a Valuer returning a pointer); a self-referencing pointer (var p any;
+// p = &p) recursed until the stack overflowed, a fatal error (NP-17).
+const maxNormalizeDepth = 32
+
+func normalizeValue(v any, depth int) (any, error) {
+	if depth > maxNormalizeDepth {
+		return nil, serr.New("value nests pointers or driver.Valuers too deeply",
+			"type", fmt.Sprintf("%T", v), "limit", fmt.Sprint(maxNormalizeDepth))
+	}
+	switch v.(type) {
 	case nil, int64, float64, string, bool, []byte, time.Time, []string, Decimal, Interval, CIText, JSONB:
 		return v, nil
+	}
+	// A nil pointer is SQL NULL, decided before the Valuer case: a type
+	// whose Value has a value receiver (sql.NullString) is a Valuer
+	// through its pointer too, and calling Value on a nil one
+	// dereferences nil — (*sql.NullString)(nil) panicked (NP-17). This
+	// matches database/sql's own converter, which treats a nil pointer
+	// as NULL without calling Value.
+	rv := reflect.ValueOf(v)
+	if rv.Kind() == reflect.Pointer && rv.IsNil() {
+		return nil, nil
+	}
+	switch x := v.(type) {
 	case driver.Valuer:
 		dv, err := x.Value()
 		if err != nil {
@@ -54,15 +80,11 @@ func NormalizeValue(v any) (any, error) {
 		if _, again := dv.(driver.Valuer); again {
 			return nil, serr.New("driver.Valuer returned another Valuer", "type", fmt.Sprintf("%T", v))
 		}
-		return NormalizeValue(dv)
+		return normalizeValue(dv, depth+1)
 	}
-	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
 	case reflect.Pointer:
-		if rv.IsNil() {
-			return nil, nil
-		}
-		return NormalizeValue(rv.Elem().Interface())
+		return normalizeValue(rv.Elem().Interface(), depth+1)
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		return rv.Int(), nil
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:

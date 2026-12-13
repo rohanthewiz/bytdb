@@ -634,6 +634,14 @@ type joinRun struct {
 	stop  bool
 	err   error
 
+	// polls counts candidate combinations for pollCancel. A scan step
+	// polls in its own scan, but a virtual table (CTE, derived table,
+	// view) or a hash bucket feeds candidates from memory with no scan
+	// underneath, so WITH a, b ... CROSS JOIN, or one skewed bucket,
+	// could run for minutes past statement_timeout (NP-19). Every
+	// candidate passes through stepNext, which polls.
+	polls int
+
 	// borrowed marks a plan whose combined row, at the WHERE, is a
 	// virtual table's own materialized row rather than a fresh slice:
 	// a single-step FROM over a system table, CTE, derived table or
@@ -891,6 +899,12 @@ func (step *joinStep) rowPlan(partial []any) (*plan, error) {
 // applies the step's ON, and recurses to the next step. Returns false
 // to stop the current step's row source.
 func (j *joinRun) stepNext(k int, partial, rowVals []any, matched *bool) bool {
+	if err := pollCancel(j.ctx, &j.polls); err != nil {
+		if j.err == nil {
+			j.err = err
+		}
+		return false
+	}
 	step := &j.fp.steps[k]
 	var vals []any
 	if len(partial) == 0 && (step.st.rows == nil || k == 0) {

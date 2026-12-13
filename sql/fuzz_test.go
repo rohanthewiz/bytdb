@@ -72,6 +72,15 @@ func FuzzParse(f *testing.F) {
 		// stack in every later walk; the depth bound must refuse it.
 		"SELECT 1" + strings.Repeat("+1", 1_000_000),
 		"SELECT 1" + strings.Repeat("::int", 200_000),
+		// neon-relia-perf Phase 2 (NP-10..NP-12): unguarded recursion,
+		// shared-subtree desugarings and keyword-form backtracking.
+		strings.Repeat("EXPLAIN ", 50_000) + "SELECT 1",
+		"CREATE TABLE t (a int DEFAULT " + strings.Repeat("(", 50_000) + "1" + strings.Repeat(")", 50_000) + ")",
+		"SELECT true" + strings.Repeat(" BETWEEN SYMMETRIC false AND true", 30),
+		"SELECT 1" + strings.Repeat(" IS DISTINCT FROM 2", 60),
+		"SELECT " + strings.Repeat("substring(", 40) + "'x'" + strings.Repeat(", 1, 2)", 40),
+		"SELECT " + strings.Repeat("position(", 40) + "'x'" + strings.Repeat(", 'y')", 40),
+		"SELECT " + strings.Repeat("((", 12) + "true" + strings.Repeat(", true) IN ((true, true), (false, false)))", 12),
 	}
 	for _, s := range seeds {
 		f.Add(s)

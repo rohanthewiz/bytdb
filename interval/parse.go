@@ -1200,7 +1200,10 @@ func strtodPrefix(s string) int {
 	if i < len(s) && (s[i] == '+' || s[i] == '-') {
 		i++
 	}
-	lw := strings.ToLower(s[i:])
+	// Only the longest word below can match, so only that many bytes
+	// are lowered: lowering the whole remaining input, once per field,
+	// made "P" + "1D" x 100000 quadratic — gigabytes of copies (NP-15).
+	lw := strings.ToLower(s[i:min(len(s), i+len("infinity"))])
 	for _, w := range []string{"infinity", "inf", "nan"} {
 		if strings.HasPrefix(lw, w) {
 			return i + len(w)

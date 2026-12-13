@@ -1466,6 +1466,98 @@ func (t *typer) cmpPair(op PredOp, l Expr, lt bytdb.ColType, r Expr, rt bytdb.Co
 	return l, r, nil
 }
 
+// between types E [NOT] BETWEEN [SYMMETRIC] Lo AND Hi as its two
+// comparisons, E >= Lo and E <= Hi, each resolved by cmpPair exactly as
+// the desugared ExCmp pair would be (SYMMETRIC's reversed pair compares
+// the same operands, so it needs nothing more).
+//
+// cmpPair may convert either side of a comparison. A bound's conversion
+// simply replaces the bound. E's cannot replace E, since the two
+// comparisons may convert it differently (a date E against a timestamp
+// Lo and a date Hi), and wrapping E in a cast per bound would evaluate
+// it twice, so each is recorded as a cast template (LoConv/HiConv) that
+// evaluation applies to E's one value. An untyped E (a CASE whose
+// branches are all literals) takes the first concrete bound type up
+// front, once, as the first comparison would have pushed it.
+func (t *typer) between(n *ExBetween, ts *tscope) (Expr, bytdb.ColType, error) {
+	e, et, err := t.expr(n.E, ts)
+	if err != nil {
+		return nil, "", err
+	}
+	lo, lt, err := t.expr(n.Lo, ts)
+	if err != nil {
+		return nil, "", err
+	}
+	hi, ht, err := t.expr(n.Hi, ts)
+	if err != nil {
+		return nil, "", err
+	}
+	if et == tyUnknown {
+		for _, bt := range []bytdb.ColType{lt, ht} {
+			if concrete(bt) {
+				if e, err = t.coerceTo(e, bt); err != nil {
+					return nil, "", err
+				}
+				et = bt
+				break
+			}
+		}
+	}
+	eLo, lo, err := t.cmpPair(OpGE, e, et, lo, lt)
+	if err != nil {
+		return nil, "", err
+	}
+	eHi, hi, err := t.cmpPair(OpLE, e, et, hi, ht)
+	if err != nil {
+		return nil, "", err
+	}
+	loConv, okLo := convTemplate(e, eLo)
+	hiConv, okHi := convTemplate(e, eHi)
+	if !okLo || !okHi {
+		// A conversion other than a cast over E — cmpPair folds a date
+		// literal straight into a timestamp literal. E is then a
+		// literal, which is free to duplicate, so fall back to the
+		// desugared comparisons over the converted forms.
+		return betweenDesugared(eLo, eHi, lo, hi, n.Not, n.Sym), bytdb.TBool, nil
+	}
+	if e == n.E && lo == n.Lo && hi == n.Hi && loConv == nil && hiConv == nil && n.LoConv == nil && n.HiConv == nil {
+		return n, bytdb.TBool, nil
+	}
+	return &ExBetween{E: e, Lo: lo, Hi: hi, Not: n.Not, Sym: n.Sym, LoConv: loConv, HiConv: hiConv}, bytdb.TBool, nil
+}
+
+// convTemplate describes how cmpPair converted e into conv: not at all
+// (nil), or by a cast wrapped directly around e, returned with its E
+// cleared so it can be applied to a value. ok is false for any other
+// rewrite.
+func convTemplate(e, conv Expr) (*ExCast, bool) {
+	if conv == e {
+		return nil, true
+	}
+	if c, ok := conv.(*ExCast); ok && c.E == e {
+		tmpl := *c
+		tmpl.E = nil
+		return &tmpl, true
+	}
+	return nil, false
+}
+
+// betweenDesugared spells a typed BETWEEN as its comparisons, with eLo
+// and eHi the operand as converted for each bound (see typer.between).
+// Only used when the operand is a literal, so the repetition is cheap.
+func betweenDesugared(eLo, eHi, lo, hi Expr, not, sym bool) Expr {
+	in := &ExAnd{Exprs: []Expr{&ExCmp{Op: OpGE, L: eLo, R: lo}, &ExCmp{Op: OpLE, L: eHi, R: hi}}}
+	var out Expr = in
+	if sym {
+		out = &ExOr{Exprs: []Expr{in,
+			&ExAnd{Exprs: []Expr{&ExCmp{Op: OpGE, L: eHi, R: hi}, &ExCmp{Op: OpLE, L: eLo, R: lo}}}}}
+	}
+	if not {
+		out = &ExNot{E: out}
+	}
+	return out
+}
+
 // dateToTimestamp casts a date-typed expression to a timestamp, so it
 // compares in microseconds, not days. A literal converts here, once.
 func dateToTimestamp(e Expr) Expr {
@@ -1617,6 +1709,30 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 			return n, bytdb.TBool, nil
 		}
 		return &ExCmp{Op: n.Op, L: l, R: r}, bytdb.TBool, nil
+	case *ExBetween:
+		return t.between(n, ts)
+	case *ExDistinct:
+		// Types as the one comparison it makes: the CASE it was lowered
+		// to compared its operands with = / <> under the same rules.
+		l, lt, err := t.expr(n.L, ts)
+		if err != nil {
+			return nil, "", err
+		}
+		r, rt, err := t.expr(n.R, ts)
+		if err != nil {
+			return nil, "", err
+		}
+		op := OpNE
+		if n.Not {
+			op = OpEQ
+		}
+		if l, r, err = t.cmpPair(op, l, lt, r, rt); err != nil {
+			return nil, "", err
+		}
+		if l == n.L && r == n.R {
+			return n, bytdb.TBool, nil
+		}
+		return &ExDistinct{L: l, R: r, Not: n.Not}, bytdb.TBool, nil
 	case *ExAny:
 		return t.anyAll(n, ts)
 	case *ExIn:
@@ -2111,6 +2227,27 @@ func (t *typer) caseExpr(n *ExCase, ts *tscope) (Expr, bytdb.ColType, error) {
 			c.Else, changed = el, true
 		}
 	}
+	rt, err := unifyTypes("CASE", branchTypes)
+	if err != nil {
+		return nil, "", err
+	}
+	// Branches of a compatible but different type are converted to the
+	// result type here, so every row's value has the type the column
+	// reports (an int branch beside a numeric one yields a numeric, a
+	// date beside a timestamp a timestamp). branchTypes holds the WHEN
+	// results in order, then ELSE's.
+	if concrete(rt) {
+		for i := range whens {
+			if th := widenBranch(whens[i].Then, branchTypes[i], rt); th != whens[i].Then {
+				whens[i].Then, changed = th, true
+			}
+		}
+		if c.Else != nil {
+			if el := widenBranch(c.Else, branchTypes[len(branchTypes)-1], rt); el != c.Else {
+				c.Else, changed = el, true
+			}
+		}
+	}
 	if changed {
 		c.Whens = whens
 	}
@@ -2118,7 +2255,6 @@ func (t *typer) caseExpr(n *ExCase, ts *tscope) (Expr, bytdb.ColType, error) {
 	if changed {
 		out = &c
 	}
-	rt := unifyTypes(branchTypes)
 	if concrete(rt) && rt != bytdb.TString {
 		ne, err := t.coerceTo(out, rt)
 		if err != nil {
@@ -2133,22 +2269,91 @@ func (t *typer) caseExpr(n *ExCase, ts *tscope) (Expr, bytdb.ColType, error) {
 }
 
 // unifyTypes is the result type of branches that must agree (CASE,
-// COALESCE): the first concrete type, widened to float when integer and
-// float branches mix; "" when none is concrete.
-func unifyTypes(ts []bytdb.ColType) bytdb.ColType {
+// COALESCE, GREATEST, LEAST): the common type of the concrete ones, ""
+// when none is concrete, or Postgres's "CASE types interval and text
+// cannot be matched" when two have none (see commonType). construct
+// names the expression in that message.
+//
+// It used to take the first concrete branch's type without looking at
+// the rest, so COALESCE(NULL::interval, 'x'::text) typed as interval
+// while evaluating to the string "x": justify_days over it panicked
+// asserting an Interval, and a CASE mixing date and timestamp branches
+// returned raw day counts in a timestamp column (NP-17). The caller
+// converts the compatible branches with widenBranch.
+func unifyTypes(construct string, ts []bytdb.ColType) (bytdb.ColType, error) {
 	var out bytdb.ColType
 	for _, t := range ts {
 		if !concrete(t) {
 			continue
 		}
-		switch {
-		case out == "":
+		if out == "" {
 			out = t
-		case numericType(out) && numericType(t) && out != t:
-			out = widerNumeric(out, t)
+			continue
 		}
+		u, ok := commonType(out, t)
+		if !ok {
+			return "", serr.New(construct + " types " + pgTypeName(out) + " and " +
+				pgTypeName(t) + " cannot be matched")
+		}
+		out = u
 	}
-	return out
+	return out, nil
+}
+
+// commonType is the type two branch types resolve to, Postgres's
+// select_common_type over the implicit casts bytdb models: numerics
+// widen (int < numeric < float), date widens to timestamp, citext meets
+// text as text, and bit meets bit varying as bit varying. Two pairs are
+// kept as compatible() keeps them for comparisons, since bytdb's
+// runtime values cannot tell them apart anyway: uuid with bytea, and
+// the text-backed types (text, jsonb, text[]) with each other, which
+// take the first branch's type as before. ok is false for every other
+// pair.
+func commonType(a, b bytdb.ColType) (bytdb.ColType, bool) {
+	textual := func(t bytdb.ColType) bool {
+		return t == bytdb.TString || t == bytdb.TJSONB || t == bytdb.TTextArray
+	}
+	switch {
+	case a == b:
+		return a, true
+	case numericType(a) && numericType(b):
+		return widerNumeric(a, b), true
+	case temporalType(a) && temporalType(b):
+		return bytdb.TTimestamp, true
+	case (a == bytdb.TCIText && b == bytdb.TString) || (a == bytdb.TString && b == bytdb.TCIText):
+		return bytdb.TString, true
+	case bitType(a) && bitType(b):
+		return bytdb.TVarBit, true
+	case (a == bytdb.TUUID && b == bytdb.TBytes) || (a == bytdb.TBytes && b == bytdb.TUUID):
+		return a, true
+	case textual(a) && textual(b):
+		return a, true
+	}
+	return "", false
+}
+
+// widenBranch converts a branch of type from to the unified type to, by
+// the implicit casts commonType allows: a numeric to a wider numeric,
+// a date to a timestamp, citext to text. Anything else (untyped
+// branches, which coerceTo handles, and the pairs whose runtime values
+// already agree) is returned unchanged.
+func widenBranch(e Expr, from, to bytdb.ColType) Expr {
+	if !concrete(from) || from == to {
+		return e
+	}
+	switch {
+	case from == bytdb.TDate && to == bytdb.TTimestamp:
+		return dateToTimestamp(e)
+	case numericType(from) && numericType(to):
+		name := "numeric"
+		if to == bytdb.TFloat {
+			name = "float8"
+		}
+		return &ExCast{E: e, Type: name, From: from}
+	case from == bytdb.TCIText && to == bytdb.TString:
+		return &ExCast{E: e, Type: "text", From: from}
+	}
+	return e
 }
 
 // funcExpr types a function call's arguments and its result.
@@ -2207,7 +2412,22 @@ func (t *typer) funcExpr(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error) {
 	var typ bytdb.ColType
 	switch n.Name {
 	case "coalesce", "greatest", "least":
-		typ = unifyTypes(argTypes)
+		var err error
+		if typ, err = unifyTypes(strings.ToUpper(n.Name), argTypes); err != nil {
+			return nil, "", err
+		}
+		// Typed arguments of a compatible but different type convert to
+		// the common one (see caseExpr).
+		if concrete(typ) {
+			for i, a := range args {
+				if na := widenBranch(a, argTypes[i], typ); na != a {
+					if !changed {
+						args = append([]Expr(nil), n.Args...)
+					}
+					args[i], changed = na, true
+				}
+			}
+		}
 		if concrete(typ) && typ != bytdb.TString {
 			for i, a := range args {
 				if argTypes[i] != tyUnknown {
@@ -2393,25 +2613,24 @@ func citextCall(name string, types []bytdb.ColType) bool {
 }
 
 // citextRewrite builds the citext version of a typed call, after its
-// citext arguments were cast to text. strpos and translate are written
-// in plain functions, exactly as the extension defines them, so the
-// call keeps its own name (and output column name):
+// citext arguments were cast to text. strpos is written in plain
+// functions, exactly as the extension defines it, so the call keeps its
+// own name (and output column name):
 //
 //	strpos(a, b)        strpos(lower(a), lower(b))
-//	translate(s, f, t)  translate(translate(s, lower(f), t), upper(f), t)
 //
-// replace and split_part go to their "~ci" evaluators (funcs.go), and
-// the regexp functions to theirs (regexp_funcs.go), which add the 'i'
-// flag as the extension does.
+// translate, replace and split_part go to their "~ci" evaluators
+// (funcs.go), and the regexp functions to theirs (regexp_funcs.go),
+// which add the 'i' flag as the extension does. translate is not
+// spelled as its extension definition, translate(translate(s, lower(f),
+// t), upper(f), t): that tree references s and t twice, so nesting it
+// doubles the tree per level (NP-11). Every rewrite here must reference
+// each argument exactly once.
 func citextRewrite(name string, args []Expr) Expr {
 	lower := func(e Expr) Expr { return &ExFunc{Name: "lower", Args: []Expr{e}} }
-	upper := func(e Expr) Expr { return &ExFunc{Name: "upper", Args: []Expr{e}} }
 	switch name {
 	case "strpos", "position":
 		return &ExFunc{Name: name, Args: []Expr{lower(args[0]), lower(args[1])}}
-	case "translate":
-		inner := &ExFunc{Name: name, Args: []Expr{args[0], lower(args[1]), args[2]}}
-		return &ExFunc{Name: name, Args: []Expr{inner, upper(args[1]), args[2]}}
 	}
 	return &ExFunc{Name: name + ciSuffix, Args: args}
 }

@@ -170,6 +170,14 @@ func FuzzExec(f *testing.F) {
 		`SELECT tags || name, array_append(tags, NULL), array_cat(NULL, tags), array_prepend(age, ARRAY[1.5])`,
 		`SELECT array_remove(ARRAY[at, born], born), array_position(ARRAY[bal, 2], 1.5, age), cardinality(tags || '{}')`,
 		`SELECT array_position(tags, name, NULL), array_remove(tags, meta->>'role'), cardinality(NULL)`,
+		// neon-relia-perf Phase 2 (NP-11..NP-17): one-node BETWEEN and
+		// IS DISTINCT FROM, typmod and bit bounds, string caps, and
+		// branch typing.
+		`SELECT nextval('s') BETWEEN 1 AND 10, age + 0 NOT BETWEEN SYMMETRIC bal AND 3, name IS NOT DISTINCT FROM label FROM u`,
+		`SELECT 1::numeric(1000000000, 1000000000), round(bal, -2147483648), B'1010' << (-9223372036854775808), '1'::bit(10000000000)`,
+		`SELECT repeat('ab', 4611686018427387904), lpad('a', 10000000000), replace(name, '', 'x'), format(repeat('%1$s', 9), name)`,
+		`SELECT justify_days(coalesce(NULL::interval, 'x'::text)), CASE WHEN ok THEN born ELSE at END, coalesce(age, 2.5)`,
+		`SELECT '1e9999999999' @> '1', meta @> '{"n": 1e9999999999}'`,
 		// malformed / hostile fragments (parse-error boundary)
 		``, `SELECT`, `SELECT * FROM`, `SELECT 1 +`, `SELECT $0`,
 	}

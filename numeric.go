@@ -85,7 +85,14 @@ func coerceNumeric(v any) (d Decimal, ok bool, err error) {
 		if x == nil {
 			return Decimal{}, false, nil
 		}
-		return decimal.New(x, 0), true, nil
+		// A Go caller's *big.Int has no digit limit, but the encoding
+		// does: past MaxIntDigits the row committed and then failed to
+		// decode on every read (NP-13).
+		d := decimal.New(x, 0)
+		if d.IntDigits() > decimal.MaxIntDigits {
+			return Decimal{}, true, serr.New("value overflows numeric format")
+		}
+		return d, true, nil
 	case float64:
 		d, err := DecimalFromFloat(x)
 		return d, true, err
