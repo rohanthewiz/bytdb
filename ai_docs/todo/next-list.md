@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-116
+**Next ID:** N-117
 
 ## Open
 
@@ -85,6 +85,16 @@ and N-049 are closed.
   (`E'\500'` is `@`), so only the NUL it can produce is refused (22021).
   Next is Phase 5 (NP-37..41), core engine and tuple hot-path
   performance.
+  *Phase 5 started 2026-12-13 (`2026-1213-2325-neon-phase5-np37-np38`)*:
+  NP-37 (`ed4bd2a`, index entries resolve from their raw pk bytes,
+  -14..-24% on the new BenchmarkDLIndexScan) and NP-38 (`738abe4`, hot-path
+  boxing, SIMD escaping, key masking) are on main. NP-38's measurement and
+  fuzz run are N-116. The plan's NP-37 evidence (BenchmarkDLIndexNLJoin)
+  was wrong: that join probes a primary key and never touches an index
+  entry. The next release notes must list the new public API:
+  `ScanOptions.MaskKey` (opt-in; `Cols` still always decodes the key
+  without it), `tuple.SkipOne`, `tuple.DecodeInt`. Next is NP-39 (borrowed
+  scan rows), then NP-40 and NP-41.
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
   **A subquery's name errors only surface when a row is evaluated.**
@@ -138,6 +148,25 @@ and N-049 are closed.
   1, itm_in)` appears to drop it the same way. The neon plan (NP-29 (2))
   called it a bug; kept for parity until a Postgres 17 run settles it.
   If Postgres prints `01:02:03.5`, use `MicrosPerSecond`.
+
+- **N-116** · raised `2026-1213-2325-neon-phase5-np37-np38` · value medium
+  **Measure NP-38 and finish its tuple fuzz run.** NP-38 (`738abe4`) was
+  committed with every test, `-race`, the Postgres 17 corpus and the
+  wire check passing, but unmeasured, and with the tuple fuzz run
+  stopped part-way. (1) Run `go test -fuzz=FuzzTupleOrder -fuzztime=60s`
+  and `-fuzz=FuzzTupleRoundTrip` in `./tuple`: the key encoder's
+  dispatch, float canonicalization and escaping changed. A byte-exact
+  test against the old encoder passes, so this is a belt-and-braces
+  check on a persistent format. (2) benchstat (n=6) against the baseline
+  taken at `ed4bd2a`: root `BenchmarkDL(EngineGet|EngineGetParallel|
+  WriteTxnOneInsert|UpdateUnindexedCol|InsertIdentity|InsertIndexed|
+  IndexScan)` and sql `BenchmarkDL(CountSum100k|GroupBy100k|
+  StringAgg100k|PointSelect|PointSelectPrepared|HashJoin|IndexNLJoin|
+  TopNUnindexed|CatalogAttributes200|InSubquery)`. The baseline files
+  were in the session scratchpad; if they are gone, re-run them from
+  `ed4bd2a`. The plan expects CountSum100k at about 100k fewer allocs
+  from key masking alone. Record the numbers in the plan's Phase 8
+  gate.
 
 ## Roadmap
 
