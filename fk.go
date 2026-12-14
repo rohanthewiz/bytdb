@@ -163,17 +163,28 @@ func uniqueKeyCovers(d *TableDesc, cols []string) bool {
 // the parent, so it polls checkMem (the engine's memory ceiling) as it
 // grows: it was the one unpoliced in-memory set of ADD FOREIGN KEY
 // (NP-19).
+//
+// Each scan decodes only the key's columns (the referenced ones in the
+// parent, the referencing ones in the child) into one lent slice, and
+// each row's key tuple is encoded into one reused buffer (NP-41). Both
+// scans used to decode every column into a fresh slice and encode into
+// a fresh buffer per row. Only a new set member allocates now: the
+// map's string key. The child's lookup converts in the index
+// expression, which Go does without copying.
 func validateExistingRefs(tx *btypedb.Tx[string, []byte], child, parent *TableDesc, fk *FKDesc, checkMem func() error) error {
 	refOrds := make([]int, len(fk.RefCols))
 	for i, name := range fk.RefCols {
 		refOrds[i] = parent.ColIndex(name)
 	}
+	vals := make([]any, max(len(refOrds), len(fk.Cols)))
+	var kb []byte
 	keys := map[string]bool{}
-	for row, err := range scanRows(tx, parent, nil, nil, false, nil, nil) {
+	need, scratch := keyColsMask(parent, refOrds)
+	for row, err := range scanRows(tx, parent, nil, nil, false, need, scratch) {
 		if err != nil {
 			return err
 		}
-		vals := make([]any, len(refOrds))
+		vals := vals[:len(refOrds)]
 		skip := false
 		for i, ord := range refOrds {
 			if vals[i] = row.Vals[ord]; vals[i] == nil {
@@ -184,22 +195,22 @@ func validateExistingRefs(tx *btypedb.Tx[string, []byte], child, parent *TableDe
 		if skip {
 			continue
 		}
-		kb, err := tuple.Encode(vals...)
-		if err != nil {
+		if kb, err = tuple.Append(kb[:0], vals...); err != nil {
 			return err
 		}
-		keys[string(kb)] = true
+		keys[string(kb)] = true // the referenced columns are unique: each tuple is new
 		if len(keys)%indexMemCheckEvery == 0 {
 			if err := checkMem(); err != nil {
 				return serr.Wrap(err, "op", "add foreign key", "table", child.Name)
 			}
 		}
 	}
-	for row, err := range scanRows(tx, child, nil, nil, false, nil, nil) {
+	need, scratch = keyColsMask(child, fk.Cols)
+	for row, err := range scanRows(tx, child, nil, nil, false, need, scratch) {
 		if err != nil {
 			return err
 		}
-		vals := make([]any, len(fk.Cols))
+		vals := vals[:len(fk.Cols)]
 		null := false
 		for i, ord := range fk.Cols {
 			if vals[i] = row.Vals[ord]; vals[i] == nil {
@@ -210,8 +221,7 @@ func validateExistingRefs(tx *btypedb.Tx[string, []byte], child, parent *TableDe
 		if null {
 			continue
 		}
-		kb, err := tuple.Encode(vals...)
-		if err != nil {
+		if kb, err = tuple.Append(kb[:0], vals...); err != nil {
 			return err
 		}
 		if !keys[string(kb)] {
@@ -232,6 +242,16 @@ func validateExistingRefs(tx *btypedb.Tx[string, []byte], child, parent *TableDe
 		}
 	}
 	return nil
+}
+
+// keyColsMask returns a column mask that decodes only ords, and a
+// scratch row for a scan to lend its rows in (scanRows's need and buf).
+func keyColsMask(desc *TableDesc, ords []int) (need []bool, scratch []any) {
+	need = make([]bool, len(desc.Columns))
+	for _, ord := range ords {
+		need[ord] = true
+	}
+	return need, make([]any, len(desc.Columns))
 }
 
 // DropForeignKey removes the named foreign-key constraint, reporting

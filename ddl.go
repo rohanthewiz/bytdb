@@ -252,18 +252,19 @@ func (e *Engine) AddColumn(table string, col Column) error {
 			// guard costs a bounded scan even on a huge table, and the
 			// "+1" is what distinguishes "exactly at the cap" (allowed)
 			// from "over it".
+			var rows int64 // the row count when the guard counted them
 			if limit := e.backfillLimit.Load(); limit > 0 {
-				if n := countRowsUpTo(tx, desc.ID, limit+1); n > limit {
+				if rows = countRowsUpTo(tx, desc.ID, limit+1); rows > limit {
 					return nil, backfillTooLargeErr(table, col.Name, limit)
 				}
 			}
-			next := func() (any, error) { return fill, nil }
+			var next func() (any, error) // nil: every row gets fill
 			if strings.TrimSpace(col.Default) == defaultRandomUUIDText {
 				// A volatile default: every existing row gets its own value,
 				// as Postgres's ADD COLUMN ... DEFAULT gen_random_uuid() does.
 				next = func() (any, error) { return columnDefaultValue(&col, time.Now().UTC()) }
 			}
-			if err := backfillColumn(tx, desc, col.ID, next); err != nil {
+			if err := backfillColumn(tx, desc, col.ID, fill, next, rows); err != nil {
 				return nil, err
 			}
 		}
@@ -289,36 +290,68 @@ func (e *Engine) AddColumn(table string, col Column) error {
 //
 // Keys are collected before any write rather than written during the
 // scan, so the iteration is never walking a tree it is mutating.
-// next yields each row's value — the same constant for most defaults, a
-// fresh one per row for a volatile default (gen_random_uuid()).
-func backfillColumn(tx *btypedb.Tx[string, []byte], desc *TableDesc, colID uint32, next func() (any, error)) error {
+// fill is the value every row gets, unless next is non-nil: then next
+// yields each row's own value, for a volatile default
+// (gen_random_uuid()). rows, when positive, is the table's row count,
+// which sizes the collection once.
+//
+// The appended (column ID, value) pair is the same bytes for every row
+// of a constant fill, so it is encoded once, and each row's new value
+// is one exact-size allocation: the old bytes, then the pair (NP-41).
+// It used to copy the old bytes into a fresh slice and append the pair
+// to it, which regrew the copy: two allocations per row, plus the
+// pair's encoding through the boxing variadic encoder.
+func backfillColumn(tx *btypedb.Tx[string, []byte], desc *TableDesc, colID uint32, fill any, next func() (any, error), rows int64) error {
 	prefix := tablePrefix(desc.ID)
 	end := string(tuple.PrefixEnd(prefix))
-	var keys []string
-	var vals [][]byte
+	// suffix is the pair every row gets: the column ID tag alone (tagLen
+	// bytes) when next makes each row's value, the whole pair otherwise.
+	suffix := tuple.AppendInt(nil, int64(colID))
+	tagLen := len(suffix)
+	if next == nil {
+		var err error
+		if suffix, err = tuple.AppendValue(suffix, fill); err != nil {
+			return serr.Wrap(err, "op", "backfill column default", "table", desc.Name)
+		}
+	}
+	// The iterator's values may alias storage: they are only read (into
+	// each new value), never appended to in place.
+	pending := make([]backfillRow, 0, rows)
 	for k, v := range tx.Ascend(string(prefix)) {
 		if k >= end {
 			break
 		}
-		keys = append(keys, k)
-		// The iterator's value may alias storage; the appended copy
-		// below is what gets written, so never append in place.
-		vals = append(vals, v)
+		pending = append(pending, backfillRow{k, v})
 	}
-	for i, k := range keys {
-		val, err := next()
-		if err != nil {
-			return serr.Wrap(err, "op", "backfill column default", "table", desc.Name)
+	for _, r := range pending {
+		pair := suffix
+		if next != nil {
+			val, err := next()
+			if err != nil {
+				return serr.Wrap(err, "op", "backfill column default", "table", desc.Name)
+			}
+			// Re-encoded after the tag in suffix's own buffer, which
+			// keeps any growth for the next row; the bytes are copied out
+			// below before the buffer is reused.
+			if pair, err = tuple.AppendValue(suffix[:tagLen], val); err != nil {
+				return serr.Wrap(err, "op", "backfill column default", "table", desc.Name)
+			}
+			suffix = pair
 		}
-		buf, err := tuple.AppendValue(append([]byte(nil), vals[i]...), int64(colID), val)
-		if err != nil {
-			return serr.Wrap(err, "op", "backfill column default", "table", desc.Name)
-		}
-		if err := tx.Set(k, buf); err != nil {
+		buf := make([]byte, len(r.val)+len(pair))
+		copy(buf[copy(buf, r.val):], pair)
+		if err := tx.Set(r.key, buf); err != nil {
 			return serr.Wrap(err, "op", "backfill column default", "table", desc.Name)
 		}
 	}
 	return nil
+}
+
+// backfillRow is one row a backfill rewrites: its key and its stored
+// value as the scan found it.
+type backfillRow struct {
+	key string
+	val []byte
 }
 
 // backfillIdentity numbers the existing rows of a table for a newly
@@ -338,9 +371,15 @@ func backfillColumn(tx *btypedb.Tx[string, []byte], desc *TableDesc, colID uint3
 // is (tableID, fresh column ID), and column IDs are never reused — and
 // DDL commits exclusively, so the first allocator to load the key sees
 // this committed value.
+//
+// Each row's new value is one exact-size allocation, the old bytes then
+// two int elements written with tuple.AppendInt (NP-41), where the copy
+// used to be regrown by the variadic encoder, which also boxed every
+// row number above 255.
 func (e *Engine) backfillIdentity(tx *btypedb.Tx[string, []byte], desc *TableDesc, col *Column) error {
+	var rows int64 // the row count when the guard counted them
 	if limit := e.backfillLimit.Load(); limit > 0 {
-		if n := countRowsUpTo(tx, desc.ID, limit+1); n > limit {
+		if rows = countRowsUpTo(tx, desc.ID, limit+1); rows > limit {
 			return serr.New("adding an identity column would rewrite more rows than the backfill "+
 				"limit allows in one transaction; raise Engine.SetBackfillLimit",
 				"table", desc.Name, "column", col.Name,
@@ -349,35 +388,33 @@ func (e *Engine) backfillIdentity(tx *btypedb.Tx[string, []byte], desc *TableDes
 	}
 	prefix := tablePrefix(desc.ID)
 	end := string(tuple.PrefixEnd(prefix))
-	var keys []string
-	var vals [][]byte
+	pending := make([]backfillRow, 0, rows)
 	for k, v := range tx.Ascend(string(prefix)) {
 		if k >= end {
 			break
 		}
-		keys = append(keys, k)
-		vals = append(vals, v)
+		pending = append(pending, backfillRow{k, v})
 	}
-	// The last value drawn is len(keys): a smallint identity over
+	// The last value drawn is len(pending): a smallint identity over
 	// 40,000 rows wrote values its column cannot hold, which then failed
 	// every update of those rows (NP-29). Checked before any write.
-	if n := len(keys); n > 0 {
+	if n := len(pending); n > 0 {
 		if _, err := enforceIntWidth(int64(n), col); err != nil {
 			return serr.Wrap(err, "op", "backfill identity column", "table", desc.Name, "column", col.Name)
 		}
 	}
-	for i, k := range keys {
-		buf, err := tuple.Append(append([]byte(nil), vals[i]...), int64(col.ID), int64(i+1))
-		if err != nil {
-			return serr.Wrap(err, "op", "backfill identity column", "table", desc.Name)
-		}
-		if err := tx.Set(k, buf); err != nil {
+	const pairLen = 2 * 9 // two int elements: tag byte + 8 bytes each
+	for i, r := range pending {
+		buf := make([]byte, len(r.val), len(r.val)+pairLen)
+		copy(buf, r.val)
+		buf = tuple.AppendInt(tuple.AppendInt(buf, int64(col.ID)), int64(i+1))
+		if err := tx.Set(r.key, buf); err != nil {
 			return serr.Wrap(err, "op", "backfill identity column", "table", desc.Name)
 		}
 	}
 	// bumpCounterTo treats a target of 1 (an empty table) as the
 	// counter's implicit start and writes nothing.
-	return bumpCounterTo(tx, identitySeqKey(desc.ID, col.ID), uint64(len(keys))+1,
+	return bumpCounterTo(tx, identitySeqKey(desc.ID, col.ID), uint64(len(pending))+1,
 		desc.Name+"."+col.Name)
 }
 
@@ -594,8 +631,20 @@ func notNullValueErr(table, column string) error {
 // decodeRow: a NULL column is simply omitted from a row's value
 // (encodeRowValue), so the presence of a pair tagged with this column
 // ID is exactly what "not NULL" means. That keeps the validation scan
-// to one tuple decode per row and no row materialization at all —
+// to one walk of each row's value and no row materialization at all —
 // which is the point of SET NOT NULL on a table too large to rewrite.
+//
+// The walk reads each column ID with tuple.DecodeInt, tests the
+// matching value with tuple.IsNull and steps over every value with
+// tuple.Skip, so it allocates nothing per row (NP-41). It used to
+// tuple.Decode the whole value: a slice per row and a boxed value per
+// column, every string copied, to inspect one pair.
+//
+// The answer is what decodeRow would read, pair for pair: a tag that is
+// not an int is corruption (the old walk skipped the pair), and should
+// a value hold two pairs for the column, which encodeRowValue never
+// writes, the last one decides, as the last one decoded wins in a row
+// (the old walk passed the row if any pair held a value).
 func columnHasNoNulls(tx *btypedb.Tx[string, []byte], desc *TableDesc, colID uint32) (bool, error) {
 	prefix := tablePrefix(desc.ID)
 	end := string(tuple.PrefixEnd(prefix))
@@ -603,15 +652,22 @@ func columnHasNoNulls(tx *btypedb.Tx[string, []byte], desc *TableDesc, colID uin
 		if k >= end {
 			break
 		}
-		pairs, err := tuple.Decode(v)
-		if err != nil {
-			return false, serr.Wrap(err, "op", "validate not null", "table", desc.Name)
-		}
 		found := false
-		for j := 0; j+1 < len(pairs); j += 2 {
-			if id, ok := pairs[j].(int64); ok && uint32(id) == colID && pairs[j+1] != nil {
-				found = true
-				break
+		for rest := v; len(rest) > 0; {
+			id, val, err := tuple.DecodeInt(rest)
+			if err != nil {
+				return false, serr.Wrap(err, "op", "validate not null", "table", desc.Name)
+			}
+			if len(val) == 0 {
+				return false, serr.New("row value has dangling column tag", "op", "validate not null", "table", desc.Name)
+			}
+			if uint32(id) == colID {
+				// A stored NULL pair is not written by encodeRowValue,
+				// but it reads as NULL, so it is checked for, as before.
+				found = !tuple.IsNull(val)
+			}
+			if rest, err = tuple.Skip(val); err != nil {
+				return false, serr.Wrap(err, "op", "validate not null", "table", desc.Name)
 			}
 		}
 		if !found {

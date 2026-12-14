@@ -6,18 +6,24 @@ package bytdb
 // produced, and that the allocations the change removed stay removed.
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/rohanthewiz/btypedb"
 	"github.com/rohanthewiz/bytdb/decimal"
 	"github.com/rohanthewiz/bytdb/tuple"
+	"github.com/rohanthewiz/serr"
 )
 
 // TestIndexPrefixLen pins indexPrefixLen to what appendIndexPrefix
@@ -1185,5 +1191,703 @@ func TestNP40ReferencingFKsShared(t *testing.T) {
 	}
 	if _, err := closed.ReferencingFKsShared("p"); !errors.Is(err, ErrTxClosed) {
 		t.Errorf("after the transaction: %v, want ErrTxClosed", err)
+	}
+}
+
+// np41Table is a table whose rows hold several kinds of stored value
+// next to the key, and a nullable column added after the first half of
+// the rows, so those rows carry no pair for it.
+func np41Table(t *testing.T, e *Engine, rows int) {
+	t.Helper()
+	if _, err := e.CreateTable("t", []Column{{Name: "id", Type: TInt}, {Name: "k", Type: TInt},
+		{Name: "s", Type: TString}, {Name: "f", Type: TFloat}, {Name: "d", Type: TNumeric}}, "id"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range rows / 2 {
+		if err := e.Insert("t", int64(i), int64(i%7), fmt.Sprint("row-", i), float64(i)/3, decimal.MustParse("1.50")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.AddColumn("t", Column{Name: "late", Type: TString}); err != nil {
+		t.Fatal(err)
+	}
+	for i := rows / 2; i < rows; i++ {
+		if err := e.Insert("t", int64(i), int64(i%7), fmt.Sprint("row-", i), float64(i)/3, decimal.MustParse("2.5"), fmt.Sprint("l", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// np41Stored returns the table's stored (key, value) pairs in key order.
+func np41Stored(t *testing.T, e *Engine, table string) (keys []string, vals [][]byte) {
+	t.Helper()
+	prefix := tablePrefix(e.Table(table).ID)
+	end := string(tuple.PrefixEnd(prefix))
+	if err := e.kv.View(func(tx *btypedb.Tx[string, []byte]) error {
+		for k, v := range tx.Ascend(string(prefix)) {
+			if k >= end {
+				break
+			}
+			keys = append(keys, k)
+			vals = append(vals, slices.Clone(v))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return keys, vals
+}
+
+// TestNP41BackfillBytes: ADD COLUMN's backfills write exactly the bytes
+// the old code wrote, the row's stored value with the new (column ID,
+// value) pair appended, for a constant default of several types, a
+// volatile default (a fresh uuid per row) and an identity column (1..n
+// in key order, the counter left at n+1). NP-41 encodes the constant
+// pair once and builds each new value in one exact-size allocation.
+func TestNP41BackfillBytes(t *testing.T) {
+	e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+	defer e.Close()
+	np41Table(t, e, 40)
+	for _, c := range []struct {
+		col  Column
+		fill any // nil: a fresh value per row
+	}{
+		{Column{Name: "c_int", Type: TInt, Default: "300"}, int64(300)},
+		{Column{Name: "c_text", Type: TString, Default: "'a b'"}, "a b"},
+		{Column{Name: "c_float", Type: TFloat, Default: "2.5"}, 2.5},
+		{Column{Name: "c_dec", Type: TNumeric, Default: "1.50"}, decimal.MustParse("1.50")},
+		{Column{Name: "c_uuid", Type: TUUID, Default: defaultRandomUUIDText}, nil},
+	} {
+		_, before := np41Stored(t, e, "t")
+		if err := e.AddColumn("t", c.col); err != nil {
+			t.Fatalf("%s: %v", c.col.Name, err)
+		}
+		desc := e.Table("t")
+		ord := desc.ColIndex(c.col.Name)
+		keys, after := np41Stored(t, e, "t")
+		seen := map[string]bool{}
+		for i := range after {
+			row, err := decodeRow(desc, keys[i], after[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			fill := c.fill
+			if fill == nil {
+				fill = row.Vals[ord]
+				if b, _ := fill.([]byte); len(b) != 16 || seen[string(b)] {
+					t.Fatalf("%s row %d: volatile default %v missing or repeated", c.col.Name, i, fill)
+				}
+				seen[string(fill.([]byte))] = true
+			}
+			want, err := tuple.AppendValue(slices.Clone(before[i]), int64(desc.Columns[ord].ID), fill)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(after[i], want) {
+				t.Fatalf("%s row %d:\n got %x\nwant %x", c.col.Name, i, after[i], want)
+			}
+		}
+	}
+	_, before := np41Stored(t, e, "t")
+	if err := e.AddColumn("t", Column{Name: "ident", Type: TInt, Identity: true}); err != nil {
+		t.Fatal(err)
+	}
+	desc := e.Table("t")
+	ord := desc.ColIndex("ident")
+	_, after := np41Stored(t, e, "t")
+	for i := range after {
+		want, _ := tuple.Append(slices.Clone(before[i]), int64(desc.Columns[ord].ID), int64(i+1))
+		if !bytes.Equal(after[i], want) {
+			t.Fatalf("identity row %d:\n got %x\nwant %x", i, after[i], want)
+		}
+	}
+	// Every column but the key and the identity column NULL: the
+	// identity column draws.
+	vals := make([]any, len(desc.Columns))
+	vals[0] = int64(1000)
+	if err := e.Insert("t", vals...); err != nil {
+		t.Fatal(err)
+	}
+	row, ok, err := e.Get("t", int64(1000))
+	if err != nil || !ok || row.Vals[ord] != int64(len(after)+1) {
+		t.Fatalf("next identity draw after the backfill: %v %v %v, want %d", row.Vals, ok, err, len(after)+1)
+	}
+}
+
+// TestNP41BackfillAllocsPerRow: a constant-default backfill and an
+// identity backfill each allocate once per row for the new value; both
+// used to allocate twice, and the identity one also boxed each row
+// number above 255. Measured
+// as the growth in allocations from a 300- to a 600-row table over the
+// same growth for a bare ADD COLUMN, so the DDL's fixed cost and the
+// row scan's cancel out. What remains per row is the new value, the
+// collected (key, value) entry's share of its slice, and btypedb's own
+// cost of a Set.
+func TestNP41BackfillAllocsPerRow(t *testing.T) {
+	perRow := func(col Column) float64 {
+		run := func(rows int) uint64 {
+			e, err := Open(filepath.Join(t.TempDir(), "db"), WithSyncNever())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			if _, err := e.CreateTable("t", []Column{{Name: "id", Type: TInt}, {Name: "s", Type: TString}}, "id"); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.WriteTxn(func(tx *Txn) error {
+				for i := range rows {
+					if err := tx.Insert("t", int64(i), "x"); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			before := ms.Mallocs
+			if err := e.AddColumn("t", col); err != nil {
+				t.Fatal(err)
+			}
+			runtime.ReadMemStats(&ms)
+			return ms.Mallocs - before
+		}
+		return float64(run(600)-run(300)) / 300
+	}
+	bare := perRow(Column{Name: "c", Type: TString})
+	for _, col := range []Column{
+		{Name: "c", Type: TInt, Default: "300"},
+		{Name: "c", Type: TInt, Identity: true},
+	} {
+		got := perRow(col) - bare
+		t.Logf("default %q identity %v: %.2f allocations per row", col.Default, col.Identity, got)
+		if got > np41BackfillAllocsMax {
+			t.Errorf("default %q identity %v: %.2f allocations per row, want at most %v",
+				col.Default, col.Identity, got, np41BackfillAllocsMax)
+		}
+	}
+}
+
+// np41BackfillAllocsMax bounds a backfill's allocations per row over a
+// bare ADD COLUMN's: 2.0 measured on the NP-41 code (the new value and
+// btypedb's Set), against 3.0 for a constant default and 4.0 for an
+// identity column on the code before it.
+const np41BackfillAllocsMax = 2.5
+
+// TestNP41ColumnHasNoNulls: SET NOT NULL's validation walk passes a
+// table exactly when decodeRow reads the column non-NULL in every row:
+// a row with no pair for the column (written before the column existed,
+// or NULL when written) fails it, and so do value shapes encodeRowValue
+// never writes but a reader would see as NULL (an explicit NULL pair,
+// or a NULL pair after a value for the same column, since the last pair
+// decoded wins). The walk allocates nothing per row, and a column tag
+// that is not an int is reported as corruption.
+func TestNP41ColumnHasNoNulls(t *testing.T) {
+	e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+	defer e.Close()
+	np41Table(t, e, 40)
+	desc := e.Table("t")
+	check := func(col string) (bool, error) {
+		var ok bool
+		err := e.kv.View(func(tx *btypedb.Tx[string, []byte]) error {
+			var err error
+			ok, err = columnHasNoNulls(tx, desc, desc.Columns[desc.ColIndex(col)].ID)
+			return err
+		})
+		return ok, err
+	}
+	for col, want := range map[string]bool{"k": true, "s": true, "f": true, "d": true, "late": false} {
+		if got, err := check(col); err != nil || got != want {
+			t.Errorf("column %s: no nulls = %v, %v; want %v", col, got, err, want)
+		}
+	}
+	if err := e.SetColumnNotNull("t", "s"); err != nil {
+		t.Fatalf("SET NOT NULL over a full column: %v", err)
+	}
+	if err := e.SetColumnNotNull("t", "late"); err == nil {
+		t.Fatal("SET NOT NULL over a column with missing pairs succeeded")
+	}
+
+	// Rows read through the walk allocate nothing: the same count over
+	// 40 rows as over a table of 400.
+	walkAllocs := func() float64 {
+		return testing.AllocsPerRun(20, func() {
+			if _, err := check("s"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	small := walkAllocs()
+	if err := e.WriteTxn(func(tx *Txn) error {
+		for i := 40; i < 400; i++ {
+			if err := tx.Insert("t", int64(i), int64(1), "x", 1.0, decimal.MustParse("1"), "y"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	desc = e.Table("t")
+	if large := walkAllocs(); large != small {
+		t.Errorf("walk allocations: %v over 40 rows, %v over 400", small, large)
+	}
+
+	// Row 3's value rewritten to shapes encodeRowValue never writes; the
+	// walk must agree with decodeRow on each.
+	keys, vals := np41Stored(t, e, "t")
+	fOrd := desc.ColIndex("f")
+	fID := int64(desc.Columns[fOrd].ID)
+	nullPair, _ := tuple.AppendValue(nil, fID, nil)
+	valPair, _ := tuple.AppendValue(nil, fID, 2.5)
+	var withoutF []byte // row 3's pairs other than f's
+	for rest := vals[3]; len(rest) > 0; {
+		id, v, _ := tuple.DecodeInt(rest)
+		next, _ := tuple.Skip(v)
+		if id != fID {
+			withoutF = append(withoutF, rest[:len(rest)-len(next)]...)
+		}
+		rest = next
+	}
+	for name, v := range map[string][]byte{
+		"only a NULL pair":    slices.Concat(withoutF, nullPair),
+		"NULL then a value":   slices.Concat(nullPair, withoutF, valPair),
+		"a value then NULL":   slices.Concat(valPair, withoutF, nullPair),
+		"a value, as written": vals[3],
+		"two values":          slices.Concat(valPair, vals[3]),
+		"NULL between values": slices.Concat(valPair, nullPair, withoutF, valPair),
+	} {
+		if err := e.kv.Update(func(tx *btypedb.Tx[string, []byte]) error { return tx.Set(keys[3], v) }); err != nil {
+			t.Fatal(err)
+		}
+		row, err := decodeRow(desc, keys[3], v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := check("f"); err != nil || got != (row.Vals[fOrd] != nil) {
+			t.Errorf("%s: no nulls = %v, %v; decodeRow reads f = %v", name, got, err, row.Vals[fOrd])
+		}
+	}
+	corrupt, _ := tuple.Append(nil, "not an id", int64(1))
+	if err := e.kv.Update(func(tx *btypedb.Tx[string, []byte]) error {
+		return tx.Set(keys[3], corrupt)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := check("f"); err == nil {
+		t.Error("a non-int column tag was not reported")
+	}
+}
+
+// TestNP41IndexBackfillMask: CREATE INDEX now decodes only the indexed
+// and key columns of each row, into one reused slice. Every entry it
+// writes must still be exactly what indexEntry makes from the whole
+// row, for a plain, descending, composite (key column included),
+// unique, and unique-with-NULLs index; and a unique build over
+// duplicates still names the duplicated key.
+func TestNP41IndexBackfillMask(t *testing.T) {
+	e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+	defer e.Close()
+	np41Table(t, e, 60)
+	specs := []IndexSpec{
+		{Name: "by_k", Cols: []IndexCol{{Name: "k"}}},
+		{Name: "by_s_desc", Cols: []IndexCol{{Name: "s", Desc: true}}},
+		{Name: "by_d_id", Cols: []IndexCol{{Name: "d"}, {Name: "id", Desc: true}}},
+		{Name: "by_s_u", Unique: true, Cols: []IndexCol{{Name: "s"}}},
+		{Name: "by_late_u", Unique: true, Cols: []IndexCol{{Name: "late"}}},
+	}
+	for _, spec := range specs {
+		idx, err := e.CreateIndexSpec("t", spec)
+		if err != nil {
+			t.Fatalf("%s: %v", spec.Name, err)
+		}
+		desc := e.Table("t")
+		want := map[string]string{}
+		keys, vals := np41Stored(t, e, "t")
+		for i := range keys {
+			row, err := decodeRow(desc, keys[i], vals[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			k, v, _, err := indexEntry(desc, idx, row.Vals)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want[k] = string(v)
+		}
+		got := map[string]string{}
+		prefix := indexPrefix(desc.ID, idx.ID)
+		end := string(tuple.PrefixEnd(prefix))
+		if err := e.kv.View(func(tx *btypedb.Tx[string, []byte]) error {
+			for k, v := range tx.Ascend(string(prefix)) {
+				if k >= end {
+					break
+				}
+				got[k] = string(v)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: %d entries written, want %d (or contents differ)", spec.Name, len(got), len(want))
+		}
+	}
+	_, err := e.CreateIndexSpec("t", IndexSpec{Name: "dup", Unique: true, Cols: []IndexCol{{Name: "k"}, {Name: "d"}}})
+	if err == nil || !strings.HasPrefix(detailOf(err), "Key (k, d)=(") || !strings.HasSuffix(detailOf(err), ") is duplicated.") {
+		t.Fatalf("unique build over duplicates: %v (detail %q)", err, detailOf(err))
+	}
+}
+
+// TestNP41ForeignKeyValidationMask: ADD FOREIGN KEY's validation scans
+// decode only the key columns, into lent rows, and encode each key into
+// one reused buffer. It still passes valid data, skips a child key with
+// a NULL in it (MATCH SIMPLE), and names the first dangling child key
+// with its values intact, composite keys included.
+func TestNP41ForeignKeyValidationMask(t *testing.T) {
+	e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+	defer e.Close()
+	if _, err := e.CreateTable("p", []Column{{Name: "a", Type: TInt}, {Name: "b", Type: TString},
+		{Name: "pad", Type: TString}}, "a", "b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.CreateTable("c", []Column{{Name: "id", Type: TInt}, {Name: "x", Type: TString},
+		{Name: "a", Type: TInt}, {Name: "b", Type: TString}}, "id"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.WriteTxn(func(tx *Txn) error {
+		for i := range 300 {
+			if err := tx.Insert("p", int64(i), fmt.Sprint("b", i), strings.Repeat("p", 40)); err != nil {
+				return err
+			}
+			var b any = fmt.Sprint("b", i)
+			if i%10 == 0 {
+				b = nil
+			}
+			if err := tx.Insert("c", int64(i), "x", int64(i), b); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fk := FKDesc{Name: "c_ab_fk", Cols: []int{2, 3}, RefTable: "p", RefCols: []string{"a", "b"}}
+	if err := e.AddForeignKey("c", fk, true); err != nil {
+		t.Fatalf("valid references refused: %v", err)
+	}
+	if _, err := e.DropForeignKey("c", "c_ab_fk"); err != nil {
+		t.Fatal(err)
+	}
+	// Two dangling rows; the first in key order is named.
+	if err := e.Insert("c", int64(1000), "x", int64(7), "zz"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Insert("c", int64(1001), "x", int64(8), "yy"); err != nil {
+		t.Fatal(err)
+	}
+	err := e.AddForeignKey("c", fk, true)
+	if want := `Key (a, b)=(7, zz) is not present in table "p".`; err == nil || detailOf(err) != want {
+		t.Fatalf("dangling reference: %v, detail %q; want %q", err, detailOf(err), want)
+	}
+}
+
+// TestNP41MemGuardSingleFlight: of the checks that find the verdict
+// expired while another goroutine is taking the reading, none takes a
+// reading of its own unless the verdict is more than one interval past
+// due; then each does, so the single flight never stretches staleness
+// past two intervals. The shared reading reuses the guard's buffer, so
+// a reading costs one allocation (the published verdict).
+func TestNP41MemGuardSingleFlight(t *testing.T) {
+	e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+	defer e.Close()
+	g := &e.mem
+	var reads atomic.Int64
+	f := sampleFunc(func() (uint64, uint64) { reads.Add(1); return 1, 0 })
+	g.sample.Store(&f)
+
+	now := monoNow()
+	expired := &memVerdict{at: now - int64(memSampleInterval) - 1}
+	g.verdict.Store(expired)
+	g.sampling.Store(true) // a reading in flight elsewhere
+	if v := g.current(); v != expired || reads.Load() != 0 {
+		t.Fatalf("loser within two intervals: verdict %p (want the expiring %p), %d readings", v, expired, reads.Load())
+	}
+	stale := &memVerdict{at: now - 2*int64(memSampleInterval) - 1}
+	g.verdict.Store(stale)
+	if v := g.current(); v == stale || reads.Load() != 1 {
+		t.Fatalf("loser past two intervals: kept the stale verdict or took %d readings, want 1", reads.Load())
+	}
+	g.verdict.Store(nil)
+	if v := g.current(); v == nil || reads.Load() != 2 {
+		t.Fatalf("loser with no verdict at all: %v, %d readings", v, reads.Load())
+	}
+	g.sampling.Store(false)
+	g.verdict.Store(expired)
+	if v := g.current(); v == expired || reads.Load() != 3 || g.sampling.Load() {
+		t.Fatalf("winner: kept the old verdict, took %d readings, or left sampling held", reads.Load())
+	}
+
+	// The runtime path in the shared buffer: one allocation, the verdict.
+	g.sample.Store(nil)
+	allocs := testing.AllocsPerRun(100, func() {
+		g.verdict.Store(expired)
+		g.current()
+	})
+	if allocs != 1 {
+		t.Errorf("a shared runtime reading allocates %v times, want 1 (the verdict)", allocs)
+	}
+	if live, _ := runtimeMemSample(&g.samples); live == 0 {
+		t.Error("the shared buffer read no live heap")
+	}
+}
+
+// TestNP41NextValOCC: under concurrent writes Engine.NextVal and SetVal
+// skip the empty transaction around them and draw from the allocator
+// directly. The values are those the transactional wrapper gave, a
+// draw from inside a DDL callback is still refused, and an unknown
+// sequence still reports as one.
+func TestNP41NextValOCC(t *testing.T) {
+	e := openOCCEngine(t, filepath.Join(t.TempDir(), "db"))
+	defer e.Close()
+	if err := e.CreateSequence(&SeqDesc{Name: "s", Start: 10, Increment: 5, Min: 1, Max: 1 << 40, Cache: 3}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int64{10, 15, 20, 25, 30} {
+		if v, err := e.NextVal("s"); err != nil || v != want {
+			t.Fatalf("NextVal = %d, %v; want %d", v, err, want)
+		}
+	}
+	if err := e.SetVal("s", 100, true); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := e.NextVal("s"); err != nil || v != 105 {
+		t.Fatalf("NextVal after SetVal(100, true) = %d, %v; want 105", v, err)
+	}
+	if err := e.SetVal("s", 7, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.WriteTxn(func(tx *Txn) error { _, err := tx.NextVal("s"); return err }); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := e.NextVal("s"); err != nil || v != 12 {
+		t.Fatalf("NextVal after a transactional draw of 7 = %d, %v; want 12", v, err)
+	}
+	if _, err := e.NextVal("nope"); err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("NextVal of an unknown sequence: %v", err)
+	}
+	if err := e.SetVal("nope", 1, true); err == nil {
+		t.Fatal("SetVal of an unknown sequence succeeded")
+	}
+	if _, err := e.CreateTable("t", []Column{{Name: "id", Type: TInt}}, "id"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Insert("t", int64(1)); err != nil {
+		t.Fatal(err)
+	}
+	for what, run := range map[string]func() error{
+		"NextVal": func() error { _, err := e.NextVal("s"); return err },
+		"SetVal":  func() error { return e.SetVal("s", 50, true) },
+	} {
+		var inner error
+		err := e.AddCheck("t", CheckDesc{Name: "c_" + what, Expr: "id > 0"}, func(Row) error {
+			inner = run()
+			return inner
+		})
+		if inner == nil || !strings.Contains(inner.Error(), "would deadlock") || err == nil {
+			t.Fatalf("%s from a DDL callback: inner %v, DDL %v; want the reentrant-write refusal", what, inner, err)
+		}
+	}
+}
+
+// TestNP41UpdateColSet: updateRow's set of SET columns is a bit set up
+// to 64 columns and a bool slice past that; either way an index moves
+// exactly when one of its columns is SET (or the key changes). Without
+// secondary indexes the SETs write into the decoded row itself: the
+// returned row and the stored one agree.
+func TestNP41UpdateColSet(t *testing.T) {
+	for _, width := range []int{3, 64, 65, 80} {
+		e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+		cols := []Column{{Name: "id", Type: TInt}}
+		for i := 1; i < width; i++ {
+			cols = append(cols, Column{Name: fmt.Sprint("c", i), Type: TInt})
+		}
+		if _, err := e.CreateTable("t", cols, "id"); err != nil {
+			t.Fatal(err)
+		}
+		row := make([]any, width)
+		row[0] = int64(1)
+		for i := 1; i < width; i++ {
+			row[i] = int64(i)
+		}
+		if err := e.Insert("t", row...); err != nil {
+			t.Fatal(err)
+		}
+		last := fmt.Sprint("c", width-1)
+		// No index yet: the in-place path.
+		if err := e.WriteTxn(func(tx *Txn) error {
+			got, ok, err := tx.UpdateReturning("t", []any{int64(1)}, map[string]any{last: int64(-1)})
+			if err != nil || !ok || got.Vals[width-1] != int64(-1) || got.Vals[1] != int64(1) {
+				return fmt.Errorf("UpdateReturning = %v, %v, %v", got.Vals, ok, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("width %d: %v", width, err)
+		}
+		if got, _, _ := e.Get("t", int64(1)); got.Vals[width-1] != int64(-1) {
+			t.Fatalf("width %d: stored %v after the in-place update", width, got.Vals[width-1])
+		}
+		if _, err := e.CreateIndex("t", "by_last", false, last); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.CreateIndex("t", "by_c1", false, "c1"); err != nil {
+			t.Fatal(err)
+		}
+		for _, set := range []map[string]any{{last: int64(-2)}, {"c1": int64(-3)}} {
+			if _, err := e.Update("t", []any{int64(1)}, set); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for idx, want := range map[string]int64{"by_last": -2, "by_c1": -3} {
+			n := 0
+			col := map[string]int{"by_last": width - 1, "by_c1": 1}[idx]
+			for r, err := range e.ScanIndex("t", idx, []any{want}, []any{want + 1}) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if r.Vals[col] != want {
+					t.Fatalf("width %d %s: row %v", width, idx, r.Vals)
+				}
+				n++
+			}
+			if n != 1 {
+				t.Fatalf("width %d: index %s finds %d rows at %d, want 1", width, idx, n, want)
+			}
+		}
+		e.Close()
+	}
+	var s colSet
+	s.add(0)
+	s.add(63)
+	if !s.hasAny([]int{63}) || !s.hasAny([]int{5, 0}) || s.hasAny([]int{1, 62}) {
+		t.Fatalf("narrow colSet %b", s.bits)
+	}
+	w := newColSet(100)
+	w.add(99)
+	if !w.hasAny([]int{99}) || w.hasAny([]int{35, 0}) || w.bits != 0 {
+		t.Fatal("wide colSet")
+	}
+}
+
+// TestNP41OrdByNamePastIDCap: a descriptor whose column IDs passed the
+// direct-index cap (thousands of ADD/DROP COLUMN cycles) keeps its name
+// index; it used to lose it along with the ID table.
+func TestNP41OrdByNamePastIDCap(t *testing.T) {
+	d := &TableDesc{Name: "t"}
+	for i := range 20 {
+		d.Columns = append(d.Columns, Column{Name: fmt.Sprint("c", i), Type: TInt, ID: uint32(5000 + i)})
+	}
+	d.buildOrdByID()
+	if d.ordByID != nil {
+		t.Fatal("ID table built past the cap")
+	}
+	if d.ordByName == nil {
+		t.Fatal("name index dropped past the ID cap")
+	}
+	for i := range 20 {
+		if got := d.ColIndex(fmt.Sprint("c", i)); got != i {
+			t.Fatalf("ColIndex(c%d) = %d", i, got)
+		}
+		if got := d.colOrdinalByID(uint32(5000 + i)); got != i {
+			t.Fatalf("colOrdinalByID(%d) = %d", 5000+i, got)
+		}
+	}
+}
+
+// TestNP41TimestampLayoutPick: ParseTimestamp now tries the layout the
+// text's shape picks before the full loop over tsLayouts. Over every
+// shape the pick knows and many it does not, its result, success or
+// error, is the loop's; and whenever the pick parses, every layout
+// before it in tsLayouts fails, so the pick is the one the loop would
+// have reached first.
+func TestNP41TimestampLayoutPick(t *testing.T) {
+	loop := func(s string) (int64, error) { // ParseTimestamp before NP-41
+		s = strings.TrimSpace(s)
+		if v, ok := specialTime(s, time.Now()); ok {
+			return v, nil
+		}
+		in := time.UTC
+		if rest, loc := splitZoneName(s); loc != nil {
+			s, in = rest, loc
+		}
+		var rangeErr bool
+		for _, layout := range tsLayouts {
+			t, err := time.ParseInLocation(layout, s, in)
+			if err == nil {
+				return t.UnixMicro(), nil
+			}
+			rangeErr = rangeErr || isFieldRangeErr(err)
+		}
+		if rangeErr {
+			return 0, errFieldRange(s)
+		}
+		return 0, serr.New("invalid input syntax for type timestamp", "value", s)
+	}
+	var inputs []string
+	for _, date := range []string{"2024-01-02", "2024-02-30", "2024-13-01", "1999-12-31", "2024-1-2", "20240102", "2024/01/02"} {
+		inputs = append(inputs, date)
+		for _, sep := range []string{" ", "T", "t", "  "} {
+			for _, tod := range []string{"03:04", "23:59:59", "03:04:05.1", "03:04:05.123456", "03:04:05.1234567891",
+				"25:00", "03:60:00", "03:04:5", "03:04:05.", "3:04:05", "03:04:05,5"} {
+				for _, zone := range []string{"", "Z", "z", "+05:30", "-08:00", "+0530", "-0800", "+05", "-07",
+					"+05:30:15", "+5", "+05:3", " UTC", " America/New_York", " PST", "+25:00", "+0560"} {
+					inputs = append(inputs, date+sep+tod+zone)
+				}
+			}
+		}
+	}
+	inputs = append(inputs, "", "now", "Epoch", "-infinity", "  2024-01-02 03:04:05  ", "2024-01-02T", "2024-01-02 ")
+	picked := 0
+	for _, s := range inputs {
+		got, gotErr := ParseTimestamp(s)
+		want, wantErr := loop(s)
+		if s == "now" {
+			continue // a moving target, and not the pick's business
+		}
+		if got != want || (gotErr == nil) != (wantErr == nil) ||
+			(gotErr != nil && gotErr.Error() != wantErr.Error()) {
+			t.Fatalf("ParseTimestamp(%q) = %d, %v; the loop gives %d, %v", s, got, gotErr, want, wantErr)
+		}
+		trimmed := strings.TrimSpace(s)
+		if rest, loc := splitZoneName(trimmed); loc != nil {
+			trimmed = rest
+		}
+		layout := tsLayoutFor(trimmed)
+		if layout == "" {
+			continue
+		}
+		if !slices.Contains(tsLayouts, layout) {
+			t.Fatalf("tsLayoutFor(%q) = %q, not in tsLayouts", trimmed, layout)
+		}
+		if _, err := time.Parse(layout, trimmed); err != nil {
+			continue
+		}
+		picked++
+		for _, earlier := range tsLayouts[:slices.Index(tsLayouts, layout)] {
+			if _, err := time.Parse(earlier, trimmed); err == nil {
+				t.Fatalf("%q: picked %q but the earlier %q parses it too", trimmed, layout, earlier)
+			}
+		}
+	}
+	if picked < 200 {
+		t.Fatalf("the pick parsed only %d inputs; the corpus no longer exercises it", picked)
+	}
+	// The common forms, picked right, allocate nothing; each used to
+	// cost a *time.ParseError per layout tried before the right one.
+	for _, s := range []string{"2024-01-02 03:04:05", "2024-01-02T03:04:05.123456", "2024-01-02T03:04:05Z", "2024-01-02", "2024-01-02 03:04:05+00"} {
+		if allocs := testing.AllocsPerRun(50, func() { ParseTimestamp(s) }); allocs != 0 {
+			t.Errorf("ParseTimestamp(%q) allocates %v times, want 0", s, allocs)
+		}
 	}
 }

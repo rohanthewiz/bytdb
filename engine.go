@@ -606,26 +606,30 @@ func (d *TableDesc) colOrdinalByID(id uint32) int {
 	return -1
 }
 
-// buildOrdByID populates the ID→ordinal lookup. Column IDs are dense —
-// NextColID grows by one per column ever added — so direct indexing is
-// compact; the cap only guards a corrupt descriptor with an absurd ID,
-// which keeps the (correct) linear fallback instead.
+// buildOrdByID populates the ID→ordinal lookup, and the name index
+// (ordByName) for a wide table. Column IDs are dense — NextColID grows
+// by one per column ever added — so direct indexing is compact; the cap
+// only guards a corrupt descriptor with an absurd ID, which keeps the
+// (correct) linear fallback instead. A table can pass the cap
+// legitimately too, after thousands of ADD/DROP COLUMN cycles, and the
+// name index does not depend on IDs, so it is built either way (NP-41):
+// the cap used to return before it, leaving such a table's every
+// by-name column resolution a scan.
 func (d *TableDesc) buildOrdByID() {
 	var maxID uint32
 	for i := range d.Columns {
 		maxID = max(maxID, d.Columns[i].ID)
 	}
-	if maxID > 4096 {
-		return
+	if maxID <= 4096 {
+		t := make([]int32, maxID+1)
+		for i := range t {
+			t[i] = -1
+		}
+		for i := range d.Columns {
+			t[d.Columns[i].ID] = int32(i)
+		}
+		d.ordByID = t
 	}
-	t := make([]int32, maxID+1)
-	for i := range t {
-		t[i] = -1
-	}
-	for i := range d.Columns {
-		t[d.Columns[i].ID] = int32(i)
-	}
-	d.ordByID = t
 
 	if len(d.Columns) > nameIndexMin {
 		m := make(map[string]int32, len(d.Columns))

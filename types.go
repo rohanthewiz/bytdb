@@ -66,7 +66,15 @@ const (
 
 // specialTime reads Postgres's special date/time input words, relative
 // to now. ok is false for anything else.
+//
+// Text that starts with a digit is never one of the words, and is
+// turned away before the case fold: every ordinary date and timestamp
+// starts with its year, and strings.ToLower allocated a lowered copy of
+// each one holding an uppercase 'T' (NP-41).
 func specialTime(s string, now time.Time) (micros int64, ok bool) {
+	if s == "" || (s[0] >= '0' && s[0] <= '9') {
+		return 0, false
+	}
 	day := func(offset int) int64 {
 		u := now.UTC()
 		return time.Date(u.Year(), u.Month(), u.Day()+offset, 0, 0, 0, 0, time.UTC).UnixMicro()
@@ -130,6 +138,14 @@ func ParseTimestamp(s string) (int64, error) {
 	if rest, loc := splitZoneName(s); loc != nil {
 		s, in = rest, loc
 	}
+	// The shape picks the layout for the common forms (tsLayoutFor);
+	// only text it cannot place, or that fails the pick, tries every
+	// layout in order.
+	if layout := tsLayoutFor(s); layout != "" {
+		if t, err := time.ParseInLocation(layout, s, in); err == nil {
+			return t.UnixMicro(), nil
+		}
+	}
 	var rangeErr bool
 	for _, layout := range tsLayouts {
 		t, err := time.ParseInLocation(layout, s, in)
@@ -142,6 +158,110 @@ func ParseTimestamp(s string) (int64, error) {
 		return 0, errFieldRange(s)
 	}
 	return 0, serr.New("invalid input syntax for type timestamp", "value", s)
+}
+
+// tsLayoutFor picks, from the text's shape alone, the tsLayouts entry
+// that parses the common ISO forms: 'YYYY-MM-DD', and 'YYYY-MM-DD',
+// a space or 'T', then 'hh:mm' with optional ':ss' and fraction, and an
+// optional zone (Z, ±hh:mm, ±hhmm, ±hh). It returns "" for any other
+// shape.
+//
+// ParseTimestamp tried the layouts in order, and every miss cost a full
+// time.Parse and an allocated *time.ParseError: three for a plain
+// '2024-01-02 03:04:05', seven with a 'T', thirteen for a bare date
+// (NP-41). The pick is only a first try, so a wrong guess costs one
+// parse, never a different result: a failure falls back to the loop,
+// which keeps its error reporting. A success must also be the loop's
+// result, so the pick is always the first layout in tsLayouts that can
+// accept the shape: each layout before it needs a separator, a seconds
+// field or a zone form the text lacks. TestNP41TimestampLayoutPick
+// checks that against the loop.
+func tsLayoutFor(s string) string {
+	if len(s) < 10 || s[4] != '-' || s[7] != '-' {
+		return ""
+	}
+	if len(s) == 10 {
+		return "2006-01-02"
+	}
+	if len(s) < 16 || s[13] != ':' {
+		return ""
+	}
+	t := s[10] == 'T'
+	if !t && s[10] != ' ' {
+		return ""
+	}
+	rest := s[16:]
+	if rest == "" || rest[0] != ':' {
+		// No seconds. There is no 'T' form with a ±hh zone.
+		switch tsZoneShape(rest) {
+		case tsZoneNone:
+			return tsPick(t, "2006-01-02T15:04", "2006-01-02 15:04")
+		case tsZoneColon:
+			return tsPick(t, "2006-01-02T15:04Z07:00", "2006-01-02 15:04Z07:00")
+		case tsZoneHH:
+			return tsPick(t, "", "2006-01-02 15:04-07")
+		}
+		return ""
+	}
+	if len(rest) < 3 {
+		return ""
+	}
+	rest = rest[3:] // ":ss"
+	if rest != "" && rest[0] == '.' {
+		i := 1
+		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+			i++
+		}
+		rest = rest[i:]
+	}
+	switch tsZoneShape(rest) {
+	case tsZoneNone:
+		return tsPick(t, "2006-01-02T15:04:05.999999999", "2006-01-02 15:04:05.999999999")
+	case tsZoneColon:
+		return tsPick(t, "2006-01-02T15:04:05.999999999Z07:00", "2006-01-02 15:04:05.999999999Z07:00")
+	case tsZoneHHMM:
+		return tsPick(t, "2006-01-02T15:04:05.999999999Z0700", "2006-01-02 15:04:05.999999999Z0700")
+	case tsZoneHH:
+		return tsPick(t, "2006-01-02T15:04:05.999999999-07", "2006-01-02 15:04:05.999999999-07")
+	}
+	return ""
+}
+
+// tsPick returns a if c, b otherwise: the T-separated layout or the space-separated one.
+func tsPick(c bool, a, b string) string {
+	if c {
+		return a
+	}
+	return b
+}
+
+// Zone shapes tsLayoutFor tells apart. tsZoneColon covers "Z" as well
+// as ±hh:mm, since the Z07:00 layouts, which come first, accept both.
+const (
+	tsZoneOther = iota
+	tsZoneNone
+	tsZoneColon
+	tsZoneHHMM
+	tsZoneHH
+)
+
+// tsZoneShape classifies what follows a timestamp's time of day.
+func tsZoneShape(z string) int {
+	switch {
+	case z == "":
+		return tsZoneNone
+	case z == "Z":
+		return tsZoneColon
+	case z[0] != '+' && z[0] != '-':
+		return tsZoneOther
+	case len(z) == 6 && z[3] == ':':
+		return tsZoneColon
+	case len(z) == 5:
+		return tsZoneHHMM
+	case len(z) == 3:
+		return tsZoneHH
+	}
+	return tsZoneOther
 }
 
 // isFieldRangeErr reports whether a time.Parse failure is a field out

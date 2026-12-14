@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-121
+**Next ID:** N-123
 
 ## Open
 
@@ -127,6 +127,25 @@ and N-049 are closed.
   `Txn.ReferencingFKsShared` and `tuple.AppendString`. Raised N-119
   (TableShared's RWMutex) and N-120 (0A000 under concurrent ALTER,
   predates NP-40). Next is NP-41.
+  *NP-41 done 2026-12-14 (`2026-1214-1415-neon-np41-algo-ddl-wins`); Phase 5
+  is complete.* FormatJSONB is linear: in-place reorders get a move
+  budget, and past it out-of-order objects are recorded and rearranged in
+  one pass (the 117 KB, 9,000-level document 28.5 -> 2.3 ms). DDL over
+  10k rows: SET NOT NULL -74% (70k -> 169 allocs), ADD FOREIGN KEY -55%,
+  CREATE INDEX -20%, ADD COLUMN identity/DEFAULT -19%/-15% (one
+  allocation per row). Engine.NextVal under concurrent writes skips the
+  empty WriteTxn (-62%); ParseTimestamp picks its layout by shape
+  (-78..-95%, 0 allocs); memGuard samples single-flight into a reused
+  buffer; updateRow skips the row copy without indexes; ordByName
+  survives the 4096 column-ID cap. Two plan fixes were replaced after
+  checking them: "sort member spans first" is still O(N*D), and a stack
+  `[2]metrics.Sample` escapes anyway. Existing suites flat; numbers in the
+  plan's Phase 8 "Measured". The next release notes must list
+  `tuple.IsNull` and two behaviour notes: SET NOT NULL now judges a
+  malformed row as decodeRow reads it (non-int tag = corruption; of two
+  pairs for one column the last decides), and under concurrent writes a
+  NextVal from a reserved range can succeed after Close (as NextSeq
+  already did). Raised N-121, N-122. Next is Phase 6 (NP-42..47).
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
   **A subquery's name errors only surface when a row is evaluated.**
@@ -229,6 +248,28 @@ and N-049 are closed.
   has been sent yet, or have DDL wait for statements described under an
   older version. Low value, because it takes a DDL storm under load to
   show, but an online migration under traffic is exactly that.
+
+- **N-121** · raised `2026-1214-1415-neon-np41-algo-ddl-wins` · value low
+  **`sqlSeqKey` builds every sequence key through the variadic encoder.**
+  After NP-41 took the empty WriteTxn off `Engine.NextVal` under
+  concurrent writes (13 -> 6 allocs, 324 -> 122 ns), its profile is all
+  key building: `sqlSeqKey` -> `mustEncode` -> `tuple.Append` (4 of the
+  6 allocations: boxing, slice growth, the string) and `allocSeqObj` (2).
+  SQL `nextval()` pays the same through `Txn.NextVal`. NP-40's `descKey`
+  fix applies: a stack buffer, `appendIndexPrefix` and
+  `tuple.AppendString`, one allocation for the string. Or cache the key on
+  the allocator. Measure with `BenchmarkDLNextValOCC`.
+
+- **N-122** · raised `2026-1214-1415-neon-np41-algo-ddl-wins` · value low
+  **Past column ID 4096 a table decodes rows with a linear column
+  scan.** `buildOrdByID` caps its direct ID -> ordinal table at ID 4096
+  to guard against a corrupt descriptor. NP-41 kept the name index
+  (`ordByName`) past the cap, but `colOrdinalByID`, which `decodeRowInto`
+  calls for every stored value, falls back to scanning the columns. IDs
+  only grow (`NextColID`), so a table reaches the cap legitimately after
+  about 4,000 ADD/DROP COLUMN cycles, and row decoding then costs
+  O(columns) per value. A sparse fallback (a map, or a cap relative to
+  the column count) would fix it. Nobody has hit it.
 
 ## Validate
 

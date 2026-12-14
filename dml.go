@@ -273,12 +273,23 @@ func updateRow(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc 
 		return nil, false, err
 	}
 
-	newVals := slices.Clone(oldRow.Vals)
+	// newVals is the row as SET leaves it. Index maintenance below
+	// builds each changed index's old entry from oldRow.Vals, so with
+	// secondary indexes the old row must survive the SETs. Without any,
+	// nothing reads it again, and decodeRow's slice is this call's own,
+	// so the SETs write straight into it: a row slice less per update
+	// (NP-41).
+	hasIdx := len(desc.Indexes) > 0
+	newVals := oldRow.Vals
+	if hasIdx {
+		newVals = slices.Clone(oldRow.Vals)
+	}
 	// touched marks the columns SET names, so index maintenance below can
-	// skip every index none of them is in (when the key is unchanged).
-	var touched []bool
-	if len(desc.Indexes) > 0 {
-		touched = make([]bool, len(desc.Columns))
+	// skip every index none of them is in (when the key is unchanged). A
+	// bit set, allocation-free up to 64 columns (NP-41).
+	var touched colSet
+	if hasIdx {
+		touched = newColSet(len(desc.Columns))
 	}
 	var nulled []int // SET columns that became NULL, checked below
 	for col, v := range set {
@@ -286,8 +297,8 @@ func updateRow(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc 
 		if ord < 0 {
 			return nil, false, errNoSuchColumn(desc.Name, col)
 		}
-		if touched != nil {
-			touched[ord] = true
+		if hasIdx {
+			touched.add(ord)
 		}
 		cv, err := coerceColumn(v, &desc.Columns[ord])
 		if err != nil {
@@ -338,7 +349,7 @@ func updateRow(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc 
 		// two key encodings per index per row: 55 allocations and
 		// 2052 ns for an UPDATE of an unindexed column on a table with
 		// two indexes, against 31 and 1448 with none (deep-look D-45).
-		if samePK && !slices.ContainsFunc(idx.Cols, func(ord int) bool { return touched[ord] }) {
+		if samePK && !touched.hasAny(idx.Cols) {
 			continue
 		}
 		ok, ov, _, err := indexEntry(desc, idx, oldRow.Vals)
@@ -387,6 +398,44 @@ func updateRow(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc 
 		return nil, false, err
 	}
 	return newVals, true, nil
+}
+
+// colSet is a set of column ordinals: a bit set for tables of up to 64
+// columns, so building one allocates nothing, and a bool slice for
+// wider ones. The zero value is an empty set for a narrow table.
+type colSet struct {
+	bits uint64
+	wide []bool // non-nil for a table over 64 columns
+}
+
+// newColSet returns an empty set for a table of n columns.
+func newColSet(n int) colSet {
+	if n > 64 {
+		return colSet{wide: make([]bool, n)}
+	}
+	return colSet{}
+}
+
+func (s *colSet) add(ord int) {
+	if s.wide != nil {
+		s.wide[ord] = true
+		return
+	}
+	s.bits |= 1 << uint(ord)
+}
+
+// hasAny reports whether any of ords is in the set.
+func (s *colSet) hasAny(ords []int) bool {
+	for _, ord := range ords {
+		if s.wide != nil {
+			if s.wide[ord] {
+				return true
+			}
+		} else if s.bits&(1<<uint(ord)) != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Get returns the row with the given primary-key values. Descriptor

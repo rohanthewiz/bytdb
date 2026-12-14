@@ -148,6 +148,19 @@ func (e *Engine) CreateIndexSpec(table string, spec IndexSpec) (*IndexDesc, erro
 		var entries []entry
 		prefix := tablePrefix(desc.ID)
 		end := string(tuple.PrefixEnd(prefix))
+		// An entry is built from the indexed columns and the primary key
+		// (indexEntry), so only those are decoded, into one reused
+		// slice: indexEntry encodes the values and keeps none of them
+		// (NP-41). Every column of every row used to be decoded, each
+		// into a fresh slice.
+		need := make([]bool, len(old.Columns))
+		for _, ord := range idx.Cols {
+			need[ord] = true
+		}
+		for _, ord := range old.PKCols {
+			need[ord] = true
+		}
+		scratch := make([]any, len(old.Columns))
 		for k, v := range tx.Ascend(string(prefix)) {
 			if k >= end {
 				break
@@ -161,7 +174,7 @@ func (e *Engine) CreateIndexSpec(table string, spec IndexSpec) (*IndexDesc, erro
 			// same, and old carries the ID->ordinal table the clone
 			// drops, which turned every column of every row into a
 			// linear scan of the columns (deep-look D-45).
-			row, err := decodeRow(old, k, v)
+			row, err := decodeRowInto(old, k, v, need, scratch)
 			if err != nil {
 				return nil, err
 			}

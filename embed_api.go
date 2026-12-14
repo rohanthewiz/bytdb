@@ -398,7 +398,23 @@ func (e *Engine) Truncate(table string, restartIdentity bool) error {
 
 // NextVal draws the next value of a sequence object in its own write
 // transaction (Txn.NextVal).
+//
+// Under concurrent writes the draw is non-transactional (the engine's
+// allocator, Txn.NextVal's path in that mode), so it is made directly,
+// as Engine.NextSeq makes its draws: wrapping it in a WriteTxn added a
+// transaction begin and an empty commit to every call and drew nothing
+// from them (NP-41). The one check the transaction contributed in that
+// mode, refusing a write from inside a DDL callback, is kept. Like
+// NextSeq, a draw served from an already reserved range does not touch
+// storage, so it can succeed after Close; one that needs a reservation
+// gets btypedb's ErrClosed.
 func (e *Engine) NextVal(name string) (int64, error) {
+	if e.occ {
+		if e.inOwnDDL() {
+			return 0, reentrantWriteErr("write transaction")
+		}
+		return e.allocSeqObj(name)
+	}
 	var v int64
 	err := e.WriteTxn(func(tx *Txn) error {
 		var err error
@@ -410,7 +426,18 @@ func (e *Engine) NextVal(name string) (int64, error) {
 
 // SetVal positions a sequence object in its own write transaction
 // (Txn.SetVal): called true means v counts as already returned.
+//
+// Under concurrent writes it goes straight to the direct path
+// Txn.SetVal takes in that mode, which commits its own short
+// transaction: the WriteTxn around it committed nothing (NP-41, as
+// NextVal).
 func (e *Engine) SetVal(name string, v int64, called bool) error {
+	if e.occ {
+		if e.inOwnDDL() {
+			return reentrantWriteErr("write transaction")
+		}
+		return e.setValDirect(name, v, called)
+	}
 	return e.WriteTxn(func(tx *Txn) error { return tx.SetVal(name, v, called) })
 }
 

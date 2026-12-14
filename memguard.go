@@ -122,12 +122,25 @@ func monoNow() int64 { return int64(time.Since(memEpoch)) }
 // The configuration is one int64 (see SetMemoryCeiling for its three
 // regimes). The verdict is an immutable snapshot swapped in whole
 // through an atomic pointer, so concurrent checkers never see a torn
-// live/ceiling pair, and resampling needs no lock: when two goroutines
-// race past an expired verdict, both sample and the last store wins —
-// both readings are equally fresh.
+// live/ceiling pair, and resampling needs no lock.
+//
+// Resampling is single-flight (NP-41, see current): of the goroutines
+// that find the verdict expired at once, one takes the reading and the
+// rest keep the expiring verdict for the microseconds that takes. Every
+// one of them used to take its own reading, and the runtime serializes
+// metrics.Read on one lock, so under parallel inserts each expiry
+// queued a reading per writer.
 type memGuard struct {
 	ceiling atomic.Int64
 	verdict atomic.Pointer[memVerdict]
+
+	// sampling is held by the goroutine taking the shared reading; it
+	// owns samples meanwhile. samples is metrics.Read's buffer, reused:
+	// Read hands its argument to a runtime function with no Go body,
+	// which escape analysis must assume keeps it, so a buffer local to
+	// the reading was a heap allocation per reading, stack array or not.
+	sampling atomic.Bool
+	samples  [2]metrics.Sample
 
 	// gcRunning / lastForcedGC rate-limit forced collections.
 	gcRunning    atomic.Bool
@@ -170,13 +183,16 @@ func (v *memVerdict) over() bool { return v.ceiling > 0 && v.live > v.ceiling }
 // moves only at GC boundaries, but that is exactly when it matters:
 // near GOMEMLIMIT the runtime collects continuously, so the reading is
 // fresh precisely when the heap is close to the edge.
-func runtimeMemSample() (live, gomemlimit uint64) {
-	s := []metrics.Sample{
-		{Name: "/gc/heap/live:bytes"},
-		{Name: "/gc/gomemlimit:bytes"},
+//
+// buf is the buffer to read into (memGuard.samples, for the goroutine
+// holding sampling); nil reads into a fresh one.
+func runtimeMemSample(buf *[2]metrics.Sample) (live, gomemlimit uint64) {
+	if buf == nil {
+		buf = new([2]metrics.Sample)
 	}
-	metrics.Read(s)
-	return sampleUint64(s[0]), sampleUint64(s[1])
+	buf[0].Name, buf[1].Name = "/gc/heap/live:bytes", "/gc/gomemlimit:bytes"
+	metrics.Read(buf[:])
+	return sampleUint64(buf[0]), sampleUint64(buf[1])
 }
 
 // effectiveCeiling resolves the configured value against the runtime's
@@ -208,12 +224,16 @@ func effectiveCeiling(cfg int64, gomemlimit uint64) uint64 {
 // notice the recovery. It runs off the caller's goroutine because
 // runtime.GC blocks until the cycle finishes, and a refused statement
 // should fail fast rather than wait out a full collection.
-func (g *memGuard) resample(now int64) *memVerdict {
-	sample := runtimeMemSample
+//
+// buf is runtimeMemSample's: the guard's shared buffer when the caller
+// holds sampling, nil otherwise.
+func (g *memGuard) resample(now int64, buf *[2]metrics.Sample) *memVerdict {
+	var live, gml uint64
 	if f := g.sample.Load(); f != nil {
-		sample = *f
+		live, gml = (*f)()
+	} else {
+		live, gml = runtimeMemSample(buf)
 	}
-	live, gml := sample()
 	v := &memVerdict{at: now, live: live, ceiling: effectiveCeiling(g.ceiling.Load(), gml)}
 	g.verdict.Store(v)
 	if v.over() && now-g.lastForcedGC.Load() >= int64(memForceGCInterval) &&
@@ -223,20 +243,42 @@ func (g *memGuard) resample(now int64) *memVerdict {
 			defer g.gcRunning.Store(false)
 			runtime.GC()
 			// Publish the post-GC reading right away instead of waiting
-			// for the next caller to find the verdict stale.
-			g.resample(monoNow())
+			// for the next caller to find the verdict stale. Outside the
+			// single flight, in a buffer of its own: a reading already
+			// in flight may predate the collection's end, and this one
+			// must not be skipped for it. It runs at most once per
+			// memForceGCInterval, so the allocation is immaterial.
+			g.resample(monoNow(), nil)
 		}()
 	}
 	return v
 }
 
-// current returns a verdict no older than memSampleInterval.
+// current returns a verdict no older than memSampleInterval, or, while
+// another goroutine is taking the reading that replaces it, no older
+// than twice that.
+//
+// Single flight: the goroutine that wins sampling takes the reading in
+// the guard's buffer; a loser keeps the expiring verdict, which is at
+// most one interval past due. A verdict older than that (the engine was
+// idle, or SetMemoryCeiling dropped it) is not kept by anyone: a loser
+// then takes its own reading as every caller used to, so the single
+// flight never stretches how stale a verdict may be by more than one
+// interval.
 func (g *memGuard) current() *memVerdict {
 	now := monoNow()
-	if v := g.verdict.Load(); v != nil && now-v.at < int64(memSampleInterval) {
+	v := g.verdict.Load()
+	if v != nil && now-v.at < int64(memSampleInterval) {
 		return v
 	}
-	return g.resample(now)
+	if g.sampling.CompareAndSwap(false, true) {
+		defer g.sampling.Store(false)
+		return g.resample(now, &g.samples)
+	}
+	if v != nil && now-v.at < 2*int64(memSampleInterval) {
+		return v
+	}
+	return g.resample(now, nil)
 }
 
 // SetMemoryCeiling sets the live-heap level above which the engine

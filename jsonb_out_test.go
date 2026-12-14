@@ -10,6 +10,8 @@ package bytdb
 import (
 	"bytes"
 	"encoding/json"
+	"math"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -106,6 +108,7 @@ func FuzzFormatJSONB(f *testing.F) {
 	for _, s := range []string{
 		`{"bb":1,"a":2,"c":{"aa":[1,2,{}],"b":[]}}`, `[-0,1e3,1.50e1,2E-3]`, `"\u2028\u0001"`,
 		`{"é":1,"z":2,"ab":3}`, `{"a":{"b":{"c":[{"dd":1,"e":2}]}}}`, `"\ud83d\ude00"`, `1e1001`,
+		`{"aa":{"aa":{"aa":1,"b":[{"cc":1,"d":2},{"ee":{"ff":1,"g":2},"h":3}]},"b":3},"b":{"aa":4,"b":5}}`,
 	} {
 		f.Add(s)
 	}
@@ -115,6 +118,14 @@ func FuzzFormatJSONB(f *testing.F) {
 			return
 		}
 		got := FormatJSONB(canon)
+		// The deferred reorder path (NP-41) renders the same text: a
+		// budget of 0 defers every out-of-order object, and 64 switches
+		// paths part-way through most documents with several.
+		for _, budget := range []int{0, 64} {
+			if alt, _ := renderJSONBBudget(canon, budget); alt != got {
+				t.Fatalf("FormatJSONB(%s) with budget %d\n got %s\nwant %s", canon, budget, alt, got)
+			}
+		}
 		want, ok := refFormatJSONB(t, canon)
 		if !ok {
 			return
@@ -239,4 +250,120 @@ func BenchmarkAppendJSONB(b *testing.B) {
 			dst = append(dst[:0], doc...)
 		}
 	})
+	// The deepest document encoding/json accepts with every level out
+	// of jsonb order (117 KB): quadratic before NP-41.
+	deep, err := CanonJSONB(strings.Repeat(`{"aa":`, 9000) + `0` + strings.Repeat(`,"b":0}`, 9000))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("deep", func(b *testing.B) {
+		b.SetBytes(int64(len(deep)))
+		b.ReportAllocs()
+		for b.Loop() {
+			dst = AppendJSONB(dst[:0], deep)
+		}
+	})
+}
+
+// renderJSONBBudget renders doc as AppendJSONB does but with the given
+// move budget, and reports the bytes the reorders moved.
+func renderJSONBBudget(doc string, budget int) (string, int) {
+	w := jsonbOut{src: doc, moveBudget: budget}
+	out := w.render()
+	return string(out), w.moved
+}
+
+// TestNP41JSONBDeferredMatchesInPlace: the deferred reorder path, and a
+// switch to it at any point, render exactly what the in-place path
+// does. Generated documents nest objects with keys of mixed lengths in
+// random order (so most objects need reordering), inside and around
+// arrays, with escapes in keys; each is rendered with a budget of 0
+// (all deferred), its total move cost (all in place), and budgets
+// between, which switch paths at different points.
+func TestNP41JSONBDeferredMatchesInPlace(t *testing.T) {
+	rng := rand.New(rand.NewPCG(41, 41))
+	keys := []string{"a", "b", "zz", "aa", "ccc", "é", `q\"`, "dddd", "ab", "\u00e9x"}
+	var gen func(sb *strings.Builder, depth int)
+	gen = func(sb *strings.Builder, depth int) {
+		switch r := rng.IntN(10); {
+		case depth > 4 || r < 3:
+			sb.WriteString([]string{`1`, `-0`, `2e3`, `"s"`, `null`, `true`, `"\u2028"`}[rng.IntN(7)])
+		case r < 5:
+			sb.WriteByte('[')
+			for i := range rng.IntN(4) {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				gen(sb, depth+1)
+			}
+			sb.WriteByte(']')
+		default:
+			sb.WriteByte('{')
+			for i, k := range rng.Perm(len(keys))[:rng.IntN(5)] {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				sb.WriteString(`"` + keys[k] + `":`)
+				gen(sb, depth+1)
+			}
+			sb.WriteByte('}')
+		}
+	}
+	for range 2000 {
+		var sb strings.Builder
+		gen(&sb, 0)
+		canon, err := CanonJSONB(sb.String())
+		if err != nil {
+			t.Fatalf("CanonJSONB(%s): %v", sb.String(), err)
+		}
+		want, moved := renderJSONBBudget(canon, math.MaxInt)
+		if ref, ok := refFormatJSONB(t, canon); ok && ref != want {
+			t.Fatalf("in-place render of %s\n got %s\nwant %s", canon, want, ref)
+		}
+		budgets := []int{0, moved}
+		for range min(moved, 40) {
+			budgets = append(budgets, rng.IntN(moved))
+		}
+		for _, budget := range budgets {
+			if got, _ := renderJSONBBudget(canon, budget); got != want {
+				t.Fatalf("budget %d of %d, %s\n got %s\nwant %s", budget, moved, canon, got, want)
+			}
+		}
+		// After whatever the caller's buffer holds, deferred or not.
+		w := jsonbOut{src: canon, dst: []byte("prefix:"), moveBudget: 0}
+		if got := string(w.render()); got != "prefix:"+want {
+			t.Fatalf("deferred render after a prefix\n got %s\nwant prefix:%s", got, want)
+		}
+	}
+}
+
+// TestNP41JSONBDeepIsLinear: a chain of out-of-order objects as deep as
+// encoding/json accepts used to move each level's bytes once per level
+// above it, 1.3 GB for this 117 KB document (NP-41). The renderer now
+// moves at most its budget in place plus the output once.
+func TestNP41JSONBDeepIsLinear(t *testing.T) {
+	for _, shape := range []struct{ open, close string }{
+		{`{"aa":`, `,"b":0}`},              // every level out of order
+		{`{"aa":[`, `],"b":0}`},            // with an array at each level
+		{`[{"aa":`, `,"b":0},{"b":1}]`},    // objects inside arrays
+		{`{"a":0,"bb":`, `}`},              // already in order: nothing moves
+		{`{"aa":{"b":1,"cc":`, `},"b":0}`}, // in-order objects between
+	} {
+		depth := 9000
+		if strings.Count(shape.open, "{")+strings.Count(shape.open, "[") > 1 {
+			depth = 4500 // two levels per step; encoding/json stops at 10000
+		}
+		canon, err := CanonJSONB(strings.Repeat(shape.open, depth) + `0` + strings.Repeat(shape.close, depth))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, moved := renderJSONBBudget(canon, jsonbMoveBudget(len(canon)))
+		if bound := jsonbMoveBudget(len(canon)) + len(got); moved > bound {
+			t.Errorf("%s…: moved %d bytes rendering %d, want at most %d", shape.open, moved, len(got), bound)
+		}
+		want, ok := refFormatJSONB(t, canon)
+		if !ok || got != want {
+			t.Fatalf("%s…: render differs from the reference", shape.open)
+		}
+	}
 }

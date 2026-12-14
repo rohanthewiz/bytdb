@@ -756,6 +756,14 @@ func AppendString(buf []byte, s string) []byte {
 	return appendEscapedString(append(buf, tagString), 0, s)
 }
 
+// IsNull reports whether data's first element is an ascending NULL,
+// without decoding or skipping it. A caller walking stored elements
+// with DecodeInt and Skip uses it to test a value for NULL where
+// DecodeOne would box (and, for most types, allocate) the value just to
+// compare it with nil: SET NOT NULL's validation scan reads one column
+// of every row this way (NP-41).
+func IsNull(data []byte) bool { return len(data) > 0 && data[0] == tagNull }
+
 // Skip returns data past its first element (ascending encoding)
 // without materializing the value: no allocation for any type. Row
 // decoding uses it for columns a query does not read (deep-look D-39).

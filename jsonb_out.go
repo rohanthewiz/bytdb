@@ -79,26 +79,74 @@ func FormatJSONB(doc string) string {
 // value is appended unchanged: the function serves output paths, which
 // must not fail over a value the write path already validated.
 func AppendJSONB(dst []byte, doc string) []byte {
-	keep := len(dst)
-	w := jsonbOut{src: doc, dst: dst}
+	w := jsonbOut{src: doc, dst: dst, moveBudget: jsonbMoveBudget(len(doc))}
+	return w.render()
+}
+
+// jsonbMoveBudget is how many bytes the in-place reorders of one
+// document may move before the renderer defers the rest (see object).
+// An ordinary document moves each reordered object's body once per
+// reordered ancestor level, so it moves a small multiple of its own
+// size: the multiplier leaves room for three or four levels, which real
+// documents rarely exceed, and the floor keeps a small document whose
+// numbers expand (1e999 is 5 bytes in, 1000 out) on the in-place path.
+// Either path renders the same text; the budget only picks the cheaper.
+func jsonbMoveBudget(srcLen int) int { return 4*srcLen + 4096 }
+
+// render renders w.src after whatever w.dst holds and returns the
+// result: Postgres's text, or w.src unchanged if it is not one JSON
+// value.
+func (w *jsonbOut) render() []byte {
+	keep := len(w.dst)
 	w.skipWS()
 	if w.value(0) {
 		w.skipWS()
-		if w.pos == len(doc) {
+		if w.pos == len(w.src) {
+			if len(w.reorders) > 0 {
+				w.applyReorders()
+			}
 			return w.dst
 		}
 	}
 	// w.dst may have been reallocated; its first keep bytes are still
 	// the caller's.
-	return append(w.dst[:keep], doc...)
+	return append(w.dst[:keep], w.src...)
 }
 
 // jsonbOut is the renderer's state: src is read from pos onward and the
 // output accumulates in dst.
+//
+// The remaining fields serve object reordering (see object): moveBudget
+// is what in-place reorders may still move; once a reorder would
+// overdraw it, deferred is set for the rest of the document, and every
+// object that finishes out of order from then on is recorded in
+// reorders, with its members, sorted, in spans, for applyReorders to
+// rearrange in one pass at the end. moved counts the bytes both paths
+// have moved, which the tests bound.
 type jsonbOut struct {
 	src string
 	pos int
 	dst []byte
+
+	moveBudget int
+	deferred   bool
+	reorders   []jsonbReorder
+	spans      []jsonbSpan
+	moved      int
+}
+
+// jsonbSpan is a deferred member's `"key": value` text, dst[start:end].
+// It is jsonbMember without the key, which only the sort needed: a
+// document deep enough to defer records a span per member, and half the
+// size is half the growth copying.
+type jsonbSpan struct{ start, end int }
+
+// jsonbReorder is one deferred object: its body is dst[body:end] (just
+// past its '{' up to its '}'), and spans[from:to] are its members in
+// jsonb key order, each at its source-order place in dst.
+type jsonbReorder struct {
+	body, end int
+	from, to  int
 }
 
 // jsonbMember records one rendered object member: its decoded key (the
@@ -221,8 +269,24 @@ func (w *jsonbOut) array(depth int) bool {
 // buffer has grown, as a wire row buffer reused across rows has.
 //
 // Nested objects are finished (and reordered if need be) before their
-// parent's member closes, so each level moves only its own rendered
-// body.
+// parent's member closes, so each level moves its own rendered body,
+// which holds every reordered level below it. A document of D nested
+// out-of-order objects therefore moved its innermost bytes D times:
+// O(N·D), which for the deepest document encoding/json accepts (10000
+// levels, about 130 KB) was 1.3 GB of copying and 36 ms for one value
+// (NP-41). The move budget caps that. Once a reorder would overdraw it,
+// the renderer stops moving bytes and, from then on, records each
+// out-of-order object (its body and its sorted members) for
+// applyReorders, which rearranges every recorded object in one pass at
+// the end, each byte moved once. Ordinary documents never reach the
+// budget and keep the in-place path, which needs no bookkeeping.
+//
+// Switching paths part-way is sound because objects finish innermost
+// first and the switch is one-way: an object reordered in place holds
+// no recorded object (everything inside it finished before it, hence
+// before the switch), so its bytes are final, and a recorded parent
+// just carries them along inside one of its members. Reordering never
+// changes a body's length, so the offsets recorded stay valid.
 //
 // Duplicate keys are kept, in source order. CanonJSONB has already
 // dropped all but the last, as Postgres does, so a stored document has
@@ -285,22 +349,125 @@ func (w *jsonbOut) object(depth int) bool {
 		// their source order.
 		slices.SortStableFunc(members, func(a, b jsonbMember) int { return jsonbKeyCmp(a.key, b.key) })
 		end := len(w.dst)
-		w.dst = append(w.dst, w.dst[body:end]...)
-		// Taken after the append, which may have moved the buffer. out
-		// shares copyOf's backing array, and its capacity covers the
-		// copy, so its appends below write in place and never reallocate.
-		copyOf := w.dst[end:]
-		out := w.dst[:body]
-		for i, m := range members {
-			if i > 0 {
-				out = append(out, ',', ' ')
-			}
-			out = append(out, copyOf[m.start-body:m.end-body]...)
+		if !w.deferred && end-body > w.moveBudget {
+			w.deferred = true
 		}
-		w.dst = out // len(out) == end
+		if w.deferred {
+			from := len(w.spans)
+			for _, m := range members {
+				w.spans = append(w.spans, jsonbSpan{m.start, m.end})
+			}
+			w.reorders = append(w.reorders, jsonbReorder{body: body, end: end, from: from, to: len(w.spans)})
+		} else {
+			w.moveBudget -= end - body
+			w.moved += end - body
+			w.dst = append(w.dst, w.dst[body:end]...)
+			// Taken after the append, which may have moved the buffer.
+			// out shares copyOf's backing array, and its capacity covers
+			// the copy, so its appends below write in place and never
+			// reallocate.
+			copyOf := w.dst[end:]
+			out := w.dst[:body]
+			for i, m := range members {
+				if i > 0 {
+					out = append(out, ',', ' ')
+				}
+				out = append(out, copyOf[m.start-body:m.end-body]...)
+			}
+			w.dst = out // len(out) == end
+		}
 	}
 	w.dst = append(w.dst, '}')
 	return true
+}
+
+// applyReorders rearranges every object object() deferred, once the
+// whole document is rendered in dst with those objects' members still
+// in source order.
+//
+// The recorded objects nest (any two are disjoint or one holds the
+// other), and each is rearranged by emitting its members in key order,
+// where emitting a member copies its bytes and, recursively, applies
+// any recorded object inside it:
+//
+//	dst   ... {"aa": {"aa": 1, "b": 2}, "b": 3} ...   source order
+//	           ^------- outer body ----------^        both recorded
+//	                  ^--inner body-^
+//	emit outer: member "b"  -> "b": 3
+//	            member "aa" -> "aa": , then emit inner: "b": 2, "aa": 1
+//	dst   ... {"b": 3, "aa": {"b": 2, "aa": 1}} ...
+//
+// Only an outermost recorded object is copied aside (past dst's end,
+// the trick object() uses) and rewritten in place from the copy; the
+// ones inside it are rearranged while it is, so every byte moves once
+// and the pass is O(N + R log R) for R recorded objects. The objects
+// are sorted by position so emitRange can find the next one inside a
+// span by binary search.
+//
+// The recursion (emitRange → emitMembers → emitRange) is as deep as the
+// recorded objects nest, which value's depth bound caps, as it caps the
+// renderer's own recursion.
+func (w *jsonbOut) applyReorders() {
+	slices.SortFunc(w.reorders, func(a, b jsonbReorder) int { return a.body - b.body })
+	end := len(w.dst)
+	for i := 0; i < len(w.reorders); {
+		r := w.reorders[i]
+		w.moved += r.end - r.body
+		w.dst = append(w.dst[:end], w.dst[r.body:r.end]...)
+		// As in object: taken after the append; out's appends stay
+		// inside [r.body, r.end) and never reach the copy.
+		cp := w.dst[end:]
+		out := w.emitMembers(w.dst[:r.body], cp, r.body, r)
+		w.dst = out[:end] // len(out) == r.end; the bytes past it are untouched
+		// The next outermost object starts past this one's end.
+		i = w.reorderAfter(r.end)
+	}
+}
+
+// emitMembers appends recorded object r's members in key order, with
+// ", " between them, reading dst's source-order bytes from cp, which
+// holds them from offset base on.
+func (w *jsonbOut) emitMembers(out, cp []byte, base int, r jsonbReorder) []byte {
+	for j, m := range w.spans[r.from:r.to] {
+		if j > 0 {
+			out = append(out, ',', ' ')
+		}
+		out = w.emitRange(out, cp, base, m.start, m.end)
+	}
+	return out
+}
+
+// emitRange appends the bytes at offsets [lo, hi) (read from cp, which
+// holds offset base at its index 0) with every recorded object inside
+// them rearranged.
+func (w *jsonbOut) emitRange(out, cp []byte, base, lo, hi int) []byte {
+	for {
+		i := w.reorderAfter(lo)
+		if i == len(w.reorders) || w.reorders[i].body >= hi {
+			return append(out, cp[lo-base:hi-base]...)
+		}
+		// The first recorded object past lo is outermost within
+		// [lo, hi): one holding it would start earlier, inside the
+		// range (and be found first) or before lo (and so hold the whole
+		// range, which is a member span of it or of an object around
+		// it, never one of its own members' parts).
+		r := w.reorders[i]
+		out = append(out, cp[lo-base:r.body-base]...)
+		out = w.emitMembers(out, cp, base, r)
+		lo = r.end
+	}
+}
+
+// reorderAfter returns the index of the first recorded object whose
+// body starts past off (reorders is sorted by body). Strictly past: an
+// object's first member starts at the object's own body offset, so an
+// "at or past" search from a member's start would find the object
+// itself and recurse forever. Nothing else can start where emitRange
+// starts looking: a member's key comes before any object inside it, and
+// a '}' (an object's end) before any object after it.
+func (w *jsonbOut) reorderAfter(off int) int {
+	i, _ := slices.BinarySearchFunc(w.reorders, off+1, func(r jsonbReorder, t int) int { return r.body - t })
+	return i
 }
 
 // str renders the string starting at pos (on its opening quote) with

@@ -679,3 +679,109 @@ new benchmark.
   refuses 5–7% of extended-protocol reads racing a concurrent `ALTER`
   with `0A000`, where Postgres makes the `ALTER` wait. The baseline
   behaves the same, so it predates NP-40 (N-120).
+
+**NP-41** (measured 2026-12-14 against `0306bfd`; same method as NP-38
+to NP-40: `git archive` base tree, prebuilt binaries, base/head
+alternating in two rounds of `-count=3`). The new `bench_np41_test.go`
+and `BenchmarkAppendJSONB/deep` were copied into the base tree so both
+sides run them; the DDL benchmarks run at `-benchtime 40x`, each op on a
+freshly filled 10k-row table built outside the timer. The tests, `-race`
+(root, sql, stdlib, tuple), the PG17 difftest (51 corpus files), 60 s of
+`FuzzFormatJSONB` (571k execs, now also checking both reorder paths) and
+of `FuzzTimestampRoundTrip` (3.6M execs), and a bytdbd-vs-PG17 wire
+check (42 checks, below) passed on the final code.
+
+| Benchmark | Time | Allocs/op | B/op |
+|---|---:|---:|---:|
+| root `AppendJSONB/deep` (new: 117 KB, 9,000 levels out of order) | 28.54 → 2.31 ms (−91.9%) | 0 → 40 | 0 → 2.4 MiB |
+| root `AppendJSONB/render` (typical record) | +1.8% (see below) | 0 | 0 |
+| root `DLSetNotNull10k` (new) | 1,806 → 475 µs (−73.7%) | 70,303 → 169 (−99.8%) | 2.41 MiB → 46 KiB |
+| root `DLAddForeignKey10k` (new) | 4.06 → 1.81 ms (−55.4%) | 190.1k → 20.4k (−89.3%) | 4.24 → 1.12 MiB |
+| root `DLCreateIndex10k` (new) | 5.16 → 4.13 ms (−20.0%) | 90.9k → 30.9k (−66.0%) | 8.18 → 6.88 MiB |
+| root `DLAddIdentity10k` (new) | 3.25 → 2.62 ms (−19.5%) | 40.2k → 20.4k (−49.2%) | 11.4 → 8.8 MiB |
+| root `DLAddColumnDefault10k` (new) | 3.10 → 2.63 ms (−15.4%) | 30.4k → 20.4k (−33.0%) | 11.4 → 8.8 MiB |
+| root `DLNextValOCC` (new) | 324.2 → 122.3 ns (−62.3%) | 13 → 6 | 740 → 116 |
+| root `DLParseTimestamp/date` (new) | 1,587.5 → 77.1 ns (−95.2%) | 39 → 0 | 1,352 → 0 |
+| root `DLParseTimestamp/T` | 1,181.5 → 118.8 ns (−89.9%) | 26 → 0 | 872 → 0 |
+| root `DLParseTimestamp/zoneZ` | 605.9 → 71.1 ns (−88.3%) | 17 → 0 | 536 → 0 |
+| root `DLParseTimestamp/space` | 710.3 → 159.1 ns (−77.6%) | 9 → 0 | 360 → 0 |
+| root `DLParseTimestamp/offset` (+05:30) | 221.2 → 198.2 ns (−10.4%) | 3 (same) | same |
+| root `DLUpdateNoIndex` (new) | −0.9% | 28 → 27 | −0.8% |
+| root `DLCheckMemoryParallel` (new) | ~ (2.5 ns) | 0 | 0 |
+| sql `DLUpdateFKParent200` | ~ | 79 → 78 | −0.3% |
+| root, sql and pgwire suites otherwise | ~ (sql −0.1% geomean; `DLHashJoin` −2.1%, `DLCountSum100k` −1.2%, `DLTopNUnindexed` +0.8%) | same | same |
+
+- **`FormatJSONB` is linear now.** The in-place reorder moved each
+  reordered object's body once per reordered level above it: O(N·D).
+  It now has a move budget (`4·len + 4 KiB`); once a reorder would
+  overdraw it, every out-of-order object finishing after that is recorded
+  (its body and sorted member spans), and `applyReorders` rearranges all
+  of them in one pass at the end, copying only the outermost recorded
+  objects and moving each byte once. The switch is one-way and
+  sound part-way (objects finish innermost first, and a reorder never
+  changes a body's length). The deep document's remaining 2.3 ms is
+  mostly the 9,000-deep recursion (stack growth, GC scanning the stack)
+  and the bookkeeping slices, not copying. Over the wire it reads back in
+  2.5–3.0 ms, byte-identical to the expected text.
+- **The plan's literal fix ("sort member spans before rendering") was
+  not used:** finding a member's value span means skipping the value,
+  which re-scans everything nested in it once per level, still O(N·D).
+- **`AppendJSONB/render` +1.8% is mostly layout.** The untouched
+  `AppendJSONB/copy` (a plain `append`) moved +3.5% between the same two
+  binaries. A head tree built with the *old* renderer swapped in put
+  `copy` at +2.6% and `render` at +1.3% against head (n=16+32), so the
+  renderer change costs ordinary documents ≤ ~1%.
+- **DDL backfills:** `ADD COLUMN DEFAULT` encodes the constant
+  (ID, value) pair once and builds each row's value in one exact-size
+  allocation (3.0 → 2.0 allocations per row over a bare ADD COLUMN;
+  identity 4.0 → 2.0, measured by `TestNP41BackfillAllocsPerRow`). The
+  stored bytes are identical to before (`TestNP41BackfillBytes` passes on
+  both trees). `SET NOT NULL` walks values with `DecodeInt`/`Skip` and the
+  new `tuple.IsNull`, allocation-free per row. `CREATE INDEX` and
+  `ADD FOREIGN KEY` decode only the indexed/key columns into one lent
+  slice; the FK scans also encode into one reused buffer.
+- **`SET NOT NULL` now answers exactly as `decodeRow` reads.** The base
+  run exposed two shapes `encodeRowValue` never writes, where the old
+  walk disagreed with what a reader sees: a non-int column tag (skipped
+  before, now reported as corruption), and two pairs for one column (it
+  passed the row if any pair held a value; a reader sees the last pair,
+  which now decides).
+- **`memGuard`:** the plan's stack `[2]metrics.Sample` cannot work:
+  `metrics.Read` passes its argument to a runtime function with no Go
+  body, so escape analysis sends any buffer to the heap. Instead the
+  guard owns one buffer, used only by the goroutine that wins a new
+  `sampling` flag (single flight). Losers keep the expiring verdict if it
+  is at most one interval past due, else read for themselves, so
+  staleness is bounded by two intervals. A shared reading costs one
+  allocation (the verdict) instead of two. The parallel `CheckMemory`
+  benchmark shows nothing at 2.5 ns/op: expiries are once per 2 ms.
+- **`Engine.NextVal`/`SetVal` under concurrent writes** go straight to
+  the allocator / `setValDirect`, as `NextSeq` does, keeping the
+  DDL-callback refusal. As with `NextSeq`, a draw from a reserved range
+  can succeed after `Close`. The 6 allocations left are `sqlSeqKey`'s
+  variadic key build (4) and `allocSeqObj` (2).
+- **`updateRow`:** no row copy when the table has no secondary index
+  (−1 allocation per update, `DLUpdateNoIndex`, `DLUpdateFKParent200`).
+  The `uint64` bit set for `touched` changed nothing measurable on
+  `DLUpdateUnindexedCol` (4 columns): Go 1.25+ already stack-allocates a
+  small non-escaping `make([]bool, n)`. It helps tables of 33–64 columns.
+- **`ParseTimestamp`** picks the layout from the text's shape
+  (`tsLayoutFor`) before the full loop, and `specialTime` skips its case
+  fold for digit-led text. `TestNP41TimestampLayoutPick` checks results
+  and errors against the old loop over 5,250 inputs, and that every
+  layout before a successful pick fails.
+- **`ordByName`** is built even when column IDs pass the 4096 cap; the
+  ID table itself still falls back to a linear scan there.
+- **Wire check (bytdbd vs PG17, 42 checks, all equal):** jsonb output
+  over simple, extended-text and binary formats (nested, array-heavy and
+  200–400-level documents, plus a 2,000-level one PG17 accepts), ADD
+  COLUMN with int/text/uuid defaults and identity (numbers in key order,
+  next draw), SET NOT NULL refused then allowed, CREATE INDEX / UNIQUE
+  INDEX (duplicate refusal code and message), UPDATE moving index
+  entries, ADD FOREIGN KEY valid and a composite dangling key (DETAIL
+  `Key (a, b)=(7, zz) is not present in table "np41_p2".`), UPDATE …
+  RETURNING without indexes, and 19 timestamptz inputs including the
+  out-of-range ones (SQLSTATE).
+- **API, as built:** `tuple.IsNull`. **The next release notes must list
+  it**, and the two behaviour notes above (`SET NOT NULL` on malformed
+  rows; `NextVal` after `Close` under concurrent writes).
