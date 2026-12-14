@@ -785,3 +785,115 @@ check (42 checks, below) passed on the final code.
 - **API, as built:** `tuple.IsNull`. **The next release notes must list
   it**, and the two behaviour notes above (`SET NOT NULL` on malformed
   rows; `NextVal` after `Close` under concurrent writes).
+
+**NP-42** (measured 2026-12-14 against `6920170`; same method as NP-38
+to NP-41: `git archive` base tree, prebuilt binaries, base/head
+alternating in two rounds of `-count=3`). The new `bench_np42_test.go`
+was copied into the base tree so that both sides run it. The tests,
+`-race` (root, sql, stdlib, tuple), vet, staticcheck, the PG17 difftest
+(52 corpus files, with the new `9o_hash_keys.sql`, mutation-checked:
+dropping the streamed delimiter fails 5 of its lines), 60 s of the new
+`FuzzNP42HashKey` (1.89M execs) and a bytdbd-vs-PG17 wire check (41
+checks, below) passed on the final code.
+
+| Benchmark | Time | Allocs/op | B/op |
+|---|---:|---:|---:|
+| sql `DLHashJoin` | 23.93 → 16.67 ms (−30.3%) | 667.4k → 227.4k (−65.9%) | 21.9 → 16.9 MiB (−23.0%) |
+| sql `DLCatalogAttributes200` | 115.1 → 52.4 µs (−54.5%) | 5,026 → 223 (−95.6%) | 74.4 → 17.7 KiB (−76.2%) |
+| sql `DLGroupBy100k` | 18.14 → 13.75 ms (−24.2%) | 547.7k → 247.7k (−54.8%) | 11.8 → 8.3 MiB (−30.0%) |
+| sql `DLStringAgg100k` (ORDER BY id) | 30.77 → 25.15 ms (−18.3%) | 937.4k → 537.4k (−42.7%) | −0.1% |
+| sql `DLInSubquery` | 14.76 → 11.65 ms (−21.1%) | 400.6k → 199.6k (−50.2%) | 3.95 → 1.65 MiB (−58.3%) |
+| sql `DLCountSum100k` (no GROUP BY) | 8.64 → 7.55 ms (−12.6%) | same | same |
+| sql `DLIndexNLJoin` (count(*), no GROUP BY) | −3.8% | same | same |
+| sql `DLInList10PK` | −9.3% | 193 → 155 | −5.2% |
+| sql `DLStringAggNoOrder100k` (new) | 25.22 → 16.88 ms (−33.1%) | 737.6k → 387.6k (−47.5%) | 30.3 → 8.6 MiB (−71.7%) |
+| sql `DLStringAggWindow2k` (new, running frame) | 16.32 → 1.10 ms (−93.3%) | 55.7k → 31.9k | 33.1 → 2.7 MiB (−91.7%) |
+| sql `DLGroupByText100k` (new) | −18.4% | 400.1k → 200.1k | −59.9% |
+| sql `DLGroupByTwoKeys100k` (new) | −20.2% | 637.7k → 347.7k | −37.0% |
+| sql `DLCountDistinct100k` (new) | −26.3% | 307.6k → 107.6k | −56.9% |
+| sql `DLSelectDistinct100k` (new) | −14.9% | 507.8k → 307.8k | −7.6% |
+| sql `DLHashJoinText` (new) | −14.0% | 470.2k → 250.2k | −28.7% |
+| sql `DLCatalogColumns200` | +0.9% (see below) | same | +0.02% |
+| sql point selects, TopN, UpdateFKParent200 | ~ | same | same |
+| pgwire (all four) | ~ | same | same |
+
+The sql suite came out at −24.9% geomean time, −39.7% allocations and
+−34.7% bytes. Root has no changed code path (only the new
+`tuple.AppendFloat`) and was not rerun.
+
+- **The plan's expectations hold or are beaten.** It asked for 44–94%
+  fewer hash-join and GROUP BY allocations: HashJoin −66%,
+  CatalogAttributes200 −96%, GroupBy100k −55% (547.7k → 247.7k, against
+  the plan's ~250k). What is left per row is value decoding (a boxed
+  int or float) and, in the joins, the combined row per match (N-123).
+- **Keys (`hashkey.go`):** `appendHashKey(dst, vals)` writes hashKey's
+  bytes (checked byte for byte against the old builder, which stays in
+  the test as the oracle, and by the fuzz target) without boxing: the
+  int folds go through `tuple.AppendInt`, NaN and the infinities
+  through pre-boxed values, and every value that keeps its form is
+  handed to `tuple.Append` as the interface it already is (the variadic
+  slice stays on the stack; only freshly boxed values escape).
+  `appendJoinKey` does the same for the join's float line, through the
+  new `tuple.AppendFloat`. `hashKey` itself is now `appendHashKey(nil,
+  ...)`, so its callers that keep the key are unchanged.
+- **Probes:** `count(DISTINCT)`, the IN-list and IN-subquery probes,
+  `dedupRows`, `dedupScalars`, set operations, the scalar-subquery
+  DISTINCT and UPDATE ... FROM's first-match set build their keys in a
+  stack or reused buffer; a map lookup reads it in place and only an
+  insertion copies it. The window partition key is left to NP-43.
+- **Hash join (`joinTable`):** the map holds bucket indexes, so a build
+  row for a known key is filed with a lookup and an append, not a map
+  assignment (which converts the key to a string, allocating, every
+  time). Each table builds keys in its own scratch buffer.
+- **GROUP BY (`grouper`):** a scratch key-value slice and buffer, copied
+  only when a row opens a group. Without GROUP BY, `aggScanOneGroup`
+  feeds one group with no key and no map (that is CountSum100k's and
+  IndexNLJoin's gain).
+- **Specialized maps, measured separately** (same head, toggled by
+  `specializeGroups`/`specializeJoins`, n=6): over the generic zero-alloc
+  versions they gave GroupBy100k −8.5%, HashJoin −9.5%, StringAgg100k
+  −5.8%, CatalogAttributes200 −17.5%, so they were kept.
+  - One GROUP BY key picks its map from the first non-NULL value:
+    `int64` → `map[int64]*group`, `string` → `map[string]*group` keyed by
+    the value itself, NULL's group aside. `sorted()` reproduces key-byte
+    order (NULL first, then ints numerically or strings bytewise). Any
+    other value moves every group to the generic map first, so grouping
+    never depends on the mode.
+  - A one-column hash join whose two sides are statically int64-backed
+    (int, date, timestamp, money) keys buckets by the int64. A non-int64
+    value on either side re-keys the table onto the float line; ints
+    above 2^53 that share a float key merge then, which only reorders
+    rows within the merged bucket. Catalog oid joins take this path.
+- **string_agg:** without ORDER BY in the call it appends each value to a
+  per-group `strings.Builder` as it arrives (delimiter still evaluated
+  per row, values still charged to the budget); `value()` returns the
+  builder's string without a copy. A window's running frame reads it
+  after every row, which made `DLStringAggWindow2k` O(rows) instead of
+  O(rows²): −93%. With ORDER BY, one key is kept inline in the item (a
+  one-element slice per row before); two or more keep the slice. The
+  plan's fix alone would not have touched `DLStringAgg100k`, which has
+  ORDER BY id; the inline key is what took its 100k allocations.
+- **Group order for floats** is key-byte order, not numeric: integral
+  floats fold to int keys, whose tag sorts first, so 1.5 comes after 3.
+  That predates NP-42 (SQL leaves it unspecified); the tests pin it.
+- **`DLCatalogColumns200` +0.9%** (focused rerun, 4 alternating rounds
+  of `-count=4`: +1.16%, p<0.001, n=16) runs no code NP-42 changed per
+  row; a base/head CPU-profile diff showed only scheduler noise. Its
+  +1 byte per op looked like the new `joinStep.hashInts` growing the
+  struct, so the field was moved into `colsDone`'s padding (the struct
+  keeps its pre-NP-42 size). A rerun after the move still read +0.78%
+  (p=0.021, n=16) and the same +0.02% bytes, so the byte is not
+  joinStep's either. Left as layout; not investigated further.
+- **Wire check (bytdbd vs PG17, 41 checks, all equal):** 32 simple-
+  protocol queries compared as raw text bytes and 9 extended-protocol
+  queries with `$n` parameters compared as decoded values, over 20k- and
+  3k-row tables: GROUP BY int / text / date / float / two keys /
+  expression with NULL keys, ungrouped aggregates over zero rows, hash
+  joins int = int, date = date, text = text, int = float, LEFT JOIN and
+  three-way, count DISTINCT, IN lists and subqueries, DISTINCT,
+  INTERSECT / EXCEPT ALL / UNION, string_agg streamed (scan order,
+  per-row and NULL delimiters, FILTER, citext, all-NULL, '') and held
+  (one key, two keys, NULLS FIRST), array_agg ORDER BY, window
+  string_agg (running, partitioned, sliding), and the catalog oid join.
+- **API, as built:** `tuple.AppendFloat`. **The next release notes must
+  list it.**

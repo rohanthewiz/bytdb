@@ -756,6 +756,17 @@ func AppendString(buf []byte, s string) []byte {
 	return appendEscapedString(append(buf, tagString), 0, s)
 }
 
+// AppendFloat appends one ascending float64 element in key form:
+// Append(buf, f) without boxing f. Like Append it collapses -0 to +0 and
+// writes every NaN as the one canonical NaN, so equal keys encode
+// identically. The SQL layer's hash-join keys put every number on the
+// float line (an int64 converted, a numeric by its Float64), and that
+// conversion yields a fresh float64 per row: boxing it to call Append
+// was one heap allocation per probe and build row (NP-42).
+func AppendFloat(buf []byte, f float64) []byte {
+	return appendFloat64(buf, 0, canonFloat(f, false))
+}
+
 // IsNull reports whether data's first element is an ascending NULL,
 // without decoding or skipping it. A caller walking stored elements
 // with DecodeInt and Skip uses it to test a value for NULL where

@@ -90,7 +90,23 @@ type accum struct {
 	// per-group copy stays small no matter how much a call carries.
 	// nil for accumulators built outside accumFor (window frames).
 	spec  *accumSpec
-	items []aggItem // string_agg / array_agg inputs, in arrival order
+	items []aggItem // array_agg inputs, and ordered string_agg's, in arrival order (see text)
+
+	// text is string_agg's result so far when the call has no ORDER BY
+	// (streams): each value is appended as it arrives, preceded by its
+	// own row's delimiter, instead of being held as an item and joined
+	// in value() (NP-42). Arrival order is the result order then, so
+	// nothing needs holding: the values cost their bytes once, in the
+	// builder, rather than an aggItem each plus the items slice's
+	// growth, and value() returns the builder's string without copying
+	// it, which also makes a window's running string_agg O(rows) where
+	// rebuilding from items per frame row was O(rows²).
+	//
+	// A strings.Builder may not be copied once written. accum values
+	// are only ever copied as templates (newGroup's slices.Clone of
+	// q.accums, accumFor's range over them), which are never written;
+	// every accumulator that adds is used in place.
+	text strings.Builder
 
 	// held is the query-wide count this accumulator charges what it
 	// holds to (aggQuery.held); nil outside an aggregate query (window
@@ -146,10 +162,32 @@ type accumSpec struct {
 
 // aggItem is one value collected by string_agg or array_agg, with the
 // row's delimiter and ORDER BY key values.
+//
+// A call ordered by one key (the common string_agg(x, ',' ORDER BY y))
+// keeps it in key, inline; keys is then nil. Only two or more keys get
+// a slice. A one-element slice per item was an allocation per input
+// row (NP-42).
 type aggItem struct {
 	v    any
 	sep  string
+	key  any
 	keys []any
+}
+
+// sortKey is the item's ORDER BY value i (see aggItem).
+func (it *aggItem) sortKey(i int) any {
+	if it.keys == nil {
+		return it.key
+	}
+	return it.keys[i]
+}
+
+// streams reports whether the accumulator appends each string_agg
+// value to text as it arrives rather than holding it as an item: a
+// string_agg with no ORDER BY of its own, whose result is the values
+// in arrival order (see accum.text).
+func (a *accum) streams() bool {
+	return a.fn == AggStringAgg && (a.spec == nil || len(a.spec.order) == 0)
 }
 
 func (a *accum) add(env *exEnv, vals []any) error {
@@ -184,7 +222,10 @@ func (a *accum) add(env *exEnv, vals []any) error {
 		return nil
 	}
 	if a.distinct {
-		kb, err := hashKey(v)
+		// The key is built in a stack buffer (NP-42): a lookup reads it
+		// in place, and only a new value's insertion copies it.
+		var buf [64]byte
+		kb, err := appendHashKey1(buf[:0], v)
 		if err != nil {
 			return serr.Wrap(err, "op", "encode DISTINCT value")
 		}
@@ -402,9 +443,29 @@ func (a *accum) collect(env *exEnv, v any) error {
 		default:
 			return serr.New("string_agg requires a text delimiter", "got", fmt.Sprintf("%T", sep))
 		}
+		if a.streams() {
+			// Appended now, in arrival order (see accum.text). The
+			// delimiter is still evaluated for every row, the first
+			// included, exactly as when items were held: an error or a
+			// volatile call in it behaves the same either way. a.count
+			// already counts this value, so 1 means it is the first.
+			if a.count > 1 {
+				a.text.WriteString(it.sep)
+			}
+			a.text.WriteString(it.v.(string))
+			// Charged per value like an item: the budget's count is of
+			// values held, and the builder holds every one of them.
+			return a.charge(env, int(a.count))
+		}
 	}
-	if len(spec.order) > 0 {
-		it.keys = make([]any, len(spec.order))
+	switch n := len(spec.order); {
+	case n == 1:
+		var err error
+		if it.key, err = evalEx(env, spec.order[0].ex); err != nil {
+			return err
+		}
+	case n > 1:
+		it.keys = make([]any, n)
 		for i, o := range spec.order {
 			var err error
 			if it.keys[i], err = evalEx(env, o.ex); err != nil {
@@ -430,7 +491,7 @@ func (a *accum) sortItems() {
 	order := a.spec.order
 	slices.SortStableFunc(a.items, func(x, y aggItem) int {
 		for i, o := range order {
-			if c := keyCmp(x.keys[i], y.keys[i], o.desc, o.nulls); c != 0 {
+			if c := keyCmp(x.sortKey(i), y.sortKey(i), o.desc, o.nulls); c != 0 {
 				return c
 			}
 		}
@@ -540,6 +601,14 @@ func (a *accum) value() any {
 	case AggStringAgg:
 		// Over zero non-NULL inputs the result is NULL, not ''. Each
 		// value after the first is preceded by its own row's delimiter.
+		if a.streams() {
+			// Built as the values arrived (see accum.text). count, not
+			// the text's length, tells zero inputs from one '' input.
+			if a.count == 0 {
+				return nil
+			}
+			return a.text.String()
+		}
 		if len(a.items) == 0 {
 			return nil
 		}
@@ -1600,10 +1669,10 @@ func (q *aggQuery) newGroup(keyVals []any) *group {
 // so every step is an input row of its own, and the aggregates see the
 // joined row once per step.
 func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*group, error) {
-	groups := map[string]*group{}
 	if len(q.keys) == 0 {
-		groups[""] = q.newGroup(nil)
+		return aggScanOneGroup(tx, fp, q, env)
 	}
+	gr := newGrouper(q)
 	// The key expressions as evaluated: the calls of a GROUP BY set
 	// function rewritten out into keySet's placeholders. q.keys keep
 	// the expressions as written, which the group phase matches select
@@ -1623,7 +1692,9 @@ func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*gro
 	// add groups one input row (a joined row, or one step of its
 	// expansion) and feeds it to the group's accumulators.
 	add := func(vals []any) bool {
-		keyVals := make([]any, len(q.keys))
+		// The key values go into the grouper's scratch slice, which is
+		// copied only when the row opens a new group (NP-42).
+		keyVals := gr.keyVals
 		for i, k := range q.keys[:q.grouping] {
 			if k.ord >= 0 {
 				keyVals[i] = vals[k.ord]
@@ -1633,26 +1704,13 @@ func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*gro
 				return false
 			}
 		}
-		// The order-preserving tuple encoding makes group values a
-		// map key (NULLs group together) whose byte order is the
-		// groups' semantic order. Only the keys the query wrote form
-		// it; the dependent keys past q.grouping are fixed by them.
-		kb, err := hashKey(keyVals[:q.grouping]...)
+		g, isNew, err := gr.find(vals)
 		if err != nil {
-			scanErr = serr.Wrap(err, "op", "encode group key")
+			scanErr = err
 			return false
 		}
-		g, ok := groups[string(kb)]
-		if !ok {
-			// A dependent key (N-106) is a plain column of a table whose
-			// primary key is grouped, so the group's first row holds the
-			// value every later row shares.
-			for i := q.grouping; i < len(q.keys); i++ {
-				keyVals[i] = vals[q.keys[i].ord]
-			}
-			g = q.newGroup(keyVals)
-			groups[string(kb)] = g
-			if scanErr = budget.check(len(groups)); scanErr != nil {
+		if isNew {
+			if scanErr = budget.check(gr.n); scanErr != nil {
 				return false
 			}
 		}
@@ -1695,16 +1753,257 @@ func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*gro
 	// both get it; neither evaluates the scan's own expressions again.
 	env.row = nil
 	env.gkeys = q.colKeys()
-	keys := make([]string, 0, len(groups))
-	for k := range groups {
-		keys = append(keys, k)
+	return gr.sorted(), nil
+}
+
+// aggScanOneGroup is aggScanGroups for a query without GROUP BY: the
+// whole input is one group, present even over zero rows. Every row
+// feeds the same accumulators, so there is no key to build and no map
+// to look one up in: the generic path encoded an empty key and looked
+// it up once per row (NP-42).
+func aggScanOneGroup(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*group, error) {
+	g := q.newGroup(nil)
+	var scanErr error
+	// The joined rows are lent, as in aggScanGroups: the accumulators
+	// read each one and keep only values read out of it.
+	err := runJoinLent(tx, fp, env, func(vals []any) bool {
+		env.row = vals
+		for i := range g.accs {
+			if scanErr = g.accs[i].add(env, vals); scanErr != nil {
+				return false
+			}
+		}
+		return true
+	})
+	if err != nil {
+		return nil, err
 	}
-	slices.Sort(keys)
-	out := make([]*group, 0, len(groups))
-	for _, k := range keys {
-		out = append(out, groups[k])
+	if scanErr != nil {
+		return nil, scanErr
 	}
-	return out, nil
+	// The group phase reads no input row (see aggScanGroups); with no
+	// GROUP BY every column maps to no key, so a subquery's outer
+	// reference to one is the ungrouped-column error.
+	env.row = nil
+	env.gkeys = q.colKeys()
+	return []*group{g}, nil
+}
+
+// grouper finds each input row's group for aggScanGroups (NP-42).
+//
+// A group's identity is its key values' hashKey bytes: the
+// order-preserving tuple encoding under SQL equality, so NULLs group
+// together, 1 and 1.0 are one group, and the bytes' order is the
+// groups' order. Only the keys the query wrote (q.grouping) form it;
+// the dependent keys past them are fixed by them (N-106).
+//
+// Building the key used to cost each row a fresh key-value slice, the
+// encode buffer and its growth (hashKey). The grouper keeps one
+// scratch slice (keyVals, which the caller fills) and one scratch
+// buffer (kb), looks the group up with m[string(kb)] (which reads kb
+// in place, no allocation), and copies both only when the row opens a
+// new group. A row of an existing group costs no allocation.
+//
+// One written key — GROUP BY cust, GROUP BY status — is the common
+// shape, and there the key need not be encoded at all. The grouper
+// starts in groupFirst and lets the first non-NULL value pick a map
+// keyed by the value itself:
+//
+//	groupFirst ──int64──► groupInts  (map[int64]*group)
+//	     │     ──string─► groupStrs  (map[string]*group)
+//	     │                    │
+//	     └──any other type────┴──any other type──► groupGeneric (hashKey bytes)
+//
+// NULL's group is held aside (null) until the grouper goes generic.
+// The specialized modes are exact: hashKey leaves an int64 or a string
+// as it is, so distinct values are distinct groups either way, and
+// sorted() reproduces the byte order (NULL's tag sorts below int's and
+// string's; a string's escaped encoding sorts as its bytes do). A value
+// of any other type — a float or numeric, which hashKey may fold onto
+// an int; a jsonb document, which shares the string tag — moves every
+// group to the generic map first (toGeneric), so how values meet never
+// depends on which mode was running. The mode is chosen at run time,
+// not from the key's static type, for the same reason: a key
+// expression's values are whatever it yields.
+type grouper struct {
+	q       *aggQuery
+	keyVals []any // scratch: the current row's key values, filled by the caller
+	kb      []byte
+	n       int // distinct groups so far, for the row budget
+
+	mode   groupMode
+	groups map[string]*group // groupGeneric: hashKey bytes → group
+	ints   map[int64]*group  // groupInts
+	strs   map[string]*group // groupStrs
+	null   *group            // the NULL key's group, outside groupGeneric
+}
+
+// groupMode is how a grouper keys its groups; see grouper.
+type groupMode uint8
+
+const (
+	groupGeneric groupMode = iota // hashKey bytes: any number of keys, any types
+	groupFirst                    // one key, no non-NULL value yet
+	groupInts                     // one key, every value so far an int64 or NULL
+	groupStrs                     // one key, every value so far a string or NULL
+)
+
+// specializeGroups switches the one-key modes on. Tests turn it off to
+// check that the generic map groups and orders exactly as they do.
+var specializeGroups = true
+
+func newGrouper(q *aggQuery) *grouper {
+	gr := &grouper{q: q, keyVals: make([]any, len(q.keys))}
+	if q.grouping == 1 && specializeGroups {
+		gr.mode = groupFirst
+	} else {
+		gr.groups = map[string]*group{}
+	}
+	return gr
+}
+
+// find returns the group of the row whose key values are in
+// gr.keyVals, creating it (isNew) when this is its first row. vals is
+// the input row, read for the dependent keys of a new group.
+func (gr *grouper) find(vals []any) (g *group, isNew bool, err error) {
+	if gr.mode != groupGeneric {
+		switch v := gr.keyVals[0].(type) {
+		case nil:
+			if gr.null == nil {
+				gr.null = gr.open(vals)
+				return gr.null, true, nil
+			}
+			return gr.null, false, nil
+		case int64:
+			if gr.mode == groupFirst {
+				gr.mode, gr.ints = groupInts, map[int64]*group{}
+			}
+			if gr.mode == groupInts {
+				if g, ok := gr.ints[v]; ok {
+					return g, false, nil
+				}
+				g = gr.open(vals)
+				gr.ints[v] = g
+				return g, true, nil
+			}
+		case string:
+			if gr.mode == groupFirst {
+				gr.mode, gr.strs = groupStrs, map[string]*group{}
+			}
+			if gr.mode == groupStrs {
+				if g, ok := gr.strs[v]; ok {
+					return g, false, nil
+				}
+				// The map keeps v's string header: v is the row's own
+				// value, fresh per row (lent rows lend the slice, not the
+				// values in it), so keeping it copies no bytes.
+				g = gr.open(vals)
+				gr.strs[v] = g
+				return g, true, nil
+			}
+		}
+		gr.toGeneric() // a value this mode cannot key
+	}
+	gr.kb, err = appendHashKey(gr.kb[:0], gr.keyVals[:gr.q.grouping])
+	if err != nil {
+		return nil, false, serr.Wrap(err, "op", "encode group key")
+	}
+	if g, ok := gr.groups[string(gr.kb)]; ok {
+		return g, false, nil
+	}
+	g = gr.open(vals)
+	gr.groups[string(gr.kb)] = g
+	return g, true, nil
+}
+
+// toGeneric moves every group of a one-key mode into the generic map
+// under its hashKey bytes, as if the grouper had been generic from the
+// start: each group's key value is an int64, a string or NULL, which
+// hashKey encodes as is, so each lands under the key a generic run
+// would have given it, and the value that forced the switch then meets
+// them exactly as it would have there.
+func (gr *grouper) toGeneric() {
+	gr.groups = make(map[string]*group, gr.n)
+	file := func(g *group) {
+		kb, _ := appendHashKey(gr.kb[:0], g.keyVals[:1]) // nil, int64 and string always encode
+		gr.groups[string(kb)] = g
+		gr.kb = kb
+	}
+	if gr.null != nil {
+		file(gr.null)
+	}
+	for _, g := range gr.ints {
+		file(g)
+	}
+	for _, g := range gr.strs {
+		file(g)
+	}
+	gr.mode, gr.ints, gr.strs, gr.null = groupGeneric, nil, nil, nil
+}
+
+// open creates the group of the row in gr.keyVals. The group keeps a
+// copy of the key values: the scratch slice is refilled by the next
+// row. The caller files it.
+func (gr *grouper) open(vals []any) *group {
+	q := gr.q
+	kv := make([]any, len(q.keys))
+	copy(kv, gr.keyVals[:q.grouping])
+	// A dependent key (N-106) is a plain column of a table whose
+	// primary key is grouped, so the group's first row holds the value
+	// every later row shares.
+	for i := q.grouping; i < len(q.keys); i++ {
+		kv[i] = vals[q.keys[i].ord]
+	}
+	gr.n++
+	return q.newGroup(kv)
+}
+
+// sorted returns the groups in key-byte order: ascending group
+// columns, the order the group phase emits before any ORDER BY. The
+// one-key modes give the same order without encoding: NULL's group
+// first (its tag sorts lowest), then the values ascending — numerically
+// for ints, bytewise for strings, as their encodings sort.
+//
+// Key-byte order is not quite ascending for floats and numerics:
+// integral values fold to int keys (hashKey), whose tag sorts below
+// the float and numeric tags, so GROUP BY over 1.5, 2, 3 emits 2, 3,
+// 1.5. That predates NP-42; SQL leaves the order of a GROUP BY without
+// ORDER BY unspecified, and TestNP42GroupByAndJoinSQL pins it.
+func (gr *grouper) sorted() []*group {
+	out := make([]*group, 0, gr.n)
+	if gr.null != nil {
+		out = append(out, gr.null)
+	}
+	switch gr.mode {
+	case groupInts:
+		keys := make([]int64, 0, len(gr.ints))
+		for k := range gr.ints {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			out = append(out, gr.ints[k])
+		}
+	case groupStrs:
+		keys := make([]string, 0, len(gr.strs))
+		for k := range gr.strs {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			out = append(out, gr.strs[k])
+		}
+	case groupGeneric:
+		keys := make([]string, 0, len(gr.groups))
+		for k := range gr.groups {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			out = append(out, gr.groups[k])
+		}
+	}
+	return out
 }
 
 // colKeys maps each ordinal of the FROM scope to the GROUP BY key that

@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-123
+**Next ID:** N-124
 
 ## Open
 
@@ -146,6 +146,23 @@ and N-049 are closed.
   pairs for one column the last decides), and under concurrent writes a
   NextVal from a reserved range can succeed after Close (as NextSeq
   already did). Raised N-121, N-122. Next is Phase 6 (NP-42..47).
+  *NP-42 done 2026-12-14 (`2026-1214-1504-neon-np42-hash-keys`)*: hash
+  keys are built without allocating (`appendHashKey`, `appendJoinKey`
+  through the new `tuple.AppendFloat`) for hash joins, GROUP BY,
+  count(DISTINCT), DISTINCT, set operations and the IN probes; the build
+  table files rows by bucket index; GROUP BY without a GROUP BY clause
+  skips the map; one-key GROUP BYs key by the int64 or string itself and
+  one-column int joins by the int64, both falling back to the generic
+  keys on any other value; string_agg without ORDER BY streams into a
+  builder and one ORDER BY key is kept inline. Measured against
+  `6920170`: HashJoin -30% time / -66% allocs, CatalogAttributes200
+  -55% / 5,026 -> 223, GroupBy100k -24% / -55%, InSubquery -21% / -50%,
+  StringAgg100k -18% / -43%, a running window string_agg over 2k rows
+  -93%; the sql suite -24.9% time, -39.7% allocs. DLCatalogColumns200
+  reads +0.8..1.2% with nothing per row changed (layout). PG17 difftest
+  (new `9o_hash_keys.sql`) and a 41-check wire check equal. The next
+  release notes must list `tuple.AppendFloat`. Raised N-123. Next is
+  NP-43.
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
   **A subquery's name errors only surface when a row is evaluated.**
@@ -270,6 +287,21 @@ and N-049 are closed.
   about 4,000 ADD/DROP COLUMN cycles, and row decoding then costs
   O(columns) per value. A sparse fallback (a map, or a cap relative to
   the column count) would fix it. Nobody has hit it.
+
+- **N-123** · raised `2026-1214-1504-neon-np42-hash-keys` · value low
+  **Every matching join combination is a fresh slice, even for a
+  consumer that only reads it.** `stepNext` copies the outer row and
+  the inner row into a new `[]any` for each match past the first table.
+  NP-39 made a scan's own rows lent, but a combined row is always
+  fresh, so `runJoinLent`'s consumers (aggregates, subqueries) pay one
+  allocation per match. After NP-42 that is 100k of `DLHashJoin`'s
+  227.4k allocations and most of its 16.9 MiB, and the same in
+  `DLIndexNLJoin`. A per-step scratch slice, flagged lent like a scan
+  row (rec copies it at the yield for a consumer that keeps rows), would
+  remove it. Check that nothing below a step keeps `partial`: a later
+  step's combination copies it, `rowPlan` reads values out of it, LEFT
+  JOIN null-extension copies it, and a lateral function reads it while
+  it runs.
 
 ## Validate
 

@@ -2,12 +2,10 @@ package sql
 
 import (
 	"context"
-	"math"
 	"slices"
 	"strings"
 
 	"github.com/rohanthewiz/bytdb"
-	"github.com/rohanthewiz/bytdb/tuple"
 	"github.com/rohanthewiz/serr"
 )
 
@@ -357,6 +355,11 @@ type joinStep struct {
 	colSel   *Select
 	cols     []bool
 	colsDone bool
+	// hashInts keys the hash table by int64 (joinTable's int-key mode):
+	// one key column, stored as int64 on both sides (intHashKeys). It
+	// sits beside colsDone, in that bool's padding, so joinStep (copied
+	// into every fromPlan) stays the size it was before NP-42.
+	hashInts bool
 
 	// probes are IN-list conjuncts on this table's columns (col IN
 	// (constants), col = ANY(array)). They are Conds, so they cannot join
@@ -483,6 +486,7 @@ func prepareFrom(lk tableLookup, items []FromItem, where BoolExpr) (*fromPlan, e
 		// never be built into a hash table once (N-083).
 		if k > 0 && !(st.fn != nil && st.fn.lateral) {
 			step.hashEq = chooseHashJoin(sc, &step)
+			step.hashInts = intHashKeys(sc, &step)
 		}
 		fp.steps = append(fp.steps, step)
 	}
@@ -561,41 +565,193 @@ func hashCompatible(a, b bytdb.ColType) bool {
 // unencodable. Integers normalize to float64 so cross-numeric
 // equality (1 = 1.0) lands in the same bucket; the loss above 2^53
 // only ever merges buckets, and every bucket row is re-verified by
-// the full ON/WHERE evaluation.
+// the full ON/WHERE evaluation. Numerics fold onto the same float line
+// (see appendJoinKey).
+//
+// The join itself builds keys with appendJoinKeys in a table's scratch
+// buffer (joinTable); this is the same key as a string, which the
+// cross-type tests (TestNP22CrossTypeNumericKeys) compare directly.
 func hashJoinKey(vals []any, ord func(hashEqKey) int, keys []hashEqKey) (string, bool) {
-	ks := make([]any, len(keys))
-	for i, k := range keys {
-		v := vals[ord(k)]
-		if v == nil {
+	var kb []byte
+	for _, k := range keys {
+		var ok bool
+		if kb, ok = appendJoinKey(kb, vals[ord(k)]); !ok {
 			return "", false
 		}
-		switch n := v.(type) {
-		case int64:
-			v = float64(n)
-		case float64:
-			if math.IsNaN(n) {
-				v = nanKey // NaN = NaN in SQL ordering semantics (cmpFloat)
-			}
-		case bytdb.Decimal:
-			// Numerics fold onto the same float64 line (NaN onto nanKey),
-			// so 1.5::numeric meets 1.5::float8 and 1 meets 1.0. Typing
-			// casts CASE/COALESCE branches to one type (NP-17/NP-22), so
-			// mixed runtime types under one column are not expected —
-			// this keeps a slip from turning into silently missed matches.
-			// Rounding only merges buckets; ON/WHERE re-verifies each row.
-			if n.IsNaN() {
-				v = nanKey
-			} else {
-				v = n.Float64()
-			}
-		}
-		ks[i] = v
-	}
-	kb, err := tuple.Encode(ks...)
-	if err != nil {
-		return "", false
 	}
 	return string(kb), true
+}
+
+// appendJoinKeys appends the hash-join key of one row to dst: the
+// inner (build) side's columns when inner, else the outer (probe)
+// side's. ok is false when the row cannot join (a NULL or unencodable
+// key value). hashJoinKey's bytes, without the per-row key slice, boxed
+// float64s, encode buffer and string the old builder cost (NP-42).
+func appendJoinKeys(dst []byte, vals []any, keys []hashEqKey, inner bool) (_ []byte, ok bool) {
+	for _, k := range keys {
+		ord := k.srcOrd
+		if inner {
+			ord = k.innerOrd
+		}
+		if dst, ok = appendJoinKey(dst, vals[ord]); !ok {
+			return dst, false
+		}
+	}
+	return dst, true
+}
+
+// joinTable is one hash-join step's build side: the inner rows that can
+// join, grouped by key (NP-42).
+//
+//	idx:     key bytes ──► i        (one string per distinct key)
+//	ints:    int64     ──► i        (int-key mode, see below)
+//	buckets: [i] ──► rows with that key, in build-scan order
+//
+// The maps hold bucket indexes rather than the buckets themselves so
+// that a row for a key already present is filed with a lookup and an
+// append, no map assignment. Assigning m[string(kb)] converts kb to a
+// string, which allocates, on every call; looking up m[string(kb)] does
+// not (the compiler reads the bytes in place). A map of buckets paid
+// that conversion once per build row, the map of indexes pays it once
+// per distinct key, the one time the key must be kept. Keys are built
+// in the table's own scratch buffer (kb), so neither side allocates per
+// row for its key.
+//
+// Int-key mode: a join on one column whose two sides are both stored as
+// int64 (int, date, timestamp, money; see intHashKeys) — the integer
+// foreign-key join, the catalog's oid joins — keys its buckets by the
+// int64 itself, with no encoding and an integer map. On the float line
+// two int64s share a key only when they round to one float64 (above
+// 2^53), and ON re-verifies such pairs as integers, which tells them
+// apart; so keying by the exact int64 yields the same matches. The mode
+// is a plan-time choice from static types, so it is guarded at run
+// time: a value of any other type on either side (a virtual table's
+// column slipping to a float) moves the table to the float line first
+// (toGeneric), and the join goes on exactly as the generic table would.
+type joinTable struct {
+	keys    []hashEqKey
+	kb      []byte
+	idx     map[string]int // generic mode: appendJoinKeys bytes → bucket
+	ints    map[int64]int  // int-key mode: the key column's int64 → bucket; nil once generic
+	buckets [][][]any
+}
+
+func newJoinTable(keys []hashEqKey, ints bool) *joinTable {
+	if ints && len(keys) == 1 && specializeJoins {
+		return &joinTable{keys: keys, ints: map[int64]int{}}
+	}
+	return &joinTable{keys: keys, idx: map[string]int{}}
+}
+
+// specializeJoins switches the int-key mode on. Tests turn it off to
+// check that the generic table joins exactly as it does.
+var specializeJoins = true
+
+// add files one build row under its key; a row that cannot join (a NULL
+// key value) is dropped. A lent row (the build scan's reused slice) is
+// copied as it goes in, and only then.
+func (t *joinTable) add(row []any, lent bool) {
+	if t.ints != nil {
+		switch v := row[t.keys[0].innerOrd].(type) {
+		case nil:
+			return // NULL never joins
+		case int64:
+			if lent {
+				row = slices.Clone(row)
+			}
+			if i, ok := t.ints[v]; ok {
+				t.buckets[i] = append(t.buckets[i], row)
+				return
+			}
+			t.ints[v] = len(t.buckets)
+			t.buckets = append(t.buckets, [][]any{row})
+			return
+		}
+		t.toGeneric()
+	}
+	var ok bool
+	if t.kb, ok = appendJoinKeys(t.kb[:0], row, t.keys, true); !ok {
+		return
+	}
+	if lent {
+		row = slices.Clone(row)
+	}
+	if i, ok := t.idx[string(t.kb)]; ok {
+		t.buckets[i] = append(t.buckets[i], row)
+		return
+	}
+	t.idx[string(t.kb)] = len(t.buckets)
+	t.buckets = append(t.buckets, [][]any{row})
+}
+
+// rows returns the bucket an outer (probe) row's key selects: nil when
+// no build row has that key, or the row cannot join.
+func (t *joinTable) rows(row []any) [][]any {
+	if t.ints != nil {
+		switch v := row[t.keys[0].srcOrd].(type) {
+		case nil:
+			return nil
+		case int64:
+			if i, ok := t.ints[v]; ok {
+				return t.buckets[i]
+			}
+			return nil
+		}
+		t.toGeneric()
+	}
+	var ok bool
+	if t.kb, ok = appendJoinKeys(t.kb[:0], row, t.keys, false); !ok {
+		return nil
+	}
+	if i, ok := t.idx[string(t.kb)]; ok {
+		return t.buckets[i]
+	}
+	return nil
+}
+
+// toGeneric re-keys an int-key table onto the float line, as if it had
+// been built there. Buckets are walked in creation order (first
+// occurrence in the build scan), and two ints that round to one float64
+// merge, the later bucket's rows appended to the earlier's — the only
+// way the result can differ from a generic build is the order of rows
+// within such a merged bucket (generic keeps them interleaved in scan
+// order), which no ORDER BY-less join promises anyway.
+func (t *joinTable) toGeneric() {
+	keyOf := make([]int64, len(t.buckets))
+	for n, i := range t.ints {
+		keyOf[i] = n
+	}
+	t.idx = make(map[string]int, len(t.buckets))
+	for i, n := range keyOf {
+		t.kb = appendJoinInt(t.kb[:0], n)
+		if j, ok := t.idx[string(t.kb)]; ok {
+			t.buckets[j] = append(t.buckets[j], t.buckets[i]...)
+			t.buckets[i] = nil
+			continue
+		}
+		t.idx[string(t.kb)] = i
+	}
+	t.ints = nil
+}
+
+// intHashKeys reports whether a hash-join step can key its table by
+// int64 (joinTable's int-key mode): one key column, both of whose sides
+// are statically of a type stored as an int64.
+func intHashKeys(sc *scope, step *joinStep) bool {
+	if len(step.hashEq) != 1 {
+		return false
+	}
+	k := step.hashEq[0]
+	return int64Type(step.st.desc.Columns[k.innerOrd].Type) && int64Type(sc.column(k.srcOrd).Type)
+}
+
+// int64Type reports whether a column type's runtime value is an int64.
+func int64Type(t bytdb.ColType) bool {
+	switch t {
+	case bytdb.TInt, bytdb.TDate, bytdb.TTimestamp, bytdb.TMoney:
+		return true
+	}
+	return false
 }
 
 // runJoin nested-loops the FROM clause within tx's snapshot, yielding
@@ -708,9 +864,9 @@ type joinRun struct {
 	// until a step first scans.
 	scratch [][]any
 
-	// hashes are the hash-join steps' build tables, keyed by
-	// hashJoinKey, built lazily the first time each step runs.
-	hashes []map[string][][]any
+	// hashes are the hash-join steps' build tables (see joinTable),
+	// built lazily the first time each step runs.
+	hashes []*joinTable
 
 	// vrows are the virtual-table steps' rows that pass the step's
 	// static conjuncts, filtered lazily the first time each step runs
@@ -1077,24 +1233,17 @@ func (j *joinRun) stepNext(k int, partial, rowVals []any, rowLent bool, matched 
 func (j *joinRun) hashStep(k int, partial []any) {
 	step := &j.fp.steps[k]
 	if j.hashes == nil {
-		j.hashes = make([]map[string][][]any, len(j.fp.steps))
+		j.hashes = make([]*joinTable, len(j.fp.steps))
 	}
 	ht := j.hashes[k]
 	if ht == nil {
-		ht = map[string][][]any{}
+		ht = newJoinTable(step.hashEq, step.hashInts)
 		// add files one inner row under its key. A lent row (the build
 		// scan's reused slice) is copied as it goes in, and only then:
 		// a row with a NULL key never joins and is never held, so it
 		// costs no copy. A virtual table's rows are held as they are —
 		// shared and read-only, like everything else that reads them.
-		add := func(rowVals []any, lent bool) {
-			if key, ok := hashJoinKey(rowVals, func(h hashEqKey) int { return h.innerOrd }, step.hashEq); ok {
-				if lent {
-					rowVals = slices.Clone(rowVals)
-				}
-				ht[key] = append(ht[key], rowVals)
-			}
-		}
+		add := func(rowVals []any, lent bool) { ht.add(rowVals, lent) }
 		if step.st.rows != nil {
 			rows, ok := j.virtualRows(k)
 			if !ok {
@@ -1149,12 +1298,10 @@ func (j *joinRun) hashStep(k int, partial []any) {
 	}
 
 	matched := false
-	if key, ok := hashJoinKey(partial, func(h hashEqKey) int { return h.srcOrd }, step.hashEq); ok {
-		// Bucket rows are shared by every probe, so they are lent.
-		for _, rowVals := range ht[key] {
-			if !j.stepNext(k, partial, rowVals, true, &matched) {
-				break
-			}
+	// Bucket rows are shared by every probe, so they are lent.
+	for _, rowVals := range ht.rows(partial) {
+		if !j.stepNext(k, partial, rowVals, true, &matched) {
+			break
 		}
 	}
 	if j.stop || j.err != nil {

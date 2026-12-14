@@ -45,8 +45,20 @@ import (
 // are numbers never holds bytes, so it cannot collide.
 var nanKey = []byte("\xff\xffNaN")
 
+// Boxed key forms, built once. appendHashKey and appendJoinKey hand
+// these to tuple.Append instead of boxing nanKey or an infinity per
+// call: tuple.Append's variadic slice stays on the stack, but a value
+// boxed just for the call escapes with its content (NP-42).
+var (
+	nanKeyAny any = nanKey
+	posInfAny any = math.Inf(1)
+	negInfAny any = math.Inf(-1)
+)
+
 // hashNorm is one value's canonical key form, and whether that differs
-// from v.
+// from v. It is the reference definition of the form, in boxed values;
+// appendHashKey writes the same bytes without boxing anything, and
+// TestNP42HashKeyMatchesNorm holds the two to each other.
 //
 // A value that needs no change comes back as v itself with changed
 // false, not as the unwrapped d or f: converting those back to any
@@ -82,20 +94,106 @@ func hashNorm(v any) (norm any, changed bool) {
 	return v, false
 }
 
-// hashKey encodes vals as one map key under SQL equality. vals is
-// often the caller's row or key slice, so it is never written: the
-// first value that changes under hashNorm switches to a copy.
+// hashKey encodes vals as one map key under SQL equality, in a fresh
+// slice. A caller that builds one key per row should use appendHashKey
+// with a reused buffer instead.
 func hashKey(vals ...any) ([]byte, error) {
-	norm := vals
-	for i, v := range vals {
-		nv, changed := hashNorm(v)
-		if !changed {
-			continue
+	return appendHashKey(nil, vals)
+}
+
+// appendHashKey appends vals' key under SQL equality (hashKey's form,
+// byte for byte) to dst. vals is never written.
+//
+// hashKey used to normalize into a copy of vals and encode that with
+// tuple.Encode: a fresh key slice per call, a copy of vals whenever a
+// value changed, and a boxed int64 for every folded float or numeric —
+// up to three allocations per row on GROUP BY, DISTINCT and the IN
+// probes. Each value is now appended by type: the folds go through the
+// typed tuple.AppendInt, the special values through the pre-boxed
+// nanKeyAny/posInfAny/negInfAny, and every value that keeps its form is
+// passed to tuple.Append as the interface it already is, which boxes
+// nothing. With a dst that has room, a key costs no allocation at all
+// (NP-42).
+func appendHashKey(dst []byte, vals []any) ([]byte, error) {
+	for _, v := range vals {
+		var err error
+		if dst, err = appendHashKey1(dst, v); err != nil {
+			return nil, err
 		}
-		if &norm[0] == &vals[0] {
-			norm = append([]any(nil), vals...) // copy before the first change
-		}
-		norm[i] = nv
 	}
-	return tuple.Encode(norm...)
+	return dst, nil
+}
+
+// appendHashKey1 is appendHashKey for one value: hashNorm's mapping,
+// written without boxing.
+func appendHashKey1(dst []byte, v any) ([]byte, error) {
+	switch x := v.(type) {
+	case float64:
+		switch {
+		case math.IsNaN(x):
+			return tuple.Append(dst, nanKeyAny)
+		case x == math.Trunc(x) && x >= -(1<<63) && x < 1<<63:
+			return tuple.AppendInt(dst, int64(x)), nil
+		}
+	case bytdb.Decimal:
+		if !x.IsFinite() {
+			switch {
+			case x.IsNaN():
+				return tuple.Append(dst, nanKeyAny)
+			case x.IsInf(1):
+				return tuple.Append(dst, posInfAny)
+			}
+			return tuple.Append(dst, negInfAny)
+		}
+		if x.IsInteger() {
+			if n, ok := x.Int64(); ok {
+				return tuple.AppendInt(dst, n), nil
+			}
+		}
+	}
+	return tuple.Append(dst, v) // unchanged under hashNorm
+}
+
+// appendJoinInt is appendJoinKey for an int64: its float64 on the float
+// line. joinTable.toGeneric re-keys int buckets with it.
+func appendJoinInt(dst []byte, n int64) []byte {
+	return tuple.AppendFloat(dst, float64(n))
+}
+
+// appendJoinKey appends one hash-join key value (see hashJoinKey) to
+// dst; ok is false for NULL, which never joins. Every number goes on
+// the float line, so 1 = 1.0 and 1.5::numeric = 1.5::float8 meet in one
+// bucket: an int64 as float64(n), a numeric as its Float64, any NaN as
+// nanKey. Rounding (an int64 above 2^53, a long numeric) only merges
+// buckets; ON/WHERE re-verify every bucket row. Other values are
+// encoded as they are. Nothing is boxed, so a dst with room makes the
+// key allocation-free (NP-42).
+func appendJoinKey(dst []byte, v any) (_ []byte, ok bool) {
+	switch n := v.(type) {
+	case nil:
+		return dst, false
+	case int64:
+		return appendJoinInt(dst, n), true
+	case float64:
+		if math.IsNaN(n) {
+			break // NaN = NaN in SQL ordering semantics (cmpFloat): one bucket
+		}
+		return tuple.AppendFloat(dst, n), true
+	case bytdb.Decimal:
+		// Typing casts CASE/COALESCE branches to one type (NP-17/NP-22),
+		// so mixed runtime types under one column are not expected —
+		// this keeps a slip from turning into silently missed matches.
+		if n.IsNaN() {
+			break
+		}
+		return tuple.AppendFloat(dst, n.Float64()), true
+	default:
+		kb, err := tuple.Append(dst, v)
+		if err != nil {
+			return dst, false // unencodable: no bucket, as before
+		}
+		return kb, true
+	}
+	kb, _ := tuple.Append(dst, nanKeyAny) // a []byte always encodes
+	return kb, true
 }

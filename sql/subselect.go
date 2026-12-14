@@ -400,7 +400,10 @@ func inSubquerySet(env *exEnv, sel *Select, x any) (result any, handled bool, er
 	if classOf(x) != set.class && len(set.keys) > 0 {
 		return nil, false, nil // needs coercion: let the loop decide
 	}
-	k, err := hashKey(x)
+	// Built in a stack buffer and read in place by the lookup: the probe
+	// runs once per outer row and keeps nothing (NP-42).
+	var buf [64]byte
+	k, err := appendHashKey1(buf[:0], x)
 	if err != nil {
 		return nil, false, nil
 	}
@@ -415,6 +418,7 @@ func inSubquerySet(env *exEnv, sel *Select, x any) (result any, handled bool, er
 
 func buildSubSet(vals []any) *subSet {
 	set := &subSet{keys: make(map[string]struct{}, len(vals)), usable: true}
+	var buf []byte
 	for _, v := range vals {
 		if v == nil {
 			set.hasNull = true
@@ -426,11 +430,14 @@ func buildSubSet(vals []any) *subSet {
 			return set
 		}
 		set.class = c
-		k, err := hashKey(v)
+		// Each value's key is built in buf, reused; the map keeps its
+		// own copy (NP-42).
+		k, err := appendHashKey1(buf[:0], v)
 		if err != nil {
 			set.usable = false
 			return set
 		}
+		buf = k
 		set.keys[string(k)] = struct{}{}
 	}
 	return set

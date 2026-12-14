@@ -1150,3 +1150,35 @@ func TestNP40AppendString(t *testing.T) {
 		t.Errorf("AppendString into a buffer with room: %v allocations, want 0", a)
 	}
 }
+
+// TestNP42AppendFloat: AppendFloat writes exactly what Append writes for
+// a float64 key (−0 collapsed, every NaN canonical), onto any existing
+// buffer, without allocating when the buffer has room. Hash-join keys
+// rely on both: a probe key must equal the build key Append would have
+// produced, and the probe runs once per outer row.
+func TestNP42AppendFloat(t *testing.T) {
+	prefix := AppendInt(nil, 7)
+	negNaN := math.Float64frombits(math.Float64bits(math.NaN()) | 1<<63)
+	for _, f := range []float64{0, math.Copysign(0, -1), 1, -1, 1.5, -2.25, 1e300, -1e-300,
+		math.MaxFloat64, math.SmallestNonzeroFloat64, math.Inf(1), math.Inf(-1), math.NaN(), negNaN, 1 << 53, -(1 << 63)} {
+		want, err := Append(bytes.Clone(prefix), f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := AppendFloat(bytes.Clone(prefix), f); !bytes.Equal(got, want) {
+			t.Errorf("AppendFloat(%v) = %x, want %x", f, got, want)
+		}
+	}
+	// -0 and 0 are one key; so are two differently signed NaNs.
+	if !bytes.Equal(AppendFloat(nil, math.Copysign(0, -1)), AppendFloat(nil, 0)) {
+		t.Error("AppendFloat(-0) differs from AppendFloat(0)")
+	}
+	if !bytes.Equal(AppendFloat(nil, negNaN), AppendFloat(nil, math.NaN())) {
+		t.Error("AppendFloat(-NaN) differs from AppendFloat(NaN)")
+	}
+	buf := make([]byte, 0, 64)
+	f := 2.5
+	if a := testing.AllocsPerRun(100, func() { buf = AppendFloat(buf[:0], f) }); a != 0 {
+		t.Errorf("AppendFloat into a buffer with room: %v allocations, want 0", a)
+	}
+}

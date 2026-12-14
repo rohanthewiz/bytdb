@@ -328,7 +328,10 @@ func inListSet(env *exEnv, n *ExIn, x any) (result any, handled bool) {
 	if classOf(x) != set.class && len(set.keys) > 0 {
 		return nil, false
 	}
-	k, err := hashKey(x)
+	// Built in a stack buffer and read in place by the lookup: the probe
+	// runs once per row and keeps nothing (NP-42).
+	var buf [64]byte
+	k, err := appendHashKey1(buf[:0], x)
 	if err != nil {
 		return nil, false
 	}

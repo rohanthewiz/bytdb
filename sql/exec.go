@@ -2324,11 +2324,15 @@ func sortLimitRows(rows [][]any, keys []sortKey, offset, limit int64) [][]any {
 func intersectExcept(ctx context.Context, left, right [][]any, intersect, all bool) ([][]any, error) {
 	polls := 0
 	counts := make(map[string]int, len(right))
+	// Every row's key is built in kb, reused (NP-42); a map lookup reads
+	// it in place, and only an insertion or a kept key copies it.
+	var kb []byte
 	for _, r := range right {
 		if err := pollCancel(ctx, &polls); err != nil {
 			return nil, err
 		}
-		k, err := hashKey(r...)
+		k, err := appendHashKey(kb[:0], r)
+		kb = k
 		if err != nil {
 			return nil, serr.Wrap(err, "op", "encode row for set operation")
 		}
@@ -2340,8 +2344,8 @@ func intersectExcept(ctx context.Context, left, right [][]any, intersect, all bo
 		if err := pollCancel(ctx, &polls); err != nil {
 			return nil, err
 		}
-		kb, err := hashKey(r...)
-		if err != nil {
+		var err error
+		if kb, err = appendHashKey(kb[:0], r); err != nil {
 			return nil, serr.Wrap(err, "op", "encode row for set operation")
 		}
 		k := string(kb)
@@ -2375,12 +2379,13 @@ func dedupRows(ctx context.Context, rows [][]any) ([][]any, error) {
 	polls := 0
 	seen := make(map[string]bool, len(rows))
 	out := rows[:0]
+	var kb []byte // every row's key, reused (NP-42); only a new key is copied, into seen
 	for _, r := range rows {
 		if err := pollCancel(ctx, &polls); err != nil {
 			return nil, err
 		}
-		kb, err := hashKey(r...)
-		if err != nil {
+		var err error
+		if kb, err = appendHashKey(kb[:0], r); err != nil {
 			return nil, serr.Wrap(err, "op", "encode row for dedup")
 		}
 		if seen[string(kb)] {
@@ -2765,15 +2770,17 @@ func (d *DB) targetJoinRows(tx *bytdb.Txn, table, alias string, desc *bytdb.Tabl
 	seen := map[string]bool{}
 	pk := make([]any, len(desc.PKCols))
 	var cbErr error
+	var kb []byte // every row's key, reused (NP-42); only a new key is copied, into seen
 	err = runJoin(tx, fp, env, func(vals []any) bool {
 		for i, ord := range desc.PKCols {
 			pk[i] = vals[ord]
 		}
-		k, kerr := hashKey(pk...)
+		k, kerr := appendHashKey(kb[:0], pk)
 		if kerr != nil {
 			cbErr = kerr
 			return false
 		}
+		kb = k
 		if seen[string(k)] {
 			return true // already matched: the first match decides
 		}

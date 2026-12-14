@@ -2351,6 +2351,7 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 		var vals []any
 		var evalErr error
 		budget := env.d.budget()
+		var kb []byte // every row's key, reused (NP-42); only a new key is copied, into seen
 		if !empty {
 			err = runJoinLent(env.tx, fp, sub, func(rowVals []any) bool {
 				rowEnv := *sub
@@ -2359,8 +2360,8 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 				if v, evalErr = evalEx(&rowEnv, itemEx); evalErr != nil {
 					return false
 				}
-				kb, e := hashKey(v)
-				if e != nil {
+				var e error
+				if kb, e = appendHashKey1(kb[:0], v); e != nil {
 					evalErr = serr.Wrap(e, "op", "encode row for dedup")
 					return false
 				}
@@ -2444,9 +2445,10 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 func dedupScalars(vals []any) ([]any, error) {
 	seen := make(map[string]bool, len(vals))
 	out := vals[:0]
+	var kb []byte // every value's key, reused (NP-42); only a new key is copied, into seen
 	for _, v := range vals {
-		kb, err := hashKey(v)
-		if err != nil {
+		var err error
+		if kb, err = appendHashKey1(kb[:0], v); err != nil {
 			return nil, serr.Wrap(err, "op", "encode value for dedup")
 		}
 		if seen[string(kb)] {
