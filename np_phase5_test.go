@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rohanthewiz/bytdb/decimal"
 	"github.com/rohanthewiz/bytdb/tuple"
 )
 
@@ -283,7 +284,10 @@ func TestNP37IndexEntryAllocs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	need := []bool{false, false, false, true} // a narrow read, as SQL passes
+	// A narrow read that keeps the key: the internal mask covers key
+	// columns too since NP-38, and this is the mask ScanWith builds for
+	// Cols {s} without MaskKey.
+	need := []bool{true, false, false, true}
 	// The row fetch and decode every index scan pays regardless.
 	base := testing.AllocsPerRun(100, func() {
 		rv, _ := tx.tx.Get(rk)
@@ -307,5 +311,228 @@ func TestNP37IndexEntryAllocs(t *testing.T) {
 		if got > base+1 {
 			t.Fatalf("%s: resolving an entry allocates %v times, the row alone %v; want at most one more", name, got, base)
 		}
+	}
+}
+
+// TestNP38CoerceKeepsCallerBox: a value that already has its column's
+// canonical Go type comes back from coerce as the very interface it
+// went in as — no allocation. Re-boxing the typed variable a type switch
+// extracted cost an allocation per int64 above 255, string, []byte,
+// Interval and Decimal on every key lookup and written column.
+func TestNP38CoerceKeepsCallerBox(t *testing.T) {
+	cases := []struct {
+		typ ColType
+		v   any
+	}{
+		{TBool, true},
+		{TInt, int64(100000)},
+		{TFloat, 2.5},
+		{TString, "some text"},
+		{TBytes, []byte("raw")},
+		{TTimestamp, int64(1_700_000_000_000_000)},
+		{TDate, int64(20000)},
+		{TUUID, make([]byte, 16)},
+		{TCIText, CIText("MiXeD")},
+		{TMoney, int64(12345)},
+		{TInterval, Interval{Months: 1, Days: 2, Micros: 3}},
+		{TNumeric, decimal.MustParse("12.50")},
+	}
+	for _, c := range cases {
+		got, err := coerce(c.v, c.typ)
+		if err != nil || !reflect.DeepEqual(got, c.v) {
+			t.Fatalf("coerce(%#v, %s) = %#v, %v", c.v, c.typ, got, err)
+		}
+		if n := testing.AllocsPerRun(50, func() { coerce(c.v, c.typ) }); n != 0 { //nolint:errcheck
+			t.Fatalf("coerce(%T, %s) allocated %v times per run", c.v, c.typ, n)
+		}
+	}
+	// A value that needs converting still converts.
+	if got, err := coerce(int32(7), TInt); err != nil || got != int64(7) {
+		t.Fatalf("coerce(int32(7), TInt) = %#v, %v", got, err)
+	}
+	if got, err := coerce(int64(3), TNumeric); err != nil || got.(Decimal).String() != "3" {
+		t.Fatalf("coerce(int64(3), TNumeric) = %#v, %v", got, err)
+	}
+}
+
+// TestNP38ScanWithKeyContract: ScanOptions.Cols still decodes the key
+// whatever the mask says, and ScanOptions.MaskKey is the opt-out that
+// lets a scan skip it — through a primary scan, an index scan, a
+// composite key whose first column is skipped (the walk must still
+// position the second), and a key-lossy numeric key (stored in the value
+// too, which must be skipped as well). The caller's mask is never
+// written.
+func TestNP38ScanWithKeyContract(t *testing.T) {
+	e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+	defer e.Close()
+	if _, err := e.CreateTable("t", []Column{{Name: "id", Type: TInt}, {Name: "a", Type: TInt}, {Name: "b", Type: TString}}, "id"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.CreateTable("c", []Column{{Name: "k1", Type: TString}, {Name: "k2", Type: TInt}, {Name: "a", Type: TInt}}, "k1", "k2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.CreateTable("n", []Column{{Name: "id", Type: TNumeric}, {Name: "a", Type: TInt}}, "id"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if err := e.Insert("t", int64(1000+i), int64(i), fmt.Sprint("b", i)); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Insert("c", fmt.Sprint("key-", i), int64(500+i), int64(i)); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Insert("n", fmt.Sprintf("%d.50", i), int64(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.CreateIndex("t", "t_a", false, "a"); err != nil {
+		t.Fatal(err)
+	}
+	scan := func(table string, o ScanOptions) []string {
+		t.Helper()
+		var out []string
+		err := e.ReadTxn(func(tx *Txn) error {
+			for row, err := range tx.ScanWith(table, o) {
+				if err != nil {
+					return err
+				}
+				out = append(out, fmt.Sprint(row.Vals))
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	only := []bool{false, true, false}
+	for _, index := range []string{"", "t_a"} {
+		got := strings.Join(scan("t", ScanOptions{Index: index, Cols: only}), " ")
+		if want := "[1000 0 <nil>] [1001 1 <nil>] [1002 2 <nil>]"; got != want {
+			t.Fatalf("index %q, Cols without MaskKey: %s, want %s", index, got, want)
+		}
+		got = strings.Join(scan("t", ScanOptions{Index: index, Cols: only, MaskKey: true}), " ")
+		if want := "[<nil> 0 <nil>] [<nil> 1 <nil>] [<nil> 2 <nil>]"; got != want {
+			t.Fatalf("index %q, Cols with MaskKey: %s, want %s", index, got, want)
+		}
+	}
+	if fmt.Sprint(only) != "[false true false]" {
+		t.Fatalf("ScanWith wrote the caller's mask: %v", only)
+	}
+	// MaskKey without Cols is a no-op: every column decodes.
+	if got := strings.Join(scan("t", ScanOptions{MaskKey: true}), " "); got != "[1000 0 b0] [1001 1 b1] [1002 2 b2]" {
+		t.Fatalf("MaskKey without Cols: %s", got)
+	}
+	got := strings.Join(scan("c", ScanOptions{Cols: []bool{false, true, false}, MaskKey: true}), " ")
+	if want := "[<nil> 500 <nil>] [<nil> 501 <nil>] [<nil> 502 <nil>]"; got != want {
+		t.Fatalf("composite key, second column only: %s, want %s", got, want)
+	}
+	got = strings.Join(scan("n", ScanOptions{Cols: []bool{false, true}, MaskKey: true}), " ")
+	if want := "[<nil> 0] [<nil> 1] [<nil> 2]"; got != want {
+		t.Fatalf("numeric key masked: %s, want %s", got, want)
+	}
+	got = strings.Join(scan("n", ScanOptions{Cols: []bool{false, true}}), " ")
+	if want := "[0.50 0] [1.50 1] [2.50 2]"; got != want {
+		t.Fatalf("numeric key kept (display scale from the value): %s, want %s", got, want)
+	}
+}
+
+// TestNP38DecodeRowAllocs pins decodeRowCols' per-row allocations: the
+// row slice plus one per decoded value that boxes, and nothing else —
+// no []byte(key) copy for a key over 32 bytes, no boxed column ID tag,
+// and, with the key masked, no decoded key.
+func TestNP38DecodeRowAllocs(t *testing.T) {
+	e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+	defer e.Close()
+	desc, err := e.CreateTable("t", []Column{{Name: "id", Type: TString}, {Name: "v", Type: TInt}, {Name: "w", Type: TInt}}, "id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	longKey := strings.Repeat("k", 40) // the row key is well over 32 bytes
+	row := []any{longKey, int64(100000), int64(200000)}
+	key, err := rowKeyFromRow(desc, row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	val, err := encodeRowValue(desc, row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		need []bool
+		want float64
+	}{
+		// A decoded string is two allocations (its bytes, then the
+		// interface box); each int above 255 is one.
+		{"every column", nil, 5},                              // slice, key string (2), two ints
+		{"key and v", []bool{true, true, false}, 4},           // slice, key string (2), v
+		{"v only, key masked", []bool{false, true, false}, 2}, // slice, v
+	} {
+		got, err := decodeRowCols(desc, key, val, c.need)
+		if err != nil || got.Vals[1] != int64(100000) {
+			t.Fatalf("%s: decoded %v, %v", c.name, got.Vals, err)
+		}
+		if n := testing.AllocsPerRun(100, func() { decodeRowCols(desc, key, val, c.need) }); n != c.want { //nolint:errcheck
+			t.Fatalf("%s: %v allocations per row, want %v", c.name, n, c.want)
+		}
+	}
+	// A column tag that is not an int is still refused.
+	bad, _ := tuple.AppendValue(nil, "not an id", int64(1))
+	if _, err := decodeRowCols(desc, key, bad, nil); err == nil || !strings.Contains(err.Error(), "not an int") {
+		t.Fatalf("decoding a value with a string column tag: %v", err)
+	}
+}
+
+// TestNP38KeyAndValueBuildAllocs: building a row key (from user values
+// or a full row) and a row value costs exactly the one allocation the
+// result needs. The key builders collected key values into an []any
+// first, and the value encoder grew its buffer from empty.
+func TestNP38KeyAndValueBuildAllocs(t *testing.T) {
+	e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+	defer e.Close()
+	desc, err := e.CreateTable("t", []Column{{Name: "id", Type: TInt}, {Name: "s", Type: TString}, {Name: "f", Type: TFloat}, {Name: "v", Type: TInt}}, "id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk := []any{int64(123456)}
+	row := []any{int64(123456), "a short text value", 2.75, int64(99999)}
+	for name, fn := range map[string]func(){
+		"fullPKKey":      func() { fullPKKey(desc, pk) },       //nolint:errcheck
+		"rowKeyFromRow":  func() { rowKeyFromRow(desc, row) },  //nolint:errcheck
+		"encodeRowValue": func() { encodeRowValue(desc, row) }, //nolint:errcheck
+	} {
+		if n := testing.AllocsPerRun(100, fn); n != 1 {
+			t.Errorf("%s: %v allocations, want 1", name, n)
+		}
+	}
+	// The builders agree with the reference encodings.
+	k1, err1 := fullPKKey(desc, pk)
+	k2, err2 := rowKeyFromRow(desc, row)
+	k3, err3 := rowKey(desc, pkValues(desc, row))
+	if err1 != nil || err2 != nil || err3 != nil || k1 != k3 || k2 != k3 {
+		t.Fatalf("keys disagree: %q %q %q (%v %v %v)", k1, k2, k3, err1, err2, err3)
+	}
+	v, err := encodeRowValue(desc, row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v) != cap(v) {
+		t.Fatalf("stored value carries slack: len %d cap %d", len(v), cap(v))
+	}
+	back, err := decodeRow(desc, k1, v)
+	if err != nil || !reflect.DeepEqual(back.Vals, row) {
+		t.Fatalf("round trip: %v, %v", back.Vals, err)
+	}
+	// An all-NULL value is still an empty, non-nil slice.
+	if v, err := encodeRowValue(desc, []any{int64(1), nil, nil, nil}); err != nil || v == nil || len(v) != 0 {
+		t.Fatalf("all-NULL value = %#v, %v", v, err)
+	}
+	// Errors keep their wording: a NULL key, a value of the wrong type.
+	if _, err := fullPKKey(desc, []any{nil}); err == nil || !strings.Contains(err.Error(), "may not be NULL") {
+		t.Fatalf("NULL key: %v", err)
+	}
+	if _, err := fullPKKey(desc, []any{"x"}); err == nil {
+		t.Fatal("string for an int key accepted")
 	}
 }

@@ -53,6 +53,24 @@ func TestColumnMasksDoNotChangeAnswers(t *testing.T) {
 		`select id from o where note = 'note 9' or status = 's0' order by id`,
 		`select id from o order by status desc, amount limit 5`,
 		`select max(note), min(doc::text) from o`,
+		// NP-38: none of these names the primary key, so the scans skip
+		// it (ScanOptions.MaskKey) — through the primary key, both
+		// indexes (one descending), joins on non-key columns, grouping,
+		// windows, subqueries and set operations.
+		`select cust, amount from o where cust = 3 order by amount`,
+		`select count(*) from o where cust = 2`,
+		`select status, amount from o where status > 's0' order by status desc, amount`,
+		`select amount from o where amount between 10 and 20 order by amount`,
+		`select note from o order by note limit 3`,
+		`select distinct cust from o order by 1`,
+		`select cust, max(amount), count(note) from o group by cust order by cust`,
+		`select amount, row_number() over (partition by cust order by amount) from o order by amount limit 6`,
+		`select o.amount, c.name from o join c on c.region = o.cust order by 1, 2`,
+		`select c.name from c left join o on o.cust = c.region and o.amount > 30 order by 1`,
+		`select (select max(amount) from o where o.cust = c.region) from c order by 1`,
+		`select cust from o where amount > 30 union all select region from c order by 1`,
+		`select doc->>'k' from o where cust = 1 order by 1`,
+		`select name, region from c order by name`,
 	}
 	run := func(masks bool) []string {
 		useColumnMasks = masks
@@ -82,5 +100,20 @@ func TestColumnMasksDoNotChangeAnswers(t *testing.T) {
 	fp.readColumnsOf(st.(*Select))
 	if need := fp.steps[0].needCols(); fmt.Sprint(need) != "[false false true false false false]" {
 		t.Fatalf("mask for sum(amount) = %v", need)
+	}
+	// A statement that names every column but the key still gets a mask
+	// (NP-38): skipping only the key is worth it now that the engine
+	// honors it. Before, the mask was dropped as skipping nothing.
+	fp, err = prepareFrom(d.lookup(d.e.TableShared), []FromItem{{Table: "c"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err = Parse(`select name, region from c`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp.readColumnsOf(st.(*Select))
+	if need := fp.steps[0].needCols(); fmt.Sprint(need) != "[false true true]" {
+		t.Fatalf("mask for name, region = %v", need)
 	}
 }

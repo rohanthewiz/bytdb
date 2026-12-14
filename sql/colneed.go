@@ -6,7 +6,17 @@ package sql
 // most of an aggregate scan's cost: SELECT count(*), sum(amount) FROM
 // orders built the status and note strings of 100k rows to throw them
 // away. A SELECT now tells the engine which columns it can ever look at
-// (bytdb.ScanOptions.Cols); the rest stay nil in the row.
+// (bytdb.ScanOptions.Cols); the rest stay nil in the row. That includes
+// primary-key columns (NP-38, ScanOptions.MaskKey): the count/sum above
+// also decoded, and boxed, the id of every row it never read.
+//
+// Masking the key is safe for the same reason masking any column is: a
+// SELECT reads row values only through the columns it names. The places
+// that look at a key without naming it — UPDATE/DELETE collecting the
+// keys of matched rows, FK and CHECK validation, upsert — never get a
+// mask (colSel is set only by the SELECT executors), and a scan's own
+// stop checks test the key columns its WHERE or ON pushed down, which
+// are named there.
 //
 // The set is deliberately an over-approximation: every column NAME the
 // statement mentions anywhere — select list, WHERE, ON, GROUP BY,
@@ -23,8 +33,6 @@ package sql
 // read whole rows as before.
 
 import (
-	"slices"
-
 	"github.com/rohanthewiz/bytdb"
 )
 
@@ -183,7 +191,9 @@ func (step *joinStep) needCols() []bool {
 	for i, c := range desc.Columns {
 		if ns.hasStored(c.Name) {
 			need[i] = true
-		} else if !isPKOrdinal(desc, i) {
+		} else {
+			// Key columns count too: scanPlanOne sets MaskKey, so an
+			// unnamed key column is skipped like any other (NP-38).
 			skips = true
 		}
 	}
@@ -192,12 +202,6 @@ func (step *joinStep) needCols() []bool {
 	}
 	step.cols = need
 	return need
-}
-
-// isPKOrdinal reports whether column ord is part of the primary key
-// (always decoded, whatever the mask says).
-func isPKOrdinal(desc *bytdb.TableDesc, ord int) bool {
-	return slices.Contains(desc.PKCols, ord)
 }
 
 // readColumnsOf marks every step of a SELECT's FROM plan with the

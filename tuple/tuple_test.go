@@ -2,6 +2,8 @@ package tuple
 
 import (
 	"bytes"
+	"encoding/binary"
+	"fmt"
 	"math"
 	"math/rand"
 	"reflect"
@@ -905,6 +907,221 @@ func TestSkipOneMatchesDecodeOne(t *testing.T) {
 			if _, err := SkipOne(in, desc); err == nil {
 				t.Fatalf("SkipOne(% x, desc=%v) accepted malformed input", in, desc)
 			}
+		}
+	}
+}
+
+// oldAppendCanonical is the encoder for the canonical element types as it
+// was before NP-38 — normalize's boxing detour, the float rules, and the
+// byte-at-a-time escaping, copied as they were — kept as the reference
+// the rewritten fast paths must match byte for byte. Persistent keys
+// depend on it: an index or primary key written by an earlier version
+// must be found by the same bytes now.
+func oldAppendCanonical(buf []byte, mask byte, v any, keepNegZero bool) []byte {
+	esc := func(buf []byte, s []byte) []byte {
+		for _, c := range s {
+			if c == escByte {
+				buf = append(buf, escByte^mask, escaped00^mask)
+			} else {
+				buf = append(buf, c^mask)
+			}
+		}
+		return append(buf, escByte^mask, terminator^mask)
+	}
+	u64 := func(buf []byte, u uint64) []byte {
+		if mask != 0 {
+			u = ^u
+		}
+		return binary.BigEndian.AppendUint64(buf, u)
+	}
+	if f, ok := v.(float64); ok {
+		switch {
+		case keepNegZero && f == 0:
+		case math.IsNaN(f):
+			f = math.Float64frombits(0x7FF8000000000000)
+		case f == 0:
+			f = 0.0
+		}
+		v = f
+	}
+	switch t := v.(type) {
+	case nil:
+		return append(buf, tagNull^mask)
+	case bool:
+		if t {
+			return append(buf, tagTrue^mask)
+		}
+		return append(buf, tagFalse^mask)
+	case int64:
+		return u64(append(buf, tagInt^mask), uint64(t)^(1<<63))
+	case float64:
+		bits := math.Float64bits(t)
+		if bits&(1<<63) != 0 {
+			bits = ^bits
+		} else {
+			bits |= 1 << 63
+		}
+		return u64(append(buf, tagFloat^mask), bits)
+	case []byte:
+		return esc(append(buf, tagBytes^mask), t)
+	case string:
+		return esc(append(buf, tagString^mask), []byte(t))
+	}
+	panic(fmt.Sprintf("oldAppendCanonical: %T", v))
+}
+
+// TestNP38AppendMatchesOldEncoding: the type-switch fast path in
+// appendVals, canonFloat, and the split escaping (fast copy, string
+// variant, generic slow loop) write exactly the bytes the old encoder
+// did, for every canonical type in all three modes (key, stored value,
+// descending key) — including -0, NaNs of any sign and payload, and
+// strings with escapes in every position.
+func TestNP38AppendMatchesOldEncoding(t *testing.T) {
+	rng := rand.New(rand.NewSource(38))
+	vals := []any{
+		nil, true, false,
+		int64(0), int64(255), int64(256), int64(-1), int64(math.MaxInt64), int64(math.MinInt64),
+		0.0, math.Copysign(0, -1), 1.5, -1.5, math.Inf(1), math.Inf(-1), math.SmallestNonzeroFloat64,
+		math.NaN(), math.Float64frombits(0xFFF8000000000001), math.Float64frombits(0x7FF0000000000001),
+		"", "plain", "\x00", "\x00\x00", "a\x00b\x00", "\xff\x01\x00", strings.Repeat("long text ", 10),
+		[]byte{}, []byte{0}, []byte{0xFF, 0x00, 0x01}, []byte(strings.Repeat("\x00z", 40)),
+	}
+	for range 200 {
+		b := make([]byte, rng.Intn(40))
+		for i := range b {
+			b[i] = []byte{0x00, 0x01, 0xFF, 'a'}[rng.Intn(4)]
+		}
+		vals = append(vals, b, string(b), rng.Int63()-rng.Int63(), rng.NormFloat64())
+	}
+	modes := []struct {
+		name string
+		enc  func([]byte, ...any) ([]byte, error)
+		mask byte
+		keep bool
+	}{
+		{"Append", Append, 0x00, false},
+		{"AppendValue", AppendValue, 0x00, true},
+		{"AppendDesc", AppendDesc, 0xFF, false},
+	}
+	for _, m := range modes {
+		for _, v := range vals {
+			got, err := m.enc([]byte("prefix"), v)
+			if err != nil {
+				t.Fatalf("%s(%#v): %v", m.name, v, err)
+			}
+			want := oldAppendCanonical([]byte("prefix"), m.mask, v, m.keep)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("%s(%#v):\n got % x\nwant % x", m.name, v, got, want)
+			}
+		}
+	}
+	// The non-canonical inputs still normalize (they take the default
+	// arm): an int32 is the int64 key, a float32 the float64 one.
+	for _, pair := range [][2]any{{int32(-7), int64(-7)}, {uint16(9), int64(9)}, {float32(2.5), 2.5}} {
+		a, _ := Append(nil, pair[0])
+		b, _ := Append(nil, pair[1])
+		if !bytes.Equal(a, b) {
+			t.Fatalf("Append(%T %v) = % x, Append(%T %v) = % x", pair[0], pair[0], a, pair[1], pair[1], b)
+		}
+	}
+}
+
+// TestNP38EncodeNoAlloc: encoding canonical values into a buffer with
+// room allocates nothing — no float boxing (normalizeFloat's old
+// interface result) and no copy of a long string (a []byte(str)
+// conversion the compiler could not elide once escaping called an
+// assembly routine; appendEscapedString takes the string itself).
+func TestNP38EncodeNoAlloc(t *testing.T) {
+	long := strings.Repeat("a string well over thirty-two bytes ", 3)
+	vals := []any{nil, true, int64(123456), 3.25, math.Copysign(0, -1), math.NaN(), long, []byte(long),
+		"with\x00escape", citext.Text("already lower"), jsonb.Doc(`{"a":1}`)}
+	buf := make([]byte, 0, 4096)
+	for name, enc := range map[string]func([]byte, ...any) ([]byte, error){
+		"Append": Append, "AppendValue": AppendValue, "AppendDesc": AppendDesc,
+	} {
+		if n := testing.AllocsPerRun(100, func() { buf, _ = enc(buf[:0], vals...) }); n != 0 {
+			t.Errorf("%s allocated %v times per run", name, n)
+		}
+	}
+}
+
+// scanEscapedRef is scanEscaped as it was before NP-38: one byte at a
+// time. The vectorized rewrite must agree with it on every input.
+func scanEscapedRef(data []byte, mask byte) (n, escapes, end int, ok bool) {
+	esc := escByte ^ mask
+	end = -1
+scan:
+	for i := 0; i < len(data); i++ {
+		if data[i] != esc {
+			n++
+			continue
+		}
+		if i+1 >= len(data) {
+			break
+		}
+		switch data[i+1] ^ mask {
+		case escaped00:
+			n++
+			escapes++
+			i++
+		case terminator:
+			end = i
+			break scan
+		default:
+			return 0, 0, 0, false
+		}
+	}
+	if end < 0 {
+		return 0, 0, 0, false
+	}
+	return n, escapes, end, true
+}
+
+// TestNP38ScanEscapedMatchesReference: random inputs dense in the bytes
+// that matter (0x00, 0x01, 0xFF), both directions — terminated,
+// unterminated, dangling escape, invalid escape pair, and escapes at
+// the edges all occur.
+func TestNP38ScanEscapedMatchesReference(t *testing.T) {
+	rng := rand.New(rand.NewSource(3838))
+	alphabet := []byte{0x00, 0x01, 0xFF, 0xFE, 'x'}
+	for range 20000 {
+		data := make([]byte, rng.Intn(24))
+		for i := range data {
+			data[i] = alphabet[rng.Intn(len(alphabet))]
+		}
+		for _, mask := range []byte{0x00, 0xFF} {
+			n, esc, end, err := scanEscaped(data, mask)
+			rn, resc, rend, rok := scanEscapedRef(data, mask)
+			if (err == nil) != rok || n != rn || esc != resc || end != rend {
+				t.Fatalf("scanEscaped(% x, mask %#x) = (%d, %d, %d, %v), reference (%d, %d, %d, ok=%v)",
+					data, mask, n, esc, end, err, rn, resc, rend, rok)
+			}
+		}
+	}
+}
+
+// TestNP38DecodeInt: DecodeInt reads exactly the ascending int element
+// Append writes, and refuses anything else — another type, a
+// descending int, a truncated body, empty input.
+func TestNP38DecodeInt(t *testing.T) {
+	for _, n := range []int64{0, 1, -1, 255, 256, math.MaxInt64, math.MinInt64} {
+		enc, _ := Append(nil, n, "next")
+		got, rest, err := DecodeInt(enc)
+		if err != nil || got != n {
+			t.Fatalf("DecodeInt(Append(%d)) = %d, %v", n, got, err)
+		}
+		if v, _, err := DecodeOne(rest, false); err != nil || v != "next" {
+			t.Fatalf("DecodeInt(Append(%d)) left the wrong remainder: %v, %v", n, v, err)
+		}
+		if n := testing.AllocsPerRun(20, func() { DecodeInt(enc) }); n != 0 { //nolint:errcheck
+			t.Fatalf("DecodeInt allocated %v times per run", n)
+		}
+	}
+	descInt, _ := AppendDesc(nil, int64(5))
+	str, _ := Append(nil, "5")
+	for _, bad := range [][]byte{nil, {tagInt, 0x80}, descInt, str} {
+		if _, _, err := DecodeInt(bad); err == nil {
+			t.Fatalf("DecodeInt(% x) accepted a non-int element", bad)
 		}
 	}
 }

@@ -35,6 +35,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/rohanthewiz/bytdb/citext"
@@ -189,84 +190,119 @@ func AppendDesc(buf []byte, vals ...any) ([]byte, error) {
 // appendVals encodes vals with every byte XORed by mask (0x00 keeps
 // ascending order; 0xFF reverses it). keepNegZero is AppendValue's
 // mode.
+//
+// One type switch dispatches every element (NP-38). The canonical Go
+// types — nil, bool, int64, float64, string, []byte — are encoded
+// straight from the switch's typed variable. They used to detour
+// through normalize, whose (any, error) result boxed the value into a
+// fresh interface just for appendValue to unbox it again: for float64
+// (normalizeFloat) that was a heap allocation per encoded value, 5–15%
+// of all allocations in the join and catalog benchmarks, since every
+// hash key and index key of a float column went through here. Only the
+// non-canonical inputs (narrow and unsigned integers, float32) and the
+// unsupported ones still take the normalize path.
 func appendVals(buf []byte, mask byte, vals []any, keepNegZero bool) ([]byte, error) {
 	for _, v := range vals {
-		if f, ok := v.(float64); ok && keepNegZero && f == 0 {
-			buf = appendValue(buf, mask, f) // ±0 as given
-			continue
-		}
-		if d, ok := v.(decimal.Decimal); ok {
+		switch t := v.(type) {
+		case nil:
+			buf = append(buf, tagNull^mask)
+		case bool:
+			buf = appendBool(buf, mask, t)
+		case int64:
+			buf = appendInt64(buf, mask, t)
+		case float64:
+			// keepNegZero is also the float rule: a stored value keeps
+			// -0's sign, a key collapses it (see canonFloat).
+			buf = appendFloat64(buf, mask, canonFloat(t, keepNegZero))
+		case string:
+			buf = appendEscapedString(append(buf, tagString^mask), mask, t)
+		case []byte:
+			buf = appendEscaped(append(buf, tagBytes^mask), mask, t)
+		case decimal.Decimal:
 			// keepNegZero is AppendValue's mode: a stored value keeps
 			// its display scale, a key does not (see tagDecimal).
-			buf = appendDecimal(buf, mask, d, keepNegZero)
-			continue
-		}
-		if iv, ok := v.(interval.Interval); ok {
+			buf = appendDecimal(buf, mask, t, keepNegZero)
+		case interval.Interval:
 			// Likewise: a stored value keeps the fields, a key the span.
-			buf = appendInterval(buf, mask, iv, keepNegZero)
-			continue
-		}
-		if ct, ok := v.(citext.Text); ok {
+			buf = appendInterval(buf, mask, t, keepNegZero)
+		case citext.Text:
 			// And a stored value keeps the case, a key folds it.
 			if keepNegZero {
-				buf = appendEscaped(append(buf, tagCITextAsIs^mask), mask, []byte(ct))
+				buf = appendEscapedString(append(buf, tagCITextAsIs^mask), mask, string(t))
 			} else {
-				buf = appendEscaped(append(buf, tagCIText^mask), mask, []byte(ct.Fold()))
+				buf = appendEscapedString(append(buf, tagCIText^mask), mask, string(t.Fold()))
 			}
-			continue
-		}
-		if jd, ok := v.(jsonb.Doc); ok {
+		case jsonb.Doc:
 			// A stored jsonb keeps its numbers as written, a key holds
 			// one spelling per value; both under tagString (see there).
 			if keepNegZero {
-				buf = appendEscaped(append(buf, tagString^mask), mask, []byte(jd))
+				buf = appendEscapedString(append(buf, tagString^mask), mask, string(t))
 			} else {
-				buf = appendEscaped(append(buf, tagString^mask), mask, []byte(jd.Key()))
+				buf = appendEscapedString(append(buf, tagString^mask), mask, t.Key())
 			}
-			continue
+		default:
+			n, err := normalize(v)
+			if err != nil {
+				return nil, err
+			}
+			buf = appendValue(buf, mask, n)
 		}
-		n, err := normalize(v)
-		if err != nil {
-			return nil, err
-		}
-		buf = appendValue(buf, mask, n)
 	}
 	return buf, nil
 }
 
+// appendValue encodes one already-normalized element (see normalize).
 func appendValue(buf []byte, mask byte, v any) []byte {
-	u64 := func(buf []byte, u uint64) []byte {
-		if mask != 0 {
-			u = ^u
-		}
-		return binary.BigEndian.AppendUint64(buf, u)
-	}
 	switch t := v.(type) {
 	case nil:
 		return append(buf, tagNull^mask)
 	case bool:
-		if t {
-			return append(buf, tagTrue^mask)
-		}
-		return append(buf, tagFalse^mask)
+		return appendBool(buf, mask, t)
 	case int64:
-		buf = append(buf, tagInt^mask)
-		return u64(buf, uint64(t)^(1<<63))
+		return appendInt64(buf, mask, t)
 	case float64:
-		bits := math.Float64bits(t)
-		if bits&(1<<63) != 0 {
-			bits = ^bits // negative: flip everything so more-negative sorts lower
-		} else {
-			bits |= 1 << 63 // positive: set the top bit to sort above negatives
-		}
-		buf = append(buf, tagFloat^mask)
-		return u64(buf, bits)
+		return appendFloat64(buf, mask, t)
 	case []byte:
 		return appendEscaped(append(buf, tagBytes^mask), mask, t)
 	case string:
-		return appendEscaped(append(buf, tagString^mask), mask, []byte(t))
+		return appendEscapedString(append(buf, tagString^mask), mask, t)
 	}
 	panic(fmt.Sprintf("tuple: unreachable type %T after normalize", v))
+}
+
+func appendBool(buf []byte, mask byte, b bool) []byte {
+	if b {
+		return append(buf, tagTrue^mask)
+	}
+	return append(buf, tagFalse^mask)
+}
+
+// appendInt64 appends one int element: the tag, then the value with its
+// sign bit flipped (so two's-complement order becomes unsigned byte
+// order), big-endian, every byte XOR mask.
+func appendInt64(buf []byte, mask byte, n int64) []byte {
+	return appendU64(append(buf, tagInt^mask), mask, uint64(n)^(1<<63))
+}
+
+// appendFloat64 appends one float element. f must already be canonical
+// (canonFloat): the encoding writes its bits as given.
+func appendFloat64(buf []byte, mask byte, f float64) []byte {
+	bits := math.Float64bits(f)
+	if bits&(1<<63) != 0 {
+		bits = ^bits // negative: flip everything so more-negative sorts lower
+	} else {
+		bits |= 1 << 63 // positive: set the top bit to sort above negatives
+	}
+	return appendU64(append(buf, tagFloat^mask), mask, bits)
+}
+
+// appendU64 appends u big-endian, inverted when mask is set (a
+// descending element inverts every byte, and ^u inverts all eight).
+func appendU64(buf []byte, mask byte, u uint64) []byte {
+	if mask != 0 {
+		u = ^u
+	}
+	return binary.BigEndian.AppendUint64(buf, u)
 }
 
 // appendDecimal appends one decimal element (see the body layout at
@@ -520,9 +556,40 @@ func skipDecimal(data []byte, mask byte, withScale bool) ([]byte, error) {
 	return rest, err
 }
 
+// appendEscaped appends s as an escaped byte string (see escByte), every
+// byte XOR mask. It neither keeps s nor writes to it.
+//
+// Most text holds no 0x00 byte, so the common ascending case is checked
+// first with bytes.IndexByte (vectorized) and copied in one append
+// (NP-38); everything else goes through appendEscapedSlow.
 func appendEscaped(buf []byte, mask byte, s []byte) []byte {
-	for _, c := range s {
-		if c == escByte {
+	if mask == 0 && bytes.IndexByte(s, escByte) < 0 {
+		return append(append(buf, s...), escByte, terminator)
+	}
+	return appendEscapedSlow(buf, mask, s)
+}
+
+// appendEscapedString is appendEscaped for a string, read in place.
+// Callers used to pass []byte(str), which the compiler turned into a
+// zero-copy view only while appendEscaped was a plain loop; the
+// vectorized check (an assembly routine the compiler cannot see into)
+// ended that proof, and every string over 32 bytes would have been
+// copied to the heap first. Taking the string itself needs no proof.
+func appendEscapedString(buf []byte, mask byte, s string) []byte {
+	if mask == 0 && strings.IndexByte(s, escByte) < 0 {
+		return append(append(buf, s...), escByte, terminator)
+	}
+	return appendEscapedSlow(buf, mask, s)
+}
+
+// appendEscapedSlow is the byte-by-byte encoding, for input holding a
+// 0x00 byte or written descending. It reserves room once — escapes only
+// add bytes, so len(s)+2 is a floor — rather than growing per byte.
+// Generic over the two input kinds so neither has to be converted.
+func appendEscapedSlow[T string | []byte](buf []byte, mask byte, s T) []byte {
+	buf = slices.Grow(buf, len(s)+2)
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c == escByte {
 			buf = append(buf, escByte^mask, escaped00^mask)
 		} else {
 			buf = append(buf, c^mask)
@@ -652,6 +719,24 @@ func decodeOne(data []byte, mask byte) (v any, rest []byte, err error) {
 	return nil, nil, serr.New("tuple: unknown type tag", "tag", fmt.Sprintf("0x%02x", tag))
 }
 
+// DecodeInt decodes data's first element, which must be an ascending
+// int (Append of an int64), without boxing it into an interface: a
+// boxed int64 above 255 is a heap allocation, and DecodeOne's any result
+// cannot avoid it. Row decoding reads every stored column's ID tag this
+// way (NP-38). Any other element, or a truncated one, is an error.
+func DecodeInt(data []byte) (v int64, rest []byte, err error) {
+	if len(data) == 0 {
+		return 0, nil, serr.New("tuple: empty input")
+	}
+	if data[0] != tagInt {
+		return 0, nil, serr.New("tuple: element is not an int", "tag", fmt.Sprintf("0x%02x", data[0]))
+	}
+	if len(data) < 9 {
+		return 0, nil, serr.New("tuple: truncated int element")
+	}
+	return int64(binary.BigEndian.Uint64(data[1:9]) ^ (1 << 63)), data[9:], nil
+}
+
 // AppendInt appends one ascending int64 element: Append(buf, v) without
 // boxing v into an interface (which allocates for values above 255).
 // Key prefixes — table and index IDs — are built this way on every
@@ -773,34 +858,37 @@ func unescapeString(data []byte, mask byte) (str string, rest []byte, err error)
 // scanEscaped locates an escaped byte string's terminator. It returns
 // the logical length n, the number of escape pairs, and end, the index
 // of the terminator pair in data (the element continues at end+2).
+//
+// It jumps from one escape byte to the next with bytes.IndexByte
+// (vectorized) instead of testing every byte (NP-38): the bytes between
+// escape bytes are literal and need no look. Each escape byte starts a
+// pair — an escaped 0x00 or the terminator, anything else is malformed —
+// so only those positions are examined. The logical length follows from
+// the terminator's position: every byte before it is one logical byte,
+// except that each escape pair is two stored bytes for one logical one,
+// so n = end - escapes.
 func scanEscaped(data []byte, mask byte) (n, escapes, end int, err error) {
 	esc := escByte ^ mask // the escape byte as it appears in stored form
-	end = -1
-scan:
-	for i := 0; i < len(data); i++ {
-		if data[i] != esc {
-			n++
-			continue
+	for i := 0; ; {
+		j := bytes.IndexByte(data[i:], esc)
+		if j < 0 {
+			break // no terminator at all
 		}
+		i += j
 		if i+1 >= len(data) {
 			break // dangling escape byte: unterminated
 		}
 		switch data[i+1] ^ mask {
 		case escaped00:
-			n++
 			escapes++
-			i++
+			i += 2
 		case terminator:
-			end = i
-			break scan
+			return i - escapes, escapes, i, nil
 		default:
 			return 0, 0, 0, serr.New("tuple: invalid escape sequence")
 		}
 	}
-	if end < 0 {
-		return 0, 0, 0, serr.New("tuple: unterminated byte-string element")
-	}
-	return n, escapes, end, nil
+	return 0, 0, 0, serr.New("tuple: unterminated byte-string element")
 }
 
 // fillUnescaped writes body's logical bytes into raw (len(raw) is the
@@ -954,15 +1042,23 @@ func normalize(v any) (any, error) {
 var canonicalNaN = math.Float64frombits(0x7FF8000000000000)
 
 func normalizeFloat(f float64) (any, error) {
+	return canonFloat(f, false), nil
+}
+
+// canonFloat is the float64 the encoding writes for f: every NaN as the
+// canonical one, so they all compare equal (and a negative-signed NaN
+// cannot sort below -Inf); and -0 as +0 unless keepNegZero, so equal
+// keys encode identically while a stored value keeps the sign Postgres
+// preserves (deep-look D-36). Returning a float64 rather than an
+// interface is what lets appendVals encode floats without boxing them.
+func canonFloat(f float64, keepNegZero bool) float64 {
 	if math.IsNaN(f) {
-		// Every NaN encodes as the canonical one, so they all compare
-		// equal (and a negative-signed NaN cannot sort below -Inf).
-		return canonicalNaN, nil
+		return canonicalNaN
 	}
-	if f == 0 {
-		return 0.0, nil // collapse -0 so equal values encode identically
+	if f == 0 && !keepNegZero {
+		return 0.0 // collapse -0 so equal values encode identically
 	}
-	return f, nil
+	return f
 }
 
 // compareFloat orders floats as the encoding does: NaN above every

@@ -850,12 +850,22 @@ type ScanOptions struct {
 	Reverse  bool
 	// Cols, when non-nil, lists by ordinal the non-key columns to decode:
 	// a column with Cols[ord] false reads as nil, whatever is stored.
-	// Primary-key columns are always decoded. A scan that reads a few
-	// columns of a wide row skips the rest without allocating — decoding
-	// was most of an aggregate scan's cost (deep-look D-39). Rows read
-	// this way are partial: never write one back (Update, or a row image
-	// passed on), and never treat a nil from a skipped column as NULL.
+	// Primary-key columns are always decoded (unless MaskKey). A scan
+	// that reads a few columns of a wide row skips the rest without
+	// allocating — decoding was most of an aggregate scan's cost
+	// (deep-look D-39). Rows read this way are partial: never write one
+	// back (Update, or a row image passed on), and never treat a nil from
+	// a skipped column as NULL.
 	Cols []bool
+	// MaskKey applies Cols to the primary-key columns as well: a key
+	// column with Cols[ord] false reads as nil too, instead of always
+	// being decoded. It is for scans that never look at the key — an
+	// aggregate over other columns — which otherwise pay a decode and,
+	// for most key types, an allocation per row for values they discard
+	// (NP-38). The row is then identified by nothing it carries: only
+	// set it when nothing downstream reads a key column Cols leaves out.
+	// Ignored when Cols is nil.
+	MaskKey bool
 }
 
 // ScanWith is the general form of the Txn scans: Scan, ScanRange,
@@ -873,6 +883,12 @@ func (t *Txn) ScanWith(table string, o ScanOptions) iter.Seq2[Row, error] {
 			// A mask built for another version of the table (columns added
 			// or dropped since) cannot be trusted; decode everything.
 			need = nil
+		}
+		if need != nil && !o.MaskKey {
+			// The scans apply the mask to every column, key columns
+			// included (decodeRowCols); Cols promises the key is always
+			// decoded, so mark it needed here.
+			need = withKeyCols(desc, need)
 		}
 		if o.Index == "" {
 			if o.Reverse {
@@ -893,6 +909,23 @@ func (t *Txn) ScanWith(table string, o ScanOptions) iter.Seq2[Row, error] {
 			scanIndexRows(t.tx, desc, idx, o.From, o.To, o.ToIncl, need)(yield)
 		}
 	}
+}
+
+// withKeyCols returns need with every primary-key column set. The
+// caller's slice is never written: if a key column is unset the mask is
+// copied first, one small allocation per scan (not per row). The usual
+// mask, which names the key or comes with MaskKey, is returned as is.
+func withKeyCols(desc *TableDesc, need []bool) []bool {
+	for _, ord := range desc.PKCols {
+		if !need[ord] {
+			out := slices.Clone(need)
+			for _, k := range desc.PKCols {
+				out[k] = true
+			}
+			return out
+		}
+	}
+	return need
 }
 
 // ScanIndexRev iterates rows in descending order of the named index in

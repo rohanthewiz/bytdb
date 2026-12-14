@@ -133,7 +133,7 @@ func insertRow(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc 
 	if err != nil {
 		return nil, err
 	}
-	key, err := rowKey(desc, pkValues(desc, row))
+	key, err := rowKeyFromRow(desc, row)
 	if err != nil {
 		return nil, err
 	}
@@ -309,7 +309,7 @@ func updateRow(e *Engine, tx *btypedb.Tx[string, []byte], ids *idCounters, desc 
 			return nil, false, notNullErr(desc, c.Name, newVals)
 		}
 	}
-	newKey, err := rowKey(desc, pkValues(desc, newVals))
+	newKey, err := rowKeyFromRow(desc, newVals)
 	if err != nil {
 		return nil, false, err
 	}
@@ -730,14 +730,23 @@ func notNullErr(desc *TableDesc, col string, row []any) error {
 }
 
 // coerce maps v onto the canonical Go type for a column type.
+//
+// When v already holds the canonical type it is returned as is — the
+// same interface value, not the typed variable a type switch extracted
+// (NP-38). Returning the typed variable boxed it again: a fresh heap
+// allocation for any int64 above 255, every string, []byte, Interval
+// and Decimal, on every key lookup (coercePK), scan bound, and written
+// column. That was 3.5–5% of all allocations in the point-read, join,
+// indexed-insert and wire benchmarks. A case that converts (int32 ->
+// int64, text -> timestamp, ...) still returns the new value.
 func coerce(v any, t ColType) (any, error) {
 	if v == nil {
 		return nil, nil
 	}
 	switch t {
 	case TBool:
-		if b, ok := v.(bool); ok {
-			return b, nil
+		if _, ok := v.(bool); ok {
+			return v, nil
 		}
 		// An integer 0 or 1 also fills a bool column, the same rule as
 		// database/sql's driver.Bool converter. This exists for sources
@@ -772,7 +781,7 @@ func coerce(v any, t ColType) (any, error) {
 		case int32:
 			return int64(n), nil
 		case int64:
-			return n, nil
+			return v, nil
 		case uint8:
 			return int64(n), nil
 		case uint16:
@@ -783,7 +792,7 @@ func coerce(v any, t ColType) (any, error) {
 	case TFloat:
 		switch n := v.(type) {
 		case float64:
-			return n, nil
+			return v, nil
 		case Decimal:
 			// Postgres's assignment cast numeric -> float8: the nearest
 			// float. Decimal literals are numeric (N-048), so this is
@@ -797,12 +806,12 @@ func coerce(v any, t ColType) (any, error) {
 			return float64(n), nil
 		}
 	case TString:
-		if s, ok := v.(string); ok {
-			return s, nil
+		if _, ok := v.(string); ok {
+			return v, nil
 		}
 	case TBytes:
-		if b, ok := v.([]byte); ok {
-			return b, nil
+		if _, ok := v.([]byte); ok {
+			return v, nil
 		}
 	case TTimestamp:
 		// int64 is the canonical form (micros since the Unix epoch);
@@ -810,7 +819,7 @@ func coerce(v any, t ColType) (any, error) {
 		// can bind naturally, and text parses for the SQL literal path.
 		switch x := v.(type) {
 		case int64:
-			return x, nil
+			return v, nil
 		case time.Time:
 			return x.UnixMicro(), nil
 		case string:
@@ -819,7 +828,7 @@ func coerce(v any, t ColType) (any, error) {
 	case TDate:
 		switch x := v.(type) {
 		case int64:
-			return x, nil
+			return v, nil
 		case time.Time:
 			u := x.UTC()
 			// Truncate to the UTC day; floor for pre-1970 instants, where
@@ -833,7 +842,7 @@ func coerce(v any, t ColType) (any, error) {
 		switch x := v.(type) {
 		case []byte:
 			if len(x) == 16 {
-				return x, nil
+				return v, nil
 			}
 			return nil, serr.New("uuid value must be 16 bytes", "got", fmt.Sprint(len(x)))
 		case [16]byte:
@@ -874,6 +883,9 @@ func coerce(v any, t ColType) (any, error) {
 	case TNumeric:
 		// The typmod (numeric(p, s)) is applied after coercion, by
 		// enforceTypmod, with the column in hand.
+		if _, ok := v.(Decimal); ok {
+			return v, nil // already canonical: keep the caller's box
+		}
 		d, ok, err := coerceNumeric(v)
 		if err != nil {
 			return nil, err
@@ -894,7 +906,7 @@ func coerce(v any, t ColType) (any, error) {
 	case TCIText:
 		switch x := v.(type) {
 		case CIText:
-			return x, nil
+			return v, nil
 		case string:
 			return CIText(x), nil
 		case []byte:
@@ -907,7 +919,7 @@ func coerce(v any, t ColType) (any, error) {
 		// has no float8-to-money cast either), so it is refused.
 		switch x := v.(type) {
 		case int64:
-			return x, nil
+			return v, nil
 		case Decimal:
 			return MoneyFromDecimal(x)
 		case string:
@@ -922,7 +934,7 @@ func coerce(v any, t ColType) (any, error) {
 		// no integer-to-interval cast).
 		switch x := v.(type) {
 		case Interval:
-			return x, nil
+			return v, nil
 		case time.Duration:
 			return interval.FromMicros(x.Microseconds()), nil
 		case string:
@@ -974,16 +986,45 @@ func pkValues(desc *TableDesc, row []any) []any {
 // fullPKKey coerces user-supplied PK values and builds the row key.
 // All key columns are required (unlike scan bounds, which may be
 // partial).
+//
+// Each value is coerced and encoded straight into a stack buffer
+// (NP-38), so the key string is the call's only allocation: the old
+// path collected the coerced values into a []any (coercePK) and handed
+// them to rowKey, an extra slice per Get, Update and Delete.
 func fullPKKey(desc *TableDesc, pkVals []any) (string, error) {
 	if len(pkVals) != len(desc.PKCols) {
 		return "", serr.New("wrong number of primary key values",
 			"table", desc.Name, "want", fmt.Sprint(len(desc.PKCols)), "got", fmt.Sprint(len(pkVals)))
 	}
-	coerced, err := coercePK(desc, pkVals)
-	if err != nil {
-		return "", err
+	var kb [keyBufCap]byte
+	buf := appendIndexPrefix(kb[:0], desc.ID, primaryIndexID)
+	for i, v := range pkVals {
+		cv, err := coercePKValue(desc, i, v)
+		if err != nil {
+			return "", err
+		}
+		if buf, err = tuple.Append(buf, cv); err != nil {
+			return "", serr.Wrap(err, "op", "encode primary key")
+		}
 	}
-	return rowKey(desc, coerced)
+	return string(buf), nil
+}
+
+// rowKeyFromRow builds a row's primary-index key from the full coerced
+// row, encoding the key columns in place: rowKey(desc, pkValues(desc,
+// row)) without the intermediate []any, and in a stack buffer, so the
+// key string is the only allocation (NP-38). Every insert and update
+// builds one.
+func rowKeyFromRow(desc *TableDesc, row []any) (string, error) {
+	var kb [keyBufCap]byte
+	buf := appendIndexPrefix(kb[:0], desc.ID, primaryIndexID)
+	var err error
+	for _, ord := range desc.PKCols {
+		if buf, err = tuple.Append(buf, row[ord]); err != nil {
+			return "", serr.Wrap(err, "op", "encode primary key")
+		}
+	}
+	return string(buf), nil
 }
 
 // boundKey encodes a possibly-partial PK tuple as a scan bound.
@@ -1005,18 +1046,29 @@ func boundKey(desc *TableDesc, prefix []byte, pkVals []any) (string, error) {
 func coercePK(desc *TableDesc, pkVals []any) ([]any, error) {
 	out := make([]any, len(pkVals))
 	for i, v := range pkVals {
-		c := desc.Columns[desc.PKCols[i]]
-		cv, err := coerce(v, c.Type)
+		cv, err := coercePKValue(desc, i, v)
 		if err != nil {
-			return nil, serr.Wrap(err, "table", desc.Name, "column", c.Name)
-		}
-		if cv == nil {
-			return nil, serr.New("primary key value may not be NULL",
-				"table", desc.Name, "column", c.Name)
+			return nil, err
 		}
 		out[i] = cv
 	}
 	return out, nil
+}
+
+// coercePKValue coerces v for the i'th primary-key column, which may
+// not be NULL. coercePK and fullPKKey share it, so a key built either
+// way is checked the same way.
+func coercePKValue(desc *TableDesc, i int, v any) (any, error) {
+	c := &desc.Columns[desc.PKCols[i]]
+	cv, err := coerce(v, c.Type)
+	if err != nil {
+		return nil, serr.Wrap(err, "table", desc.Name, "column", c.Name)
+	}
+	if cv == nil {
+		return nil, serr.New("primary key value may not be NULL",
+			"table", desc.Name, "column", c.Name)
+	}
+	return cv, nil
 }
 
 // encodeRowValue encodes the non-key columns as the row's stored
@@ -1024,8 +1076,22 @@ func coercePK(desc *TableDesc, pkVals []any) ([]any, error) {
 // omitted. Key columns live in the key alone. Tagging by stable ID —
 // not position — is what lets AddColumn and DropColumn leave rows
 // untouched.
+//
+// The value is built in a stack scratch buffer and copied out once at
+// its exact length (NP-38). The kv store keeps the returned slice as
+// the row's value for as long as the row lives, so its capacity is
+// memory held per row: growing from empty took three or four
+// reallocations for a typical row and left up to half the final
+// buffer unused, and pre-sizing from a guess would trade those
+// reallocations for permanent slack. Copying out costs one allocation
+// of exactly the bytes needed. A row too wide for the scratch buffer
+// grows on the heap first and is still copied out: returning the grown
+// buffer directly would make the compiler move the scratch array to the
+// heap on every call (escape analysis cannot tell the two cases apart),
+// and the copy drops the growth slack from the stored value anyway.
 func encodeRowValue(desc *TableDesc, row []any) ([]byte, error) {
-	buf := []byte{}
+	var scratch [rowValueScratch]byte
+	buf := scratch[:0]
 	var err error
 	for i := range desc.Columns {
 		// Key columns live in the key, except key-lossy ones (keyLossy):
@@ -1036,14 +1102,24 @@ func encodeRowValue(desc *TableDesc, row []any) ([]byte, error) {
 		if row[i] == nil || (desc.isPK(i) && !keyLossy(desc.Columns[i].Type)) {
 			continue
 		}
+		// The column ID tag is an int element: AppendInt writes it
+		// without boxing the ID into an interface.
+		buf = tuple.AppendInt(buf, int64(desc.Columns[i].ID))
 		// AppendValue, not Append: a stored float keeps -0's sign
 		// (deep-look D-36); only keys collapse it.
-		if buf, err = tuple.AppendValue(buf, int64(desc.Columns[i].ID), row[i]); err != nil {
+		if buf, err = tuple.AppendValue(buf, row[i]); err != nil {
 			return nil, serr.Wrap(err, "op", "encode row value", "column", desc.Columns[i].Name)
 		}
 	}
-	return buf, nil
+	// Non-nil even when empty: the stored value of a row whose every
+	// non-key column is NULL is an empty slice, as it always was.
+	return append(make([]byte, 0, len(buf)), buf...), nil
 }
+
+// rowValueScratch sizes encodeRowValue's stack buffer: room for a dozen
+// short columns (an int column's ID tag and value are 18 bytes), so the
+// common row is encoded without touching the heap until the final copy.
+const rowValueScratch = 256
 
 // decodeRow reassembles a full row from its key and value: key columns
 // from the key tuple, the rest from the value's (column ID, value)
@@ -1054,9 +1130,15 @@ func decodeRow(desc *TableDesc, key string, val []byte) (Row, error) {
 	return decodeRowCols(desc, key, val, nil)
 }
 
-// decodeRowCols is decodeRow that leaves a non-key column nil unless
-// need[ord] is set (need nil decodes every column). Key columns are
-// always decoded: they are cheap, identify the row, and drive scan stops.
+// decodeRowCols is decodeRow that leaves a column nil unless need[ord]
+// is set (need nil decodes every column). The mask covers key columns
+// too (NP-38): a scan that never reads the key — SELECT sum(amount) —
+// no longer pays a decode and, for most key types, an allocation per
+// row for a value nobody looks at. Key columns used to be decoded
+// whatever the mask said; Txn.ScanWith keeps that contract for its
+// callers by marking them needed unless ScanOptions.MaskKey is set.
+// Masked key columns are still walked (tuple.Skip), so the key's
+// arity is checked exactly as before.
 //
 // Values are decoded element by element straight into the row (deep-
 // look D-39). The old path decoded the key and the value into
@@ -1073,22 +1155,38 @@ func decodeRow(desc *TableDesc, key string, val []byte) (Row, error) {
 // so a jsonb column's elements decode through tuple.DecodeOneJSONB,
 // which yields a JSONB. The column-type check is a short string compare
 // per value read.
+//
+// Per row, the fixed costs are now the row slice and nothing else
+// (NP-38): the (table id, index id) header is stepped over by length
+// rather than decoded; the key is walked in a stack copy rather than a
+// []byte(key) conversion, which heap-allocates for keys over 32 bytes
+// (a text or uuid key); and each column ID tag is read with
+// tuple.DecodeInt rather than DecodeOne, whose interface result boxed
+// every ID above 255.
 func decodeRowCols(desc *TableDesc, key string, val []byte, need []bool) (Row, error) {
 	vals := make([]any, len(desc.Columns))
-	kb := []byte(key)
-	var err error
-	for range 2 { // table and index IDs
-		if kb, err = tuple.Skip(kb); err != nil {
-			return Row{}, serr.Wrap(err, "op", "decode row key", "table", desc.Name)
-		}
+	// Every caller hands over a key it found under, or built from,
+	// tablePrefix(desc.ID), so its first indexPrefixLen bytes are that
+	// prefix; the length check only stops a foreign key from panicking.
+	if len(key) < indexPrefixLen {
+		return Row{}, serr.New("row key is shorter than its prefix", "table", desc.Name)
 	}
+	// The decoders return only sub-slices of their input (strings and
+	// byte strings are copied out), so the copy never escapes and the
+	// buffer stays on the stack unless the key outgrows it.
+	var keyBuf [2 * keyBufCap]byte
+	kb := append(keyBuf[:0], key[indexPrefixLen:]...)
+	var err error
 	for _, ord := range desc.PKCols {
 		if len(kb) == 0 {
 			return Row{}, serr.New("row key has wrong arity", "table", desc.Name)
 		}
-		if desc.Columns[ord].Type == TJSONB {
+		switch {
+		case need != nil && !need[ord]:
+			kb, err = tuple.Skip(kb) // masked: walk past it, build nothing
+		case desc.Columns[ord].Type == TJSONB:
 			vals[ord], kb, err = tuple.DecodeOneJSONB(kb, false)
-		} else {
+		default:
 			vals[ord], kb, err = tuple.DecodeOne(kb, false)
 		}
 		if err != nil {
@@ -1099,13 +1197,11 @@ func decodeRowCols(desc *TableDesc, key string, val []byte, need []bool) (Row, e
 		return Row{}, serr.New("row key has wrong arity", "table", desc.Name)
 	}
 	for len(val) > 0 {
-		var tag any
-		if tag, val, err = tuple.DecodeOne(val, false); err != nil {
-			return Row{}, serr.Wrap(err, "op", "decode row value", "table", desc.Name)
-		}
-		id, ok := tag.(int64)
-		if !ok {
-			return Row{}, serr.New("row value column tag is not an ID", "table", desc.Name)
+		var id int64
+		if id, val, err = tuple.DecodeInt(val); err != nil {
+			// A tag that is not an int (or not an element at all) is
+			// corruption: every stored column is preceded by its ID.
+			return Row{}, serr.Wrap(err, "op", "decode row value column tag", "table", desc.Name)
 		}
 		if len(val) == 0 {
 			return Row{}, serr.New("row value has dangling column tag", "table", desc.Name)

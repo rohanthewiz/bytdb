@@ -1527,8 +1527,15 @@ func tableSpace(tableID uint64) []byte {
 }
 
 // indexPrefix is the key prefix covering one index of one table.
+//
+// Built with appendIndexPrefix into a buffer of the exact size: one
+// allocation, which the compiler can place on the stack when the caller
+// only reads the prefix (it is small enough to inline). mustEncode went
+// through the variadic encoder — an []any for the two IDs and a buffer
+// grown from nil, about four allocations — on every scan's setup
+// (NP-38).
 func indexPrefix(tableID, indexID uint64) []byte {
-	return mustEncode(int64(tableID), int64(indexID))
+	return appendIndexPrefix(make([]byte, 0, indexPrefixLen), tableID, indexID)
 }
 
 // tablePrefix is the key prefix covering every row of a table's

@@ -128,7 +128,10 @@ func scanPlanOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env 
 	// region for stopped() to reject — once per outer row of an index
 	// nested-loop join. The stop checks stay as a cheap backstop; with
 	// the key bound in place they never fire before the scan ends.
-	opts := bytdb.ScanOptions{Index: p.index, From: p.from, Reverse: p.reverse, Cols: p.cols}
+	// MaskKey: a plan's mask names every column the statement can read,
+	// key columns included, so an unnamed key column is skipped too
+	// (NP-38; see colneed.go for why nothing reads it unnamed).
+	opts := bytdb.ScanOptions{Index: p.index, From: p.from, Reverse: p.reverse, Cols: p.cols, MaskKey: p.cols != nil}
 	if p.reverse || len(p.stops) > 0 {
 		opts.To, opts.ToIncl = p.revEnd()
 	}
