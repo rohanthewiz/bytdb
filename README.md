@@ -854,8 +854,11 @@ raise `NoticeResponse` warnings (IF [NOT] EXISTS skips arrive at
 Postgres's NOTICE severity, VACUUM VERBOSE's report at INFO), and a
 dropped connection rolls back
 its open block. Savepoints work over the wire too — pgx's nested
-transactions ride on them. Cancellation, portal suspension, and COPY
-are not implemented. The end-to-end tests drive a real pgx v5
+transactions ride on them. Out-of-band cancellation works, and so does
+portal suspension: an `Execute` with a row limit pages through a
+result (JDBC's `setFetchSize`, asyncpg and psycopg cursors), though the
+result is computed whole on the first `Execute`, and portals close when
+their transaction ends. COPY is not implemented. The end-to-end tests drive a real pgx v5
 client — including pgx's statement cache and its simple protocol
 mode, which renders every argument as a quoted literal and so
 exercises the dialect's untyped-literal coercion.

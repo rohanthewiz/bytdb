@@ -88,6 +88,10 @@ const (
 	msgParamDesc       = 't'
 	msgNoData          = 'n'
 	msgNoticeResponse  = 'N'
+	// msgPortalSuspended ends an Execute that delivered its row limit
+	// with rows possibly left: the portal stays open, and a later
+	// Execute on it continues where this one stopped (NP-30).
+	msgPortalSuspended = 's'
 	// msgNegotiateProtocol answers a startup that asked for a newer
 	// 3.x minor version or sent _pq_. protocol options: the newest
 	// minor version served and the options not recognized.

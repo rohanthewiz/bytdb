@@ -568,13 +568,12 @@ var sysTables = map[string]*sysTableDef{
 			}
 			// Views get synthetic oids well above the table-ID range;
 			// they have no stored ID of their own (see viewOID).
-			shapes := d.viewColumns()
-			for i, vd := range d.e.Views() {
-				n := 0
-				if i < len(shapes) {
-					n = len(shapes[i].cols)
-				}
-				rel(viewOID(i), vd.Name, "v", false, 0, n)
+			// One snapshot (NP-36): the names come from viewColumns'
+			// own read of Views(). A second read could see a list that
+			// DDL had shifted in between, pairing a view's name with
+			// another's column count and oid.
+			for i, v := range d.viewColumns() {
+				rel(viewOID(i), v.name, "v", false, 0, len(v.cols))
 			}
 			return rows
 		},

@@ -27,9 +27,18 @@ type reloadConfig struct {
 func (rc reloadConfig) reload() []string {
 	var out []string
 	if rc.authFile != "" && rc.creds != nil {
-		if fresh, err := loadAuthFile(rc.authFile); err != nil {
+		fresh, err := loadAuthFile(rc.authFile)
+		switch {
+		case err != nil:
 			out = append(out, "auth file not reloaded, keeping the current users: "+serr.StringFromErr(err))
-		} else {
+		case fresh.Len() == 0:
+			// A file that parses but lists nobody: truncated by a
+			// half-finished edit, or emptied by a deploy that wrote it
+			// late. Installing it would refuse every new login (NP-35).
+			// No user list is a sane result of a reload, so the running
+			// one stays.
+			out = append(out, "auth file not reloaded, keeping the current users: it lists no users")
+		default:
 			rc.creds.ReplaceFrom(fresh)
 			out = append(out, "auth file reloaded")
 		}

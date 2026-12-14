@@ -4,8 +4,11 @@ package pgwire
 // type OIDs and the text and binary wire formats.
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -222,14 +225,22 @@ func appendValue(dst []byte, v any, format int, t bytdb.ColType) ([]byte, error)
 			if format == fmtText {
 				return bytdb.AppendTimestamp(dst, x), nil
 			}
-			return binary.BigEndian.AppendUint64(dst, uint64(timestampToWire(x))), nil
+			w, err := timestampToWire(x)
+			if err != nil {
+				return dst, err
+			}
+			return binary.BigEndian.AppendUint64(dst, uint64(w)), nil
 		}
 	case bytdb.TDate:
 		if x, ok := v.(int64); ok {
 			if format == fmtText {
 				return bytdb.AppendDate(dst, x), nil
 			}
-			return binary.BigEndian.AppendUint32(dst, uint32(dateToWire(x))), nil
+			w, err := dateToWire(x)
+			if err != nil {
+				return dst, err
+			}
+			return binary.BigEndian.AppendUint32(dst, uint32(w)), nil
 		}
 	case bytdb.TUUID:
 		if x, ok := v.([]byte); ok && len(x) == 16 {
@@ -311,35 +322,84 @@ func appendValue(dst []byte, v any, format int, t bytdb.ColType) ([]byte, error)
 // extremes bytdb stores for them (bytdb.TimestampInfinity and friends),
 // which the epoch shift would otherwise overflow or move (deep-look
 // D-55).
-func timestampToWire(x int64) int64 {
+//
+// Finite values are range-checked both ways (NP-31). The shift used to
+// be plain arithmetic, so an extreme finite value could wrap past
+// int64, or (for dates) past int32, and come out as a sentinel or with
+// its sign flipped. A Bind of microsecond MaxInt64-pgEpochMicros, say,
+// became bytdb's +infinity, and a stored date beyond int32 days went
+// out as a date in the wrong millennium. The bounds are Postgres's own
+// (timestamp_recv, date_recv): a value outside them is "timestamp out
+// of range" / "date out of range" (22008), never a different value.
+//
+//	                  PG epoch (wire)                          Unix epoch (bytdb)
+//	timestamp µs  [pgMinTimestamp, pgEndTimestamp)   [minTimestamp, MaxInt64)
+//	date days     [pgMinDate, pgEndDate)             [pgMinDate+pgEpochDays, pgEndDate+pgEpochDays)
+//
+// bytdb's timestamp ceiling is lower than Postgres's: microseconds since
+// 1970 reach MaxInt64 about 30,000 years before Postgres's end of
+// 294277 AD (counted from 2000). A wire value in that gap has no bytdb
+// representation and is refused the same way.
+const (
+	pgMinTimestamp int64 = -211813488000000000 // MIN_TIMESTAMP: 4714-11-24 BC
+	pgEndTimestamp int64 = 9223371331200000000 // END_TIMESTAMP: 294277-01-01
+	pgMinDate      int64 = -2451545            // DATETIME_MIN_JULIAN - POSTGRES_EPOCH_JDATE
+	pgEndDate      int64 = 2145031949          // DATE_END_JULIAN - POSTGRES_EPOCH_JDATE
+)
+
+// errTimestampRange / errDateRange carry Postgres's messages, which
+// errors.go maps to 22008.
+func errTimestampRange() error { return serr.New("timestamp out of range") }
+func errDateRange() error      { return serr.New("date out of range") }
+
+func timestampToWire(x int64) (int64, error) {
 	if x == bytdb.TimestampInfinity || x == bytdb.TimestampNegInfinity {
-		return x
+		return x, nil
 	}
-	return x - pgEpochMicros
+	// The lower bound keeps x - pgEpochMicros from wrapping below
+	// MinInt64 (or landing on it, -infinity). Every bytdb value under
+	// MaxInt64 shifts to below pgEndTimestamp, so there is no upper
+	// check.
+	if x < pgMinTimestamp+pgEpochMicros {
+		return 0, errTimestampRange()
+	}
+	return x - pgEpochMicros, nil
 }
 
-func timestampFromWire(x int64) int64 {
+func timestampFromWire(x int64) (int64, error) {
 	if x == math.MaxInt64 || x == math.MinInt64 {
-		return x
+		return x, nil
 	}
-	return x + pgEpochMicros
+	// The second test is bytdb's ceiling: x + pgEpochMicros must stay
+	// below MaxInt64, which is +infinity.
+	if x < pgMinTimestamp || x >= pgEndTimestamp || x >= math.MaxInt64-pgEpochMicros {
+		return 0, errTimestampRange()
+	}
+	return x + pgEpochMicros, nil
 }
 
-func dateToWire(x int64) int32 {
+func dateToWire(x int64) (int32, error) {
 	switch x {
 	case bytdb.DateInfinity:
-		return math.MaxInt32
+		return math.MaxInt32, nil
 	case bytdb.DateNegInfinity:
-		return math.MinInt32
+		return math.MinInt32, nil
 	}
-	return int32(x - pgEpochDays)
+	d := x - pgEpochDays // cannot overflow: x is a day count, far from int64's ends
+	if d < pgMinDate || d >= pgEndDate {
+		return 0, errDateRange()
+	}
+	return int32(d), nil
 }
 
-func dateFromWire(x int32) int64 {
+func dateFromWire(x int32) (int64, error) {
 	if x == math.MaxInt32 || x == math.MinInt32 {
-		return int64(x)
+		return int64(x), nil
 	}
-	return int64(x) + pgEpochDays
+	if d := int64(x); d < pgMinDate || d >= pgEndDate {
+		return 0, errDateRange()
+	}
+	return int64(x) + pgEpochDays, nil
 }
 
 // kindFits reports whether v's Go kind is the runtime representation of
@@ -474,15 +534,34 @@ func decodeParamStyle(raw []byte, format int, oid uint32, st interval.Style) (an
 			}
 			return v, nil
 		case oidInt2, oidInt4, oidInt8:
-			v, err := strconv.ParseInt(s, 10, 64)
+			// Parsed at the declared width (NP-31). Every width used to
+			// parse as int64, so '70000' bound to an int2 parameter got
+			// through as 70000. Postgres's int2in refuses it with 22003,
+			// and so does this. Out of range and malformed stay apart:
+			// 22003 is a value too big, 22P02 a value that is not a
+			// number at all.
+			v, err := strconv.ParseInt(s, 10, intBits(oid))
 			if err != nil {
+				if errors.Is(err, strconv.ErrRange) {
+					return nil, serr.New(`value "` + s + `" is out of range for type ` + intTypeName(oid))
+				}
 				return nil, serr.New("bad integer parameter", "value", s)
 			}
 			return v, nil
 		case oidFloat4, oidFloat8:
 			v, err := strconv.ParseFloat(s, 64)
-			if err != nil {
+			if err != nil && !errors.Is(err, strconv.ErrRange) {
 				return nil, serr.New("bad float parameter", "value", s)
+			}
+			// ParseFloat reports overflow as ErrRange with ±Inf, which
+			// used to surface as "bad float parameter" (22P02) for a
+			// well-formed number. Postgres's float8in/float4in call it
+			// out of range (22003). A float4 parameter is held to
+			// float4's range, as float4in holds it, though bytdb keeps
+			// the value at float64 precision. The literal infinities are
+			// not overflow: they parse without ErrRange.
+			if err != nil || (oid == oidFloat4 && !math.IsInf(v, 0) && math.Abs(v) > math.MaxFloat32) {
+				return nil, serr.New(`"` + s + `" is out of range for type ` + floatTypeName(oid))
 			}
 			return v, nil
 		case oidBytea:
@@ -493,7 +572,7 @@ func decodeParamStyle(raw []byte, format int, oid uint32, st interval.Style) (an
 				}
 				return v, nil
 			}
-			return raw, nil
+			return bytes.Clone(raw), nil // a copy: see the binary oidBytea case
 		case oidTimestamp, oidTimestamptz:
 			return bytdb.ParseTimestamp(s)
 		case oidDate:
@@ -501,10 +580,9 @@ func decodeParamStyle(raw []byte, format int, oid uint32, st interval.Style) (an
 		case oidUUID:
 			return bytdb.ParseUUID(s)
 		case oidJSON, oidJSONB:
-			// Pass the text through; the engine canonicalizes on write
-			// and coerceLit canonicalizes comparisons, so the wire text
-			// need not be canonical here.
-			return s, nil
+			return bindJSONText(s, oid)
+		case oidTextArray:
+			return bindTextArray(s)
 		case oidNumeric:
 			return bytdb.ParseDecimal(s)
 		case oidInterval:
@@ -562,33 +640,39 @@ func decodeParamStyle(raw []byte, format int, oid uint32, st interval.Style) (an
 	case oidText:
 		return string(raw), nil
 	case oidBytea:
-		return raw, nil
+		// A copy, never a slice of raw (NP-30). raw points into the
+		// whole Bind message body, and a bound portal keeps its
+		// arguments until it closes, so a 4-byte bytea aliased into a
+		// 50 MiB message pinned all 50 MiB for as long as the portal
+		// stayed open. Every other case already copies (string(raw),
+		// parsed numbers).
+		return bytes.Clone(raw), nil
 	case oidTimestamp, oidTimestamptz:
 		if len(raw) != 8 {
 			return nil, serr.New("bad binary timestamp parameter")
 		}
-		return timestampFromWire(int64(binary.BigEndian.Uint64(raw))), nil
+		return timestampFromWire(int64(binary.BigEndian.Uint64(raw)))
 	case oidDate:
 		if len(raw) != 4 {
 			return nil, serr.New("bad binary date parameter")
 		}
-		return dateFromWire(int32(binary.BigEndian.Uint32(raw))), nil
+		return dateFromWire(int32(binary.BigEndian.Uint32(raw)))
 	case oidUUID:
 		if len(raw) != 16 {
 			return nil, serr.New("bad binary uuid parameter")
 		}
-		return raw, nil
+		return bytes.Clone(raw), nil // a copy, as for bytea
 	case oidTextArray:
 		return decodeTextArrayBinary(raw)
 	case oidJSON:
 		// json has no binary framing: the bytes are the text.
-		return string(raw), nil
+		return bindJSONText(string(raw), oid)
 	case oidJSONB:
 		// jsonb binary is a version byte (1) ahead of the text.
 		if len(raw) < 1 || raw[0] != 1 {
 			return nil, serr.New("bad binary jsonb parameter")
 		}
-		return string(raw[1:]), nil
+		return bindJSONText(string(raw[1:]), oid)
 	case oidNumeric:
 		return decodeNumericBinary(raw)
 	case oidInterval:
@@ -606,6 +690,68 @@ func decodeParamStyle(raw []byte, format int, oid uint32, st interval.Style) (an
 		return bytdb.FormatMoney(int64(binary.BigEndian.Uint64(raw))), nil
 	}
 	return nil, serr.New("unsupported binary parameter type", "oid", fmt.Sprint(oid))
+}
+
+// intBits is the bit width of an integer parameter OID, for ParseInt.
+func intBits(oid uint32) int {
+	switch oid {
+	case oidInt2:
+		return 16
+	case oidInt4:
+		return 32
+	}
+	return 64
+}
+
+// intTypeName and floatTypeName are the SQL names Postgres's range
+// errors use.
+func intTypeName(oid uint32) string {
+	switch oid {
+	case oidInt2:
+		return "smallint"
+	case oidInt4:
+		return "integer"
+	}
+	return "bigint"
+}
+
+func floatTypeName(oid uint32) string {
+	if oid == oidFloat4 {
+		return "real"
+	}
+	return "double precision"
+}
+
+// bindJSONText validates a json or jsonb parameter's text at Bind, as
+// Postgres's json_in/jsonb_in run at Bind (NP-31). The text used to
+// pass through unchecked, so a malformed document failed later, inside
+// the statement, or never, when the value only reached a text context.
+//
+// json keeps its text exactly as sent, which is the type's whole point
+// (whitespace, key order and duplicate keys preserved), so it is only
+// checked for syntax. jsonb is canonicalized as every jsonb write path
+// is (bytdb.CanonJSONB). The result stays a string, untyped, so it
+// adapts to its context as before.
+func bindJSONText(s string, oid uint32) (any, error) {
+	if oid == oidJSON {
+		if !json.Valid([]byte(s)) {
+			return nil, serr.New("invalid input syntax for type json", "value", s)
+		}
+		return s, nil
+	}
+	return bytdb.CanonJSONB(s)
+}
+
+// bindTextArray validates a text[] parameter's literal at Bind and
+// canonicalizes it, as the binary path (decodeTextArrayBinary) already
+// did (NP-31). Postgres's array_in refuses a malformed literal at Bind
+// with 22P02.
+func bindTextArray(s string) (any, error) {
+	elems, err := bytdb.ParseTextArray(s)
+	if err != nil {
+		return nil, err
+	}
+	return bytdb.FormatTextArray(elems), nil
 }
 
 // --- interval binary wire format ---
@@ -687,16 +833,28 @@ func decodeTextArrayBinary(raw []byte) (string, error) {
 	// raw[4:8] is the has-nulls flag; the element lengths already say
 	// which elements are NULL, so it needs no checking.
 	elemOID := binary.BigEndian.Uint32(raw[8:12])
+	// The element type is checked before the dimension count (NP-31):
+	// an empty int4[] used to decode as an empty text[], since the ndim
+	// == 0 return came first. varchar (1043) elements are text on the
+	// wire too; anything else (int arrays, say) has no bytdb type to
+	// land in.
+	if elemOID != oidText && elemOID != 1043 {
+		return "", serr.New("unsupported array element type", "oid", fmt.Sprint(elemOID))
+	}
 	if ndim == 0 {
+		// An empty array is the 12-byte header alone. Trailing bytes
+		// are a malformed parameter, which Postgres reports as
+		// "incorrect binary data format".
+		if len(raw) != 12 {
+			return bad()
+		}
 		return "{}", nil
 	}
 	if ndim != 1 {
+		if ndim < 0 {
+			return bad()
+		}
 		return "", serr.New("multidimensional arrays are not supported")
-	}
-	// varchar (1043) elements are text on the wire too; anything else
-	// (int arrays, say) has no bytdb type to land in.
-	if elemOID != oidText && elemOID != 1043 {
-		return "", serr.New("unsupported array element type", "oid", fmt.Sprint(elemOID))
 	}
 	if len(raw) < 20 {
 		return bad()
@@ -736,6 +894,11 @@ func decodeTextArrayBinary(raw []byte) (string, error) {
 		}
 		elems = append(elems, string(raw[p:p+int(l)]))
 		p += int(l)
+	}
+	// Every byte must belong to an element: the count is wrong
+	// otherwise, and the trailing bytes were silently dropped.
+	if p != len(raw) {
+		return bad()
 	}
 	return bytdb.FormatTextArray(elems), nil
 }

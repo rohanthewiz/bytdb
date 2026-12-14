@@ -3022,6 +3022,17 @@ tail:
 			if err != nil {
 				return nil, err
 			}
+			// ORDER BY $1 is an expression, a constant sort key, not a
+			// select-list position. Postgres reads only an integer
+			// literal as a position. selectItem lowers a bare $n to a
+			// literal item, which noteSelectVals and bindSelect skip in
+			// ORDER BY, so the placeholder was never declared (the
+			// statement took no parameter) or bound (NP-32). As an
+			// expression leaf it is declared, bound and typed like any
+			// other, and sorts as a hidden constant key.
+			if p, ok := si.Lit.(Param); si.IsLit && ok {
+				si = SelectItem{Ex: &ExLit{Val: p}}
+			}
 			item := OrderItem{SelectItem: si}
 			if p.acceptKw("desc") {
 				item.Desc = true
@@ -3452,8 +3463,11 @@ func (p *parser) setClause(stmt string) (map[string]any, map[string]Expr, error)
 			(p.tokAt(1).kind == tEOF || (p.tokAt(1).kind == tOp && (p.tokAt(1).text == "," || p.tokAt(1).text == ";")) ||
 				(p.tokAt(1).kind == tIdent && (p.tokAt(1).text == "where" || p.tokAt(1).text == "from" || p.tokAt(1).text == "returning"))) {
 			p.advance()
-			if _, dup := set[col]; dup {
-				return nil, nil, serr.New("duplicate column in SET", "column", col)
+			// Both maps (NP-36): an earlier expression assignment lives
+			// in setEx, so SET n = n + 1, n = DEFAULT got past a check of
+			// set alone and DEFAULT silently won.
+			if err := dupAssign(set, setEx, col); err != nil {
+				return nil, nil, err
 			}
 			set[col] = defaultMarker{}
 			if !p.acceptOp(",") {
@@ -3473,11 +3487,8 @@ func (p *parser) setClause(stmt string) (map[string]any, map[string]Expr, error)
 		if hasWindowExpr(ex) {
 			return nil, nil, serr.New("window functions are not allowed in " + stmt)
 		}
-		if _, dup := set[col]; dup {
-			return nil, nil, serr.New("duplicate column in SET", "column", col)
-		}
-		if _, dup := setEx[col]; dup {
-			return nil, nil, serr.New("duplicate column in SET", "column", col)
+		if err := dupAssign(set, setEx, col); err != nil {
+			return nil, nil, err
 		}
 		// A bare literal (or $n placeholder) keeps the pre-expression
 		// representation: Set values coerce once per statement and skip
@@ -3491,6 +3502,17 @@ func (p *parser) setClause(stmt string) (map[string]any, map[string]Expr, error)
 			return set, setEx, nil
 		}
 	}
+}
+
+// dupAssign refuses a second assignment to col in one SET list, with
+// Postgres's message (42601). The earlier one may sit in either map.
+func dupAssign(set map[string]any, setEx map[string]Expr, col string) error {
+	_, inSet := set[col]
+	_, inEx := setEx[col]
+	if inSet || inEx {
+		return serr.New(`multiple assignments to same column "` + col + `"`)
+	}
+	return nil
 }
 
 func (p *parser) deleteStmt() (Statement, error) {
@@ -4073,6 +4095,12 @@ var itemEnd = map[string]bool{
 	"from": true, "where": true, "group": true, "having": true,
 	"order": true, "limit": true, "offset": true, "union": true,
 	"as": true, "for": true, "fetch": true, "intersect": true, "except": true,
+	// Reserved in Postgres, so never a bare output name (NP-32). Each
+	// can follow a FROM-less select list: INSERT ... SELECT 1, 2
+	// RETURNING id, INSERT ... SELECT ... ON CONFLICT, and SELECT ...
+	// WINDOW w AS (...). Without them the keyword became the last
+	// item's alias and what followed was a syntax error.
+	"returning": true, "on": true, "window": true,
 }
 
 // selectListItem parses one select-list entry: t.*, or an expression

@@ -147,6 +147,15 @@ func (d *DB) describeInto(st Statement, note func(any, bytdb.ColType), info *Stm
 				return err
 			}
 		}
+		// INSERT ... SELECT: a bare placeholder in the query's output
+		// takes its target column's type (NP-32), as Postgres coerces
+		// an unknown parameter to the column it is inserted into. It was
+		// left unknown, so a driver encoded insert into t (id) select $1
+		// as text. Placeholders deeper in the query (its WHERE, say)
+		// are the typing pass's, already noted above.
+		if st.Query != nil {
+			noteInsertQueryParams(st.Query, colTypes, note)
+		}
 		sc, err := buildScope(lk, []FromItem{{Table: st.Table}})
 		if err != nil {
 			return err
@@ -155,7 +164,12 @@ func (d *DB) describeInto(st Statement, note func(any, bytdb.ColType), info *Stm
 			return err
 		}
 	case *Update:
-		sc, err := buildScope(lk, []FromItem{{Table: st.Table}})
+		// SET and WHERE see the target under its alias plus the FROM
+		// tables. RETURNING sees the target alone, as execution and the
+		// typing pass scope them (NP-32). Both used to be the bare table
+		// name with no FROM, so an aliased or joined UPDATE failed to
+		// Describe, and with it every extended-protocol Parse of one.
+		sc, retSc, err := dmlScopes(lk, st.Table, st.Alias, st.From)
 		if err != nil {
 			return err
 		}
@@ -182,18 +196,18 @@ func (d *DB) describeInto(st Statement, note func(any, bytdb.ColType), info *Stm
 		if err := inferPredParams(st.Where, columnType(sc), note); err != nil {
 			return err
 		}
-		if err := describeReturning(sc, &st.Returning, info); err != nil {
+		if err := describeReturning(retSc, &st.Returning, info); err != nil {
 			return err
 		}
 	case *Delete:
-		sc, err := buildScope(lk, []FromItem{{Table: st.Table}})
+		sc, retSc, err := dmlScopes(lk, st.Table, st.Alias, st.Using) // as UPDATE's
 		if err != nil {
 			return err
 		}
 		if err := inferPredParams(st.Where, columnType(sc), note); err != nil {
 			return err
 		}
-		if err := describeReturning(sc, &st.Returning, info); err != nil {
+		if err := describeReturning(retSc, &st.Returning, info); err != nil {
 			return err
 		}
 	case *ShowVar:
@@ -227,6 +241,45 @@ func (d *DB) describeInto(st Statement, note func(any, bytdb.ColType), info *Stm
 		info.Cols, info.Types = res.Cols, res.Types
 	}
 	return nil
+}
+
+// dmlScopes builds an UPDATE or DELETE's two scopes: the one SET and
+// WHERE resolve against (the target under its alias, then the FROM /
+// USING tables, as typer.targetScope builds it) and the RETURNING one
+// (the target alone, under the same name).
+func dmlScopes(lk tableLookup, table, alias string, more []FromItem) (*scope, *scope, error) {
+	items := append([]FromItem{{Table: table, Alias: alias}}, more...)
+	sc, err := buildScope(lk, items)
+	if err != nil {
+		return nil, nil, err
+	}
+	return sc, tableScope(targetName(table, alias), sc.tables[0].desc), nil
+}
+
+// noteInsertQueryParams notes each bare placeholder among an INSERT ...
+// SELECT query's outputs as its target column's type. Every arm of a
+// set operation feeds the same columns, so each is walked.
+func noteInsertQueryParams(q *Select, colTypes []bytdb.ColType, note func(any, bytdb.ColType)) {
+	for i, it := range q.Items {
+		if i >= len(colTypes) {
+			break // an arity mismatch errors at execution
+		}
+		switch {
+		case it.IsLit:
+			if p, ok := it.Lit.(Param); ok {
+				note(p, colTypes[i])
+			}
+		case it.Ex != nil:
+			if l, ok := it.Ex.(*ExLit); ok {
+				if p, ok := l.Val.(Param); ok {
+					note(p, colTypes[i])
+				}
+			}
+		}
+	}
+	for _, arm := range q.Union {
+		noteInsertQueryParams(arm.Sel, colTypes, note)
+	}
 }
 
 // describeReturning fills a DML statement's output shape from its

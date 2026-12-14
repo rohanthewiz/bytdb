@@ -87,7 +87,20 @@ func validateRowExpr(sc *scope, ex Expr, plural, singular string) error {
 		if fail != nil {
 			return false
 		}
+		// A set-returning call or a window function needs rows around it
+		// (a FROM, a partition), and a row expression has exactly one
+		// row. Postgres refuses both at definition time, and so does this
+		// (NP-36). They used to be accepted. A window function then failed
+		// on every later insert, and a set function's first value was
+		// taken silently.
+		if isSRFCall(sub) {
+			fail = errSRFNotAllowed(plural)
+			return false
+		}
 		switch n := sub.(type) {
+		case *ExWindow:
+			fail = serr.New("window functions are not allowed in " + plural)
+			return false
 		case *ExSub:
 			fail = serr.New("cannot use subquery in " + singular)
 			return false

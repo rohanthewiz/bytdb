@@ -1150,6 +1150,13 @@ func Open(path string, opts ...btypedb.Option) (*Engine, error) {
 	e.backfillLimit.Store(DefaultBackfillLimit)
 	e.maxResultRows.Store(DefaultMaxResultRows)
 	e.maxTxnWrites.Store(DefaultMaxTxnWrites)
+	// "No forced GC yet" must read as a full interval ago (NP-36). The
+	// clock (monoNow) starts at process start, so a zero here meant a
+	// collection had just been forced, and the guard could not force
+	// one, its only way to see memory recover, during the process's
+	// first second. That is exactly when a bulk load at startup trips
+	// the ceiling.
+	e.mem.lastForcedGC.Store(-int64(memForceGCInterval))
 	upgrade, err := e.loadCatalog()
 	if err != nil {
 		kv.Close() // also releases the file lock
@@ -1266,6 +1273,13 @@ func (e *Engine) BackupTo(w io.Writer) (int64, error) {
 // to a new generation — so on a replicated database each call costs a
 // full re-ship of the compacted file.
 func (e *Engine) Compact() error {
+	// Compaction takes the kv writer lock, like any write. Called from
+	// the goroutine that holds an open writable transaction, it would
+	// wait on that lock forever, and with it every writer of the engine
+	// (NP-36). Every other write entry point already refuses that call.
+	if err := e.checkReentrantWrite("compact"); err != nil {
+		return err
+	}
 	if err := e.kv.Compact(); err != nil {
 		return serr.Wrap(err, "op", "engine compact")
 	}

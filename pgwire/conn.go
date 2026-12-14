@@ -186,6 +186,14 @@ const errResultTypeChanged = "cached plan must not change result type"
 // adopted silently, and so is any change when adopt is set: a Describe
 // of the statement itself is where the client learns the shape, so it
 // gets the new one. Costs one atomic load when nothing changed.
+//
+// The parameters are held to the same rule (NP-30). A client encodes
+// its Bind values by the parameter types Describe reported. If DDL
+// changed what a $n infers (ALTER COLUMN n TYPE text under
+// where n = $1), decoding its binary int8 as the new type would
+// misread the bytes. Bind therefore revalidates too, and an inferred
+// parameter type change is refused like a result change. Parameters
+// the client declared at Parse never change, so they are not compared.
 func (c *conn) revalidate(p *prepared, adopt bool) error {
 	if p.stmt == nil || p.info == nil {
 		return nil
@@ -198,11 +206,52 @@ func (c *conn) revalidate(p *prepared, adopt bool) error {
 	if err != nil {
 		return err // what executing would report (a dropped table, say)
 	}
-	if !adopt && !sameResultShape(p.info, info) {
+	if !adopt && (!sameResultShape(p.info, info) || !p.sameParamOIDs(info)) {
 		return serr.New(errResultTypeChanged)
 	}
 	p.info, p.catVer = info, v
 	return nil
+}
+
+// sameParamOIDs reports whether info infers, for every parameter the
+// client left undeclared at Parse, the wire type p.info reported.
+func (p *prepared) sameParamOIDs(info *sql.StmtInfo) bool {
+	if len(info.Params) != len(p.info.Params) {
+		return false
+	}
+	for i := range info.Params {
+		if i < len(p.paramOIDs) && p.paramOIDs[i] != 0 {
+			continue // declared: Describe reported the declaration
+		}
+		if inferredOID(p.info.Params[i]) != inferredOID(info.Params[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// inferredOID is the OID Describe reports for an inferred parameter
+// type: 0 (unknown) when nothing typed it. See prepared.paramOID.
+func inferredOID(t bytdb.ColType) uint32 {
+	if t == "" {
+		return 0
+	}
+	return oidForType(t)
+}
+
+// sameResultOIDs reports whether a result's column types go out under
+// the OIDs a RowDescription announced. The client decodes each DataRow
+// cell by that OID, so this is the property execute must hold.
+func sameResultOIDs(described, got []bytdb.ColType) bool {
+	if len(described) != len(got) {
+		return false
+	}
+	for i := range got {
+		if oidForType(described[i]) != oidForType(got[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // sameResultShape reports whether two descriptions decode alike.
@@ -220,10 +269,35 @@ func sameResultShape(a, b *sql.StmtInfo) bool {
 
 // portal is one named (or unnamed) Bind result: a prepared statement
 // with its arguments bound and result formats chosen.
+//
+// A portal runs its statement once, on its first Execute (NP-30, Q1).
+// An Execute with a row limit delivers that many rows and answers
+// PortalSuspended; the result waits in res and a later Execute on the
+// same portal continues from sent. That is how JDBC's setFetchSize,
+// asyncpg and psycopg cursors page through a result. The engine
+// materializes every result anyway, so suspension only spreads delivery
+// over several Executes. It never runs the statement a second time.
+//
+//	Bind ──► [not run] ──Execute(max=0, or rows < max)──► [done]
+//	              │                                          ▲
+//	              └──Execute(max>0, rows >= max)──► [suspended: res, sent]
+//	                                                   │    ▲
+//	                                                   └────┘ Execute(max): next max rows
+//
+// A done portal keeps no rows. Executing it again returns no rows
+// (Postgres's "SELECT 0" for a portal at its end) when the statement
+// returns rows, and 55000 "cannot be run" when it does not. Postgres
+// never re-runs a completed portal, so its writes cannot repeat.
 type portal struct {
+	name    string
 	prep    *prepared
 	args    []any
 	formats []int // result-column format codes, Bind semantics
+
+	ran  bool        // the statement has run (successfully)
+	rows bool        // its result has columns (a SELECT, a RETURNING, SHOW, ...)
+	res  *sql.Result // non-nil only while suspended: rows still to deliver
+	sent int         // rows of res already delivered
 }
 
 // paramOID is parameter i's wire type: the client's declaration when
@@ -296,20 +370,18 @@ func (c *conn) run() (err error) {
 				// timeout. Terminate it as Postgres does (FATAL 25P03);
 				// the deferred session close in Serve rolls the block
 				// back, releasing the engine's writer lock.
-				c.send(msgErrorResponse, fatalBody(
+				c.sendFatal(fatalBody(
 					"terminating connection due to idle-in-transaction timeout",
 					"25P03"))
-				c.w.Flush()
 				return serr.New("idle-in-transaction timeout")
 			}
 			if c.idleSessExpired(err) {
 				// Opt-in idle-session timeout (IdleTimeout): the client
 				// sat idle between statements too long. Postgres's exact
 				// FATAL 57P05.
-				c.send(msgErrorResponse, fatalBody(
+				c.sendFatal(fatalBody(
 					"terminating connection due to idle-session timeout",
 					"57P05"))
-				c.w.Flush()
 				return serr.New("idle-session timeout")
 			}
 			return err
@@ -317,6 +389,10 @@ func (c *conn) run() (err error) {
 		c.armBodyDeadline()
 		body, err := readBody(c.r, maxMsgLen)
 		if err != nil {
+			if c.srv.shuttingDown.Load() {
+				// armBodyDeadline cut the body short for Shutdown.
+				return c.terminateForShutdown()
+			}
 			return err
 		}
 		if c.inErr && typ != msgSync && typ != msgTerminate {
@@ -329,7 +405,16 @@ func (c *conn) run() (err error) {
 		r := &rbuf{b: body}
 		switch typ {
 		case msgQuery:
-			c.simpleQuery(r.cstr())
+			q := r.cstr()
+			if r.bad {
+				// No NUL terminator. A simple-query error ends at its
+				// own ReadyForQuery, so there is no Sync to wait for.
+				c.protoError("bad Query message")
+				c.inErr = false
+				c.ready()
+				break
+			}
+			c.simpleQuery(q)
 		case msgParse:
 			c.parse(r)
 		case msgBind:
@@ -369,10 +454,29 @@ func (c *conn) run() (err error) {
 // Postgres's FATAL 57P01; the deferred session close rolls back any
 // open block.
 func (c *conn) terminateForShutdown() error {
-	c.nc.SetWriteDeadline(time.Now().Add(time.Second)) // best effort
-	c.send(msgErrorResponse, fatalBody("terminating connection due to administrator command", "57P01"))
-	c.w.Flush()
+	c.sendFatal(fatalBody("terminating connection due to administrator command", "57P01"))
 	return serr.New("server shutting down")
+}
+
+// fatalWriteTimeout caps the flush of a FATAL the server sends just
+// before it closes the connection. The message is a courtesy. A client
+// that is not reading must not hold the goroutine, and with it
+// Shutdown's wait, for the full WriteTimeout.
+const fatalWriteTimeout = time.Second
+
+// sendFatal sends a connection-ending ErrorResponse and flushes it
+// under fatalWriteTimeout (NP-30). stallWriter re-arms the session's
+// WriteTimeout (a minute by default) before every socket write, which
+// used to overwrite the one-second cap terminateForShutdown set.
+// Leaving the session state turns that re-arming off. The connection
+// is about to close, so nothing else will write.
+func (c *conn) sendFatal(body wbuf) {
+	c.inSession = false
+	if c.nc != nil {
+		c.nc.SetWriteDeadline(time.Now().Add(fatalWriteTimeout))
+	}
+	c.send(msgErrorResponse, body)
+	c.w.Flush()
 }
 
 // armIdleDeadline sets the read deadline for the wait before the next
@@ -406,12 +510,30 @@ func (c *conn) armIdleDeadline() {
 // first byte has arrived. Disabled (readTx <= 0) it leaves whatever idle
 // deadline armIdleDeadline set in force, so an in-transaction body read
 // still inherits the idle-in-transaction bound.
+//
+// Shutdown expires every connection's read deadline once, after it sets
+// shuttingDown. Arming readTx here could overwrite that expiry, and a
+// client dribbling a body would then hold Shutdown for the full
+// ReadTimeout. So the flag is checked after arming. Shutdown sets the
+// flag before it touches the deadline, so either this sees the flag or
+// Shutdown's expiry lands after ours. A body that is mostly in flight
+// still gets shutdownBodyGrace to arrive, because a client's last
+// message (the Sync behind an Execute, say) deserves its answer.
 func (c *conn) armBodyDeadline() {
-	if c.nc == nil || c.readTx <= 0 {
+	if c.nc == nil {
 		return
 	}
-	c.nc.SetReadDeadline(time.Now().Add(c.readTx))
+	if c.readTx > 0 {
+		c.nc.SetReadDeadline(time.Now().Add(c.readTx))
+	}
+	if c.srv.shuttingDown.Load() {
+		c.nc.SetReadDeadline(time.Now().Add(shutdownBodyGrace))
+	}
 }
+
+// shutdownBodyGrace is how long a message body that began before
+// Shutdown may take to finish arriving.
+const shutdownBodyGrace = time.Second
 
 // stallWriter is the io.Writer beneath the connection's bufio.Writer.
 // It arms the write deadline afresh before every write that reaches the
@@ -480,6 +602,19 @@ func (c *conn) startup() error {
 	// (going silent) or its writes (never draining our handshake replies).
 	c.nc.SetReadDeadline(time.Now().Add(startupTimeout))
 	c.nc.SetWriteDeadline(time.Now().Add(startupTimeout))
+	// Shutdown sets its flag and then expires every connection's read
+	// deadline. If that expiry landed before the line above, this
+	// connection would wait out the whole startupTimeout. Checking the
+	// flag after arming closes the gap (see armBodyDeadline).
+	if c.srv.shuttingDown.Load() {
+		return serr.New("server shutting down")
+	}
+	// Each encryption negotiation may come once, as in Postgres
+	// (ProcessStartupPacket's ssl_done / gss_done). Without the cap a
+	// peer could loop SSLRequest or GSSENCRequest for the whole
+	// startupTimeout, an unauthenticated loop the server answers every
+	// time.
+	var sslDone, gssDone bool
 	for {
 		body, err := readStartup(c.r)
 		if err != nil {
@@ -497,10 +632,18 @@ func (c *conn) startup() error {
 		}
 		switch code {
 		case codeSSLRequest:
+			if sslDone {
+				return serr.New("SSLRequest repeated during startup")
+			}
+			sslDone = true
 			if err := c.maybeStartTLS(); err != nil {
 				return err
 			}
 		case codeGSSENCRequest:
+			if gssDone {
+				return serr.New("GSSENCRequest repeated during startup")
+			}
+			gssDone = true
 			// Declined with a bare byte, not a framed message.
 			if err := c.w.WriteByte('N'); err != nil {
 				return err
@@ -553,9 +696,12 @@ func (c *conn) startup() error {
 			}
 			// Startup parameters apply as SET would (application_name,
 			// DateStyle, statement_timeout, ...), as in Postgres; a bad
-			// value fails the connection, as it does there.
+			// value fails the connection, as it does there. The error
+			// goes out at FATAL severity, as Postgres sends it (NP-30).
+			// An ERROR tells the client the session survives, and libpq
+			// would wait for a ReadyForQuery that never comes.
 			if err := c.sess.ApplyStartupParams(params); err != nil {
-				c.send(msgErrorResponse, errorBody(err, "", 0))
+				c.send(msgErrorResponse, fatalize(errorBody(err, "", 0)))
 				c.w.Flush()
 				return err
 			}
@@ -748,6 +894,10 @@ func (c *conn) simpleQuery(q string) {
 		if len(res.Cols) > 0 {
 			c.sendRowDescription(res.Cols, res.Types, nil)
 			if !c.sendDataRows(res.Rows, nil, res.Types, res.Cols) {
+				// An encoding error (reported) or a dead socket. Either
+				// way the batch failed, so EndImplicit below must roll
+				// it back, not commit it and then report nothing (NP-30).
+				failed = true
 				break
 			}
 		}
@@ -834,12 +984,28 @@ func (c *conn) parse(r *rbuf) {
 	// bytdb.Engine.CatalogVersion for why that order is the safe one.
 	p := &prepared{query: query, paramOIDs: oids, declTypes: declaredTypes(oids),
 		catVer: c.srv.db.CatalogVersion()}
-	// A query of only comments is an empty statement (Execute answers
-	// EmptyQueryResponse), not a syntax error — see splitStatements.
-	if q := strings.TrimRight(strings.TrimSpace(query), "; \t\r\n"); q != "" && !isEmptyQuery(q) {
-		st, err := c.srv.db.Prepare(q)
+	// The query goes through the same splitter as a simple Query
+	// (NP-30), for three reasons:
+	//   - A query of only comments, whitespace and semicolons is an
+	//     empty statement (Execute answers EmptyQueryResponse), not a
+	//     syntax error.
+	//   - The part's offset is the base for an error position. The text
+	//     used to be TrimSpace'd before Prepare, so a syntax error after
+	//     leading whitespace or newlines pointed that many characters
+	//     too early.
+	//   - Several statements get Postgres's refusal (42601), and
+	//     "select 1;;" (an empty statement after the first) is accepted,
+	//     as Postgres accepts it.
+	parts := splitStatements(query)
+	if len(parts) > 1 {
+		c.sendError(serr.New("cannot insert multiple commands into a prepared statement"), query, 0)
+		return
+	}
+	if len(parts) == 1 {
+		part := parts[0]
+		st, err := c.srv.db.Prepare(part.text)
 		if err != nil {
-			c.sendError(err, query, 0)
+			c.sendError(err, query, part.off)
 			return
 		}
 		// Truncation notices (N-063) belong to Parse, as in Postgres, and
@@ -850,7 +1016,7 @@ func (c *conn) parse(r *rbuf) {
 		}
 		info, err := st.DescribeParams(p.declTypes)
 		if err != nil {
-			c.sendError(err, query, 0)
+			c.sendError(err, query, part.off)
 			return
 		}
 		p.stmt, p.info = st, info
@@ -901,16 +1067,32 @@ func (c *conn) bind(r *rbuf) {
 		c.protoError("bad Bind message")
 		return
 	}
+	// Only the unnamed portal may be silently replaced. Binding a name
+	// that is still open is Postgres's 42P03 (NP-30), as re-Parsing a
+	// named statement is 42P05. Replacing it quietly would discard a
+	// suspended portal's remaining rows under the client.
+	_, exists := c.portals[pname]
+	if exists && pname != "" {
+		c.sendError(serr.New(`portal "`+pname+`" already exists`), "", 0)
+		return
+	}
 	// Bound retained portals as parse() bounds statements: a new name may
 	// not push the map past the ceiling. The unnamed portal "" is a single
 	// reused slot, so it never counts as growth.
-	if _, exists := c.portals[pname]; !exists && len(c.portals) >= maxPortals {
+	if !exists && len(c.portals) >= maxPortals {
 		c.sendError(serr.New("too many portals", "limit", fmt.Sprint(maxPortals)), "", 0)
 		return
 	}
 	p, ok := c.stmts[sname]
 	if !ok {
-		c.sendError(serr.New("prepared statement does not exist", "name", sname), "", 0)
+		c.sendError(serr.New(`prepared statement "`+sname+`" does not exist`), "", 0)
+		return
+	}
+	// DDL since the statement was described may have changed what its
+	// parameters infer. The values below are decoded by those types,
+	// so the check comes first (NP-30, see revalidate).
+	if err := c.revalidate(p, false); err != nil {
+		c.sendError(err, p.query, 0)
 		return
 	}
 	want := 0
@@ -970,7 +1152,7 @@ func (c *conn) bind(r *rbuf) {
 			args[i] = v
 		}
 	}
-	c.portals[pname] = &portal{prep: p, args: args, formats: formats}
+	c.portals[pname] = &portal{name: pname, prep: p, args: args, formats: formats}
 	c.send(msgBindComplete, nil)
 }
 
@@ -979,11 +1161,15 @@ func (c *conn) bind(r *rbuf) {
 func (c *conn) describe(r *rbuf) {
 	kind := r.byte()
 	name := r.cstr()
+	if r.bad {
+		c.protoError("bad Describe message")
+		return
+	}
 	switch kind {
 	case 'S':
 		p, ok := c.stmts[name]
 		if !ok {
-			c.sendError(serr.New("prepared statement does not exist", "name", name), "", 0)
+			c.sendError(serr.New(`prepared statement "`+name+`" does not exist`), "", 0)
 			return
 		}
 		if err := c.revalidate(p, true); err != nil {
@@ -1008,7 +1194,15 @@ func (c *conn) describe(r *rbuf) {
 	case 'P':
 		pt, ok := c.portals[name]
 		if !ok {
-			c.sendError(serr.New("portal does not exist", "name", name), "", 0)
+			c.sendError(serr.New(`portal "`+name+`" does not exist`), "", 0)
+			return
+		}
+		if pt.res != nil {
+			// Suspended: its rows are already shaped, and the client
+			// holds the description it decodes them by. Describing the
+			// statement again could report a shape the stored rows do
+			// not have.
+			c.sendRowDescription(pt.res.Cols, pt.res.Types, pt.formats)
 			return
 		}
 		if err := c.revalidate(pt.prep, false); err != nil {
@@ -1025,18 +1219,29 @@ func (c *conn) describe(r *rbuf) {
 	}
 }
 
-// execute runs a bound portal. The row-count limit (portal
-// suspension) is not supported: every result is delivered whole.
+// execute runs a bound portal, or continues a suspended one. maxRows is
+// the Execute message's row limit: 0 delivers every row, n > 0 at most
+// n and then PortalSuspended when the limit was reached (see portal).
 func (c *conn) execute(r *rbuf) {
 	name := r.cstr()
-	r.u32() // max rows; ignored
+	// The limit is an int32 on the wire. Postgres reads it signed and
+	// treats anything <= 0 as "no limit"; so does this.
+	maxRows := int(int32(r.u32()))
+	if r.bad {
+		c.protoError("bad Execute message")
+		return
+	}
 	pt, ok := c.portals[name]
 	if !ok {
-		c.sendError(serr.New("portal does not exist", "name", name), "", 0)
+		c.sendError(serr.New(`portal "`+name+`" does not exist`), "", 0)
 		return
 	}
 	if pt.prep.stmt == nil {
 		c.send(msgEmptyQuery, nil)
+		return
+	}
+	if pt.ran {
+		c.fetch(pt, maxRows)
 		return
 	}
 	if err := c.revalidate(pt.prep, false); err != nil {
@@ -1069,14 +1274,79 @@ func (c *conn) execute(r *rbuf) {
 	// snapshot. The rows then carry a shape the client was never
 	// described; refuse rather than send bytes it would misread (the
 	// statement has run, but the reply is the client's only view of it).
-	if pt.prep.info != nil && len(res.Cols) > 0 && len(res.Cols) != len(pt.prep.info.Cols) {
+	// The comparison is by wire OID, the thing the client decodes by
+	// (NP-30). It used to compare only the column count, so ALTER COLUMN
+	// n TYPE text landing in that window sent text bytes under an int8
+	// description.
+	if pt.prep.info != nil && len(res.Cols) > 0 && !sameResultOIDs(pt.prep.info.Types, res.Types) {
 		c.sendError(serr.New(errResultTypeChanged), pt.prep.query, 0)
 		return
 	}
-	if len(res.Cols) > 0 && !c.sendDataRows(res.Rows, pt.formats, res.Types, res.Cols) {
+	pt.ran, pt.rows = true, len(res.Cols) > 0
+	if !pt.rows {
+		c.sendCommandComplete(pt.prep.info.Command, res)
 		return
 	}
-	c.sendCommandComplete(pt.prep.info.Command, res)
+	pt.res = res
+	c.fetch(pt, maxRows)
+}
+
+// fetch delivers up to maxRows (all when maxRows <= 0) of a portal's
+// remaining rows. If the limit was reached, it answers PortalSuspended
+// and keeps the rest for the next Execute. Otherwise the portal is
+// done and gets its CommandComplete. A done portal fetches as Postgres
+// does: no rows for a row-returning statement ("SELECT 0"), and 55000
+// for one without rows, whose writes must not run twice.
+//
+// The limit is reached even when it consumes the last row exactly.
+// Postgres suspends then too, because it cannot know no row follows
+// until it tries to read one. The next Execute gets zero rows and the
+// CommandComplete.
+func (c *conn) fetch(pt *portal, maxRows int) {
+	cmd := pt.prep.info.Command
+	if pt.res == nil {
+		if !pt.rows {
+			c.sendError(serr.New(`portal "`+pt.name+`" cannot be run`), pt.prep.query, 0)
+			return
+		}
+		c.sendCommandComplete(cmd, &sql.Result{})
+		return
+	}
+	res := pt.res
+	rest := res.Rows[pt.sent:]
+	if maxRows > 0 && len(rest) >= maxRows {
+		if !c.sendDataRows(rest[:maxRows], pt.formats, res.Types, res.Cols) {
+			c.finishPortal(pt)
+			return
+		}
+		pt.sent += maxRows
+		c.send(msgPortalSuspended, nil)
+		return
+	}
+	whole := pt.sent == 0
+	c.finishPortal(pt)
+	if !c.sendDataRows(rest, pt.formats, res.Types, res.Cols) {
+		return
+	}
+	if whole {
+		// Delivered in one Execute: the statement's own tag, exactly as
+		// before suspension existed.
+		c.sendCommandComplete(cmd, res)
+		return
+	}
+	// The last part of a paged result. Postgres's tag then counts the
+	// rows this Execute delivered (PortalRun copies the portal's tag and
+	// overwrites its count with nprocessed), not the statement's total.
+	part := *res
+	part.Rows = rest
+	part.RowsAffected = len(rest)
+	c.sendCommandComplete(cmd, &part)
+}
+
+// finishPortal marks a portal done and drops its stored rows, so a
+// finished portal held open until its transaction ends pins nothing.
+func (c *conn) finishPortal(pt *portal) {
+	pt.res, pt.sent = nil, 0
 }
 
 // deallocate is the session's DEALLOCATE / DISCARD ALL hook: it drops
@@ -1162,6 +1432,10 @@ func (c *conn) logQuery(query string, start time.Time, err error) {
 func (c *conn) closeTarget(r *rbuf) {
 	kind := r.byte()
 	name := r.cstr()
+	if r.bad {
+		c.protoError("bad Close message")
+		return
+	}
 	switch kind {
 	case 'S':
 		delete(c.stmts, name)
@@ -1199,8 +1473,20 @@ func (c *conn) send(typ byte, body wbuf) {
 // ready sends ReadyForQuery with the session's transaction status —
 // 'I' idle, 'T' in a transaction block, 'E' in a failed one — and
 // flushes.
+//
+// Outside a transaction block every portal is closed first (NP-30).
+// Portals belong to the transaction that created them in Postgres and
+// are destroyed when it ends, whether that is a COMMIT, a ROLLBACK, or
+// the implicit transaction a Sync ends. Kept past that point, a
+// suspended portal's materialized rows and every portal's bound
+// arguments stayed pinned until the client happened to Close the
+// portal, often never, since drivers rely on the transaction end.
 func (c *conn) ready() {
-	c.send(msgReadyForQuery, wbuf{byte(c.sess.Status())})
+	status := c.sess.Status()
+	if status == sql.TxIdle && len(c.portals) > 0 {
+		clear(c.portals)
+	}
+	c.send(msgReadyForQuery, wbuf{byte(status)})
 	c.w.Flush()
 }
 
@@ -1251,7 +1537,8 @@ func (c *conn) sendRowDescription(cols []string, types []bytdb.ColType, formats 
 }
 
 // sendDataRows sends one DataRow per result row; false on an encoding
-// failure (already reported). types are the declared column types —
+// failure (already reported) or a failed socket write (the connection
+// is ending, so nothing is reported). types are the declared column types —
 // the date/time and uuid types share runtime representations with the
 // integer and byte kinds, so encoding must be driven by declaration,
 // not representation.
@@ -1304,7 +1591,20 @@ func (c *conn) sendDataRows(rows [][]any, formats []int, types []bytdb.ColType, 
 			binary.BigEndian.PutUint32(buf[at:], uint32(len(buf)-at-4))
 		}
 		binary.BigEndian.PutUint32(buf[1:], uint32(len(buf)-1))
-		c.w.Write(buf)
+		if _, err := c.w.Write(buf); err != nil {
+			// The socket is gone: a write deadline expired or the peer
+			// reset. bufio's error is sticky, so every remaining row
+			// would be encoded only to be discarded, millions of them for
+			// a large scan (NP-30). Stop now. The open block, implicit or
+			// explicit, fails as well, so the session's end rolls it
+			// back rather than committing work whose result the client
+			// never saw (Postgres aborts it once it notices the client
+			// is gone). run's wErr check then ends the connection.
+			if c.sess != nil {
+				c.sess.Fail()
+			}
+			return false
+		}
 	}
 	return true
 }

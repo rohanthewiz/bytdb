@@ -6,8 +6,9 @@ package pgwire
 // comment syntax so a quoted ';' never splits. The scanner itself lives
 // in the sql package (sql.SplitScript), shared with DB.ExecScript and
 // the database/sql driver's multi-statement Exec, so the three can
-// never disagree about where a statement ends (deep-look D-56). The
-// extended protocol never reaches this code (one statement per Parse).
+// never disagree about where a statement ends (deep-look D-56). Parse
+// uses it too, to find its one statement's offset and to refuse a
+// query holding several (NP-30).
 
 import bsql "github.com/rohanthewiz/bytdb/sql"
 
@@ -29,7 +30,7 @@ func splitStatements(q string) []stmtPart {
 	return parts
 }
 
-// isEmptyQuery reports whether q holds no statement at all: nothing but
-// whitespace, comments and semicolons. Postgres answers such a query
-// with EmptyQueryResponse in either protocol.
-func isEmptyQuery(q string) bool { return bsql.IsEmptyScript(q) }
+// A query with no parts holds no statement at all: nothing but
+// whitespace, comments and semicolons. Postgres answers it with
+// EmptyQueryResponse in either protocol, and both the simple Query and
+// Parse paths test for it as len(splitStatements(q)) == 0.

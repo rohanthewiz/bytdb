@@ -235,6 +235,15 @@ func validTypmod(c Column) error {
 			return serr.New("an interval type modifier is only valid on interval columns",
 				"column", c.Name, "type", string(c.Type))
 		}
+		// A real modifier is positive (interval.Typmod builds one), and
+		// a plain interval column carries 0. Adjust treats every negative
+		// value as "no modifier" and so let any of them through (NP-36):
+		// the column then behaved as a plain interval while pg_attribute
+		// and the wire reported the stray atttypmod.
+		if c.IntervalTypmod < 0 {
+			return serr.New("an interval type modifier must be positive",
+				"column", c.Name, "typmod", fmt.Sprint(c.IntervalTypmod))
+		}
 		// Adjust refuses a modifier it does not recognize.
 		if _, err := interval.Adjust(Interval{}, c.IntervalTypmod); err != nil {
 			return serr.Wrap(err, "column", c.Name)

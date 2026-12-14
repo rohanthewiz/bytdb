@@ -1157,8 +1157,13 @@ func init() {
 			return hex.EncodeToString(sum[:]), nil
 		}},
 		"ascii": {min: 1, max: 1, typ: textArgs(bytdb.TInt), eval: func(a []any) (any, error) {
-			r, _ := utf8.DecodeRuneInString(str(a[0]))
-			if r == utf8.RuneError {
+			// DecodeRuneInString reports both an empty string and bad
+			// UTF-8 as RuneError, but so it does a real U+FFFD, which is
+			// three bytes (NP-36). The size tells them apart. ascii(chr(65533))
+			// used to be 0; Postgres says 65533. Text is valid UTF-8 by the
+			// time it gets here, so size 0 (empty) is the only 0 left.
+			r, size := utf8.DecodeRuneInString(str(a[0]))
+			if size == 0 {
 				return int64(0), nil
 			}
 			return int64(r), nil
@@ -1168,11 +1173,19 @@ func init() {
 			if err != nil {
 				return nil, err
 			}
-			if n == 0 {
+			// Postgres's checks, messages and codes (NP-36): a negative
+			// number is 22023, the rest 54000. A UTF-16 surrogate half
+			// (U+D800-U+DFFF) is a code point but no character, and UTF-8
+			// cannot encode it. string(rune) quietly made it U+FFFD.
+			switch {
+			case n < 0:
+				return nil, serr.New("character number must be positive")
+			case n == 0:
 				return nil, serr.New("null character not permitted")
-			}
-			if n < 0 || n > unicode.MaxRune {
-				return nil, serr.New("requested character too large for encoding")
+			case n > unicode.MaxRune:
+				return nil, serr.New("requested character too large for encoding: " + strconv.FormatInt(n, 10))
+			case n >= 0xD800 && n <= 0xDFFF:
+				return nil, serr.New("requested character not valid for encoding: " + strconv.FormatInt(n, 10))
 			}
 			return string(rune(n)), nil
 		}},
@@ -1355,6 +1368,12 @@ func init() {
 			micros, ok := a[0].(int64)
 			if !ok {
 				return nil, serr.New("to_char supports timestamp, date and interval arguments only")
+			}
+			// timestamp_to_char returns NULL for ±infinity, as the interval
+			// case above does (NP-36). The sentinel used to be formatted
+			// as a date, 294247-01-10 and the like.
+			if micros == bytdb.TimestampInfinity || micros == bytdb.TimestampNegInfinity {
+				return nil, nil
 			}
 			return toChar(micros, str(a[1])), nil
 		}},
@@ -1582,9 +1601,24 @@ func init() {
 			if err != nil {
 				return nil, err
 			}
-			wall := time.UnixMicro(micros).In(loc)
-			y, mo, d := wall.Date()
-			return time.Date(y, mo, d, wall.Hour(), wall.Minute(), wall.Second(), wall.Nanosecond(), time.UTC).UnixMicro(), nil
+			// ±infinity is the same instant in every zone (NP-36). It used
+			// to go through time.Date like any instant, and the zone's
+			// offset wrapped it past int64 into a date in the year 294247.
+			if micros == bytdb.TimestampInfinity || micros == bytdb.TimestampNegInfinity {
+				return micros, nil
+			}
+			// The wall clock in loc, read as UTC, is the instant plus the
+			// zone's offset there. Done in integer microseconds with an
+			// overflow check, so a timestamp near the edge of the range
+			// errors instead of wrapping or landing on a sentinel.
+			_, off := time.UnixMicro(micros).In(loc).Zone()
+			shift := int64(off) * 1_000_000
+			out := micros + shift
+			if (shift > 0 && out < micros) || (shift < 0 && out > micros) ||
+				out == bytdb.TimestampInfinity || out == bytdb.TimestampNegInfinity {
+				return nil, serr.New("timestamp out of range")
+			}
+			return out, nil
 		}},
 
 		// --- jsonb ---
@@ -2122,10 +2156,14 @@ func toChar(micros int64, layout string) string {
 			h12 = 12
 		}
 		switch matched {
+		// Years count BC from 1, as Postgres's ADJUST_YEAR does (NP-36):
+		// the astronomical year 0 is 1 BC and -49 is 50 BC. Go's Year
+		// is astronomical, so YYYY printed "-049" and YY "-49" where
+		// Postgres prints 0050 and 50.
 		case "YYYY":
-			fmt.Fprintf(&b, "%04d", t.Year())
+			fmt.Fprintf(&b, "%04d", calendarYear(t.Year()))
 		case "YY":
-			fmt.Fprintf(&b, "%02d", t.Year()%100)
+			fmt.Fprintf(&b, "%02d", calendarYear(t.Year())%100)
 		case "MM":
 			fmt.Fprintf(&b, "%02d", int(t.Month()))
 		case "DD":
@@ -2179,6 +2217,15 @@ func toChar(micros int64, layout string) string {
 		}
 	}
 	return b.String()
+}
+
+// calendarYear maps an astronomical year (…, -1, 0, 1, …) to the
+// calendar year to_char prints: unchanged AD, and 1 - y BC.
+func calendarYear(y int) int {
+	if y <= 0 {
+		return 1 - y
+	}
+	return y
 }
 
 // toCharInterval renders an interval with a to_char template (N-069),

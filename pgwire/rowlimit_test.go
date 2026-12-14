@@ -1,11 +1,14 @@
 package pgwire
 
-// Row-limited Execute (portal suspension) is documented as
-// unsupported: the Execute message's max-rows field is ignored and
-// every result is delivered whole, with CommandComplete and never
-// PortalSuspended ('s'). No driver we test with sends a row limit, so
-// this pins the behavior with raw frames through the same dispatch
-// the fuzz harness drives.
+// Row-limited Execute suspends the portal (NP-30, plan decision Q1):
+// an Execute with max rows = n delivers n rows and answers
+// PortalSuspended ('s') rather than CommandComplete. Until NP-30 the
+// limit was ignored and every result went out whole; this test pinned
+// that, and now pins suspension instead. No driver we test with sends a
+// row limit, so it drives raw frames through the handlers the fuzz
+// harness drives. Paging across Executes, the exact-boundary case and
+// the portal lifecycle are covered end to end in
+// np_phase4_wire_test.go.
 
 import (
 	"bufio"
@@ -18,7 +21,7 @@ import (
 	"github.com/rohanthewiz/bytdb/sql"
 )
 
-func TestExecuteRowLimitIgnored(t *testing.T) {
+func TestExecuteRowLimitSuspends(t *testing.T) {
 	e, err := bytdb.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +54,7 @@ func TestExecuteRowLimitIgnored(t *testing.T) {
 	bind.int16(0)
 	bind.int16(0)
 	exec.cstr("")
-	exec.int32(2) // the row limit a suspending server would honor
+	exec.int32(2) // the row limit
 
 	stream := frame(msgParse, parse)
 	stream = append(stream, frame(msgBind, bind)...)
@@ -88,8 +91,9 @@ func TestExecuteRowLimitIgnored(t *testing.T) {
 	}
 	c.w.Flush()
 
-	// Walk the backend frames: all 5 rows arrive despite max rows = 2,
-	// completion is CommandComplete, and PortalSuspended never appears.
+	// Walk the backend frames: max rows = 2 delivers 2 of the 5 rows,
+	// then PortalSuspended, and no CommandComplete (the portal has rows
+	// left).
 	var dataRows int
 	var sawComplete, sawSuspended bool
 	b := out.Bytes()
@@ -109,7 +113,7 @@ func TestExecuteRowLimitIgnored(t *testing.T) {
 		}
 		b = b[5+n:]
 	}
-	if dataRows != 5 || !sawComplete || sawSuspended {
-		t.Fatalf("rows=%d complete=%v suspended=%v; want 5/true/false", dataRows, sawComplete, sawSuspended)
+	if dataRows != 2 || sawComplete || !sawSuspended {
+		t.Fatalf("rows=%d complete=%v suspended=%v; want 2/false/true", dataRows, sawComplete, sawSuspended)
 	}
 }

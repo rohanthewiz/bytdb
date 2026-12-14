@@ -244,7 +244,13 @@ func likePattern(p string) func(string) bool {
 func writeSchema(w io.Writer, e *bytdb.Engine, pattern string) error {
 	match := likePattern(pattern)
 	var out []string
-	for _, sq := range e.Sequences() {
+	// ListSequences, not Sequences (NP-36): a schema that silently
+	// leaves out a sequence it could not read is wrong without saying so.
+	seqs, err := e.ListSequences()
+	if err != nil {
+		return err
+	}
+	for _, sq := range seqs {
 		if match(sq.Name) {
 			out = append(out, sequenceDDL(sq)[0])
 		}
@@ -267,7 +273,7 @@ func writeSchema(w io.Writer, e *bytdb.Engine, pattern string) error {
 	if len(out) == 0 {
 		return nil
 	}
-	_, err := io.WriteString(w, strings.Join(out, "\n")+"\n")
+	_, err = io.WriteString(w, strings.Join(out, "\n")+"\n")
 	return err
 }
 
@@ -296,7 +302,13 @@ func writeDump(w io.Writer, e *bytdb.Engine, names []string) error {
 		return err
 	}
 	if full {
-		for _, sq := range e.Sequences() {
+		// As in writeSchema: a dump that drops an unreadable sequence
+		// would restore without it, so the read error stops the dump.
+		seqs, err := e.ListSequences()
+		if err != nil {
+			return err
+		}
+		for _, sq := range seqs {
 			for _, s := range sequenceDDL(sq) {
 				if err := pr("%s\n", s); err != nil {
 					return err

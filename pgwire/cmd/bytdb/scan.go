@@ -11,10 +11,14 @@ package main
 //	"..."    quoted identifier, "" is an escaped quote
 //	-- ...   line comment, to end of line
 //	/* */    block comment, nesting allowed (as in Postgres)
+//	$$...$$  dollar-quoted string, or $tag$...$tag$ (NP-35)
 //
-// Dollar quoting ($$...$$) is absent on purpose: the bytdb lexer has no
-// dollar-quoted strings, and $1 is a parameter, so treating '$' as a
-// quote would only mis-split statements the engine would reject anyway.
+// Dollar quoting follows the lexer's rule (sql.opensDollarQuote): a '$'
+// opens one when '$' or an identifier start follows it ($1 is a
+// parameter) and it does not continue an identifier (a$b is one name).
+// The scan used to leave '$' out, from before the lexer had dollar
+// quotes. A function body or a DO block written $$ ... ; ... $$ was
+// then cut at its first inner ';', and each piece failed to parse.
 //
 // pgwire has its own splitter (pgwire/split.go) that follows the same
 // rules (it learned E-strings in N-030), but it is unexported and only
@@ -96,6 +100,18 @@ func scanSQL(src string) scanResult {
 			escapes = c == '\'' && i > 0 && (src[i-1] == 'e' || src[i-1] == 'E') &&
 				(i < 2 || !isIdentByte(src[i-2]))
 			content = true
+		case c == '$':
+			content = true
+			if end, ok, closed := dollarQuoteAt(src, i); ok {
+				if !closed {
+					// Unterminated: everything after it is the string's
+					// body so far, and the statement continues on the
+					// next line.
+					r.rest, r.restHasContent, r.open = src[start:], true, true
+					return r
+				}
+				i = end - 1 // the loop's i++ lands just past the closing tag
+			}
 		case c == ';':
 			if content {
 				r.stmts = append(r.stmts, strings.TrimSpace(src[start:i]))
@@ -111,6 +127,42 @@ func scanSQL(src string) scanResult {
 	r.restHasContent = content
 	r.open = quote != 0 || depth > 0
 	return r
+}
+
+// dollarQuoteAt reports whether the '$' at src[i] opens a dollar-quoted
+// string (ok), and if so where it ends: end is the index just past its
+// closing tag, and closed is false when the closing tag (or the opening
+// tag itself) has not been typed yet, in which case end is len(src).
+// The rules are the lexer's (see the file comment).
+func dollarQuoteAt(src string, i int) (end int, ok, closed bool) {
+	if i+1 >= len(src) || (src[i+1] != '$' && !isIdentStartByte(src[i+1])) {
+		return 0, false, false // $1, or a lone '$'
+	}
+	if i > 0 && isIdentByte(src[i-1]) {
+		return 0, false, false // inside an identifier: a$b
+	}
+	j := i + 1 // the opening tag's closing '$'
+	for j < len(src) && src[j] != '$' {
+		if !isIdentByte(src[j]) {
+			return 0, false, false // "$a b": not a tag; the lexer refuses it
+		}
+		j++
+	}
+	if j >= len(src) {
+		return len(src), true, false // the tag itself is still being typed
+	}
+	tag := src[i : j+1]
+	k := strings.Index(src[j+1:], tag)
+	if k < 0 {
+		return len(src), true, false
+	}
+	return j + 1 + k + len(tag), true, true
+}
+
+// isIdentStartByte reports whether c can begin an unquoted identifier
+// (and so a dollar-quote tag): a letter, '_', or a UTF-8 byte.
+func isIdentStartByte(c byte) bool {
+	return c == '_' || c >= 0x80 || ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
 }
 
 // isIdentByte reports whether c can continue an unquoted identifier.
@@ -189,6 +241,15 @@ func historyLine(src string) string {
 			escapes = c == '\'' && i > 0 && (src[i-1] == 'e' || src[i-1] == 'E') &&
 				(i < 2 || !isIdentByte(src[i-2]))
 			b.WriteByte(c)
+		case c == '$':
+			// A dollar-quoted body is a value, newlines and all: copied
+			// as it is, like a string's.
+			if end, ok, _ := dollarQuoteAt(src, i); ok {
+				b.WriteString(src[i:end])
+				i = end - 1
+				continue
+			}
+			b.WriteByte(c)
 		case c == '\n' || c == '\r':
 			b.WriteByte(' ')
 		default:
@@ -234,6 +295,13 @@ func collapseSpaces(s string) string {
 			b.WriteByte(' ')
 		}
 		space = false
+		if c == '$' {
+			if end, ok, _ := dollarQuoteAt(s, i); ok { // verbatim, as in historyLine
+				b.WriteString(s[i:end])
+				i = end - 1
+				continue
+			}
+		}
 		if c == '\'' || c == '"' {
 			quote = c
 			escapes = c == '\'' && i > 0 && (s[i-1] == 'e' || s[i-1] == 'E') &&

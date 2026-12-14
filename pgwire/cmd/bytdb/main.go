@@ -191,9 +191,18 @@ func run(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	// Ctrl-C: cancel the running statement. With nothing running, an
 	// interactive shell ignores it (liner handles it at the prompt) and
-	// a batch run exits, as an uncaught SIGINT would. Exiting without
-	// closing the engine is safe: every commit was already fsynced, and
-	// the file lock is an flock the OS releases with the process.
+	// a batch run exits 130, as an uncaught SIGINT would.
+	//
+	// The batch exit closes the shell first (NP-35). It used to call
+	// os.Exit straight from this goroutine. Commits were safe (each was
+	// already fsynced, and the OS drops the file lock), but nothing else
+	// was: an .output file was never flushed and closed, and a transient
+	// in-memory database's temp directory was left behind on every
+	// interrupted run. Holding execMu (see Shell.enter) first means the
+	// close waits for a dot command in flight (.import, .backup) instead
+	// of pulling the engine out from under it, and the main goroutine
+	// cannot start another unit afterwards. A statement in flight is
+	// never in the way: it has a cancel, so interrupt cancels it instead.
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt)
 	defer func() {
@@ -205,6 +214,8 @@ func run(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	go func() {
 		for range sig {
 			if !s.interrupt() && !interactive {
+				s.execMu.Lock() // held until exit: no unit runs after the close
+				s.close()
 				os.Exit(130)
 			}
 		}
@@ -212,7 +223,14 @@ func run(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	switch {
 	case *initFile != "":
-		if err := s.readFile(expandHome(*initFile)); err != nil {
+		// One unit (see Shell.enter), so a batch Ctrl-C's close waits for
+		// it like any dot command's.
+		var err error
+		s.unit(func() bool {
+			err = s.readFile(expandHome(*initFile))
+			return err == nil
+		})
+		if err != nil {
 			fmt.Fprintln(stderr, "Error: "+bytdb.ErrText(err))
 			return 1
 		}

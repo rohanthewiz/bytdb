@@ -265,8 +265,22 @@ func ParseDSN(dsn string) (*Config, error) {
 	}
 	compactMin, compactGrowth := int64(0), 0
 
+	// sig is the option set's canonical spelling, which acquire compares
+	// to decide whether a second DSN may share an already-open engine.
+	// Two DSNs that configure the same engine must spell it the same, or
+	// the second is refused as "different options" for no reason (NP-33).
+	// So numbers are re-rendered (max_result_rows=010 is 10), a boolean
+	// equal to the engine's default adds nothing (concurrent_writes=false
+	// is the absent option), and the three compaction options contribute
+	// the one setting they build, after the loop.
 	var sig []string
 	for _, name := range sortedKeys(vals) {
+		// url.Values keeps every repetition, and Get reads the first, so
+		// sync=never&sync=always quietly meant never. A repeated option is
+		// a mistake to report, not to resolve by position (NP-33).
+		if len(vals[name]) > 1 {
+			return nil, serr.New("bytdb DSN option given more than once", "option", name)
+		}
 		v := vals.Get(name)
 		switch name {
 		case "sync":
@@ -284,8 +298,8 @@ func ParseDSN(dsn string) (*Config, error) {
 			}
 			if on {
 				cfg.Options = append(cfg.Options, bytdb.WithConcurrentWrites())
+				sig = append(sig, "concurrent_writes=true")
 			}
-			sig = append(sig, "concurrent_writes="+strconv.FormatBool(on))
 
 		case "encryption_key":
 			key, err := hex.DecodeString(v)
@@ -325,13 +339,13 @@ func ParseDSN(dsn string) (*Config, error) {
 			if cfg.MaxResultRows, err = nonNegInt(name, v); err != nil {
 				return nil, err
 			}
-			sig = append(sig, "max_result_rows="+v)
+			sig = append(sig, "max_result_rows="+strconv.FormatInt(*cfg.MaxResultRows, 10))
 
 		case "max_txn_writes":
 			if cfg.MaxTxnWrites, err = nonNegInt(name, v); err != nil {
 				return nil, err
 			}
-			sig = append(sig, "max_txn_writes="+v)
+			sig = append(sig, "max_txn_writes="+strconv.FormatInt(*cfg.MaxTxnWrites, 10))
 
 		case "auto_compact":
 			on, err := strconv.ParseBool(v)
@@ -341,17 +355,17 @@ func ParseDSN(dsn string) (*Config, error) {
 			if !on {
 				compactMin = -1
 			}
-			sig = append(sig, "auto_compact="+strconv.FormatBool(on))
 
 		case "compact_min_bytes":
 			n, err := nonNegInt(name, v)
 			if err != nil {
 				return nil, err
 			}
+			// Keys sort, so auto_compact (a...) has been seen: when it
+			// disabled compaction, a threshold changes nothing.
 			if compactMin >= 0 {
 				compactMin = *n
 			}
-			sig = append(sig, "compact_min_bytes="+v)
 
 		case "compact_growth_pct":
 			n, err := nonNegInt(name, v)
@@ -359,7 +373,6 @@ func ParseDSN(dsn string) (*Config, error) {
 				return nil, err
 			}
 			compactGrowth = int(*n)
-			sig = append(sig, "compact_growth_pct="+v)
 
 		default:
 			return nil, serr.New("unknown bytdb DSN option", "option", name,
@@ -370,9 +383,13 @@ func ParseDSN(dsn string) (*Config, error) {
 	}
 	// Compaction is one btypedb option built from up to three settings,
 	// the way bytdbd builds it from its flags.
+	// Its signature entry is the setting built, so compact_min_bytes=0
+	// with compact_growth_pct=100 and compact_growth_pct=100 alone, which
+	// build the same option, share an engine.
 	switch {
 	case compactMin < 0:
 		cfg.Options = append(cfg.Options, btypedb.WithAutoCompactDisabled())
+		sig = append(sig, "auto_compact=false")
 	case compactMin > 0 || compactGrowth > 0:
 		if compactMin == 0 {
 			compactMin = 32 << 20
@@ -381,7 +398,9 @@ func ParseDSN(dsn string) (*Config, error) {
 			compactGrowth = 100
 		}
 		cfg.Options = append(cfg.Options, btypedb.WithAutoCompact(compactMin, compactGrowth))
+		sig = append(sig, "auto_compact="+strconv.FormatInt(compactMin, 10)+"/"+strconv.Itoa(compactGrowth))
 	}
+	sort.Strings(sig) // the compaction entry was appended out of key order
 	cfg.signature = strings.Join(sig, "&")
 	return cfg, nil
 }
@@ -663,15 +682,26 @@ func (c *conn) Ping(ctx context.Context) error {
 // ResetSession returns a pooled connection to a clean state. The pool reuses
 // connections across unrelated callers, so a transaction block one of them
 // left open must not become the next one's problem.
+//
+// Nor may anything else a caller left behind (NP-33, plan decision Q2):
+// SET statement_timeout, SET default_transaction_read_only, session-level
+// advisory locks, lastval/currval state. Only the open block used to be
+// undone, so one caller's SET default_transaction_read_only = on made the
+// next borrower's writes fail, and an advisory lock it forgot stayed held
+// by a connection nobody knew had it. Session.Reset drops them as DISCARD
+// ALL would. A session that set and locked nothing, the usual case, costs a
+// few field checks.
 func (c *conn) ResetSession(ctx context.Context) error {
 	if c.sess == nil {
 		return driver.ErrBadConn
 	}
-	if c.sess.Status() == bsql.TxIdle {
-		return nil
+	if c.sess.Status() != bsql.TxIdle {
+		if _, err := c.sess.ExecCtx(ctx, "ROLLBACK"); err != nil {
+			return driver.ErrBadConn // a session that will not wind back is not reusable
+		}
 	}
-	if _, err := c.sess.ExecCtx(ctx, "ROLLBACK"); err != nil {
-		return driver.ErrBadConn // a session that will not wind back is not reusable
+	if err := c.sess.Reset(); err != nil {
+		return driver.ErrBadConn
 	}
 	return nil
 }
@@ -769,15 +799,17 @@ func argValues(args []driver.NamedValue) ([]any, error) {
 	return vals, nil
 }
 
-// CheckNamedValue converts an argument to something bytdb can bind. bytdb
-// stores timestamps as epoch micros and has no time.Time in its parameter
-// set, but it adapts text literals to a column's type the way Postgres does,
-// so a time goes over as the text form it would have been typed as. Anything
-// else takes database/sql's own conversion, which narrows the int and float
+// CheckNamedValue converts an argument to something bytdb can bind. A
+// time.Time binds as itself: bytdb coerces one to a timestamp or date column,
+// or under a cast, as it is (NP-33). It used to be formatted into text here,
+// which no other path did. A sql.NullTime (and any driver.Valuer returning a
+// time) reaches the converter below and stays a time.Time, so the same
+// instant bound two ways took two different paths, and the text form dropped
+// the location's offset for whatever the text then adapted to. Anything else
+// takes database/sql's own conversion, which narrows the int and float
 // families to the int64/float64 bytdb wants.
 func (c *conn) CheckNamedValue(nv *driver.NamedValue) error {
-	if t, ok := nv.Value.(time.Time); ok {
-		nv.Value = t.UTC().Format("2006-01-02 15:04:05.999999")
+	if _, ok := nv.Value.(time.Time); ok {
 		return nil
 	}
 	v, err := driver.DefaultParameterConverter.ConvertValue(nv.Value)
@@ -789,10 +821,7 @@ func (c *conn) CheckNamedValue(nv *driver.NamedValue) error {
 		if nerr != nil {
 			return err
 		}
-		if t, ok := nv2.(time.Time); ok {
-			nv2 = t.UTC().Format("2006-01-02 15:04:05.999999")
-		}
-		nv.Value = nv2
+		nv.Value = nv2 // a time.Time stays one, as above
 		return nil
 	}
 	nv.Value = v
@@ -805,6 +834,19 @@ func (c *conn) CheckNamedValue(nv *driver.NamedValue) error {
 // defines beyond those have no bytdb meaning and are refused rather than
 // silently downgraded.
 func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if c.sess == nil {
+		return nil, driver.ErrBadConn
+	}
+	// A block is already open: a raw BEGIN went through Exec on this
+	// connection (a *sql.Conn, say). Its BEGIN would only raise
+	// Postgres's "already a transaction in progress" warning, and the
+	// isolation level and read-only mode asked for here would be
+	// silently ignored, so the caller would believe it had, say, a READ
+	// ONLY serializable transaction when it had neither (NP-33). Refuse
+	// instead, with Postgres's wording.
+	if c.sess.Status() != bsql.TxIdle {
+		return nil, serr.New("there is already a transaction in progress")
+	}
 	var modes []string
 
 	switch sql.IsolationLevel(opts.Isolation) {
@@ -1067,6 +1109,18 @@ func convert(v any, t bytdb.ColType) (driver.Value, error) {
 	switch t {
 	case bytdb.TTimestamp:
 		if n, ok := v.(int64); ok {
+			// ±infinity arrive as Postgres's text (NP-33, plan decision
+			// Q3), as lib/pq and pgx's text fallback deliver them: a string
+			// or sql.Scanner destination reads them, and a time.Time
+			// destination fails loudly. They used to become time.UnixMicro
+			// of the sentinel, the year 294247 and its negative, a "valid"
+			// time no caller could tell from data.
+			switch n {
+			case bytdb.TimestampInfinity:
+				return "infinity", nil
+			case bytdb.TimestampNegInfinity:
+				return "-infinity", nil
+			}
 			return time.UnixMicro(n).UTC(), nil
 		}
 	case bytdb.TDate:
@@ -1074,7 +1128,22 @@ func convert(v any, t bytdb.ColType) (driver.Value, error) {
 		// lib/pq's drivers give, so `var d time.Time; row.Scan(&d)` works
 		// (deep-look D-57; it used to be the text form, 2026-08-04).
 		if n, ok := v.(int64); ok {
+			switch n { // as for timestamps; the date was the year 5881580
+			case bytdb.DateInfinity:
+				return "infinity", nil
+			case bytdb.DateNegInfinity:
+				return "-infinity", nil
+			}
 			return time.Unix(n*86400, 0).UTC(), nil
+		}
+	case bytdb.TFloat:
+		// A float-typed expression can yield an integer at runtime (a
+		// CASE or COALESCE mixing int and float branches). The column
+		// announces float64 (ColumnTypeScanType), so the value must be
+		// one (NP-33). An int64 here used to reach a *float64 destination
+		// fine but an any destination as the wrong kind.
+		if n, ok := v.(int64); ok {
+			return float64(n), nil
 		}
 	case bytdb.TUUID:
 		if b, ok := v.([]byte); ok {
@@ -1127,6 +1196,13 @@ func convert(v any, t bytdb.ColType) (driver.Value, error) {
 	}
 	if ct, ok := v.(bytdb.CIText); ok { // citext reaches database/sql as its text
 		return string(ct), nil
+	}
+	// A jsonb under a column not typed jsonb (an untyped expression, a
+	// CASE yielding one) arrives as Postgres prints it, as the typed
+	// case above does (NP-33). bytdb.JSONB is not a driver.Value kind,
+	// so it used to fail the scan as an unsupported value.
+	if j, ok := v.(bytdb.JSONB); ok {
+		return bytdb.FormatJSONB(string(j)), nil
 	}
 	switch tv := v.(type) {
 	case nil:

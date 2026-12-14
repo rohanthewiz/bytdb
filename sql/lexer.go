@@ -279,6 +279,15 @@ func scanEString(s string) (string, int, error) {
 			if !utf8.ValidString(b.String()) {
 				return "", 0, serr.New("invalid byte sequence for encoding \"UTF8\"")
 			}
+			// A NUL is valid UTF-8 but no Postgres text value can hold
+			// one (NP-36). E'\0', E'\x00' and E'\400' (an octal escape
+			// keeps the value's low byte, as Postgres's scanner does)
+			// used to store it. Every C client, and Postgres itself on a
+			// dump/restore, then cut the value at that byte. \u0000 is
+			// refused above as an invalid Unicode escape.
+			if strings.IndexByte(b.String(), 0) >= 0 {
+				return "", 0, serr.New("invalid byte sequence for encoding \"UTF8\": 0x00")
+			}
 			return b.String(), i + 1, nil
 		case s[i] == '\\' && i+1 < len(s):
 			switch c := s[i+1]; {

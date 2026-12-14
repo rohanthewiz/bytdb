@@ -704,6 +704,15 @@ func bindExpr(e Expr, b *binder) Expr {
 		return nil
 	case *ExLit:
 		return b.lit(n)
+	case *exRow:
+		// Bound like any expression (NP-36; see walkExpr), so the row
+		// reaches the typing pass and evaluator that refuse it with
+		// their own message.
+		c := &exRow{Elems: make([]Expr, len(n.Elems))}
+		for i, el := range n.Elems {
+			c.Elems[i] = bindExpr(el, b)
+		}
+		return c
 	case *ExCol:
 		return e
 	case *ExAgg:

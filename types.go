@@ -290,6 +290,14 @@ func ParseDate(s string) (int64, error) {
 		}
 		return floorDiv(v, 86400e6), nil
 	}
+	// A trailing zone name (UTC, GMT, Z, an IANA name) is accepted and
+	// dropped, as the zone of a numeric offset already is, and as
+	// Postgres's date_in does: '2024-01-02 UTC'::date is 2024-01-02
+	// (NP-36). ParseTimestamp strips one with splitZoneName, and ParseDate
+	// did not, so the same text read as a timestamp and failed as a date.
+	if rest, loc := splitZoneName(s); loc != nil {
+		s = rest
+	}
 	// The bare date first: by far the common input, and otherwise it
 	// would be tried last, after every timestamp layout had failed.
 	t, err := time.Parse("2006-01-02", s)

@@ -107,6 +107,12 @@ type Shell struct {
 	// cancels the running statement, if there is one.
 	mu     sync.Mutex
 	cancel context.CancelFunc
+
+	// execMu is held while the input loop runs a unit of work; see
+	// enter. closeOnce makes close idempotent across the two goroutines
+	// that may call it.
+	execMu    sync.Mutex
+	closeOnce sync.Once
 }
 
 // newShell returns a Shell with default settings, not yet connected.
@@ -212,12 +218,38 @@ func (s *Shell) closeDB() {
 
 // close releases everything: output redirection, the database, and
 // the line editor (saving history).
+//
+// It runs once, whoever calls it first: run's deferred close, or the
+// batch-mode SIGINT handler (see run), which may race it at the very end
+// of input.
 func (s *Shell) close() {
-	s.setOutput("", false)
-	s.closeDB()
-	if s.editor != nil {
-		s.editor.close()
-		s.editor = nil
+	s.closeOnce.Do(func() {
+		if err := s.setOutput("", false); err != nil {
+			s.errorf("closing output file: %v", err)
+		}
+		s.closeDB()
+		if s.editor != nil {
+			s.editor.close()
+			s.editor = nil
+		}
+	})
+}
+
+// enter and leave bracket one unit of the input loop's work, a
+// statement or a dot command, with execMu. The batch-mode SIGINT handler
+// takes execMu before it closes the shell, so the close never lands in
+// the middle of a unit and no unit starts after it (see run). Units
+// nested inside one (.read runs a file's statements inside its own dot
+// command) are covered by the outer unit's hold, so only depth 0 locks.
+func (s *Shell) enter() {
+	if s.depth == 0 {
+		s.execMu.Lock()
+	}
+}
+
+func (s *Shell) leave() {
+	if s.depth == 0 {
+		s.execMu.Unlock()
 	}
 }
 
@@ -280,7 +312,7 @@ func (s *Shell) process(src lineSource) {
 					if stop() {
 						break
 					}
-					if !s.execStatement(st) && s.bail {
+					if !s.unit(func() bool { return s.execStatement(st) }) && s.bail {
 						s.quit = true
 					}
 				}
@@ -297,7 +329,7 @@ func (s *Shell) process(src lineSource) {
 			}
 			if trimmed[0] == '.' || trimmed[0] == '\\' {
 				s.addHistory(trimmed)
-				if !s.metaCommand(trimmed) && s.bail {
+				if !s.unit(func() bool { return s.metaCommand(trimmed) }) && s.bail {
 					s.quit = true
 				}
 				continue
@@ -322,11 +354,18 @@ func (s *Shell) process(src lineSource) {
 			if stop() {
 				break
 			}
-			if !s.execStatement(st) && s.bail {
+			if !s.unit(func() bool { return s.execStatement(st) }) && s.bail {
 				s.quit = true
 			}
 		}
 	}
+}
+
+// unit runs one statement or dot command between enter and leave.
+func (s *Shell) unit(f func() bool) bool {
+	s.enter()
+	defer s.leave()
+	return f()
 }
 
 // statements splits text into statements; final includes a trailing
@@ -553,27 +592,38 @@ func (s *Shell) printTimer(d time.Duration) {
 
 // setOutput redirects results to path ("" restores stdout). once makes
 // the redirect last for one statement (.once).
+//
+// Closing the previous file reports its error (NP-35). Close is where a
+// file system that defers its write errors (NFS, a full disk on some
+// systems) first admits the data did not land, and dropping that error
+// left a truncated export looking complete. The redirect still switches:
+// the old file is closed either way.
 func (s *Shell) setOutput(path string, once bool) error {
+	var closeErr error
 	if s.outFile != nil {
-		s.outFile.Close()
+		if err := s.outFile.Close(); err != nil {
+			closeErr = fmt.Errorf("%s: %w", s.outFile.Name(), err)
+		}
 		s.outFile = nil
 	}
 	s.out, s.onceOut = s.stdout, false
 	if path == "" || path == "stdout" {
-		return nil
+		return closeErr
 	}
 	f, err := os.Create(path)
 	if err != nil {
-		return err
+		return errors.Join(closeErr, err)
 	}
 	s.outFile, s.out, s.onceOut = f, f, once
-	return nil
+	return closeErr
 }
 
 // endOnce closes a .once redirect after the statement it was for.
 func (s *Shell) endOnce() {
 	if s.onceOut {
-		s.setOutput("", false)
+		if err := s.setOutput("", false); err != nil {
+			s.errorf("closing output file: %v", err)
+		}
 	}
 }
 

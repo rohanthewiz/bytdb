@@ -2,10 +2,10 @@ package bytdb
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
 
 	"github.com/rohanthewiz/btypedb"
-	"github.com/rohanthewiz/bytdb/tuple"
 	"github.com/rohanthewiz/serr"
 )
 
@@ -281,26 +281,30 @@ func (t *Txn) Sequence(name string) *SeqDesc {
 	return desc
 }
 
-// Sequences lists every sequence object, in name order (the key
-// encoding's order), as of the committed state at the call.
+// Sequences lists every readable sequence object, in name order (the
+// key encoding's order), as of the committed state at the call. A
+// descriptor that cannot be read is left out; ListSequences reports it.
 func (e *Engine) Sequences() []*SeqDesc {
-	var out []*SeqDesc
-	e.kv.View(func(tx *btypedb.Tx[string, []byte]) error {
-		prefix := sqlSeqPrefix()
-		end := string(tuple.PrefixEnd(prefix))
-		for k, v := range tx.Ascend(string(prefix)) {
-			if k >= end {
-				break
-			}
-			d := &SeqDesc{}
-			if err := json.Unmarshal(v, d); err != nil {
-				return serr.Wrap(err, "op", "decode sequence descriptor")
-			}
-			out = append(out, d)
-		}
-		return nil
-	})
+	out, _ := e.ListSequences()
 	return out
+}
+
+// parseSeqDesc decodes one stored sequence descriptor and refuses a
+// format version newer than this build reads, as parseDesc does for
+// tables (NP-36). Sequence descriptors share the table descriptors'
+// version numbering (see writeSeqDescIn), and misreading a newer layout
+// is worse than failing.
+func parseSeqDesc(blob []byte) (*SeqDesc, error) {
+	d := &SeqDesc{}
+	if err := json.Unmarshal(blob, d); err != nil {
+		return nil, err
+	}
+	if d.FormatVersion > descFormatVersion {
+		return nil, fmt.Errorf(
+			"sequence descriptor format version %d is newer than this bytdb supports (%d); upgrade bytdb",
+			d.FormatVersion, descFormatVersion)
+	}
+	return d, nil
 }
 
 // stepSeq advances d by one draw, returning the value drawn: Start
@@ -423,8 +427,8 @@ func seqDescIn(tx *btypedb.Tx[string, []byte], name string) (*SeqDesc, error) {
 			return nil, errNoSuchTable(name) // sequences share the relation namespace
 		}
 	}
-	desc := &SeqDesc{}
-	if err := json.Unmarshal(raw, desc); err != nil {
+	desc, err := parseSeqDesc(raw)
+	if err != nil {
 		return nil, serr.Wrap(err, "op", "decode sequence descriptor", "sequence", name)
 	}
 	return desc, nil

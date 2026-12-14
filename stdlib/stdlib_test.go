@@ -72,8 +72,10 @@ func TestParseDSN(t *testing.T) {
 		{"my db.bytdb", "my db.bytdb", "", 0}, // spaces need no escaping
 		{"app.bytdb?sync=never", "app.bytdb", "sync=never", 1},
 		{"app.bytdb?concurrent_writes=true", "app.bytdb", "concurrent_writes=true", 1},
-		// off is recorded but adds no option, so it still differs from unset
-		{"app.bytdb?concurrent_writes=false", "app.bytdb", "concurrent_writes=false", 0},
+		// off is the engine's default, so it configures the same engine as
+		// leaving the option out and shares its signature (NP-33). It used
+		// to be recorded, so the two DSNs could not share an open engine.
+		{"app.bytdb?concurrent_writes=false", "app.bytdb", "", 0},
 		{"app.bytdb?sync=never&concurrent_writes=1", "app.bytdb",
 			"concurrent_writes=true&sync=never", 2},
 		{"app.bytdb?encryption_key=" + strings.Repeat("ab", 32), "app.bytdb",

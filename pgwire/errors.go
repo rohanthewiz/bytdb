@@ -23,7 +23,7 @@ import (
 // errors callers branch on), else by message text (sqlstate).
 func sqlstateOf(err error, msg string, hasPos bool) string {
 	switch {
-	case hasPos:
+	case hasPos && !positionedDataError(msg):
 		return "42601" // syntax_error
 	case errors.Is(err, bytdb.ErrNoSuchTable):
 		return "42P01" // undefined_table
@@ -45,14 +45,44 @@ func sqlstateOf(err error, msg string, hasPos bool) string {
 	return sqlstate(msg, hasPos)
 }
 
+// positionedDataError reports a lexer error that carries a source
+// position but is not a syntax error: the literal parsed, and its value
+// is what Postgres refuses. An E-string whose escapes spell invalid
+// UTF-8 or a NUL is 22021 there, position and all (NP-36). The rule
+// that a positioned error is 42601 used to claim it.
+func positionedDataError(msg string) bool {
+	return strings.HasPrefix(msg, `invalid byte sequence for encoding "UTF8"`)
+}
+
 // sqlstate picks a five-character SQLSTATE code from an error's
 // message: the fallback for errors no sentinel classifies, keyed off
 // the stable message texts; anything unrecognized is XX000
 // (internal_error).
 func sqlstate(msg string, hasPos bool) string {
 	switch {
-	case hasPos:
+	case hasPos && !positionedDataError(msg):
 		return "42601" // syntax_error
+	// Extended-protocol object errors (NP-30), first so that no broader
+	// rule below can claim them through a portal's name. Postgres's
+	// wording and codes: a missing portal, a named one bound twice, a
+	// completed non-row portal executed again, and a Parse of several
+	// statements.
+	case strings.HasPrefix(msg, `portal "`) && strings.HasSuffix(msg, `" does not exist`):
+		return "34000" // invalid_cursor_name
+	case strings.HasPrefix(msg, `portal "`) && strings.HasSuffix(msg, `" already exists`):
+		return "42P03" // duplicate_cursor
+	case strings.HasPrefix(msg, `portal "`) && strings.HasSuffix(msg, `" cannot be run`):
+		return "55000" // object_not_in_prerequisite_state
+	case msg == "cannot insert multiple commands into a prepared statement",
+		strings.HasPrefix(msg, "multiple assignments to same column "): // UPDATE SET (NP-36)
+		return "42601" // syntax_error
+	// A frontend message that does not parse: a missing terminator, a
+	// short body, or an unknown Describe/Close kind. Postgres reports
+	// these as 08P01 ("invalid message format", "invalid DESCRIBE
+	// message subtype").
+	case strings.HasPrefix(msg, "bad ") && strings.HasSuffix(msg, " message"),
+		msg == "bad Describe kind", msg == "bad Close kind":
+		return "08P01" // protocol_violation
 	case strings.Contains(msg, "no such table"),
 		strings.HasPrefix(msg, `relation "`) && strings.HasSuffix(msg, `" does not exist`):
 		return "42P01" // undefined_table
@@ -145,6 +175,17 @@ func sqlstate(msg string, hasPos bool) string {
 	// array_in's refusal of text that is no array: '{a' cast to text[],
 	// or an untyped literal beside an array under || ('c' in
 	// tags || 'c', which reads as an array, N-088). It was XX000.
+	// An E-string escape that spells bytes no UTF-8 text may hold: an
+	// invalid sequence, or a NUL (NP-36). Postgres's code for both.
+	case strings.HasPrefix(msg, `invalid byte sequence for encoding "UTF8"`):
+		return "22021" // character_not_in_repertoire
+	// chr()'s refusals, with Postgres's codes (NP-36).
+	case msg == "character number must be positive":
+		return "22023" // invalid_parameter_value
+	case msg == "null character not permitted",
+		strings.HasPrefix(msg, "requested character too large for encoding"),
+		strings.HasPrefix(msg, "requested character not valid for encoding"):
+		return "54000" // program_limit_exceeded
 	case strings.HasPrefix(msg, "malformed array literal"):
 		return "22P02" // invalid_text_representation
 	// array_position(a, x, NULL) (N-090).
@@ -173,7 +214,11 @@ func sqlstate(msg string, hasPos bool) string {
 		msg == "value out of range: overflow",
 		// Text input past the type: money's, and the integer casts'
 		// value "3000000000" is out of range for type integer (N-058).
-		strings.HasPrefix(msg, `value "`) && strings.Contains(msg, `" is out of range for type `):
+		strings.HasPrefix(msg, `value "`) && strings.Contains(msg, `" is out of range for type `),
+		// float8in / float4in's wording, for a text float parameter
+		// past its type (NP-31).
+		strings.HasPrefix(msg, `"`) && (strings.HasSuffix(msg, `" is out of range for type double precision`) ||
+			strings.HasSuffix(msg, `" is out of range for type real`)):
 		return "22003" // numeric_value_out_of_range
 	case msg == "division by zero":
 		return "22012" // division_by_zero
@@ -208,6 +253,7 @@ func sqlstate(msg string, hasPos bool) string {
 	case msg == "timestamp cannot be NaN",
 		msg == "interval out of range",
 		msg == "timestamp out of range",
+		msg == "date out of range", // a binary date parameter or result past Postgres's range (NP-31)
 		msg == "cannot subtract infinite timestamps":
 		return "22008" // datetime_field_overflow
 	// Bit strings (N-053): bit_in's digit errors, the length rules of
@@ -390,7 +436,10 @@ func sqlstate(msg string, hasPos bool) string {
 	case strings.HasPrefix(msg, `window "`) && strings.HasSuffix(msg, `" is already defined`),
 		strings.HasPrefix(msg, "cannot override PARTITION BY clause of window"),
 		strings.HasPrefix(msg, "cannot override ORDER BY clause of window"),
-		strings.HasPrefix(msg, "cannot copy window"):
+		strings.HasPrefix(msg, "cannot copy window"),
+		// A window function where none may appear: VALUES, RETURNING,
+		// UPDATE SET, a CHECK constraint, a USING transform (NP-36).
+		strings.HasPrefix(msg, "window functions are not allowed in "):
 		return "42P20" // windowing_error
 	case strings.Contains(msg, "prepared statement already exists"):
 		return "42P05" // duplicate_prepared_statement
@@ -501,6 +550,21 @@ func fatalBody(msg, code string) wbuf {
 	b.byte('M')
 	b.cstr(msg)
 	b.byte(0)
+	return b
+}
+
+// fatalize raises an ERROR-severity ErrorResponse body (errorBody,
+// cancelBody, conflictBody) to FATAL in place, keeping its SQLSTATE and
+// fields. Every such body opens with the same two severity fields, and
+// "ERROR" and "FATAL" are both five bytes, so the swap never moves a
+// byte. A body that does not open that way is returned unchanged.
+func fatalize(b wbuf) wbuf {
+	const head = "SERROR\x00VERROR\x00"
+	//            0123456789...: S at 0, text at 1:6, V at 7, text at 8:13
+	if len(b) >= len(head) && string(b[:len(head)]) == head {
+		copy(b[1:6], "FATAL")
+		copy(b[8:13], "FATAL")
+	}
 	return b
 }
 

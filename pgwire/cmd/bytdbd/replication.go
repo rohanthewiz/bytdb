@@ -111,20 +111,41 @@ func (rp replication) status() (replicate.Status, bool) {
 	return rp.r.Status(), true
 }
 
-// failing reports a replica that has stopped keeping up: the last ship
-// attempt failed and no ship has succeeded for three intervals (or, if
-// none ever has, the replicator has run that long). One failed tick is
-// ordinary — the loop retries — so it alone does not flip health.
-func (rp replication) failing(st replicate.Status, now time.Time) bool {
-	if st.LastError == nil {
-		return false
+// failing reports a replica that has stopped keeping up, with the
+// reason /healthz gives. Either rule trips it:
+//
+//   - Failing ships: the last attempt failed, and either none has
+//     succeeded for three intervals (or, if none ever has, the
+//     replicator has run that long) or three in a row have failed. One
+//     failed tick is ordinary, since the loop retries, so it alone does
+//     not flip health.
+//   - No progress (NP-35): bytes are waiting (LagBytes > 0) but nothing
+//     has reached the store for three intervals, or stallFloor if that
+//     is longer. Ships can "succeed" without moving (a source that
+//     returns no bytes), and an attempt can hang inside a long store
+//     call. Either way LastError stays nil while the replica falls
+//     behind, and the error rule alone reported that as healthy.
+//     stallFloor keeps one large chunk on a slow uplink, which can
+//     legitimately take minutes, from counting as stalled.
+func (rp replication) failing(st replicate.Status, now time.Time) (bool, string) {
+	since := func(t time.Time) time.Duration {
+		if t.IsZero() {
+			t = rp.started
+		}
+		return now.Sub(t)
 	}
-	since := rp.started
-	if !st.LastShipTime.IsZero() {
-		since = st.LastShipTime
+	limit := 3 * rp.interval
+	if st.LastError != nil && (since(st.LastShipTime) > limit || st.ConsecutiveErrors >= 3) {
+		return true, "replication has not shipped for over three intervals"
 	}
-	return now.Sub(since) > 3*rp.interval
+	if st.LagBytes > 0 && since(st.LastProgressTime) > max(limit, stallFloor) {
+		return true, "replication has made no progress while behind"
+	}
+	return false, ""
 }
+
+// stallFloor is the shortest no-progress stretch failing calls a stall.
+const stallFloor = 5 * time.Minute
 
 // writeMetrics appends the replication gauges to a /metrics response,
 // in the engine's exposition format and prefix.
@@ -151,6 +172,13 @@ func (rp replication) writeMetrics(w interface{ Write([]byte) (int, error) }) {
 	}
 	gauge("bytdb_replication_last_ship_timestamp_seconds", "Unix time of the last successful ship (0 = none yet).", last)
 	gauge("bytdb_replication_failing", "1 when the last ship attempt failed.", b(st.LastError != nil))
+	gauge("bytdb_replication_consecutive_errors", "Ship attempts failed since the last success.", st.ConsecutiveErrors)
+	progress := int64(0)
+	if !st.LastProgressTime.IsZero() {
+		progress = st.LastProgressTime.Unix()
+	}
+	gauge("bytdb_replication_last_progress_timestamp_seconds",
+		"Unix time replication last moved forward: a chunk stored, or caught up (0 = never).", progress)
 }
 
 // healthHandler answers /healthz: 200 with {"status":"ok"} while the
@@ -160,11 +188,13 @@ func (rp replication) writeMetrics(w interface{ Write([]byte) (int, error) }) {
 func healthHandler(e *bytdb.Engine, rp replication) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		type replJSON struct {
-			Generation   string `json:"generation"`
-			Sealed       bool   `json:"sealed"`
-			LagBytes     int64  `json:"lag_bytes"`
-			LastShipTime string `json:"last_ship_time,omitempty"`
-			LastError    string `json:"last_error,omitempty"`
+			Generation        string `json:"generation"`
+			Sealed            bool   `json:"sealed"`
+			LagBytes          int64  `json:"lag_bytes"`
+			LastShipTime      string `json:"last_ship_time,omitempty"`
+			LastProgressTime  string `json:"last_progress_time,omitempty"`
+			ConsecutiveErrors int    `json:"consecutive_errors,omitempty"`
+			LastError         string `json:"last_error,omitempty"`
 		}
 		out := struct {
 			Status      string    `json:"status"`
@@ -175,16 +205,22 @@ func healthHandler(e *bytdb.Engine, rp replication) http.Handler {
 			out.Status, out.Reason = "unhealthy", "engine: "+err.Error()
 		}
 		if st, ok := rp.status(); ok {
-			rj := &replJSON{Generation: st.Generation, Sealed: st.Sealed, LagBytes: st.LagBytes}
+			rj := &replJSON{Generation: st.Generation, Sealed: st.Sealed, LagBytes: st.LagBytes,
+				ConsecutiveErrors: st.ConsecutiveErrors}
 			if !st.LastShipTime.IsZero() {
 				rj.LastShipTime = st.LastShipTime.UTC().Format(time.RFC3339)
+			}
+			if !st.LastProgressTime.IsZero() {
+				rj.LastProgressTime = st.LastProgressTime.UTC().Format(time.RFC3339)
 			}
 			if st.LastError != nil {
 				rj.LastError = st.LastError.Error()
 			}
 			out.Replication = rj
-			if out.Status == "ok" && rp.failing(st, time.Now()) {
-				out.Status, out.Reason = "unhealthy", "replication has not shipped for over three intervals"
+			if out.Status == "ok" {
+				if bad, why := rp.failing(st, time.Now()); bad {
+					out.Status, out.Reason = "unhealthy", why
+				}
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")

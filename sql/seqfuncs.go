@@ -37,6 +37,17 @@ func (s *seqSession) reset() {
 	s.mu.Unlock()
 }
 
+// used reports whether the session has drawn a value since its last
+// reset, so a pool's Session.Reset can skip the reset when it has not.
+func (s *seqSession) used() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ok || len(s.curr) > 0
+}
+
 // record notes one identity draw under its implied sequence name.
 func (s *seqSession) record(name string, v int64) {
 	if s == nil {

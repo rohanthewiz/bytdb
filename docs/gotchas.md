@@ -161,11 +161,12 @@ Parse-time rejections with pointed errors:
 | Expression column defaults beyond the clock markers | Constants plus `DEFAULT now()` / `current_date` only; `nextval(...)` as DEFAULT → use `SERIAL` or put `nextval('s')` in VALUES |
 | `NULLS FIRST/LAST` in `CREATE INDEX` | NULL placement follows the key encoding: ascending columns put NULLs first, descending last |
 | `EXPLAIN ANALYZE` | `EXPLAIN` only — execution is not instrumented |
-| Aggregates, subqueries, or placeholders inside `CHECK` | — |
+| Aggregates, window functions, set-returning functions, subqueries, or placeholders inside `CHECK` (or `ALTER COLUMN ... TYPE ... USING`) | — (refused at definition, as in Postgres) |
 | `SELECT DISTINCT ON (...)` | Plain `DISTINCT` works; keep-first-per-group needs application code |
 | `SELECT DISTINCT ... ORDER BY <expression>` | Order by output column names or positions — a sort key the projection dropped would decide which duplicate survives |
 | `DROP SEQUENCE ... CASCADE`, `OWNED BY table.column` | Nothing can depend on a sequence yet; `OWNED BY NONE` parses |
-| `COPY`, portal suspension | — |
+| `COPY` | — |
+| Streaming a large result through portal suspension | `Execute` row limits page a result as in Postgres, but the whole result is computed (and held) on the first `Execute`; a cursor saves round trips, not server memory |
 
 Out-of-band query cancellation **works**: the server issues real
 BackendKeyData secrets, honors `CancelRequest` (SQLSTATE 57014), and

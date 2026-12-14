@@ -16,8 +16,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -38,8 +40,16 @@ import (
 // dead endpoint fails a ship/restore in seconds (letting the next tick
 // retry) instead of blocking the replicator, and via shipMu all of
 // replication, indefinitely. http.DefaultClient sets none of these.
+//
+// Redirects are not followed (NP-34). S3 answers a request sent to the
+// wrong region or endpoint with a 301/307 naming the right one. Following
+// it re-sends a request whose SigV4 signature covers the old host, so it
+// can only fail, and the follow hides the store's explanation behind a
+// signature error. Returning the 3xx surfaces it through statusErr with
+// the body that says what to fix.
 func defaultHTTPClient() *http.Client {
 	return &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport: &http.Transport{
 			DialContext: (&net.Dialer{
 				Timeout:   10 * time.Second,
@@ -85,7 +95,28 @@ type Config struct {
 
 	// HTTPClient overrides http.DefaultClient, e.g. to set timeouts.
 	HTTPClient *http.Client
+
+	// MaxRetries is how many times a request that failed transiently is
+	// retried: a network error, or a 408, 429 or 5xx response. Object
+	// stores shed load with 503 SlowDown and 500 InternalError as a
+	// matter of course, and S3's own guidance is to retry them with
+	// backoff. Every operation here is idempotent (PUT of an immutable
+	// key, GET, DELETE, LIST), so a retry is always safe. Zero means
+	// DefaultMaxRetries; negative disables retrying.
+	MaxRetries int
+
+	// PageTimeout bounds each ListObjectsV2 page request, so a listing
+	// of many pages gets time per page rather than one deadline for the
+	// whole walk. Zero means DefaultPageTimeout; negative leaves pages
+	// bounded only by the caller's context.
+	PageTimeout time.Duration
 }
+
+// DefaultMaxRetries and DefaultPageTimeout are the Config defaults.
+const (
+	DefaultMaxRetries  = 3
+	DefaultPageTimeout = 30 * time.Second
+)
 
 // Client implements replicate.Storage against one bucket.
 type Client struct {
@@ -146,26 +177,36 @@ func (c *Client) objectURL(key string) (*url.URL, string) {
 // appears complete or not at all, which is exactly the property the
 // replicator's chunk protocol relies on.
 func (c *Client) Put(ctx context.Context, key string, data []byte) error {
-	resp, err := c.do(ctx, http.MethodPut, key, nil, data)
-	if err != nil {
-		return err
-	}
-	return drainAndCheck(resp, "put", key, http.StatusOK)
+	return c.retry(ctx, func(ctx context.Context) error {
+		resp, err := c.do(ctx, http.MethodPut, key, nil, data)
+		if err != nil {
+			return err
+		}
+		return drainAndCheck(resp, "put", key, http.StatusOK)
+	})
 }
 
 // Get implements replicate.Storage.
 func (c *Client) Get(ctx context.Context, key string) ([]byte, error) {
-	resp, err := c.do(ctx, http.MethodGet, key, nil, nil)
+	var data []byte
+	err := c.retry(ctx, func(ctx context.Context) error {
+		resp, err := c.do(ctx, http.MethodGet, key, nil, nil)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return statusErr(resp, "get", key)
+		}
+		// A body cut off mid-transfer (a reset connection) is as
+		// transient as a failed request, so the read is inside the retry.
+		if data, err = io.ReadAll(resp.Body); err != nil {
+			return transient(serr.Wrap(err, "op", "get body", "key", key))
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, statusErr(resp, "get", key)
-	}
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, serr.Wrap(err, "op", "get body", "key", key)
 	}
 	return data, nil
 }
@@ -173,11 +214,79 @@ func (c *Client) Get(ctx context.Context, key string) ([]byte, error) {
 // Delete implements replicate.Storage. S3 returns 204 for missing keys
 // too, giving the idempotency the interface asks for.
 func (c *Client) Delete(ctx context.Context, key string) error {
-	resp, err := c.do(ctx, http.MethodDelete, key, nil, nil)
-	if err != nil {
-		return err
+	return c.retry(ctx, func(ctx context.Context) error {
+		resp, err := c.do(ctx, http.MethodDelete, key, nil, nil)
+		if err != nil {
+			return err
+		}
+		return drainAndCheck(resp, "delete", key, http.StatusNoContent, http.StatusOK)
+	})
+}
+
+// --- retries (NP-34) ---
+//
+// One attempt used to be all an operation got, so a single 503 SlowDown,
+// the store's normal way of shedding load, failed the whole ship or
+// restore. The replicator's next tick re-ships, but a restore has no
+// next tick: one 503 among thousands of chunk fetches failed it.
+//
+//	attempt 1 ──fail(transient)──► sleep U(0, 100ms)
+//	attempt 2 ──fail(transient)──► sleep U(0, 200ms)
+//	attempt 3 ──fail(transient)──► sleep U(0, 400ms)
+//	attempt 4 ──fail──► the error
+//
+// The sleeps are "full jitter" (a uniform draw up to the exponential
+// cap), so many clients that failed together do not retry together. A
+// permanent failure (403, 404, a malformed request) returns at once,
+// and so does a canceled or expired context: the caller's deadline is
+// the outer bound on everything here.
+
+// retryBase and retryCap shape the backoff above.
+const (
+	retryBase = 100 * time.Millisecond
+	retryCap  = 2 * time.Second
+)
+
+// transientErr marks an error worth retrying.
+type transientErr struct{ err error }
+
+func (e *transientErr) Error() string { return e.err.Error() }
+func (e *transientErr) Unwrap() error { return e.err }
+
+func transient(err error) error { return &transientErr{err} }
+
+// retry runs op until it succeeds, fails permanently, runs out of
+// attempts, or ctx ends. It returns op's last error, unwrapped from its
+// transient marker.
+func (c *Client) retry(ctx context.Context, op func(context.Context) error) error {
+	retries := c.cfg.MaxRetries
+	if retries == 0 {
+		retries = DefaultMaxRetries
 	}
-	return drainAndCheck(resp, "delete", key, http.StatusNoContent, http.StatusOK)
+	for attempt := 0; ; attempt++ {
+		err := op(ctx)
+		var te *transientErr
+		if !errors.As(err, &te) {
+			return err // nil, or permanent
+		}
+		if attempt >= retries || ctx.Err() != nil {
+			return te.err
+		}
+		backoff := min(retryBase<<attempt, retryCap)
+		t := time.NewTimer(time.Duration(rand.Int64N(int64(backoff) + 1)))
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return te.err
+		case <-t.C:
+		}
+	}
+}
+
+// retryableStatus reports whether a response status is worth a retry:
+// 408 Request Timeout, 429 Too Many Requests, and every 5xx.
+func retryableStatus(code int) bool {
+	return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= 500
 }
 
 // listResult mirrors the ListObjectsV2 response envelope, keys only.
@@ -197,18 +306,9 @@ func (c *Client) List(ctx context.Context, prefix string) ([]string, error) {
 		if token != "" {
 			q.Set("continuation-token", token)
 		}
-		resp, err := c.do(ctx, http.MethodGet, "", q, nil)
+		page, err := c.listPage(ctx, prefix, q)
 		if err != nil {
 			return nil, err
-		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, statusErr(resp, "list", prefix)
-		}
-		var page listResult
-		err = xml.NewDecoder(resp.Body).Decode(&page)
-		resp.Body.Close()
-		if err != nil {
-			return nil, serr.Wrap(err, "op", "decode list response", "prefix", prefix)
 		}
 		keys = append(keys, page.Keys...)
 		if !page.IsTruncated {
@@ -228,6 +328,56 @@ func (c *Client) List(ctx context.Context, prefix string) ([]string, error) {
 	}
 }
 
+// listPage fetches and decodes one ListObjectsV2 page, retried as a
+// unit and bounded by its own PageTimeout (NP-34). The caller's context
+// used to be the only bound, and replicate gives a whole listing one
+// operation timeout, so a bucket large enough to need many pages could
+// not finish listing within it, and restore or a generation roll failed
+// on a healthy store. The body is drained before it is closed, so the
+// connection goes back to the pool for the next page instead of being
+// torn down.
+func (c *Client) listPage(ctx context.Context, prefix string, q url.Values) (*listResult, error) {
+	var page listResult
+	err := c.retry(ctx, func(ctx context.Context) error {
+		if d := c.cfg.PageTimeout; d >= 0 {
+			if d == 0 {
+				d = DefaultPageTimeout
+			}
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, d)
+			defer cancel()
+		}
+		resp, err := c.do(ctx, http.MethodGet, "", q, nil)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return statusErr(resp, "list", prefix)
+		}
+		page = listResult{}
+		err = xml.NewDecoder(resp.Body).Decode(&page)
+		io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrain))
+		if err != nil {
+			// A page cut off mid-body is transient; one that arrived
+			// whole and does not parse is not.
+			if errors.Is(err, io.ErrUnexpectedEOF) || ctx.Err() != nil {
+				return transient(serr.Wrap(err, "op", "read list response", "prefix", prefix))
+			}
+			return serr.Wrap(err, "op", "decode list response", "prefix", prefix)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &page, nil
+}
+
+// maxDrain bounds how much of an unread response body is drained so its
+// connection can be reused. Past it, closing and redialing is cheaper.
+const maxDrain = 64 << 10
+
 // do builds, signs, and sends one request. body is nil for GET/DELETE.
 func (c *Client) do(ctx context.Context, method, key string, query url.Values, body []byte) (*http.Response, error) {
 	u, canonicalPath := c.objectURL(key)
@@ -245,7 +395,15 @@ func (c *Client) do(ctx context.Context, method, key string, query url.Values, b
 	c.sign(req, canonicalPath, canonicalQuery, body, time.Now().UTC())
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, serr.Wrap(err, "op", strings.ToLower(method), "key", key)
+		err = serr.Wrap(err, "op", strings.ToLower(method), "key", key)
+		if ctx.Err() == nil {
+			// A refused or reset connection, a dial or header timeout:
+			// the network, not the request, so worth another attempt. A
+			// canceled or expired ctx is the caller's decision, never
+			// retried.
+			return nil, transient(err)
+		}
+		return nil, err
 	}
 	return resp, nil
 }
@@ -304,16 +462,35 @@ func (c *Client) sign(req *http.Request, canonicalPath, canonicalQuery string, b
 		", SignedHeaders="+signedHeaders+", Signature="+signature)
 }
 
-// canonicalQueryString renders query per SigV4: parameters sorted,
-// keys and values strictly URI-encoded, joined with '&'.
+// canonicalQueryString renders query per SigV4: keys and values
+// strictly URI-encoded, sorted by encoded key and then by encoded value,
+// joined with '&'.
+//
+// The sort is on the (key, value) pair, not on the joined "key=value"
+// text (NP-34). The two differ when one key is a prefix of another: SigV4
+// puts "a" before "a-b", but the joined strings compare '=' (0x3D)
+// against '-' (0x2D) and put "a-b=..." first. The signature then
+// covered a different canonical request than the store computes, and
+// it refused the request.
 func canonicalQueryString(query url.Values) string {
-	var parts []string
+	type kv struct{ k, v string }
+	var pairs []kv
 	for k, vs := range query {
+		ek := uriEncode(k, false)
 		for _, v := range vs {
-			parts = append(parts, uriEncode(k, false)+"="+uriEncode(v, false))
+			pairs = append(pairs, kv{ek, uriEncode(v, false)})
 		}
 	}
-	sort.Strings(parts)
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].k != pairs[j].k {
+			return pairs[i].k < pairs[j].k
+		}
+		return pairs[i].v < pairs[j].v
+	})
+	parts := make([]string, len(pairs))
+	for i, p := range pairs {
+		parts[i] = p.k + "=" + p.v
+	}
 	return strings.Join(parts, "&")
 }
 
@@ -369,10 +546,17 @@ func drainAndCheck(resp *http.Response, op, key string, okCodes ...int) error {
 }
 
 // statusErr wraps an unexpected response, keeping a snippet of the
-// body — S3 errors carry their reason as XML text.
+// body — S3 errors carry their reason as XML text. A status worth
+// retrying (408, 429, 5xx) comes back marked transient. The rest of the
+// body is drained so the connection can carry the retry.
 func statusErr(resp *http.Response, op, key string) error {
 	defer resp.Body.Close()
 	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	return serr.New("s3: unexpected response",
+	io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrain))
+	err := serr.New("s3: unexpected response",
 		"op", op, "key", key, "status", resp.Status, "body", string(snippet))
+	if retryableStatus(resp.StatusCode) {
+		return transient(err)
+	}
+	return err
 }

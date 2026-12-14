@@ -364,10 +364,20 @@ func (e *Engine) bumpCounterAllocTo(key string, next uint64, what string, owner 
 			}
 			return a.reserveLocked(e, key, next, what, false, owner)
 		}()
+		// Read under the lock, as nextCounterAlloc reads it.
+		empty := !a.loaded || a.next >= a.watermark
 		a.mu.Unlock()
 		if errors.Is(err, errSeqReset) {
 			e.dropCounterAlloc(key, a)
 			continue
+		}
+		if err != nil && empty {
+			// As in nextCounterAlloc (deep-look D-20): a failed bump that
+			// leaves nothing cached loses nothing by dropping the
+			// allocator. Kept, it stayed in the map for good, one per
+			// failed key. An explicit-value insert into a table a
+			// concurrent DROP removed left one behind every time (NP-36).
+			e.dropCounterAlloc(key, a)
 		}
 		return err
 	}

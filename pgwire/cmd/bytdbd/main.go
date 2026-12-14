@@ -145,6 +145,20 @@ func main() {
 	if *concurrent {
 		engineOpts = append(engineOpts, bytdb.WithConcurrentWrites())
 	}
+	// Checked up front (NP-35). The check used to sit inside the switch
+	// case below, which a negative growth never reaches unless
+	// -compact-min-bytes is also set, so -compact-growth-pct -5 was
+	// silently ignored.
+	if *compactGrowth < 0 {
+		log.Fatal("bytdbd: -compact-growth-pct must not be negative")
+	}
+	// A zero or negative interval would quietly become the replicator's
+	// 5s default, while /healthz judged staleness against the flag's own
+	// value: three times zero, so a single failed ship reported the
+	// server unhealthy (NP-35).
+	if *replicateInterval <= 0 {
+		log.Fatal("bytdbd: -replicate-interval must be positive")
+	}
 	switch {
 	case *compactMin < 0:
 		engineOpts = append(engineOpts, btypedb.WithAutoCompactDisabled())
@@ -155,9 +169,6 @@ func main() {
 		}
 		if growth == 0 {
 			growth = 100
-		}
-		if growth < 0 {
-			log.Fatal("bytdbd: -compact-growth-pct must not be negative")
 		}
 		engineOpts = append(engineOpts, btypedb.WithAutoCompact(minSize, growth))
 	}

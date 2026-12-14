@@ -181,7 +181,16 @@ func (r *Replicator) runPendingDeletes(ctx context.Context) {
 			continue
 		}
 		var left []string
-		for _, k := range p.keys {
+		canceled := false
+		for i, k := range p.keys {
+			// A canceled context keeps the rest pending for a later ship
+			// rather than failing each delete on it in turn (NP-34). It
+			// is not the store's failure, so it costs no attempt.
+			if err := ctx.Err(); err != nil {
+				left = append(left, p.keys[i:]...)
+				lastErr, canceled = err, true
+				break
+			}
 			if err := r.deleteKey(ctx, k); err != nil {
 				left = append(left, k)
 				lastErr = err
@@ -189,6 +198,8 @@ func (r *Replicator) runPendingDeletes(ctx context.Context) {
 		}
 		switch {
 		case len(left) == 0:
+		case canceled:
+			keep = append(keep, pendingDelete{keys: left, after: p.after, attempts: p.attempts})
 		case p.attempts+1 < maxDeleteAttempts:
 			keep = append(keep, pendingDelete{keys: left, after: p.after, attempts: p.attempts + 1})
 		default:

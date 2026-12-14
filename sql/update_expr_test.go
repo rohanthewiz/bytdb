@@ -161,7 +161,8 @@ func TestUpdateSetExpressionChecksAndErrors(t *testing.T) {
 	if msg := execErr(t, d, `update c set n = nope + 1`); msg == "" {
 		t.Fatal("unknown source column should error")
 	}
-	if msg := execErr(t, d, `update c set n = n + 1, n = n + 2`); !strings.Contains(msg, "duplicate column") {
+	// Postgres's wording since NP-36 (it was "duplicate column in SET").
+	if msg := execErr(t, d, `update c set n = n + 1, n = n + 2`); !strings.Contains(msg, "multiple assignments to same column") {
 		t.Fatalf("duplicate SET column: %q", msg)
 	}
 }

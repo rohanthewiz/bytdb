@@ -51,6 +51,12 @@ type sessState struct {
 	// Atomic out of caution; since NP-28 each bare-DB statement has a
 	// state of its own (see base), so no two goroutines share one.
 	xactHeld atomic.Int32
+	// sessLocked records that a session-level advisory lock was taken
+	// with this state as owner, so Session.Reset can skip the shared
+	// lock table when none ever was, the pooled connection's usual case
+	// (NP-33). It is not cleared on unlock: a stale true costs only one
+	// scan of the table, which finds nothing to release.
+	sessLocked atomic.Bool
 	// base is set on the per-statement state a bare DB (no Session)
 	// gives each autocommit statement, and points at the DB's shared
 	// state (NP-28). A bare *sql.DB is called from many goroutines at
@@ -267,6 +273,9 @@ func advisoryFunc(xact, try bool) func(env *exEnv, args []any) (any, error) {
 		}
 		if got && xact {
 			env.d.ss.xactHeld.Add(1)
+		}
+		if got && !xact {
+			owner.sessLocked.Store(true)
 		}
 		if try {
 			return got, nil

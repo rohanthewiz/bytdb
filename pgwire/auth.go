@@ -61,7 +61,37 @@ type Credentials struct {
 	// would leak it) from "wrong password" — the exchange runs to
 	// completion either way, with a salt that is stable per user (a
 	// fresh random salt on every attempt would also be a tell).
-	mockKey []byte
+	//
+	// Read it only through key(). A Credentials built as a struct
+	// literal rather than by NewCredentials has none. An empty HMAC key
+	// would make every fake salt computable offline, and a probe could
+	// then tell an unknown user by its salt alone. key() draws a random
+	// key on first use instead (NP-30).
+	mockKey  []byte
+	mockOnce sync.Once
+}
+
+// key returns the mock-verifier key, drawing one if the registry was
+// built without NewCredentials. Once.Do orders the draw before every
+// read, so concurrent logins see one key.
+func (cr *Credentials) key() []byte {
+	cr.mockOnce.Do(func() {
+		if cr.mockKey == nil {
+			cr.mockKey = randomMockKey()
+		}
+	})
+	return cr.mockKey
+}
+
+// randomMockKey draws a fresh mock-verifier key.
+func randomMockKey() []byte {
+	key := make([]byte, 32)
+	if _, err := crand.Read(key); err != nil {
+		// Same stance as newCancelSecret: a broken randomness source is
+		// not something to limp past in authentication code.
+		panic("pgwire: reading random mock-verifier key: " + err.Error())
+	}
+	return key
 }
 
 // scramVerifier is what the server stores instead of a password —
@@ -76,13 +106,7 @@ type scramVerifier struct {
 // NewCredentials returns an empty registry. A Server with a non-nil
 // Auth refuses every connection until users are added.
 func NewCredentials() *Credentials {
-	key := make([]byte, 32)
-	if _, err := crand.Read(key); err != nil {
-		// Same stance as newCancelSecret: a broken randomness source is
-		// not something to limp past in authentication code.
-		panic("pgwire: reading random mock-verifier key: " + err.Error())
-	}
-	return &Credentials{users: map[string]scramVerifier{}, mockKey: key}
+	return &Credentials{users: map[string]scramVerifier{}, mockKey: randomMockKey()}
 }
 
 // ReplaceFrom makes the registry hold exactly src's users, atomically:
@@ -103,11 +127,30 @@ func (cr *Credentials) ReplaceFrom(src *Credentials) {
 	cr.mu.Unlock()
 }
 
+// Len reports how many users the registry holds. A server whose
+// registry is empty refuses every login, so a caller replacing one (a
+// reloaded credentials file, say) can check before it locks everyone
+// out.
+func (cr *Credentials) Len() int {
+	cr.mu.RLock()
+	defer cr.mu.RUnlock()
+	return len(cr.users)
+}
+
 // SetPassword registers (or re-keys) a user from a plaintext
 // password. Only the derived verifier is retained.
 func (cr *Credentials) SetPassword(user, password string) {
 	v := deriveVerifier(password, newSalt(), scramIterations)
+	cr.set(user, v)
+}
+
+// set stores one user's verifier, creating the map for a registry
+// built as a struct literal (a nil map would panic on the write).
+func (cr *Credentials) set(user string, v scramVerifier) {
 	cr.mu.Lock()
+	if cr.users == nil {
+		cr.users = map[string]scramVerifier{}
+	}
 	cr.users[user] = v
 	cr.mu.Unlock()
 }
@@ -121,9 +164,7 @@ func (cr *Credentials) SetVerifier(user, verifier string) error {
 	if err != nil {
 		return serr.Wrap(err, "user", user)
 	}
-	cr.mu.Lock()
-	cr.users[user] = v
-	cr.mu.Unlock()
+	cr.set(user, v)
 	return nil
 }
 
@@ -148,7 +189,7 @@ func (cr *Credentials) lookup(user string) (v scramVerifier, mocked bool) {
 		return v, false
 	}
 	mock := func(label string) []byte {
-		m := hmac.New(sha256.New, cr.mockKey)
+		m := hmac.New(sha256.New, cr.key())
 		m.Write([]byte(label + ":" + user))
 		return m.Sum(nil)
 	}
@@ -364,17 +405,33 @@ func (sc *scramConv) clientFirst(msg string) (string, error) {
 	if !ok || (authzid != "" && !strings.HasPrefix(authzid, "a=")) {
 		return "", serr.New("malformed SCRAM gs2 header")
 	}
+	// An authorization identity asks to act as a user other than the
+	// one authenticated. Postgres refuses it ("client uses
+	// authorization identity, but it is not supported"), and so does
+	// this server (NP-30). It used to be accepted and ignored, so the
+	// client believed it was acting as that identity.
+	if authzid != "" {
+		return "", serr.New("client uses authorization identity, but it is not supported")
+	}
 	sc.gs2Header = msg[:len(msg)-len(bare)]
 	sc.clientFirstBare = bare
 
-	// client-first-message-bare: n=<user>,r=<nonce>[,...]. The n= user
-	// is ignored — Postgres authenticates the startup-message user and
-	// so does this server. m= would demand an extension we lack.
+	// client-first-message-bare (RFC 5802 §7):
+	//
+	//	[m=<mandatory extension>,] n=<user>, r=<nonce> [,<extension>...]
+	//
+	// m= names an extension the server must understand or fail. None is
+	// understood here, so any m= fails, as Postgres's
+	// read_client_first_message does. It is checked before the shape
+	// test so the refusal names the real reason. The n= user is ignored:
+	// Postgres authenticates the startup-message user, and so does this
+	// server. Optional extensions after r= are skipped, as Postgres
+	// skips them.
 	attrs := strings.Split(bare, ",")
+	if strings.HasPrefix(attrs[0], "m=") {
+		return "", serr.New("unsupported mandatory SCRAM extension")
+	}
 	if len(attrs) < 2 || !strings.HasPrefix(attrs[0], "n=") || !strings.HasPrefix(attrs[1], "r=") {
-		if len(attrs) > 0 && strings.HasPrefix(attrs[0], "m=") {
-			return "", serr.New("unsupported mandatory SCRAM extension")
-		}
 		return "", serr.New("malformed SCRAM client-first message")
 	}
 	clientNonce := attrs[1][2:]

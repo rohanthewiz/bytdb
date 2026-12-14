@@ -177,6 +177,20 @@ type Status struct {
 	// the last ship attempt: the log size minus the watermark. After a
 	// roll it starts at the whole log size and falls as chunks upload.
 	LagBytes int64
+
+	// ConsecutiveErrors counts ship attempts that failed since the last
+	// one that succeeded; 0 after a success (NP-34). One failure is
+	// routine, since the next tick retries, but a run of them is not.
+	ConsecutiveErrors int
+
+	// LastProgressTime is when replication last moved forward: a chunk
+	// stored, or a ship that ended caught up with the log (NP-34). It is
+	// what a health check compares against the interval. LastShipTime and
+	// LastError describe only finished attempts, so an attempt that
+	// hangs mid-upload, the store accepting the connection and never
+	// answering, leaves both looking healthy indefinitely. LastProgressTime
+	// stops moving, and LagBytes says there is something to ship.
+	LastProgressTime time.Time
 }
 
 // Replicator asynchronously ships a Source's log to a Storage. Create
@@ -224,6 +238,11 @@ type Replicator struct {
 	statusMu sync.Mutex
 	status   Status
 
+	// runMu guards Start and Close (NP-34). They used to read and write
+	// cancel and done unguarded, so two concurrent Closes could both see
+	// a live cancel and one would wait on a nil done, and a second Start
+	// orphaned the first Run goroutine with no way to stop it.
+	runMu  sync.Mutex
 	cancel context.CancelFunc // set by Start
 	done   chan struct{}      // closed when Run returns
 }
@@ -239,7 +258,21 @@ func New(src Source, store Storage, opt Options) *Replicator {
 // shutdown loses nothing, and returns ctx's cause. Ship failures are
 // logged and retried on the next tick — the interval loop is the retry
 // policy — so Run only returns via ctx or when the source closes.
+//
+// The first ship runs at once, not one Interval in (NP-34). A fresh
+// process starts a new generation that is unrestorable until it is
+// shipped in full, so waiting a tick only lengthened the window in which
+// Restore falls back to the previous generation. A source already
+// closed ends Run there too.
 func (r *Replicator) Run(ctx context.Context) error {
+	if err := r.ShipNow(ctx); err != nil {
+		if errors.Is(err, btypedb.ErrClosed) {
+			return err
+		}
+		if ctx.Err() == nil {
+			r.opt.Logf("replicate: ship failed (will retry in %v): %v", r.opt.Interval, err)
+		}
+	}
 	ticker := time.NewTicker(r.opt.Interval)
 	defer ticker.Stop()
 	for {
@@ -247,9 +280,14 @@ func (r *Replicator) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			// Final flush on a fresh context: ctx is already dead, but
 			// the bytes committed since the last tick deserve one
-			// best-effort upload before the process exits.
+			// best-effort upload before the process exits. It ships and
+			// certifies only (NP-34): no pruning, no merge-away deletes,
+			// no merging. Those are maintenance that a later run does
+			// just as well, and every one of them spent the flush's 30s,
+			// and the shutdown it holds up, on requests that protect
+			// nothing.
 			flushCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			if err := r.ShipNow(flushCtx); err != nil && !errors.Is(err, btypedb.ErrClosed) {
+			if err := r.ship(flushCtx, true); err != nil && !errors.Is(err, btypedb.ErrClosed) {
 				r.opt.Logf("replicate: final flush failed: %v", err)
 			}
 			cancel()
@@ -265,27 +303,36 @@ func (r *Replicator) Run(ctx context.Context) error {
 	}
 }
 
-// Start launches Run on a background goroutine. Close stops it.
+// Start launches Run on a background goroutine. Close stops it. A
+// second Start while one is running does nothing.
 func (r *Replicator) Start() {
+	r.runMu.Lock()
+	defer r.runMu.Unlock()
+	if r.cancel != nil {
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	r.cancel = cancel
-	r.done = make(chan struct{})
+	done := make(chan struct{})
+	r.cancel, r.done = cancel, done
 	go func() {
-		defer close(r.done)
+		defer close(done)
 		r.Run(ctx)
 	}()
 }
 
 // Close stops a Start-ed replicator, waiting for its final flush.
 // Close the Replicator before closing the underlying database, so the
-// final flush still has a live source to read from.
+// final flush still has a live source to read from. Concurrent and
+// repeated calls are safe: each returns after the final flush.
 func (r *Replicator) Close() error {
+	r.runMu.Lock()
+	defer r.runMu.Unlock()
 	if r.cancel == nil {
 		return nil
 	}
 	r.cancel()
 	<-r.done
-	r.cancel = nil
+	r.cancel, r.done = nil, nil
 	return nil
 }
 
@@ -302,15 +349,27 @@ func (r *Replicator) Status() Status {
 // calls each tick, exposed for tests and for callers that want a
 // durable replica right now (say, after a critical transaction).
 func (r *Replicator) ShipNow(ctx context.Context) error {
+	return r.ship(ctx, false)
+}
+
+// ship is ShipNow, or with final set the shutdown flush, which leaves
+// out the maintenance steps (see Run).
+func (r *Replicator) ship(ctx context.Context, final bool) error {
 	r.shipMu.Lock()
 	defer r.shipMu.Unlock()
-	err := r.shipLocked(ctx)
+	err := r.shipLocked(ctx, final)
 	r.statusMu.Lock()
 	if err != nil {
 		r.status.LastError = err
+		r.status.ConsecutiveErrors++
 	} else {
+		now := time.Now()
 		r.status.LastError = nil
-		r.status.LastShipTime = time.Now()
+		r.status.LastShipTime = now
+		r.status.ConsecutiveErrors = 0
+		if r.status.LagBytes == 0 {
+			r.status.LastProgressTime = now // caught up: current, if idle
+		}
 	}
 	r.statusMu.Unlock()
 	return err
@@ -318,7 +377,7 @@ func (r *Replicator) ShipNow(ctx context.Context) error {
 
 const maxEpochFlips = 3
 
-func (r *Replicator) shipLocked(ctx context.Context) error {
+func (r *Replicator) shipLocked(ctx context.Context, final bool) error {
 	for attempt := 0; ; attempt++ {
 		epoch, size, err := r.src.LogState()
 		if err != nil {
@@ -330,7 +389,7 @@ func (r *Replicator) shipLocked(ctx context.Context) error {
 		// start a fresh generation from zero. See btypedb's replication
 		// docs for why restart-from-zero is the correct crash-safe answer.
 		if r.gen == "" || epoch != r.epoch {
-			if err := r.rollGeneration(ctx, epoch); err != nil {
+			if err := r.rollGeneration(ctx, epoch, !final); err != nil {
 				return err
 			}
 		}
@@ -338,8 +397,10 @@ func (r *Replicator) shipLocked(ctx context.Context) error {
 
 		// Merged-away chunks whose grace period has passed. Before the ship
 		// loop rather than after, so a ship that fails part-way still makes
-		// this progress.
-		r.runPendingDeletes(ctx)
+		// this progress. Not in the final flush (see Run).
+		if !final {
+			r.runPendingDeletes(ctx)
+		}
 
 		epochChanged := false
 		for r.watermark < size {
@@ -370,6 +431,9 @@ func (r *Replicator) shipLocked(ctx context.Context) error {
 				full: n >= r.opt.MaxChunkBytes})
 			r.watermark += n
 			r.setLag(size)
+			r.statusMu.Lock()
+			r.status.LastProgressTime = time.Now()
+			r.statusMu.Unlock()
 		}
 		if epochChanged {
 			if ctx.Err() != nil {
@@ -405,7 +469,10 @@ func (r *Replicator) shipLocked(ctx context.Context) error {
 	// Merging comes last: the new bytes are already stored and certified,
 	// so a slow or failed merge delays nothing that matters for
 	// durability. A merge failure is logged and retried on a later ship.
-	r.maybeMerge(ctx)
+	// The final flush leaves it to the next run (see Run).
+	if !final {
+		r.maybeMerge(ctx)
+	}
 	return nil
 }
 
@@ -424,8 +491,11 @@ func (r *Replicator) shipLocked(ctx context.Context) error {
 // last number plus one; that is still above everything in the store,
 // because one replicator owns a prefix. A process that has never listed
 // cannot know, so the ship fails and the next tick retries.
-func (r *Replicator) rollGeneration(ctx context.Context, epoch uint64) error {
-	lctx, cancel := r.opCtx(ctx, 0)
+//
+// prune is false for the final flush, which rolls (a compaction just
+// before shutdown) but leaves thinning to the next run.
+func (r *Replicator) rollGeneration(ctx context.Context, epoch uint64, prune bool) error {
+	lctx, cancel := listContext(ctx, r.opt.OpTimeout)
 	byGen, err := listGenerations(lctx, r.store, r.opt.Prefix)
 	cancel()
 	seq := r.seq
@@ -455,7 +525,7 @@ func (r *Replicator) rollGeneration(ctx context.Context, epoch uint64) error {
 	// Prune before shipping, not after: the store holds complete prior
 	// generations right now, so this is the safe moment to thin them.
 	// Best-effort — a prune failure never blocks shipping.
-	if err == nil {
+	if err == nil && prune {
 		if err := r.pruneListed(ctx, byGen); err != nil {
 			r.opt.Logf("replicate: prune failed: %v", err)
 		}
@@ -533,7 +603,7 @@ func (r *Replicator) writeManifest(ctx context.Context) error {
 // prevent). Keeping it can hold one generation beyond RetainGenerations
 // until a newer one completes; that is the right trade.
 func (r *Replicator) pruneGenerations(ctx context.Context) error {
-	lctx, cancel := r.opCtx(ctx, 0)
+	lctx, cancel := listContext(ctx, r.opt.OpTimeout)
 	byGen, err := listGenerations(lctx, r.store, r.opt.Prefix)
 	cancel()
 	if err != nil {
@@ -593,6 +663,14 @@ func (r *Replicator) pruneListed(ctx context.Context, byGen map[string][]string)
 		if g == newestManifested {
 			continue
 		}
+		// A canceled ship (shutdown) stops here rather than issuing
+		// every remaining delete only to watch each fail on the dead
+		// context, one per object of every pruned generation (NP-34).
+		// A generation half-deleted is safe: its manifest went first.
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		// Delete manifest.json first so a mid-prune failure never leaves a
 		// zombie manifested generation missing chunks.
 		mkey := manifestKey(r.opt.Prefix, g)
@@ -606,6 +684,10 @@ func (r *Replicator) pruneListed(ctx context.Context, byGen map[string][]string)
 		for _, key := range byGen[g] {
 			if key == mkey {
 				continue
+			}
+			if err := ctx.Err(); err != nil {
+				genErrs = append(genErrs, err)
+				break
 			}
 			if err := r.deleteKey(ctx, key); err != nil {
 				genErrs = append(genErrs, serr.Wrap(err, "key", key))

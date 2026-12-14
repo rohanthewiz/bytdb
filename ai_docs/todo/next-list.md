@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-115
+**Next ID:** N-116
 
 ## Open
 
@@ -76,8 +76,15 @@ and N-049 are closed.
   and NP-29 (7), because Postgres evaluates an uncorrelated subquery
   once per statement (InitPlan), volatile functions included, so the
   subquery memo is right to cache `random()` and the like. NP-22's root
-  cause had already been closed by NP-17's `widenBranch`. Next is Phase
-  4 (NP-30..36).
+  cause had already been closed by NP-17's `widenBranch`.
+  *Phase 4 (NP-30..36) done 2026-12-13 (`2026-1213-2241-neon-phase4-hardening`)*,
+  with Q1 (portal suspension, implemented) and Q2/Q3 (stdlib reset,
+  ±infinity as text) at the plan's recommendations. Two NP-36 items were
+  declined after checking them against Postgres 17: `sign('NaN'::float8)`
+  is 0 there too, and an octal escape above 0377 keeps its low byte
+  (`E'\500'` is `@`), so only the NUL it can produce is refused (22021).
+  Next is Phase 5 (NP-37..41), core engine and tuple hot-path
+  performance.
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
   **A subquery's name errors only surface when a row is evaluated.**
@@ -88,6 +95,18 @@ and N-049 are closed.
   when no row reaches them. Fix: resolve each subquery's references
   against its scope when the enclosing statement is typed or prepared,
   so the error comes at statement start whatever the data.
+
+- **N-115** · raised `2026-1213-2241-neon-phase4-hardening` · value low
+  **BC timestamps print as negative years.** `('0001-01-01'::timestamp -
+  interval '50 years')::text` is `-0049-01-01 00:00:00+00` here, where
+  Postgres prints `0050-01-01 00:00:00 BC`; dates likewise. NP-36 fixed
+  `to_char`'s YYYY/YY for BC years (it prints `0050 50`, as Postgres
+  does), but the timestamp and date output functions
+  (`bytdb.AppendTimestamp` / `AppendDate` and the text casts) still use
+  Go's astronomical year. Input has the matching gap: `'0050-01-01
+  BC'::timestamp` is refused as invalid syntax. Fix both directions
+  together, so a BC value round-trips through its text form (a dump
+  and restore, the wire's text format).
 
 ## Validate
 

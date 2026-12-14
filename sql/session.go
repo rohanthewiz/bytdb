@@ -656,6 +656,41 @@ func (s *Session) discard(st *Discard) (*Result, error) {
 	return &Result{Tag: command(st)}, nil
 }
 
+// Reset returns an idle session to a fresh connection's state, for a
+// connection pool about to hand it to an unrelated caller (the
+// database/sql driver's SessionResetter, NP-33). It drops what DISCARD
+// ALL drops: every SET (statement_timeout, default_transaction_read_only,
+// default_transaction_isolation, search settings and the rest), the
+// session-level advisory locks, lastval/currval state, and protocol
+// prepared statements when a wire server installed the hook. Left in
+// place, one borrower's SET default_transaction_read_only = on, or an
+// advisory lock it never released, silently became the next
+// borrower's.
+//
+// A pool calls this on every reuse, so the usual case, a session that
+// set nothing and locked nothing, returns after a few field checks
+// and never touches the shared advisory lock table. Inside a
+// transaction block it refuses, as DISCARD ALL does; the caller rolls
+// the block back first.
+func (s *Session) Reset() error {
+	if s.tx != nil {
+		return serr.New("DISCARD ALL cannot run inside a transaction block")
+	}
+	ss := s.db.ss
+	// The SET state RESET ALL clears, then the two DISCARD-only parts.
+	if s.timeout == 0 && len(s.vars) == 0 && s.defIso == "" && !s.defReadOnly && !s.db.serial &&
+		(ss == nil || !ss.sessLocked.Load()) && !s.db.seq.used() {
+		return nil
+	}
+	if _, err := s.discard(&Discard{What: "all"}); err != nil {
+		return err
+	}
+	if ss != nil {
+		ss.sessLocked.Store(false)
+	}
+	return nil
+}
+
 // intervalStyleErr refuses SET intervalstyle to a value that is not one
 // of Postgres's four styles. N-053 accepted only postgres; since N-069
 // postgres_verbose, sql_standard and iso_8601 change how the session's

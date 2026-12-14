@@ -722,46 +722,19 @@ func arrayElems(env *exEnv, n *ExArray) ([]any, error) {
 
 // parseArrayLiteral splits a Postgres array literal ("{1,2,3}",
 // "{a,b}", "{}") into its element strings; quoted elements are
-// unquoted, the unquoted token NULL becomes a nil element.
+// unquoted, the unquoted token NULL becomes a nil element, and "{}" is
+// an empty (non-nil) slice.
+//
+// It is bytdb.ParseTextArray, the engine's array_in, whatever the
+// element type (NP-36): Postgres reads every array literal's structure
+// the same way and converts the element text afterwards, which the
+// callers here do. A looser splitter of its own used to trim quoted
+// elements too, so 'x' = ANY('{" x "}') was true. It also took an
+// unclosed quote ('{"x, y}') as one element running to the brace, and
+// read '{}' as no array at all, which made x < ANY('{}'::int[]) NULL
+// instead of false.
 func parseArrayLiteral(s string) ([]any, error) {
-	t := strings.TrimSpace(s)
-	if len(t) < 2 || t[0] != '{' || t[len(t)-1] != '}' {
-		return nil, serr.New("malformed array literal", "value", s)
-	}
-	body := strings.TrimSpace(t[1 : len(t)-1])
-	if body == "" {
-		return nil, nil
-	}
-	var out []any
-	var cur strings.Builder
-	inQuote, sawQuote := false, false
-	flush := func() {
-		tok := cur.String()
-		cur.Reset()
-		if !sawQuote && strings.EqualFold(strings.TrimSpace(tok), "null") {
-			out = append(out, nil)
-		} else {
-			out = append(out, strings.TrimSpace(tok))
-		}
-		sawQuote = false
-	}
-	for i := 0; i < len(body); i++ {
-		c := body[i]
-		switch {
-		case inQuote && c == '\\' && i+1 < len(body):
-			i++
-			cur.WriteByte(body[i])
-		case c == '"':
-			inQuote = !inQuote
-			sawQuote = true
-		case c == ',' && !inQuote:
-			flush()
-		default:
-			cur.WriteByte(c)
-		}
-	}
-	flush()
-	return out, nil
+	return bytdb.ParseTextArray(s)
 }
 
 // collectSubColumn runs a (possibly correlated) subquery and returns

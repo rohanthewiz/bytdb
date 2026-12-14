@@ -348,11 +348,21 @@ func colOrdinal(desc *bytdb.TableDesc, name string) int {
 func importTarget(desc *bytdb.TableDesc, header []string, sample [][]string) ([]string, error) {
 	var target []string
 	if header != nil {
+		seen := map[int]string{}
 		for _, h := range header {
 			ord := colOrdinal(desc, strings.TrimSpace(h))
 			if ord < 0 {
 				return nil, fmt.Errorf("column %q in the header is not in table %s", h, desc.Name)
 			}
+			// Two header fields naming one column ("Name,name", which the
+			// case-insensitive match folds together) would fill it twice
+			// per record. One value would win silently, so refuse
+			// (NP-35).
+			if prev, dup := seen[ord]; dup {
+				return nil, fmt.Errorf("header fields %q and %q both name column %s of table %s",
+					prev, h, desc.Columns[ord].Name, desc.Name)
+			}
+			seen[ord] = h
 			target = append(target, desc.Columns[ord].Name)
 		}
 		return target, nil

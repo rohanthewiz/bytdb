@@ -2050,10 +2050,18 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 				c.Frame, changed = &f, true
 			}
 		}
-		var typ bytdb.ColType
-		if sc := ts.innermost(); sc != nil {
-			typ = n.resultType(sc)
+		// The result type comes from the typed copy (NP-36): lag, lead
+		// and the value functions return their argument's type, and an
+		// aggregate window's depends on its argument, which typing may
+		// have changed (a coerced literal, a numeric widening). With no
+		// FROM there is no innermost scope, but a window over constants
+		// still has a type (select lag(1) over () is bigint), so it is
+		// typed against an empty scope rather than left unknown.
+		sc := ts.innermost()
+		if sc == nil {
+			sc = &scope{}
 		}
+		typ := c.resultType(sc)
 		if !changed {
 			return n, typ, nil
 		}

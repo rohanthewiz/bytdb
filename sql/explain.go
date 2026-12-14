@@ -54,9 +54,9 @@ func (d *DB) execExplain(s *Explain) (*Result, error) {
 		case *Insert:
 			root, err = x.insertNode(st)
 		case *Update:
-			root, err = x.writeNode("Update", st.Table, st.Where)
+			root, err = x.writeNode("Update", st.Table, st.Alias, st.From, st.Where)
 		case *Delete:
-			root, err = x.writeNode("Delete", st.Table, st.Where)
+			root, err = x.writeNode("Delete", st.Table, st.Alias, st.Using, st.Where)
 		default:
 			err = serr.New("EXPLAIN supports SELECT, INSERT, UPDATE, and DELETE")
 		}
@@ -97,28 +97,62 @@ type explainer struct {
 
 // --- statement nodes ---
 
+// insertNode explains an INSERT. INSERT ... SELECT shows the query
+// that produces its rows, as Postgres does (NP-32). It used to show a
+// Values Scan whatever the source, so the plan never showed the scan
+// that actually feeds the insert.
 func (x *explainer) insertNode(s *Insert) (*planNode, error) {
 	if x.tx.TableShared(s.Table) == nil {
 		return nil, noSuchTable(s.Table)
 	}
-	return &planNode{
-		title:    "Insert on " + s.Table,
-		children: []*planNode{{title: `Values Scan on "*VALUES*"`}},
-	}, nil
+	src := &planNode{title: `Values Scan on "*VALUES*"`}
+	if s.Query != nil {
+		var err error
+		if src, err = x.selectNode(s.Query); err != nil {
+			return nil, err
+		}
+	}
+	return &planNode{title: "Insert on " + s.Table, children: []*planNode{src}}, nil
 }
 
 // writeNode explains an UPDATE or DELETE: the write on top of the
-// scan that finds its rows.
-func (x *explainer) writeNode(verb, table string, where BoolExpr) (*planNode, error) {
+// scan, or join, that finds its rows.
+//
+// The target is read under its alias when it has one (UPDATE t AS x),
+// and UPDATE ... FROM / DELETE ... USING join further tables (NP-32).
+// The scan used to resolve the WHERE against the bare table name with
+// no other tables in scope, so x.id, or any FROM table's column, failed
+// with "no such table in FROM". That made both EXPLAIN and Describe
+// (and with it every extended-protocol Parse) fail for those
+// statements. The join plan is the one prepareFrom builds for
+// execution, with the target as its first item, as execution joins it.
+func (x *explainer) writeNode(verb, table, alias string, more []FromItem, where BoolExpr) (*planNode, error) {
 	desc := x.tx.TableShared(table)
 	if desc == nil {
 		return nil, noSuchTable(table)
 	}
-	scan, err := x.scanNode(desc, table, table, where, nil, nil)
+	name := targetName(table, alias)
+	display := table // Postgres's "Update on t x" for an aliased target
+	if name != table {
+		display += " " + name
+	}
+	var scan *planNode
+	var err error
+	if len(more) == 0 {
+		scan, err = x.scanNode(desc, name, display, where, nil, nil)
+	} else {
+		items := append([]FromItem{{Table: table, Alias: alias}}, more...)
+		var fp *fromPlan
+		if fp, err = prepareFrom(x.d.lookup(x.tx.TableShared), items, where); err != nil {
+			return nil, err
+		}
+		x.step0Plan, x.orderElim = nil, false
+		scan, err = x.fromNode(fp)
+	}
 	if err != nil {
 		return nil, err
 	}
-	return &planNode{title: verb + " on " + table, children: []*planNode{scan}}, nil
+	return &planNode{title: verb + " on " + display, children: []*planNode{scan}}, nil
 }
 
 // selectNode explains a whole SELECT: UNION arms under an Append,

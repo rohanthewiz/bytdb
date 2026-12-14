@@ -81,8 +81,20 @@ func (e *Engine) CreateIndexSpec(table string, spec IndexSpec) (*IndexDesc, erro
 	}
 	var created *IndexDesc
 	err := e.alterDesc(table, func(tx *btypedb.Tx[string, []byte], old *TableDesc) (*TableDesc, error) {
-		if old.Index(name) != nil {
+		// The primary key's index is a relation named PKConstraintName
+		// (t_pkey), listed in pg_class as one. RenameIndex refuses that
+		// name and CREATE INDEX did not (NP-36), so a table could end up
+		// with two t_pkey relations, and DROP INDEX t_pkey with a choice.
+		if old.Index(name) != nil || name == PKConstraintName(old.Name) {
 			return nil, errRelationExists(name)
+		}
+		// A unique index that is a constraint (not IndexOnly) also takes
+		// a name in the table's constraint namespace, which CHECK and
+		// foreign-key constraints share. Postgres refuses the clash with
+		// this message (42710), and AddCheck and AddForeignKey refuse it
+		// the other way round.
+		if unique && !spec.IndexOnly && old.hasConstraint(name) {
+			return nil, serr.New(`constraint "` + name + `" for relation "` + table + `" already exists`)
 		}
 		// IndexOnly means nothing without Unique: a non-unique index is
 		// never a constraint, so the flag is kept off it.

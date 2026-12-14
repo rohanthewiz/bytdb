@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/rohanthewiz/btypedb"
@@ -330,9 +331,17 @@ func (e *Engine) LookupView(name string) (*ViewDesc, error) {
 	return vd, nil
 }
 
-// ListSequences is Sequences with the read's error.
+// ListSequences is Sequences with the read's error, and with the
+// unreadable descriptors reported (NP-36): every readable sequence, and
+// an error naming each one that would not decode, or that a newer bytdb
+// wrote in a format this one does not know (parseSeqDesc). It used to
+// stop at the first bad descriptor and return the sequences before it.
+// Sequences, which drops the error, then silently lost every sequence
+// named after it, from catalog listings and dumps alike. Callers that
+// can report (a dump) should use this; a catalog view lists what it can.
 func (e *Engine) ListSequences() ([]*SeqDesc, error) {
 	var out []*SeqDesc
+	var bad []string
 	err := e.kv.View(func(tx *btypedb.Tx[string, []byte]) error {
 		prefix := sqlSeqPrefix()
 		end := string(tuple.PrefixEnd(prefix))
@@ -340,15 +349,23 @@ func (e *Engine) ListSequences() ([]*SeqDesc, error) {
 			if k >= end {
 				break
 			}
-			d := &SeqDesc{}
-			if err := json.Unmarshal(v, d); err != nil {
-				return serr.Wrap(err, "op", "decode sequence descriptor")
+			d, err := parseSeqDesc(v)
+			if err != nil {
+				bad = append(bad, descKeyName(k)+": "+err.Error())
+				continue
 			}
 			out = append(out, d)
 		}
 		return nil
 	})
-	return out, err
+	if err != nil {
+		return out, err
+	}
+	if len(bad) > 0 {
+		return out, serr.New(fmt.Sprintf("unreadable sequence descriptors (%d): %s",
+			len(bad), strings.Join(bad, "; ")))
+	}
+	return out, nil
 }
 
 // LookupSequence is Sequence with errors: ErrNoSuchTable (sequences

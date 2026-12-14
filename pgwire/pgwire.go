@@ -56,8 +56,12 @@
 //     57014, and SET statement_timeout bounds every statement the
 //     session runs. Only the statement dies; the connection lives on.
 //
-// Portal suspension (Execute row limits), COPY, and NOTIFY are not
-// implemented.
+//   - Portal suspension: an Execute with a row limit delivers that
+//     many rows and answers PortalSuspended, and later Executes page
+//     through the rest (JDBC setFetchSize, asyncpg and psycopg
+//     cursors). Portals close when their transaction ends.
+//
+// COPY and NOTIFY are not implemented.
 package pgwire
 
 import (
@@ -65,6 +69,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -72,6 +77,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/rohanthewiz/bytdb/sql"
@@ -393,7 +399,14 @@ func SocketPath(dir string, port int) string {
 // A socket file left by a process that died without closing it is
 // removed; one that still accepts connections belongs to a running
 // server, and ListenUnix fails rather than steal its address. Anything
-// at the path that is not a socket is left alone and reported. The
+// at the path that is not a socket is left alone and reported.
+//
+// Only a refused connection (ECONNREFUSED: nothing listening) proves a
+// socket stale (NP-35). Any other dial failure used to count as stale
+// too. A live server with a full accept backlog times out the probe, and
+// a socket the caller may not connect to answers EACCES; both were
+// unlinked, so the running server silently lost its address. Those
+// failures are now reported, and the file is left in place. The
 // socket is world-connectable (mode 0777), as Postgres's default
 // unix_socket_permissions is: who may connect is decided by Server.Auth
 // and the directory's own permissions, exactly as for a loopback TCP
@@ -404,12 +417,20 @@ func ListenUnix(dir string, port int) (net.Listener, error) {
 		if fi.Mode()&os.ModeSocket == 0 {
 			return nil, serr.New("socket path exists and is not a socket", "path", path)
 		}
-		if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
+		c, err := net.DialTimeout("unix", path, time.Second)
+		switch {
+		case err == nil:
 			c.Close()
 			return nil, serr.New("another server is listening on the socket", "path", path)
-		}
-		if err := os.Remove(path); err != nil {
-			return nil, serr.Wrap(err, "op", "remove stale socket", "path", path)
+		case errors.Is(err, syscall.ECONNREFUSED):
+			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return nil, serr.Wrap(err, "op", "remove stale socket", "path", path)
+			}
+		case errors.Is(err, fs.ErrNotExist):
+			// Removed between the Lstat and the dial: nothing to clear.
+		default:
+			return nil, serr.Wrap(err, "op", "probe existing socket (cannot tell whether a server owns it)",
+				"path", path)
 		}
 	}
 	ln, err := net.Listen("unix", path)
@@ -493,7 +514,7 @@ func (s *Server) Serve(ln net.Listener) error {
 			sess:     s.db.NewSession(),
 			stmts:    map[string]*prepared{},
 			portals:  map[string]*portal{},
-			pid:      s.nextPID.Add(1),
+			pid:      s.allocPID(),
 			secret:   newCancelSecret(),
 		}
 		c.w = bufio.NewWriterSize(stallWriter{c}, writeBufSize)
@@ -519,6 +540,27 @@ func (s *Server) Serve(ln net.Listener) error {
 			c.sess.OnDeallocate(c.deallocate)
 			c.run()
 		}()
+	}
+}
+
+// allocPID picks the BackendKeyData PID for a new connection: positive
+// and held by no live backend (NP-30). A plain counter wrapped past
+// MaxInt32 into negative PIDs after 2^31 connections, and from there
+// could reach a live connection's PID. s.backends would then map the
+// PID to the newcomer, so the older connection could no longer be
+// canceled, and its exit would delete the newcomer's entry. Called
+// with s.mu held, which also guards s.backends. The loop ends quickly:
+// at most hardConnCeiling PIDs are live, out of 2^31.
+func (s *Server) allocPID() int32 {
+	for {
+		pid := s.nextPID.Add(1)
+		if pid <= 0 {
+			s.nextPID.Store(0) // wrapped: start again from 1
+			continue
+		}
+		if _, live := s.backends[pid]; !live {
+			return pid
+		}
 	}
 }
 

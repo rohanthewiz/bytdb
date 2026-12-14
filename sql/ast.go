@@ -383,6 +383,15 @@ func walkExpr(e Expr, visit func(Expr) bool) {
 		return
 	}
 	switch n := e.(type) {
+	case *exRow:
+		// A row constructor outside a comparison survives the parse to
+		// be refused later (errRowConstructor). Its elements are walked
+		// (NP-36) so that numParams counts their placeholders. Otherwise
+		// select ($1, $2) declared no parameters, and the caller saw
+		// "wrong number of parameters" instead of the real refusal.
+		for _, el := range n.Elems {
+			walkExpr(el, visit)
+		}
 	case *ExAgg:
 		walkExpr(n.Arg, visit)
 		walkExpr(n.Sep, visit)

@@ -45,7 +45,7 @@ func init() {
 				if len(a) != 1 {
 					return errUsage
 				}
-				return s.eng.Backup(a[0])
+				return s.eng.Backup(expandHome(a[0])) // ~/ as every other FILE argument (NP-35)
 			}},
 		{names: []string{".bail"}, usage: "[on|off]", help: "stop at the first error",
 			run: func(s *Shell, a []string, _ string) error { return setBool(&s.bail, a) }},
@@ -674,7 +674,12 @@ func (s *Shell) describe(name string) error {
 	if desc := s.eng.Table(name); desc != nil {
 		return s.renderResult(describeTable(desc))
 	}
-	res, err := s.sess.Exec("SELECT * FROM " + quoteIdent(name) + " LIMIT 0")
+	// The probe runs on the bare DB, outside the session (NP-35). On the
+	// session, inside an open BEGIN, a mistyped name failed the user's
+	// transaction block: one "\d tabel" and every statement after it
+	// was refused until ROLLBACK. Views and tables are committed DDL
+	// (DDL cannot run in a block), so the bare DB sees them all.
+	res, err := s.db.Exec("SELECT * FROM " + quoteIdent(name) + " LIMIT 0")
 	if err != nil {
 		return fmt.Errorf("no such table or view: %s", name)
 	}

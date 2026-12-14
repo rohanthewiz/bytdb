@@ -189,7 +189,7 @@ func TestHealthAndReplicationMetrics(t *testing.T) {
 		t.Fatal("ship to a failing bucket succeeded")
 	}
 	st, _ := rp.status()
-	if rp.failing(st, st.LastShipTime.Add(rp.interval)) {
+	if bad, _ := rp.failing(st, st.LastShipTime.Add(rp.interval)); bad {
 		t.Error("one interval of failure already unhealthy")
 	}
 	time.Sleep(4 * rp.interval)

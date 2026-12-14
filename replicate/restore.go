@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rohanthewiz/btypedb"
 	"github.com/rohanthewiz/serr"
@@ -87,22 +88,59 @@ func Restore(ctx context.Context, store Storage, prefix, destPath string) (*Rest
 	// A restore can run while the source still replicates (restoring a
 	// copy elsewhere, say). The replicator deletes objects — whole
 	// generations when it prunes, merged-away chunks after a grace
-	// period — so a chunk chosen from the listing can be gone by the
-	// time it is fetched. The selection is then stale, not the store
-	// broken: list again and choose afresh, once.
+	// period — so a chunk (or manifest) chosen from the listing can be
+	// gone by the time it is fetched. The selection is then stale, not
+	// the store broken: list again and choose afresh.
+	//
+	// A retry resumes what the failed pass downloaded (NP-34). The bytes
+	// of a generation never change, so when the new listing picks the
+	// same generation, assembly continues at the byte it stopped at
+	// instead of discarding the temp file. A multi-GB restore that lost
+	// one merged-away chunk near the end used to start over from zero.
+	// A different generation starts over.
+	var part *partialFile
+	defer func() {
+		if part != nil {
+			part.discard() // the retries ran out, or a permanent error
+		}
+	}()
 	for attempt := 1; ; attempt++ {
-		info, err := restoreOnce(ctx, store, prefix, destPath)
+		info, err := restoreOnce(ctx, store, prefix, destPath, &part)
 		var gone *chunkGetError
-		if err != nil && errors.As(err, &gone) && attempt < 2 && ctx.Err() == nil {
+		if err != nil && errors.As(err, &gone) && attempt < maxRestoreAttempts && ctx.Err() == nil {
 			continue
 		}
 		return info, err
 	}
 }
 
-// restoreOnce is one list-select-assemble pass of Restore.
-func restoreOnce(ctx context.Context, store Storage, prefix, destPath string) (*RestoreInfo, error) {
-	lctx, cancel := opContext(ctx, defaultOpTimeout, defaultMinTransferRate, 0)
+// maxRestoreAttempts bounds Restore's list-select-assemble passes. Each
+// retry follows an object vanishing under a live replicator, and the
+// S3 client has already retried the request itself, so a few passes
+// are plenty. Resuming makes each one cheap.
+const maxRestoreAttempts = 3
+
+// listContext bounds one whole listing. A listing is many requests, one
+// per page, and each page is bounded by the store client itself
+// (s3.Config.PageTimeout, NP-34). This outer bound only keeps a store
+// without per-request bounds from hanging forever, so it is generous: a
+// listing used to share one 30s operation timeout across every page, and
+// a large bucket could not finish listing at all.
+func listContext(ctx context.Context, base time.Duration) (context.Context, context.CancelFunc) {
+	if base < 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, base*listTimeoutFactor)
+}
+
+// listTimeoutFactor scales the operation timeout into listContext's
+// bound: 10 minutes at the default 30s.
+const listTimeoutFactor = 20
+
+// restoreOnce is one list-select-assemble pass of Restore. part carries
+// a previous pass's partial download between passes (see Restore).
+func restoreOnce(ctx context.Context, store Storage, prefix, destPath string, part **partialFile) (*RestoreInfo, error) {
+	lctx, cancel := listContext(ctx, defaultOpTimeout)
 	byGen, err := listGenerations(lctx, store, prefix)
 	cancel()
 	if err != nil {
@@ -128,9 +166,23 @@ func restoreOnce(ctx context.Context, store Storage, prefix, destPath string) (*
 		sawManifest = true
 		man, err := loadManifest(ctx, store, prefix, gen)
 		if err != nil {
-			// The listing showed a manifest, so a Get failure is a real
-			// store error, not an absent object — surface it.
+			// A failed Get is retried with a fresh listing (NP-34). It is
+			// usually a prune that deleted the generation after the
+			// listing, which makes the selection stale, the same case as a
+			// vanished chunk. It used to fail the restore outright. A
+			// manifest that fetched but does not parse is a real fault
+			// and is surfaced.
 			return nil, serr.Wrap(err, "generation", gen)
+		}
+		// A manifest must describe its own generation and a non-empty
+		// log (NP-34). The replicator writes it only after shipping
+		// bytes, under its own generation's key. A size of zero would
+		// certify any chain, and a foreign generation's manifest (a copied
+		// directory, say) certifies nothing about this one. Such a
+		// generation is skipped, but it still counts as manifested, so
+		// Restore will not fall back to an uncertified chain because of it.
+		if man.Size <= 0 || man.Generation != gen {
+			continue
 		}
 		chain, ok := contiguousChain(keys)
 		if !ok {
@@ -141,7 +193,7 @@ func restoreOnce(ctx context.Context, store Storage, prefix, destPath string) (*
 			// certified point are gone. Prefer an older complete generation.
 			continue
 		}
-		info, err := assemble(ctx, store, gen, chain, destPath)
+		info, err := assembleFrom(ctx, store, gen, chain, destPath, part)
 		if err != nil {
 			return nil, serr.Wrap(err, "generation", gen)
 		}
@@ -156,7 +208,7 @@ func restoreOnce(ctx context.Context, store Storage, prefix, destPath string) (*
 			if !ok {
 				continue
 			}
-			info, err := assemble(ctx, store, gen, chain, destPath)
+			info, err := assembleFrom(ctx, store, gen, chain, destPath, part)
 			if err != nil {
 				return nil, serr.Wrap(err, "generation", gen)
 			}
@@ -167,8 +219,9 @@ func restoreOnce(ctx context.Context, store Storage, prefix, destPath string) (*
 	return nil, serr.Wrap(ErrIncompleteReplica, "prefix", prefix, "generationsSeen", strconv.Itoa(len(gens)))
 }
 
-// chunkGetError marks a failed chunk download, the one failure Restore
-// retries with a fresh listing.
+// chunkGetError marks a failed download of an object the listing named
+// (a chunk or, since NP-34, a manifest): the one failure Restore retries
+// with a fresh listing.
 type chunkGetError struct {
 	key string
 	err error
@@ -183,9 +236,10 @@ func (e *chunkGetError) Unwrap() error { return e.err }
 func loadManifest(ctx context.Context, store Storage, prefix, gen string) (*generationManifest, error) {
 	ctx, cancel := opContext(ctx, defaultOpTimeout, defaultMinTransferRate, 0)
 	defer cancel()
-	data, err := store.Get(ctx, manifestKey(prefix, gen))
+	key := manifestKey(prefix, gen)
+	data, err := store.Get(ctx, key)
 	if err != nil {
-		return nil, serr.Wrap(err, "op", "get manifest")
+		return nil, &chunkGetError{key: key, err: serr.Wrap(err, "op", "get manifest")}
 	}
 	var man generationManifest
 	if err := json.Unmarshal(data, &man); err != nil {
@@ -246,7 +300,11 @@ func contiguousChain(keys []string) (chain []chunkRef, ok bool) {
 		}
 		start, err1 := strconv.ParseInt(startHex, 16, 64)
 		end, err2 := strconv.ParseInt(endHex, 16, 64)
-		if err1 != nil || err2 != nil || end <= start {
+		// ParseInt takes a sign, so "-10" parsed as a negative offset
+		// (NP-34). The replicator never writes one. A key that has one
+		// (a stray object, a hand-made name) would sort first, claim the
+		// chain's start, and break the length arithmetic below.
+		if err1 != nil || err2 != nil || start < 0 || end <= start {
 			continue
 		}
 		refs = append(refs, chunkRef{key: k, start: start, end: end})
@@ -297,14 +355,84 @@ const restoreWorkers = 6
 // arrives, so a slow early chunk stalls new downloads instead of letting
 // later chunks pile up in memory.
 func assemble(ctx context.Context, store Storage, gen string, chain []chunkRef, destPath string) (*RestoreInfo, error) {
-	tmpPath := destPath + ".restore-tmp"
-	tmp, err := os.Create(tmpPath)
-	if err != nil {
-		return nil, serr.Wrap(err, "path", tmpPath)
+	return assembleFrom(ctx, store, gen, chain, destPath, nil)
+}
+
+// partialFile is a restore temp file a failed pass leaves for the next
+// one: the bytes [0, total) of generation gen, written and in order.
+type partialFile struct {
+	gen    string
+	path   string
+	tmp    *os.File
+	total  int64
+	chunks int // objects written so far, across passes, for RestoreInfo
+}
+
+func (p *partialFile) discard() {
+	p.tmp.Close()
+	os.Remove(p.path)
+}
+
+// resumeChain trims a chain to what remains past offset total: the
+// chunks that end beyond it, the first of them skipping the bytes it
+// shares with what is written. nil when the chain does not reach past
+// total, which means the partial file cannot be continued from it.
+func resumeChain(chain []chunkRef, total int64) []chunkRef {
+	for i, ref := range chain {
+		if ref.end <= total {
+			continue
+		}
+		if ref.start > total {
+			return nil // a gap at total: nothing continues the file
+		}
+		out := slices.Clone(chain[i:])
+		out[0].skip = total - out[0].start
+		return out
 	}
-	discard := func() {
-		tmp.Close()
-		os.Remove(tmpPath)
+	return nil
+}
+
+// assembleFrom is assemble that can resume. part, when non-nil, carries
+// a partial download between Restore's passes. A partial file of the
+// same generation is continued from its end. Any other partial file is
+// discarded and the download starts afresh. If a chunk download fails,
+// what was written so far stays in *part for the next pass. Any other
+// failure discards it.
+func assembleFrom(ctx context.Context, store Storage, gen string, chain []chunkRef, destPath string, part **partialFile) (*RestoreInfo, error) {
+	var p *partialFile
+	if part != nil && *part != nil {
+		if prev := *part; prev.gen == gen {
+			if rest := resumeChain(chain, prev.total); rest != nil {
+				p, chain = prev, rest
+			}
+		}
+		if p == nil {
+			(*part).discard()
+		}
+		*part = nil
+	}
+	if p == nil {
+		tmpPath := destPath + ".restore-tmp"
+		// 0600, not os.Create's 0666 (NP-34): the file is the whole
+		// database, readable by any local user until the rename. The
+		// restored file keeps the mode, and a database (encrypted or
+		// not) has no reason to be world-readable.
+		tmp, err := os.OpenFile(tmpPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+		if err != nil {
+			return nil, serr.Wrap(err, "path", tmpPath)
+		}
+		p = &partialFile{gen: gen, path: tmpPath, tmp: tmp}
+	}
+	tmp, tmpPath := p.tmp, p.path
+	discard := p.discard
+	// keep hands the partial file to the next pass instead of discarding
+	// it, when there is a next pass to take it.
+	keep := func() {
+		if part != nil {
+			*part = p
+			return
+		}
+		discard()
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -351,7 +479,7 @@ func assemble(ctx context.Context, store Storage, gen string, chain []chunkRef, 
 		}
 	}()
 
-	var total int64
+	total := p.total
 	for i, ref := range chain {
 		f := <-results[i]
 		if f.acquired {
@@ -359,7 +487,8 @@ func assemble(ctx context.Context, store Storage, gen string, chain []chunkRef, 
 		}
 		data, err := f.data, f.err
 		if err != nil {
-			discard()
+			p.total = total // everything before this chunk is written
+			keep()
 			return nil, &chunkGetError{key: ref.key, err: err}
 		}
 		// The chunk's own name declares its size; a mismatch means the
@@ -385,6 +514,7 @@ func assemble(ctx context.Context, store Storage, gen string, chain []chunkRef, 
 			return nil, serr.Wrap(err, "op", "write chunk", "key", ref.key)
 		}
 		total += int64(len(data)) - ref.skip
+		p.chunks++
 	}
 
 	if err := tmp.Sync(); err != nil {
@@ -405,5 +535,5 @@ func assemble(ctx context.Context, store Storage, gen string, chain []chunkRef, 
 		d.Sync()
 		d.Close()
 	}
-	return &RestoreInfo{Generation: gen, Bytes: total, Chunks: len(chain)}, nil
+	return &RestoreInfo{Generation: gen, Bytes: total, Chunks: p.chunks}, nil
 }
