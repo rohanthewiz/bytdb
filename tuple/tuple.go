@@ -512,10 +512,11 @@ func decodeDecimal(data []byte, mask byte, withScale bool) (decimal.Decimal, []b
 	return d, rest, nil
 }
 
-// skipDecimal is decodeDecimal without building the value (ascending
-// encoding only, as Skip).
-func skipDecimal(data []byte, withScale bool) ([]byte, error) {
-	_, rest, err := scanDecimal(data, 0x00, withScale)
+// skipDecimal is decodeDecimal without building the value, for a body
+// whose stored bytes are XOR mask (0x00 ascending, 0xFF descending, as
+// skipOne passes it).
+func skipDecimal(data []byte, mask byte, withScale bool) ([]byte, error) {
+	_, rest, err := scanDecimal(data, mask, withScale)
 	return rest, err
 }
 
@@ -664,10 +665,38 @@ func AppendInt(buf []byte, v int64) []byte {
 // without materializing the value: no allocation for any type. Row
 // decoding uses it for columns a query does not read (deep-look D-39).
 func Skip(data []byte) (rest []byte, err error) {
+	return skipOne(data, 0x00)
+}
+
+// SkipOne is Skip for an element encoded ascending, or descending
+// (AppendDesc) when desc is true: DecodeOne's counterpart, for walking
+// a key whose columns mix directions without building the values it
+// passes over. Index-entry resolution skips the indexed columns this
+// way, so the walk from entry to row key allocates nothing (NP-37).
+//
+// It accepts exactly the input DecodeOne(data, desc) accepts and stops
+// at the same byte: both validate an element through the same scanners
+// (scanEscaped, scanDecimal, decodeInterval) with the same mask.
+func SkipOne(data []byte, desc bool) (rest []byte, err error) {
+	var mask byte
+	if desc {
+		mask = 0xFF
+	}
+	return skipOne(data, mask)
+}
+
+// skipOne passes over one element whose stored bytes are the ascending
+// encoding XOR mask. Every element's length is either fixed by its tag
+// or found by a terminator scan, and AppendDesc inverts the tag and the
+// body alike, so un-XORing the tag and handing the mask to the body's
+// scanner is the only difference between the two directions: the
+// fixed-width bodies (int, float, interval) are the same length either
+// way, and the scanners compare against the masked escape / end bytes.
+func skipOne(data []byte, mask byte) (rest []byte, err error) {
 	if len(data) == 0 {
 		return nil, serr.New("tuple: empty input")
 	}
-	tag, data := data[0], data[1:]
+	tag, data := data[0]^mask, data[1:]
 	switch tag {
 	case tagNull, tagFalse, tagTrue:
 		return data, nil
@@ -677,17 +706,17 @@ func Skip(data []byte) (rest []byte, err error) {
 		}
 		return data[8:], nil
 	case tagBytes, tagString, tagCIText, tagCITextAsIs:
-		_, _, end, err := scanEscaped(data, 0x00)
+		_, _, end, err := scanEscaped(data, mask)
 		if err != nil {
 			return nil, err
 		}
 		return data[end+2:], nil
 	case tagDecimal, tagDecimalScaled:
-		return skipDecimal(data, tag == tagDecimalScaled)
+		return skipDecimal(data, mask, tag == tagDecimalScaled)
 	case tagInterval, tagIntervalFields:
 		// Decoding validates a key's span; it builds a plain struct, so
 		// reusing it here costs no allocation.
-		_, rest, err := decodeInterval(data, 0x00, tag == tagIntervalFields)
+		_, rest, err := decodeInterval(data, mask, tag == tagIntervalFields)
 		return rest, err
 	}
 	return nil, serr.New("tuple: unknown type tag", "tag", fmt.Sprintf("0x%02x", tag))

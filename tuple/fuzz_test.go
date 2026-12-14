@@ -103,6 +103,22 @@ func FuzzTupleRoundTrip(f *testing.F) {
 		// its result is checked separately in FuzzTupleOrder.
 		DecodeOne(data, true) //nolint:errcheck
 
+		// SkipOne must agree with DecodeOne on the first element in both
+		// directions: the same accept/reject decision and the same
+		// remainder (NP-37 builds a row key from the bytes SkipOne
+		// leaves, so a disagreement would silently resolve an index
+		// entry to the wrong row).
+		for _, desc := range []bool{false, true} {
+			_, decRest, decErr := DecodeOne(data, desc)
+			skipRest, skipErr := SkipOne(data, desc)
+			if (decErr == nil) != (skipErr == nil) {
+				t.Fatalf("desc=%v: DecodeOne err %v but SkipOne err %v", desc, decErr, skipErr)
+			}
+			if decErr == nil && len(decRest) != len(skipRest) {
+				t.Fatalf("desc=%v: DecodeOne left %d bytes, SkipOne %d", desc, len(decRest), len(skipRest))
+			}
+		}
+
 		// Skip must walk exactly the elements Decode decodes (row
 		// decoding skips unread columns with it), and agree on where
 		// the input is malformed.

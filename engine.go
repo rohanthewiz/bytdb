@@ -1583,6 +1583,16 @@ func rowKey(d *TableDesc, pkVals []any) (string, error) {
 // (deep-look D-45).
 const keyBufCap = 64
 
+// indexPrefixLen is the byte length of indexPrefix(tableID, indexID) for
+// any IDs: two tuple int elements, each a tag byte and an 8-byte
+// big-endian body. Every row key and index entry starts with it, so a
+// reader that already knows which index a key belongs to (it found the
+// key inside that index's prefix range) can step past the header by
+// slicing instead of decoding two elements. The int encoding is
+// persistent (tuple's tags are never renumbered), so the length is too;
+// TestIndexPrefixLen pins it.
+const indexPrefixLen = 2 * (1 + 8)
+
 // appendIndexPrefix appends indexPrefix(tableID, indexID) to buf
 // without the intermediate allocations of encoding it on its own.
 func appendIndexPrefix(buf []byte, tableID, indexID uint64) []byte {

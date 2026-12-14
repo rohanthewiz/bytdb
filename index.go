@@ -478,34 +478,82 @@ func indexBound(desc *TableDesc, idx *IndexDesc, prefix []byte, vals []any) (str
 // rowFromIndexEntry resolves an index entry to its full row. The entry
 // form is recognized by arity: pk-suffixed keys carry the primary key
 // themselves; unique-form keys carry it in the value. Indexed values
-// decode each with its key column's direction; the pk suffix is always
+// are skipped each with its key column's direction; the pk is always
 // ascending.
+//
+// The row key is assembled from the entry's own primary-key bytes, never
+// from decoded values (NP-37):
+//
+//	pk-suffixed entry   [tableID|indexID] [indexed cols...] [pk cols...]   value: {}
+//	unique-form entry   [tableID|indexID] [indexed cols...]                value: [pk cols...]
+//	                                                         \________________/
+//	                                                                 | pkBytes, copied as is
+//	row key             [tableID|1      ] [pk cols...]  <------------+   (1 = primaryIndexID)
+//
+// Both the entry's pk and the row key are written by tuple.Append from
+// the same coerced values (indexEntry, rowKey), so the bytes are equal
+// by construction — the key forms of jsonb, decimal, interval and
+// citext, and -0's collapse to 0, included; the one-way jsonb key
+// migration rewrites row keys and index entries together, keeping it
+// so. The old path decoded the header and indexed columns into
+// discarded values, decoded the pk into a fresh []any (boxing each
+// value), and re-encoded it with rowKey, only for decodeRowCols to
+// decode the pk once more — about four allocations per entry before the
+// row was even fetched. Skipping and copying leaves one: the row key
+// string itself, which must be heap-owned because markRead retains it
+// in the transaction's read set.
 func rowFromIndexEntry(v kvView, desc *TableDesc, idx *IndexDesc, key string, val []byte, need []bool) (Row, error) {
-	data := []byte(key)
+	// The skips below need []byte, and key is a string. Converting with
+	// []byte(key) heap-allocates for any key over 32 bytes — nearly every
+	// index entry (18 header bytes plus at least one indexed value and
+	// the pk). Copying into a stack buffer instead costs a short memcpy:
+	// data never escapes (SkipOne only returns sub-slices of it, and the
+	// pk bytes are copied out below), so the buffer stays on the stack
+	// unless the entry outgrows it, when append moves it to the heap —
+	// no worse than the conversion. 2*keyBufCap leaves room for a text
+	// index's value as well as the header and pk.
+	var entryBuf [2 * keyBufCap]byte
+	data := append(entryBuf[:0], key...)
+	// Skip the (tableID, indexID) header by length: the scan found this
+	// key inside indexPrefix(desc.ID, idx.ID)'s range, so those are its
+	// first indexPrefixLen bytes. The check only guards against a
+	// caller handing over a key from somewhere else.
+	if len(data) < indexPrefixLen {
+		return Row{}, serr.New("index entry key is shorter than its prefix", "table", desc.Name, "index", idx.Name)
+	}
+	data = data[indexPrefixLen:]
 	var err error
-	// Skip the (tableID, indexID) header and the indexed values.
-	for i := 0; i < 2+len(idx.Cols); i++ {
-		if _, data, err = tuple.DecodeOne(data, i >= 2 && idx.DescAt(i-2)); err != nil {
+	// Skip the indexed values, each in its column's direction.
+	for i := range idx.Cols {
+		if data, err = tuple.SkipOne(data, idx.DescAt(i)); err != nil {
 			return Row{}, serr.Wrap(err, "op", "decode index entry", "index", idx.Name)
 		}
 	}
-	var pk []any
-	if len(data) > 0 { // pk in the key
-		if pk, err = tuple.Decode(data); err != nil {
-			return Row{}, serr.Wrap(err, "op", "decode index entry", "index", idx.Name)
+	pkBytes, op := data, "decode index entry"
+	if len(pkBytes) == 0 { // unique form: pk in the value
+		pkBytes, op = val, "decode index entry value"
+	}
+	// Validate the pk by walking it: exactly one well-formed element per
+	// primary-key column, and nothing after. The previous decode checked
+	// the same (a malformed element was a decode error, a short or long
+	// pk an arity error), so corrupt entries still fail here rather than
+	// becoming a lookup of a key that cannot exist.
+	rest := pkBytes
+	for range desc.PKCols {
+		if len(rest) == 0 {
+			return Row{}, serr.New("index entry primary key has wrong arity", "table", desc.Name, "index", idx.Name)
 		}
-	} else { // unique form: pk in the value
-		if pk, err = tuple.Decode(val); err != nil {
-			return Row{}, serr.Wrap(err, "op", "decode index entry value", "index", idx.Name)
+		if rest, err = tuple.Skip(rest); err != nil {
+			return Row{}, serr.Wrap(err, "op", op, "index", idx.Name)
 		}
 	}
-	if len(pk) != len(desc.PKCols) {
+	if len(rest) != 0 {
 		return Row{}, serr.New("index entry primary key has wrong arity", "table", desc.Name, "index", idx.Name)
 	}
-	rk, err := rowKey(desc, pk)
-	if err != nil {
-		return Row{}, err
-	}
+	// Row key = primary-index prefix + the pk bytes verbatim. The prefix
+	// and pk are assembled on the stack and copied once into the string.
+	var rkBuf [keyBufCap]byte
+	rk := string(append(appendIndexPrefix(rkBuf[:0], desc.ID, primaryIndexID), pkBytes...))
 	// The scan's range claim covers only the index entries; the row
 	// fetched through one is a separate read — an update to a
 	// non-indexed column rewrites the row key without ever entering

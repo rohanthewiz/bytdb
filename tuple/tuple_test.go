@@ -811,3 +811,100 @@ func TestDecimalMaxScaleOddDigits(t *testing.T) {
 		}
 	}
 }
+
+// TestSkipOneMatchesDecodeOne (NP-37): SkipOne passes over exactly the
+// element DecodeOne decodes, in either direction, for every type and
+// both forms (key and stored), and allocates nothing doing it. Index
+// entry resolution relies on both: it skips the indexed columns with
+// SkipOne and then copies the remaining bytes as the row's primary key,
+// so stopping one byte early or late would build the wrong row key.
+//
+// AppendDesc only writes key forms; the stored forms (scaled decimal,
+// interval fields, citext as written) are inverted by hand to cover the
+// masked branches of every body scanner too.
+func TestSkipOneMatchesDecodeOne(t *testing.T) {
+	vals := []any{
+		nil, true, false,
+		int64(0), int64(-1), int64(math.MaxInt64), int64(math.MinInt64),
+		0.0, -1.5, math.Inf(1), math.Inf(-1), math.NaN(),
+		"", "plain", "esc\x00aped\x00", "\x00\x00",
+		[]byte{}, []byte{0x00, 0xFF, 0x00}, []byte{0xFF},
+		decimal.MustParse("0"), decimal.MustParse("-12.50"), decimal.MustParse("1e30"),
+		decimal.MustParse("0.000123"), decimal.NaN(), decimal.Inf(1), decimal.Inf(-1),
+		interval.Interval{Months: 1}, interval.Interval{Months: -1, Days: 2, Micros: -3},
+		citext.Text("ABC"), citext.Text("a\x00B"), citext.Text(""),
+		jsonb.Doc(`{"a":1.50}`), jsonb.Doc(`[1e3,-0]`),
+	}
+	// A trailing sentinel element proves the skip stops at the element's
+	// end and not at the end of the buffer.
+	sentinel, err := Encode(int64(42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	invert := func(b []byte) []byte {
+		out := make([]byte, len(b))
+		for i, c := range b {
+			out[i] = c ^ 0xFF
+		}
+		return out
+	}
+	for _, v := range vals {
+		key, err := Append(nil, v)
+		if err != nil {
+			t.Fatalf("Append(%#v): %v", v, err)
+		}
+		keyDesc, err := AppendDesc(nil, v)
+		if err != nil {
+			t.Fatalf("AppendDesc(%#v): %v", v, err)
+		}
+		stored, err := AppendValue(nil, v)
+		if err != nil {
+			t.Fatalf("AppendValue(%#v): %v", v, err)
+		}
+		for _, c := range []struct {
+			form string
+			enc  []byte
+			desc bool
+		}{
+			{"key", key, false},
+			{"key desc", keyDesc, true},
+			{"stored", stored, false},
+			{"stored inverted", invert(stored), true},
+		} {
+			data := append(bytes.Clone(c.enc), sentinel...)
+			_, wantRest, err := DecodeOne(data, c.desc)
+			if err != nil {
+				t.Fatalf("DecodeOne(%s %#v): %v", c.form, v, err)
+			}
+			gotRest, err := SkipOne(data, c.desc)
+			if err != nil {
+				t.Fatalf("SkipOne(%s %#v): %v", c.form, v, err)
+			}
+			if len(gotRest) != len(wantRest) || !bytes.Equal(gotRest, sentinel) {
+				t.Fatalf("SkipOne(%s %#v) left %d bytes, DecodeOne %d (want the %d-byte sentinel)",
+					c.form, v, len(gotRest), len(wantRest), len(sentinel))
+			}
+			if !c.desc {
+				// Skip is SkipOne ascending.
+				if r, err := Skip(data); err != nil || len(r) != len(gotRest) {
+					t.Fatalf("Skip(%s %#v) left %d bytes (err %v), SkipOne %d", c.form, v, len(r), err, len(gotRest))
+				}
+			}
+			if n := testing.AllocsPerRun(20, func() { SkipOne(data, c.desc) }); n != 0 { //nolint:errcheck
+				t.Fatalf("SkipOne(%s %#v) allocated %v times per run", c.form, v, n)
+			}
+		}
+	}
+	// Malformed input is an error in both directions, never a panic.
+	for _, bad := range [][]byte{nil, {tagInt, 0x01}, {tagString, 'a'}, {tagString, 'a', 0x00, 0x77}, {0x7F}, {tagDecimal}} {
+		for _, desc := range []bool{false, true} {
+			in := bad
+			if desc {
+				in = invert(bad)
+			}
+			if _, err := SkipOne(in, desc); err == nil {
+				t.Fatalf("SkipOne(% x, desc=%v) accepted malformed input", in, desc)
+			}
+		}
+	}
+}
