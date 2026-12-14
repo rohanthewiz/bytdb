@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-117
+**Next ID:** N-118
 
 ## Open
 
@@ -88,8 +88,11 @@ and N-049 are closed.
   *Phase 5 started 2026-12-13 (`2026-1213-2325-neon-phase5-np37-np38`)*:
   NP-37 (`ed4bd2a`, index entries resolve from their raw pk bytes,
   -14..-24% on the new BenchmarkDLIndexScan) and NP-38 (`738abe4`, hot-path
-  boxing, SIMD escaping, key masking) are on main. NP-38's measurement and
-  fuzz run are N-116. The plan's NP-37 evidence (BenchmarkDLIndexNLJoin)
+  boxing, SIMD escaping, key masking) are on main. NP-38 was measured and
+  fuzzed 2026-12-14 (N-116, closed; numbers in the plan's Phase 8
+  "Measured" section): CountSum100k -16.5% and 300k -> 200k allocs,
+  HashJoin -14%/-22% allocs, IndexNLJoin -10%/-18% allocs, the sql suite
+  -9.7% geomean. The plan's NP-37 evidence (BenchmarkDLIndexNLJoin)
   was wrong: that join probes a primary key and never touches an index
   entry. The next release notes must list the new public API:
   `ScanOptions.MaskKey` (opt-in; `Cols` still always decodes the key
@@ -117,6 +120,28 @@ and N-049 are closed.
   BC'::timestamp` is refused as invalid syntax. Fix both directions
   together, so a BC value round-trips through its text form (a dump
   and restore, the wire's text format).
+
+- **N-117** · raised `2026-1214-0917-n116-np38-measured` · value low
+  **Column masks match names whatever their qualifier, so a join on
+  `x.id` decodes every scanned table's `id`.** `nameSet.selectNames`
+  (`sql/colneed.go`) collects bare column names from the whole
+  statement, so `c.id = o.cust` marks `orders.id` needed as well as
+  `cust.id`. N-116's measurement showed the cost: `BenchmarkDLInSubquery`
+  (`... FROM orders WHERE cust IN (SELECT id FROM cust ...)`) kept all
+  of its 501.1k allocations under NP-38's key masking, and
+  `BenchmarkDLIndexNLJoin` (`... JOIN cust c ON c.id = o.cust`) still
+  boxes each of 100k `orders.id` values it never reads. Confirmed with a
+  throwaway probe: the same two queries against a copy of `cust` whose
+  key is `k` (so nothing names `id`) allocate 99.7k less each (501.1k ->
+  401.4k, 894.8k -> 795.0k). Fix: record a qualified reference against its
+  qualifier, and let a bare name (or one whose qualifier is not a FROM
+  item of this level, such as a correlated subquery's outer reference)
+  keep marking every table, as now. Keep the walk's rule that anything
+  it does not understand turns the mask off, and extend
+  `TestColumnMasksDoNotChangeAnswers` with qualified-name collisions
+  (self-joins, aliases that shadow table names, correlated subqueries
+  reading an outer `t.id`). Not part of the neon plan, but it moves the
+  plan's IndexNLJoin target (40–60% fewer allocs).
 
 ## Validate
 
@@ -148,25 +173,6 @@ and N-049 are closed.
   1, itm_in)` appears to drop it the same way. The neon plan (NP-29 (2))
   called it a bug; kept for parity until a Postgres 17 run settles it.
   If Postgres prints `01:02:03.5`, use `MicrosPerSecond`.
-
-- **N-116** · raised `2026-1213-2325-neon-phase5-np37-np38` · value medium
-  **Measure NP-38 and finish its tuple fuzz run.** NP-38 (`738abe4`) was
-  committed with every test, `-race`, the Postgres 17 corpus and the
-  wire check passing, but unmeasured, and with the tuple fuzz run
-  stopped part-way. (1) Run `go test -fuzz=FuzzTupleOrder -fuzztime=60s`
-  and `-fuzz=FuzzTupleRoundTrip` in `./tuple`: the key encoder's
-  dispatch, float canonicalization and escaping changed. A byte-exact
-  test against the old encoder passes, so this is a belt-and-braces
-  check on a persistent format. (2) benchstat (n=6) against the baseline
-  taken at `ed4bd2a`: root `BenchmarkDL(EngineGet|EngineGetParallel|
-  WriteTxnOneInsert|UpdateUnindexedCol|InsertIdentity|InsertIndexed|
-  IndexScan)` and sql `BenchmarkDL(CountSum100k|GroupBy100k|
-  StringAgg100k|PointSelect|PointSelectPrepared|HashJoin|IndexNLJoin|
-  TopNUnindexed|CatalogAttributes200|InSubquery)`. The baseline files
-  were in the session scratchpad; if they are gone, re-run them from
-  `ed4bd2a`. The plan expects CountSum100k at about 100k fewer allocs
-  from key masking alone. Record the numbers in the plan's Phase 8
-  gate.
 
 ## Roadmap
 
@@ -330,6 +336,31 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-116** · raised `2026-1213-2325-neon-phase5-np37-np38` · closed
+  2026-12-14, `2026-1214-0917-n116-np38-measured`. **NP-38 measured and
+  its tuple fuzz run finished.** Fuzz on `738abe4`: `FuzzTupleOrder` 60 s
+  (21.8M execs) and `FuzzTupleRoundTrip` 60 s (3.2M execs), both clean,
+  with no new crashers in `testdata`. benchstat n=6, `ed4bd2a` against
+  `738abe4` on the Apple M3: the base tree was extracted with `git
+  archive`, both sides' test binaries were built once, and they ran
+  alternately in two rounds of `-count=3`. The baseline saved on
+  2026-12-13 agreed with that fresh base within 1.5% (IndexScan 2.8%).
+  pgwire's four `DLWire*` benchmarks were added to the item's list. The
+  sql suite is -9.7% geomean time and -11.9% allocations. The plan's
+  expectation held exactly: CountSum100k 299.9k -> 200.1k allocs (-16.5%
+  time), GroupBy100k 747.4k -> 647.7k (-12.9%). HashJoin is 987.1k ->
+  767.4k (-14.3%): 110k unread keys plus 110k fewer float boxes in
+  `hashJoinKey`'s encode. IndexNLJoin is 1,092k -> 895k (-9.8%),
+  CatalogAttributes200 6,236 -> 5,035 (-11.4%), and the point selects
+  71 -> 69 allocs (-3.2%). TopN, StringAgg, InSubquery and the wire scans
+  kept their allocation counts, because each names its key column. Their
+  time fell 3–11%. Root: EngineGet -8.9% and 12 -> 11 allocs; the
+  write paths lost 2–4 allocs each, with time flat to -2%. IndexScan
+  -5.5..-7.2%. The full tables are in
+  `ai_docs/plans/neon-relia-perf.md`, Phase 8 "Measured". Raised N-117:
+  InSubquery's key is only named as `cust.id`, but the column mask
+  ignores qualifiers.
 
 - **N-081** · raised `2026-1201-2357-n069-interval-infinity-pg17` · closed
   2026-12-09, `2026-1209-1305-n081-server-version-17`. **bytdb advertises

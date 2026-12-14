@@ -477,3 +477,65 @@ Every PR lands with its own verification before moving to the next phase:
      - `BenchmarkDLIndexNLJoin`: **~40–60% fewer allocs** and ~1.8–2.5× faster.
      - `BenchmarkDLPointSelectPrepared`: **74 → ~25–35 allocs** and ~30–45% faster.
      - `BenchmarkDLWireScan100kText`: **37.8 MB → ~64 KB peak heap** and ~1.5–2× faster.
+
+### Measured (Apple M3, `go1.26.1`, benchstat `-count=6`, all p ≤ 0.05 unless marked ~)
+
+**NP-37** (`ed4bd2a`, measured 2026-12-13): the new `BenchmarkDLIndexScan`
+(10k-row full scan of each secondary-index shape, one column read).
+
+| Index | Time | Allocs/op |
+|---|---:|---:|
+| `by_k` (plain) | −14.1% | 69.5k → 39.7k |
+| `by_kd` (descending) | −14.9% | 69.5k → 39.7k |
+| `by_u` (unique) | −14.8% | 69.2k → 39.7k |
+| `by_s` (text) | −24.1% | 89.5k → 39.7k |
+
+**NP-38** (`738abe4` vs `ed4bd2a`, measured 2026-12-14, N-116). Method: the
+`ed4bd2a` tree was extracted with `git archive`, each side's test binaries
+built once, then run alternately (base, head) in two rounds of `-count=3`
+so drift lands on both sides. The baseline saved on 2026-12-13 agrees with
+the fresh `ed4bd2a` run within 1.5% (IndexScan +2.8%), so the two runs are
+comparable. `FuzzTupleOrder` (60 s, 21.8M execs) and `FuzzTupleRoundTrip`
+(60 s, 3.2M execs) ran clean on `738abe4`.
+
+| Benchmark | Time | Allocs/op | B/op |
+|---|---:|---:|---:|
+| sql `DLCountSum100k` | 12.58 → 10.50 ms (−16.5%) | 299.9k → 200.1k (−33.3%) | 9.16 → 8.40 MiB |
+| sql `DLGroupBy100k` | 22.48 → 19.58 ms (−12.9%) | 747.4k → 647.7k (−13.4%) | 20.2 → 19.5 MiB |
+| sql `DLStringAgg100k` | −4.8% | 1.037M (same) | same |
+| sql `DLPointSelect` | −3.2% | 71 → 69 | 4.38 → 4.36 KiB |
+| sql `DLPointSelectPrepared` | 2.104 → 2.037 µs (−3.2%) | 71 → 69 | 4.38 → 4.36 KiB |
+| sql `DLTopNUnindexed` | −10.8% | 299.8k (same) | same |
+| sql `DLHashJoin` | 29.93 → 25.64 ms (−14.3%) | 987.1k → 767.4k (−22.3%) | 31.2 → 29.6 MiB |
+| sql `DLIndexNLJoin` | 55.75 → 50.26 ms (−9.8%) | 1,092.2k → 894.8k (−18.1%) | 34.3 → 32.0 MiB |
+| sql `DLInSubquery` | −9.2% | 501.1k (same) | same |
+| sql `DLCatalogAttributes200` | 128.6 → 113.9 µs (−11.4%) | 6,236 → 5,035 (−19.3%) | 83.9 → 74.3 KiB |
+| root `DLIndexScan/*` | −5.5% … −7.2% | 39.7k (same) | same |
+| root `DLEngineGet` | 435.9 → 397.2 ns (−8.9%) | 12 → 11 | 415 → 399 |
+| root `DLEngineGetParallel` | 186.4 → 178.0 ns (−4.5%) | 12 → 11 | 415 → 399 |
+| root `DLWriteTxnOneInsert` | ~ | 31 → 29 | ~ |
+| root `DLUpdateUnindexedCol` | −2.0% | 38 → 34 | −0.6% |
+| root `DLInsertIdentity` | ~ | 13 → 10 | 834 → 823 |
+| root `DLInsertIndexed` | −1.7% | 42 → 38 | ~ |
+| pgwire `DLWireScan100kText` | 40.39 → 39.03 ms (−3.4%) | 799.9k (~) | ~ |
+| pgwire `DLWireScan100kBinary` | 25.66 → 24.42 ms (−4.8%) | 799.8k (same) | ~ |
+| pgwire `DLWirePointRead` / `…Unix` | ~ | 105 → 103 | −0.3% |
+
+- **The key-masking expectation holds exactly:** `DLCountSum100k` and
+  `DLGroupBy100k` each lose 100k allocations (one boxed `id` per row).
+  `DLHashJoin` loses 220k: 110k unread keys (`orders.id`, `cust_noidx.pk`)
+  and 110k from `hashJoinKey`'s float64 key no longer being re-boxed by
+  `normalizeFloat` inside `tuple.Encode` (one per probe and build row). NP-39 is expected
+  to take the next 100k from `DLCountSum100k` (the per-row `[]any`).
+- **Where allocations did not move, the query names the key.**
+  `DLTopNUnindexed` and `DLStringAgg100k` read `id` (select list, aggregate
+  ORDER BY), and the wire scan reads every column. `DLInSubquery` names only
+  `cust.id`, but `sql/colneed.go` collects column *names* whatever their
+  qualifier (a deliberate over-approximation), so `orders.id` is decoded
+  too. The same holds for `DLIndexNLJoin`'s `c.id = o.cust`. A probe
+  against a copy of `cust` keyed `k` confirmed the cost: 99.7k fewer
+  allocations on each query (N-117, a qualifier-aware mask). Their time
+  still fell 3–11% from the encoder/decoder changes.
+- **`DLIndexNLJoin`** fell 18% in allocations from NP-38 alone. NP-37
+  doesn't touch it (it probes `cust`'s primary key), so the plan's NP-37
+  evidence for it was wrong.
