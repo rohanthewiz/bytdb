@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-119
+**Next ID:** N-121
 
 ## Open
 
@@ -110,6 +110,23 @@ and N-049 are closed.
   bytes, and nothing regressed. Numbers are in the plan's Phase 8
   "Measured". The next release notes must also list `ReuseVals` and
   `Scratch`. Next is NP-40, then NP-41.
+  *NP-40 done 2026-12-14 (`2026-1214-1043-neon-np40-desc-cache`)*: the
+  descriptor cache reads without a lock (`atomic.Pointer` to a
+  copy-on-write map of per-name slots, each slot swapping its entry in
+  place). A cached table resolves with no allocation, because the slot
+  keeps its key and the hit compares the stored slice by pointer.
+  `descKey` itself costs 1 allocation. Catalog walks use the bytes
+  `Ascend` yields, and the SQL layer's FK enforcement reads shared
+  descriptors (`Txn.ReferencingFKsShared`). Measured against `28251e3`:
+  EngineGet 11 -> 6 allocs and -15% (-18% parallel); every point select,
+  insert and wire point read lost 5 allocs. The new
+  BenchmarkDLUpdateFKParent200 (UPDATE of a referenced parent in a
+  203-table schema) went 1,719 -> 79 allocs, -71% time. CountSum100k and
+  GroupBy100k read +0.9% / +0.7% over 16 samples with nothing changed
+  per row (likely layout). The next release notes must also list
+  `Txn.ReferencingFKsShared` and `tuple.AppendString`. Raised N-119
+  (TableShared's RWMutex) and N-120 (0A000 under concurrent ALTER,
+  predates NP-40). Next is NP-41.
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
   **A subquery's name errors only surface when a row is evaluated.**
@@ -171,6 +188,47 @@ and N-049 are closed.
   get path pass the plan's mask and the join step's slot. Lent rows then
   need the same `lent` flag at the yield as scans (`rec`). New public
   API, so it belongs in the release notes.
+
+- **N-119** · raised `2026-1214-1043-neon-np40-desc-cache` · value low
+  **`Engine.TableShared`'s memo still takes an RWMutex per call.** NP-40
+  made the descriptor parse cache lock-free (`atomic.Pointer` to a
+  copy-on-write map of per-name slots), which took `cacheMu.RLock` off
+  every one-shot `Get`/`Insert`/`Delete` (`BenchmarkDLEngineGetParallel`
+  -20%). The SQL layer mostly resolves through `TableShared` instead, whose
+  per-catalog-version memo (`latest`, D-40) does `latestMu.RLock()` on
+  every statement for every table it names: the same shared cache line
+  bouncing between cores under parallel SQL load. Nothing measures it
+  yet. Every SQL benchmark runs on one goroutine. First add a
+  `BenchmarkDLPointSelectPreparedParallel`, and convert only if
+  `RWMutex.RLock` shows in its profile. A plain copy-on-write map does
+  not fit this memo, because it is rebuilt name by name after every DDL
+  and also memoizes absent names (capped at `maxLatestNames`, 4096), so
+  each new name would copy up to 4096 entries. Publish one immutable
+  `{ver, map}` per version that only grows by slots, or use a
+  `sync.Map` per version.
+
+- **N-120** · raised `2026-1214-1043-neon-np40-desc-cache` · value low
+  **Extended-protocol statements racing a concurrent `ALTER` fail with
+  `0A000` 5–7% of the time; Postgres would make the `ALTER` wait.**
+  Seen in NP-40's wire check: 4 pgx connections reading `SELECT * FROM
+  hot WHERE id = $1` (`QueryExecModeExec`, one round trip) while a fifth
+  ran 30 `ALTER TABLE hot ADD COLUMN` (each among 4 create/rename/drop
+  DDLs) got 376 `cached plan must not change result type` in 7,048 reads
+  (a rerun on the final tree: 484 in 7,080).
+  The baseline build (`28251e3`) gives the same 365 in 7,039, so it
+  predates NP-40. pgwire's refusal is deliberate (D-16 and NP-30: never
+  send rows under a RowDescription they don't match). In Postgres the
+  race barely exists, because parse analysis takes `AccessShareLock`,
+  and the implicit transaction holds it from Parse to Sync, so `ALTER`
+  (`AccessExclusiveLock`) waits for in-flight statements. The rate also
+  looks higher than a Parse-to-Execute window alone explains. One
+  candidate is the gap between a DDL's commit and its `catalogVer` bump:
+  there `TableShared`'s memo still serves the old descriptor to Describe
+  while Execute's snapshot has the new one. Investigate before fixing.
+  Possible fixes: re-describe and retry once inside Execute when nothing
+  has been sent yet, or have DDL wait for statements described under an
+  older version. Low value, because it takes a DDL storm under load to
+  show, but an online migration under traffic is exactly that.
 
 ## Validate
 

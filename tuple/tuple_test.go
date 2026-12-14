@@ -1125,3 +1125,28 @@ func TestNP38DecodeInt(t *testing.T) {
 		}
 	}
 }
+
+// TestNP40AppendString: AppendString writes exactly what Append writes
+// for a string, onto any existing buffer, without allocating when the
+// buffer has room. The engine builds descriptor keys with it in a stack
+// buffer, which relies on both.
+func TestNP40AppendString(t *testing.T) {
+	prefix := AppendInt(nil, 7)
+	for _, s := range []string{"", "t", "with\x00nul", "\x00\x00", "\x01\xff", "ünï", strings.Repeat("x", 300)} {
+		want, err := Append(bytes.Clone(prefix), s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := AppendString(bytes.Clone(prefix), s); !bytes.Equal(got, want) {
+			t.Errorf("AppendString(%q) = %x, want %x", s, got, want)
+		}
+		vals, err := Decode(AppendString(nil, s))
+		if err != nil || len(vals) != 1 || vals[0] != s {
+			t.Errorf("Decode(AppendString(%q)) = %v, %v", s, vals, err)
+		}
+	}
+	buf := make([]byte, 0, 64)
+	if a := testing.AllocsPerRun(100, func() { buf = AppendString(buf[:0], "orders\x00x") }); a != 0 {
+		t.Errorf("AppendString into a buffer with room: %v allocations, want 0", a)
+	}
+}

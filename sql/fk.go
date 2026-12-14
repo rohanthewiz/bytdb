@@ -116,7 +116,7 @@ func (q *childFKQueue) verify(d *DB, tx *bytdb.Txn) error {
 
 // fkVerifyReferenced checks, for one former parent-row image, that no
 // child row still references it — the DELETE/UPDATE-side of every
-// inbound constraint. refs comes from Txn.ReferencingFKs; oldVals is
+// inbound constraint. refs comes from Txn.ReferencingFKsShared; oldVals is
 // the parent row as it was before the statement's write.
 //
 // Run at end of statement, it first asks whether the old key still
@@ -256,7 +256,7 @@ func (d *DB) fkAfterDelete(tx *bytdb.Txn, desc *bytdb.TableDesc, refs []bytdb.FK
 			if len(childRows) == 0 {
 				continue
 			}
-			childRefs, err := tx.ReferencingFKs(r.Child.Name)
+			childRefs, err := tx.ReferencingFKsShared(r.Child.Name)
 			if err != nil {
 				return err
 			}
@@ -384,7 +384,7 @@ func newParentKeyRecheck(table string, desc *bytdb.TableDesc) *parentKeyRecheck 
 // every row inserts) never pays for the catalog walk.
 func (p *parentKeyRecheck) note(tx *bytdb.Txn, oldVals, newVals []any) error {
 	if !p.loaded {
-		refs, err := tx.ReferencingFKs(p.table)
+		refs, err := tx.ReferencingFKsShared(p.table)
 		if err != nil {
 			return err
 		}

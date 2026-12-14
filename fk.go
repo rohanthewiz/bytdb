@@ -280,15 +280,30 @@ func (e *Engine) referencingFKs(v kvView, table string, skipSelf bool) ([]FKRef,
 	prefix := descTablePrefix()
 	end := string(tuple.PrefixEnd([]byte(prefix)))
 	var refs []FKRef
-	for k := range v.Ascend(prefix) {
+	// Every SQL DELETE, and every UPDATE that changes a row, walks this
+	// loop once per transaction for its target table, referenced or not
+	// (Txn.ReferencingFKsShared memoizes per transaction, not across
+	// them), over every table in the catalog. Each step used to
+	// decode the name out of the key (a tuple.Decode), rebuild the key
+	// from the name, and Get the bytes Ascend had just yielded. It now
+	// slices the name out of the key and resolves the yielded bytes
+	// directly (NP-40). For a cached table the step allocates nothing.
+	for k, blob := range v.Ascend(prefix) {
 		if k >= end {
 			break
 		}
-		desc, err := e.tableFromView(v, descKeyName(k))
+		name, ok := descNameFromKey(k)
+		if !ok {
+			// Not a descriptor key. Only corruption could put one here,
+			// and the old lookup by its undecodable name found nothing,
+			// so it is skipped as before.
+			continue
+		}
+		desc, err := e.descFromBlob(name, blob)
 		if err != nil {
 			return nil, err
 		}
-		if desc == nil || (skipSelf && desc.Name == table) {
+		if skipSelf && desc.Name == table {
 			continue
 		}
 		for i := range desc.ForeignKeys {

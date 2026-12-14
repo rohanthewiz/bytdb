@@ -14,6 +14,7 @@
 package bytdb
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -22,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"maps"
 	"os"
 	"runtime"
 	"slices"
@@ -676,8 +678,33 @@ type Engine struct {
 	// reader over an old snapshot re-parses. Parsed descriptors are
 	// immutable (DDL clones and rewrites), so sharing one *TableDesc
 	// across transactions is safe.
-	cacheMu   sync.RWMutex
-	descCache map[string]descCacheEntry
+	//
+	// Reads take no lock (NP-40). Every table resolution reads this
+	// cache: each one-shot Get, Insert and Delete, each transaction's
+	// first use of a table, each statement whose TableShared memo
+	// missed. Under the RWMutex it used to have, every RLock was an
+	// atomic add on one shared word, a cache line that bounced between
+	// all the cores reading in parallel. The cache now has two levels,
+	// so a read is two atomic loads and one map lookup:
+	//
+	//	descCache ─atomic─▶ map[name]*descSlot   copy-on-write: replaced
+	//	                         │                whole when a name is
+	//	                         ▼                added or evicted
+	//	                    descSlot{key, ent}
+	//	                               │ atomic   swapped in place when a
+	//	                               ▼          name's stored bytes change
+	//	                    descCacheEntry{blob, desc}
+	//
+	// The common write swaps one slot's entry: a DDL changed a table,
+	// and the next reader re-parses it. That costs O(1) and takes no
+	// lock. Only a new name (its first resolution after CREATE TABLE or
+	// RENAME) or an eviction (DROP, RENAME) copies the map, under
+	// cacheMu, which serializes those writers so that none drops
+	// another's name. The copy is O(tables), and it follows a DDL that
+	// has just committed through the WAL anyway. Open fills the map in
+	// one publish, not one copy per table (see loadCatalog).
+	cacheMu   sync.Mutex
+	descCache atomic.Pointer[map[string]*descSlot]
 
 	// latest memoizes Engine.TableShared — the descriptor of the latest
 	// committed catalog, absent tables included (nil) — for as long as
@@ -779,9 +806,45 @@ type Engine struct {
 	testCommitErr error
 }
 
+// descSlot is one table name's place in the descriptor cache (see
+// Engine.descCache). The slot outlives its entries: a DDL on the table
+// swaps ent, and the map that holds the slot stays as it is.
+type descSlot struct {
+	// key is descKey(name), built once with the slot. A cache hit reads
+	// it instead of encoding the key again, so resolving a cached table
+	// allocates nothing.
+	key string
+	ent atomic.Pointer[descCacheEntry]
+}
+
 type descCacheEntry struct {
-	blob string // the exact stored bytes the desc was parsed from
+	// blob is the stored value the desc was parsed from: the slice
+	// btypedb returned, not a copy. btypedb hands out the slice it
+	// stored (Set keeps the caller's slice; Open's replay decodes each
+	// value into a fresh clone), and no one ever writes into a
+	// descriptor value after storing it: each DDL stores a new
+	// json.Marshal result. So as long as the stored bytes have not
+	// changed, every read returns this very slice. That lets the hit
+	// test compare pointers first (sameBlob). The entry also keeps the
+	// slice alive, so its address cannot be reused for other bytes.
+	blob []byte
 	desc *TableDesc
+}
+
+// sameBlob reports whether a and b hold the same bytes. Two reads of an
+// unchanged descriptor return one slice (see descCacheEntry.blob), so the
+// first test settles the common case without reading the bytes. Different
+// slices can still hold equal bytes, for example after a DDL that
+// rewrote the descriptor unchanged, so they fall through to the
+// comparison.
+func sameBlob(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 || &a[0] == &b[0] {
+		return true
+	}
+	return bytes.Equal(a, b)
 }
 
 // ddlOptimisticTries is how many times updateDDL attempts a DDL as an
@@ -1140,10 +1203,13 @@ func Open(path string, opts ...btypedb.Option) (*Engine, error) {
 	e := &Engine{
 		kv:           kv,
 		occ:          kv.ConcurrentWrites(),
-		descCache:    map[string]descCacheEntry{},
 		seqAllocs:    map[string]*counterAlloc{},
 		seqObjAllocs: map[string]*seqObjAlloc{},
 	}
+	// The cache map must exist before the first read: a read loads the
+	// pointer and dereferences it without a nil check (see descSlots).
+	// loadCatalog replaces this empty map with the full one.
+	e.descCache.Store(&map[string]*descSlot{})
 	if !e.occ {
 		e.writeSlot = make(chan struct{}, 1)
 	}
@@ -1315,6 +1381,11 @@ func (e *Engine) loadCatalog() ([]string, error) {
 	end := string(tuple.PrefixEnd([]byte(prefix)))
 	var bad []string
 	var descs []*TableDesc
+	// The cache is built here and published once at the end. Storing
+	// table by table would copy the copy-on-write map per table, O(N²)
+	// for a catalog of N tables (see Engine.descCache). Nothing reads
+	// the cache before Open returns.
+	slots := map[string]*descSlot{}
 	for k, v := range e.kv.Ascend(prefix) {
 		if k >= end {
 			break
@@ -1324,9 +1395,14 @@ func (e *Engine) loadCatalog() ([]string, error) {
 			bad = append(bad, fmt.Sprintf("%s: %v", descKeyName(k), err))
 			continue
 		}
-		e.cacheStore(desc.Name, string(v), desc)
+		// k is the stored key, equal to descKey(desc.Name), so the slot
+		// keeps it rather than encoding it again.
+		s := &descSlot{key: k}
+		s.ent.Store(&descCacheEntry{blob: v, desc: desc})
+		slots[desc.Name] = s
 		descs = append(descs, desc)
 	}
+	e.descCache.Store(&slots)
 	// Count views for HasViews.
 	vprefix := string(tablePrefix(sysViewTableID))
 	vend := string(tuple.PrefixEnd([]byte(vprefix)))
@@ -1364,11 +1440,12 @@ func parseDesc(blob []byte) (*TableDesc, error) {
 
 // descKeyName recovers the table name from a descriptor key for error
 // reporting, falling back to the raw key when even that won't decode.
+//
+// The decode is descNameFromKey's, which returns the common name as a
+// substring of k without decoding (NP-40).
 func descKeyName(k string) string {
-	if vals, err := tuple.Decode([]byte(k)); err == nil && len(vals) == 3 {
-		if s, ok := vals[2].(string); ok {
-			return s
-		}
+	if s, ok := descNameFromKey(k); ok {
+		return s
 	}
 	return fmt.Sprintf("key %q", k)
 }
@@ -1380,7 +1457,19 @@ func descKeyName(k string) string {
 // external corruption: loadCatalog validated everything at open, and
 // every writer since was this process).
 func (e *Engine) tableFromView(v kvView, name string) (*TableDesc, error) {
-	blob, ok := v.Get(descKey(name))
+	// A cached name carries its key (NP-40): building it cost about
+	// four allocations per resolution (the variadic encoder's []any,
+	// the boxed name, the grown buffer, the string), and on a one-shot
+	// Get that was 40% of all allocations. Only a name the cache has
+	// never seen builds its key.
+	slot := e.descSlots()[name]
+	var key string
+	if slot != nil {
+		key = slot.key
+	} else {
+		key = descKey(name)
+	}
+	blob, ok := v.Get(key)
 	if !ok {
 		// A miss may be a legacy table stored under a name longer than
 		// 63 bytes, asked for by the truncated name the lexer now makes
@@ -1393,20 +1482,36 @@ func (e *Engine) tableFromView(v kvView, name string) (*TableDesc, error) {
 			return nil, nil // the name belongs to a view or sequence
 		}
 	}
-	e.cacheMu.RLock()
-	ent, hit := e.descCache[name]
-	e.cacheMu.RUnlock()
-	// string(blob) in a comparison does not allocate; the copy is made
-	// only on a miss, to key the new entry (deep-look D-45: every lookup
-	// used to copy the whole descriptor JSON first).
-	if hit && ent.blob == string(blob) {
-		return ent.desc, nil
+	return e.descFromBlob(name, blob)
+}
+
+// descSlots returns the descriptor cache's current map. The map is
+// never written after it is published (writers copy it; see
+// Engine.descCache), so the caller may read it without a lock for as
+// long as it likes; it just won't see names added after the load.
+func (e *Engine) descSlots() map[string]*descSlot {
+	return *e.descCache.Load()
+}
+
+// descFromBlob turns a table's stored descriptor bytes into its parsed
+// descriptor, through the cache: a hit when the cached entry was parsed
+// from these same bytes, otherwise a parse whose result replaces the
+// entry. tableFromView ends here after its Get. Catalog walks call it
+// directly with the bytes their Ascend yielded (NP-40). They used to
+// drop those bytes, decode the name out of the key, and look the same
+// key up again through tableFromView.
+func (e *Engine) descFromBlob(name string, blob []byte) (*TableDesc, error) {
+	slot := e.descSlots()[name]
+	if slot != nil {
+		if ent := slot.ent.Load(); ent != nil && sameBlob(ent.blob, blob) {
+			return ent.desc, nil
+		}
 	}
 	desc, err := parseDesc(blob)
 	if err != nil {
 		return nil, serr.Wrap(err, "op", "decode table descriptor", "table", name)
 	}
-	e.cacheStore(name, string(blob), desc)
+	e.cacheStore(slot, name, blob, desc)
 	return desc, nil
 }
 
@@ -1451,10 +1556,39 @@ func (e *Engine) descFromView(v kvView, table string) (*TableDesc, error) {
 	return desc, nil
 }
 
-func (e *Engine) cacheStore(name, blob string, desc *TableDesc) {
+// cacheStore records desc as parsed from blob under name. slot is the
+// name's slot as the caller's lookup found it (nil if the name was
+// absent then).
+//
+// A known name only swaps its slot's entry: lock-free, O(1). Two
+// racing stores for one name, say a reader on an old snapshot and one
+// on the new, simply leave whichever lands last. Either entry is valid
+// for the bytes it holds, and the loser's next read re-parses, as it
+// did under the lock.
+//
+// A new name copies the map under cacheMu. The lookup is repeated
+// under the lock, because another writer may have added the name since
+// the caller's load; making a second slot would orphan the first, and
+// any entry stored into it.
+func (e *Engine) cacheStore(slot *descSlot, name string, blob []byte, desc *TableDesc) {
+	ent := &descCacheEntry{blob: blob, desc: desc}
+	if slot != nil {
+		slot.ent.Store(ent)
+		return
+	}
 	e.cacheMu.Lock()
-	e.descCache[name] = descCacheEntry{blob: blob, desc: desc}
-	e.cacheMu.Unlock()
+	defer e.cacheMu.Unlock()
+	cur := e.descSlots()
+	if s := cur[name]; s != nil {
+		s.ent.Store(ent)
+		return
+	}
+	s := &descSlot{key: descKey(name)}
+	s.ent.Store(ent)
+	next := make(map[string]*descSlot, len(cur)+1)
+	maps.Copy(next, cur)
+	next[name] = s
+	e.descCache.Store(&next)
 }
 
 // cacheEvict drops a name's parse-cache entry after DROP or RENAME
@@ -1463,10 +1597,23 @@ func (e *Engine) cacheStore(name, blob string, desc *TableDesc) {
 // removes it, so create/drop churn (per-tenant tables, test harnesses)
 // would leak one parsed descriptor per name. Readers still on old
 // snapshots simply re-parse — the cache is a pure performance layer.
+//
+// Evicting copies the map (see Engine.descCache). A reader that loaded
+// the old map may still store into the evicted slot. That entry is
+// unreachable and is collected with the slot. A reader on an old
+// snapshot may also re-add the name after the eviction, and could
+// before NP-40 too. The entry is valid for its bytes, and the next
+// DROP or RENAME of the name evicts it again.
 func (e *Engine) cacheEvict(name string) {
 	e.cacheMu.Lock()
-	delete(e.descCache, name)
-	e.cacheMu.Unlock()
+	defer e.cacheMu.Unlock()
+	cur := e.descSlots()
+	if _, ok := cur[name]; !ok {
+		return
+	}
+	next := maps.Clone(cur)
+	delete(next, name)
+	e.descCache.Store(&next)
 }
 
 // kvView is the read surface shared by the store and its transactions;
@@ -1548,8 +1695,66 @@ func descTablePrefix() string {
 	return string(tablePrefix(sysDescTableID))
 }
 
+// descKey is a table descriptor's key: (sysDescTableID, primaryIndexID,
+// name), tuple-encoded.
+//
+// The key is built in a stack buffer, so the result string is the only
+// allocation (NP-40). It went through mustEncode, about four
+// allocations (the variadic []any, the boxed name, a buffer grown from
+// nil, then the string), and it ran on every table resolution: 28.6% of
+// all allocations in BenchmarkDLEngineGetParallel. The descriptor cache
+// now also keeps each cached name's key (descSlot.key), so a cached
+// table never comes here.
 func descKey(name string) string {
-	return string(mustEncode(int64(sysDescTableID), int64(primaryIndexID), name))
+	var stack [descKeyBufCap]byte
+	return string(appendDescKey(stack[:0], name))
+}
+
+// descKeyBufCap fits any name up to MaxIdentLen bytes with no 0x00 in
+// it: the two-ID prefix, the string tag, the name, and the two-byte
+// terminator. A longer name (a legacy one; see N-063) grows the buffer
+// onto the heap, which costs an allocation, not correctness.
+const descKeyBufCap = indexPrefixLen + 1 + MaxIdentLen + 2
+
+// appendDescKey appends descKey(name)'s bytes to buf.
+func appendDescKey(buf []byte, name string) []byte {
+	return tuple.AppendString(appendIndexPrefix(buf, sysDescTableID, primaryIndexID), name)
+}
+
+// descKeyHead is the part of every descriptor key that comes before
+// the name's bytes: the two-ID prefix and the string element's tag.
+var descKeyHead = descKey("")[:indexPrefixLen+1]
+
+// descKeyTail is the string element's terminator, which ends every
+// descriptor key.
+const descKeyTail = "\x00\x01"
+
+// descNameFromKey extracts the table name from a descriptor key. For a
+// name with no 0x00 byte, which is every name in practice, the
+// encoding is the name's bytes between descKeyHead and descKeyTail.
+// That case returns a substring of k: no decode, no allocation. Catalog
+// walks call this once per table, and every SQL DELETE, and every
+// UPDATE that changes a row, walks the catalog for the target's inbound
+// foreign keys (NP-40). A name holding 0x00 goes
+// through the decoder. ok is false for a key that is not a descriptor
+// key: one outside descKeyHead, or one that does not decode to the
+// three elements.
+func descNameFromKey(k string) (name string, ok bool) {
+	if !strings.HasPrefix(k, descKeyHead) {
+		return "", false
+	}
+	// A 0x00 in the body is an escape (0x00 0xFF), which only the
+	// decoder undoes. Without one, the body is the name verbatim: the
+	// only escape in the string encoding is for 0x00.
+	if body, cut := strings.CutSuffix(k[len(descKeyHead):], descKeyTail); cut && strings.IndexByte(body, 0) < 0 {
+		return body, true
+	}
+	if vals, err := tuple.Decode([]byte(k)); err == nil && len(vals) == 3 {
+		if s, ok := vals[2].(string); ok {
+			return s, true
+		}
+	}
+	return "", false
 }
 
 func seqKey() string {

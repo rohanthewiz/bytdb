@@ -6,11 +6,14 @@ package bytdb
 // produced, and that the allocations the change removed stay removed.
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/rohanthewiz/bytdb/decimal"
@@ -744,5 +747,443 @@ func TestNP39ReuseValsAllocs(t *testing.T) {
 		if s, l := count(short), count(long); c.o.Index == "" && s != l {
 			t.Errorf("%s: a 4-row lent scan allocates %v, a 40-row one %v; want equal", c.name, s, l)
 		}
+	}
+}
+
+// --- NP-40: descriptor cache, descriptor keys, shared FK references ---
+
+// np40Sink and np40Str keep the allocation tests' results alive, so
+// the compiler cannot drop the call being measured. A string result
+// goes in the string sink: storing it in the interface would box it,
+// an allocation the test would then charge to the call.
+var (
+	np40Sink any
+	np40Str  string
+)
+
+// TestNP40DescKeyEncoding: descKey builds exactly the bytes the
+// variadic encoder built, and descNameFromKey reads every name back,
+// whether through the substring fast path (no 0x00 in the name) or
+// the decoder (a 0x00, escaped in the key). Keys from other keyspaces,
+// and truncated ones, are not descriptor keys.
+func TestNP40DescKeyEncoding(t *testing.T) {
+	names := []string{
+		"", "t", "orders", "ünïcödé", "\x01\xff", // fast path
+		"with\x00nul", "\x00", "trail\x00", // decoder: 0x00 is escaped
+		strings.Repeat("a", MaxIdentLen),    // fills the stack buffer exactly
+		strings.Repeat("b", MaxIdentLen+40), // a legacy long name: the buffer grows
+	}
+	for _, n := range names {
+		want := string(mustEncode(int64(sysDescTableID), int64(primaryIndexID), n))
+		if got := descKey(n); got != want {
+			t.Errorf("descKey(%q) = %x, want %x", n, got, want)
+		}
+		if got, ok := descNameFromKey(want); !ok || got != n {
+			t.Errorf("descNameFromKey(descKey(%q)) = %q, %v", n, got, ok)
+		}
+		if got := descKeyName(want); got != n {
+			t.Errorf("descKeyName(descKey(%q)) = %q", n, got)
+		}
+	}
+	k := descKey("t")
+	for _, bad := range []string{
+		"",
+		seqNameKey("t"),                     // same shape, other table ID
+		viewKey("t"),                        // likewise
+		string(tablePrefix(sysDescTableID)), // the prefix alone
+		descKeyHead,                         // head without a name or terminator
+		k[:len(k)-1],                        // terminator cut short
+		k + "\x00",                          // trailing garbage
+		k + string(mustEncode(int64(1))),    // a fourth element
+	} {
+		if n, ok := descNameFromKey(bad); ok {
+			t.Errorf("descNameFromKey(%x) = %q, true; want false", bad, n)
+		}
+	}
+	// descKeyName keeps its error-report fallback for such keys.
+	if got := descKeyName(viewKey("t")); !strings.HasPrefix(got, "key ") {
+		t.Errorf("descKeyName(viewKey) = %q, want the raw-key fallback", got)
+	}
+}
+
+// TestNP40DescKeyAllocs: building a descriptor key costs the result
+// string and nothing else, for any name up to MaxIdentLen bytes; reading
+// a name back out of a key costs nothing.
+func TestNP40DescKeyAllocs(t *testing.T) {
+	for _, n := range []string{"t", strings.Repeat("n", MaxIdentLen)} {
+		if a := testing.AllocsPerRun(100, func() { np40Str = descKey(n) }); a != 1 {
+			t.Errorf("descKey(%d-byte name): %v allocations, want 1", len(n), a)
+		}
+	}
+	k := descKey("orders")
+	if a := testing.AllocsPerRun(100, func() { np40Str, _ = descNameFromKey(k) }); a != 0 {
+		t.Errorf("descNameFromKey: %v allocations, want 0", a)
+	}
+}
+
+// TestNP40SameBlob: the pointer test is a shortcut only. Equal bytes in
+// different slices still match, and a shared prefix with different
+// lengths does not.
+func TestNP40SameBlob(t *testing.T) {
+	a := []byte(`{"name":"t"}`)
+	b := []byte(`{"name":"t"}`)
+	c := []byte(`{"name":"u"}`)
+	for _, tc := range []struct {
+		x, y []byte
+		want bool
+	}{
+		{a, a, true}, {a, b, true}, {a, c, false},
+		{a, a[:len(a)-1], false}, {a[:0], b[:0], true}, {nil, []byte{}, true},
+	} {
+		if got := sameBlob(tc.x, tc.y); got != tc.want {
+			t.Errorf("sameBlob(%q, %q) = %v, want %v", tc.x, tc.y, got, tc.want)
+		}
+	}
+}
+
+// np40Catalog creates p, a child c with two foreign keys to p, and n
+// filler tables, so catalog walks have something to walk past.
+func np40Catalog(t *testing.T, e *Engine, from, n int) {
+	t.Helper()
+	if from == 0 {
+		if _, err := e.CreateTable("p", []Column{{Name: "id", Type: TInt}, {Name: "v", Type: TInt}}, "id"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.CreateTable("c", []Column{{Name: "id", Type: TInt}, {Name: "pid", Type: TInt}, {Name: "qid", Type: TInt}}, "id"); err != nil {
+			t.Fatal(err)
+		}
+		for _, fk := range []FKDesc{
+			{Name: "c_pid", Cols: []int{1}, RefTable: "p", RefCols: []string{"id"}},
+			{Name: "c_qid", Cols: []int{2}, RefTable: "p", RefCols: []string{"id"}, OnDelete: FKCascade},
+		} {
+			if err := e.AddForeignKey("c", fk, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for i := from; i < from+n; i++ {
+		if _, err := e.CreateTable(fmt.Sprintf("f%03d", i), []Column{{Name: "id", Type: TInt}, {Name: "s", Type: TString}}, "id"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestNP40CachedResolutionAllocs: resolving a cached table allocates
+// nothing (the slot carries the key, the hit compares slice pointers),
+// and a catalog walk's allocations do not grow with the catalog. The
+// walk used to decode each name out of its key and Get the descriptor
+// again, several allocations per table.
+func TestNP40CachedResolutionAllocs(t *testing.T) {
+	e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+	np40Catalog(t, e, 0, 10)
+
+	measure := func() (resolve, walk float64) {
+		t.Helper()
+		tx, err := e.kv.Begin(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		first, err := e.tableFromView(tx, "p")
+		if err != nil || first == nil {
+			t.Fatal(first, err)
+		}
+		resolve = testing.AllocsPerRun(100, func() {
+			d, err := e.tableFromView(tx, "p")
+			if err != nil || d != first {
+				t.Fatalf("cached resolution returned %p, %v; want the cached %p", d, err, first)
+			}
+		})
+		walk = testing.AllocsPerRun(20, func() {
+			refs, err := e.referencingFKs(tx, "p", false)
+			if err != nil || len(refs) != 2 {
+				t.Fatalf("referencingFKs: %d refs, %v; want 2", len(refs), err)
+			}
+		})
+		return resolve, walk
+	}
+	r10, w10 := measure()
+	np40Catalog(t, e, 10, 40)
+	r50, w50 := measure()
+	if r10 != 0 || r50 != 0 {
+		t.Errorf("cached tableFromView: %v and %v allocations, want 0", r10, r50)
+	}
+	if w10 != w50 {
+		t.Errorf("referencingFKs allocates %v over 12 tables, %v over 52; want the same", w10, w50)
+	}
+}
+
+// TestNP40CacheFollowsSnapshots: the cache serves each snapshot the
+// descriptor of its own bytes. After a DDL, an old snapshot and a new
+// one alternate on one slot, each re-parsing and swapping the entry,
+// and neither is ever handed the other's schema. The slot itself
+// stays: a changed table swaps an entry, and the map is not copied.
+func TestNP40CacheFollowsSnapshots(t *testing.T) {
+	e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+	if _, err := e.CreateTable("t", []Column{{Name: "id", Type: TInt}, {Name: "a", Type: TInt}}, "id"); err != nil {
+		t.Fatal(err)
+	}
+	old, err := e.kv.Begin(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Rollback()
+	d1, err := e.tableFromView(old, "t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := e.tableFromView(old, "t"); again != d1 {
+		t.Fatal("an unchanged descriptor was parsed twice")
+	}
+	slot := e.descSlots()["t"]
+	nslots := len(e.descSlots())
+
+	if err := e.AddColumn("t", Column{Name: "b", Type: TString}); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := e.kv.Begin(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cur.Rollback()
+	for i := range 3 {
+		o, err := e.tableFromView(old, "t")
+		if err != nil || len(o.Columns) != 2 {
+			t.Fatalf("round %d: old snapshot got %d columns (%v), want 2", i, len(o.Columns), err)
+		}
+		n, err := e.tableFromView(cur, "t")
+		if err != nil || len(n.Columns) != 3 {
+			t.Fatalf("round %d: new snapshot got %d columns (%v), want 3", i, len(n.Columns), err)
+		}
+	}
+	if s := e.descSlots()["t"]; s != slot {
+		t.Error("a DDL on a cached table replaced its slot; it should swap the entry")
+	}
+	if n := len(e.descSlots()); n != nslots {
+		t.Errorf("cache has %d names after an ALTER, want %d", n, nslots)
+	}
+}
+
+// TestNP40CacheEvictsDroppedNames: DROP and RENAME take their names
+// out of the cache map, so create/drop churn leaves nothing behind,
+// and a table re-created under a dropped name resolves to its own
+// schema, not the dropped one's.
+func TestNP40CacheEvictsDroppedNames(t *testing.T) {
+	e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+	base := len(e.descSlots())
+	for i := range 20 {
+		name := fmt.Sprintf("churn%d", i)
+		if _, err := e.CreateTable(name, []Column{{Name: "id", Type: TInt}}, "id"); err != nil {
+			t.Fatal(err)
+		}
+		if e.Table(name) == nil {
+			t.Fatalf("%s: not found after create", name)
+		}
+		if err := e.DropTable(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(e.descSlots()); n != base {
+		t.Errorf("cache has %d names after create/drop churn, want %d", n, base)
+	}
+
+	if _, err := e.CreateTable("r1", []Column{{Name: "id", Type: TInt}}, "id"); err != nil {
+		t.Fatal(err)
+	}
+	e.Table("r1")
+	if err := e.RenameTable("r1", "r2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.descSlots()["r1"]; ok {
+		t.Error("the renamed-away name is still cached")
+	}
+	if d := e.Table("r2"); d == nil || d.Name != "r2" {
+		t.Fatalf("r2 after rename: %+v", d)
+	}
+	if e.Table("r1") != nil {
+		t.Error("r1 still resolves after its rename")
+	}
+
+	if _, err := e.CreateTable("churn0", []Column{{Name: "id", Type: TInt}, {Name: "x", Type: TString}, {Name: "y", Type: TFloat}}, "id"); err != nil {
+		t.Fatal(err)
+	}
+	if d := e.Table("churn0"); d == nil || len(d.Columns) != 3 {
+		t.Fatalf("re-created churn0 resolved to %+v, want its 3 columns", d)
+	}
+}
+
+// TestNP40OpenFillsCache: Open publishes every table's slot at once,
+// each holding the stored key and the stored bytes themselves, so the
+// first resolution after Open is already a hit. It also pins the
+// premise of sameBlob's pointer test: btypedb hands back the very
+// slice it holds, so an unchanged descriptor matches without its bytes
+// being compared. If btypedb ever copied on Get, the cache would stay
+// correct (the comparison falls through to bytes.Equal) but would read
+// every descriptor in full on every hit; this test is what would say so.
+func TestNP40OpenFillsCache(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	e := openEngine(t, path)
+	np40Catalog(t, e, 0, 5)
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e = openEngine(t, path)
+	slots := e.descSlots()
+	if len(slots) != 7 {
+		t.Fatalf("cache has %d names after Open, want 7", len(slots))
+	}
+	tx, err := e.kv.Begin(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for name, s := range slots {
+		if s.key != descKey(name) {
+			t.Errorf("%s: slot key %x, want %x", name, s.key, descKey(name))
+		}
+		blob, ok := tx.Get(s.key)
+		ent := s.ent.Load()
+		if !ok || ent == nil || len(blob) == 0 || &blob[0] != &ent.blob[0] {
+			t.Errorf("%s: the cached bytes are not the slice the store returns", name)
+		}
+	}
+	if a := testing.AllocsPerRun(50, func() { np40Sink, _ = e.tableFromView(tx, "c") }); a != 0 {
+		t.Errorf("first resolutions after Open allocate %v, want 0 (a hit)", a)
+	}
+}
+
+// TestNP40CacheConcurrentDDL: readers resolve tables on several
+// goroutines while DDL alters, creates, renames and drops tables. Under
+// -race this is the lock-free cache's memory-safety check. Each read
+// must also get the parse of the very bytes its snapshot holds, never a
+// neighbor snapshot's schema.
+func TestNP40CacheConcurrentDDL(t *testing.T) {
+	e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+	if _, err := e.CreateTable("hot", []Column{{Name: "id", Type: TInt}, {Name: "c0", Type: TInt}}, "id"); err != nil {
+		t.Fatal(err)
+	}
+	const alters = 30
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for g := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				tx, err := e.kv.Begin(false)
+				if err != nil {
+					errs <- err
+					return
+				}
+				blob, _ := tx.Get(descKey("hot"))
+				d, err := e.tableFromView(tx, "hot")
+				_, cerr := e.tableFromView(tx, fmt.Sprintf("tmp%d", g%4))
+				tx.Rollback()
+				if err == nil {
+					err = cerr
+				}
+				if err != nil {
+					errs <- err
+					return
+				}
+				want, err := parseDesc(blob)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if len(d.Columns) != len(want.Columns) {
+					errs <- fmt.Errorf("resolved %d columns from bytes holding %d", len(d.Columns), len(want.Columns))
+					return
+				}
+			}
+		}()
+	}
+	for i := range alters {
+		if err := e.AddColumn("hot", Column{Name: fmt.Sprintf("c%d", i+1), Type: TInt}); err != nil {
+			t.Fatal(err)
+		}
+		tmp := fmt.Sprintf("tmp%d", i%4)
+		if _, err := e.CreateTable(tmp, []Column{{Name: "id", Type: TInt}}, "id"); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.RenameTable(tmp, tmp+"x"); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.DropTable(tmp + "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if d := e.Table("hot"); d == nil || len(d.Columns) != alters+2 {
+		t.Fatalf("hot after the run: %+v, want %d columns", d, alters+2)
+	}
+}
+
+// TestNP40ReferencingFKsShared: the shared variant returns the
+// transaction's memo, holding the engine's own descriptors (the same
+// Child the transaction resolves for that table). ReferencingFKs still
+// returns copies with the same content, and changing a copy reaches
+// neither the memo nor the cache.
+func TestNP40ReferencingFKsShared(t *testing.T) {
+	e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+	np40Catalog(t, e, 0, 3)
+	var closed *Txn
+	err := e.ReadTxn(func(tx *Txn) error {
+		closed = tx
+		shared, err := tx.ReferencingFKsShared("p")
+		if err != nil {
+			return err
+		}
+		copies, err := tx.ReferencingFKs("p")
+		if err != nil {
+			return err
+		}
+		if len(shared) != 2 || len(copies) != 2 {
+			t.Fatalf("%d shared and %d copied references, want 2 each", len(shared), len(copies))
+		}
+		for i := range shared {
+			s, c := shared[i], copies[i]
+			if s.Child != tx.TableShared(s.Child.Name) {
+				t.Errorf("shared ref %d: Child is not the transaction's shared descriptor", i)
+			}
+			if c.Child == s.Child {
+				t.Errorf("copied ref %d: Child is the shared descriptor", i)
+			}
+			if c.Child.Name != s.Child.Name || !reflect.DeepEqual(*c.FK, *s.FK) {
+				t.Errorf("copied ref %d differs: %+v vs %+v", i, *c.FK, *s.FK)
+			}
+		}
+		// Both FKs are on one child: one copy serves both, as before.
+		if copies[0].Child != copies[1].Child {
+			t.Error("two FKs of one child got separate copies")
+		}
+		copies[0].Child.Columns[0].Name = "mutated"
+		copies[0].FK.RefCols[0] = "mutated"
+		again, err := tx.ReferencingFKsShared("p")
+		if err != nil {
+			return err
+		}
+		if &again[0] != &shared[0] {
+			t.Error("a second call re-walked the catalog instead of returning the memo")
+		}
+		if again[0].Child.Columns[0].Name == "mutated" || again[0].FK.RefCols[0] == "mutated" {
+			t.Error("changing a ReferencingFKs copy reached the shared descriptors")
+		}
+		if none, err := tx.ReferencingFKsShared("c"); err != nil || len(none) != 0 {
+			t.Errorf("c: %d references (%v), want none", len(none), err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := closed.ReferencingFKsShared("p"); !errors.Is(err, ErrTxClosed) {
+		t.Errorf("after the transaction: %v, want ErrTxClosed", err)
 	}
 }

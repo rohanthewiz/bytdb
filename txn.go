@@ -658,24 +658,13 @@ func (t *Txn) UpdateReturning(table string, pkVals []any, set map[string]any) (R
 //
 // Each FKRef's Child is the caller's own copy of the referencing table's
 // descriptor (and FK points into that copy), so a caller cannot reach
-// the engine's shared descriptors through it.
+// the engine's shared descriptors through it. A caller that only reads
+// the references should use ReferencingFKsShared, which skips the
+// copies.
 func (t *Txn) ReferencingFKs(table string) ([]FKRef, error) {
-	if err := t.open("referencing foreign keys"); err != nil {
+	shared, err := t.referencingFKsMemo(table)
+	if err != nil || len(shared) == 0 {
 		return nil, err
-	}
-	shared, ok := t.fkRefs[table]
-	if !ok {
-		var err error
-		if shared, err = t.e.referencingFKs(t.tx, table, false); err != nil {
-			return nil, err
-		}
-		if t.fkRefs == nil {
-			t.fkRefs = map[string][]FKRef{}
-		}
-		t.fkRefs[table] = shared
-	}
-	if len(shared) == 0 {
-		return nil, nil
 	}
 	refs := slices.Clone(shared) // the memo keeps the shared descriptors; callers get copies
 	// One copy per distinct child table, so two FKs of one child still
@@ -690,6 +679,42 @@ func (t *Txn) ReferencingFKs(table string) ([]FKRef, error) {
 		refs[i] = FKRef{Child: c, FK: &c.ForeignKeys[fkIndex(r.Child, r.FK)]}
 	}
 	return refs, nil
+}
+
+// ReferencingFKsShared is ReferencingFKs without the copies: each
+// FKRef's Child is the engine's shared descriptor, as Row.Desc and
+// TableShared are, and FK points into it. Neither may be modified, and
+// the slice is the transaction's memo, which the caller must not change
+// either.
+//
+// It exists for callers that only read the references, such as the SQL
+// layer's foreign-key enforcement on DELETE, UPDATE and TRUNCATE.
+// ReferencingFKs deep-copies every referencing table's descriptor on
+// every call (its columns, indexes, checks and FKs), and those statements
+// call it at least once each, for nothing but reads (NP-40).
+func (t *Txn) ReferencingFKsShared(table string) ([]FKRef, error) {
+	return t.referencingFKsMemo(table)
+}
+
+// referencingFKsMemo resolves the inbound foreign keys of table once
+// per transaction. The descriptors in the memo are shared; the
+// exported accessors decide whether a caller gets copies.
+func (t *Txn) referencingFKsMemo(table string) ([]FKRef, error) {
+	if err := t.open("referencing foreign keys"); err != nil {
+		return nil, err
+	}
+	if shared, ok := t.fkRefs[table]; ok {
+		return shared, nil
+	}
+	shared, err := t.e.referencingFKs(t.tx, table, false)
+	if err != nil {
+		return nil, err
+	}
+	if t.fkRefs == nil {
+		t.fkRefs = map[string][]FKRef{}
+	}
+	t.fkRefs[table] = shared
+	return shared, nil
 }
 
 // fkIndex finds fk's position within d.ForeignKeys by identity.

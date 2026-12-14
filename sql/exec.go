@@ -1859,7 +1859,11 @@ func (d *DB) execDelete(s *Delete) (*Result, error) {
 		// RETURNING's rows are held to the row cap; the memory ceiling
 		// is skipped for the whole DELETE (DB.freeing, set by dispatch).
 		retBudget := d.budget()
-		refs, err := tx.ReferencingFKs(s.Table)
+		// Shared, not copied: foreign-key enforcement only reads the
+		// referencing descriptors (planning probes and naming errors),
+		// as it reads TableShared's (NP-40). The same holds for every
+		// ReferencingFKsShared call in this package.
+		refs, err := tx.ReferencingFKsShared(s.Table)
 		if err != nil {
 			return err
 		}
@@ -2409,7 +2413,7 @@ func (d *DB) execTruncate(s *Truncate) (*Result, error) {
 			// table referencing it — otherwise child rows would dangle.
 			// Postgres's rule and wording (it demands CASCADE or listing
 			// the children; bytdb has no cascades, so: list them).
-			refs, err := tx.ReferencingFKs(t)
+			refs, err := tx.ReferencingFKsShared(t)
 			if err != nil {
 				return err
 			}

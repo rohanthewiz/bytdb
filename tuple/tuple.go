@@ -746,6 +746,16 @@ func AppendInt(buf []byte, v int64) []byte {
 	return binary.BigEndian.AppendUint64(buf, uint64(v)^(1<<63))
 }
 
+// AppendString appends one ascending string element: Append(buf, s)
+// without boxing s into an interface or going through the variadic
+// encoder, so a caller that builds a key in a stack buffer keeps the
+// whole build allocation-free. The engine's descriptor keys
+// (tableID, indexID, name) are built this way on every table
+// resolution (NP-40).
+func AppendString(buf []byte, s string) []byte {
+	return appendEscapedString(append(buf, tagString), 0, s)
+}
+
 // Skip returns data past its first element (ascending encoding)
 // without materializing the value: no allocation for any type. Row
 // decoding uses it for columns a query does not read (deep-look D-39).

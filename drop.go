@@ -189,20 +189,19 @@ func (e *Engine) DropTables(names []string, opts DropOptions) ([]Dependent, erro
 		var deps []Dependent
 		prefix := descTablePrefix()
 		end := string(tuple.PrefixEnd([]byte(prefix)))
-		for k := range tx.Ascend(prefix) {
+		// The descriptor bytes come from Ascend itself, as in
+		// referencingFKs (NP-40): no second Get per table.
+		for k, blob := range tx.Ascend(prefix) {
 			if k >= end {
 				break
 			}
-			child := descKeyName(k)
-			if dropSet[child] {
-				continue
+			child, ok := descNameFromKey(k)
+			if !ok || dropSet[child] {
+				continue // !ok: not a descriptor key (see referencingFKs)
 			}
-			desc, err := e.tableFromView(tx, child)
+			desc, err := e.descFromBlob(child, blob)
 			if err != nil {
 				return err
-			}
-			if desc == nil {
-				continue
 			}
 			for _, fk := range desc.ForeignKeys {
 				if dropSet[fk.RefTable] {

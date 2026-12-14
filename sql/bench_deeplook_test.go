@@ -224,3 +224,48 @@ func BenchmarkDLCatalogColumns200(b *testing.B) {
 func BenchmarkDLCatalogAttributes200(b *testing.B) {
 	benchCatalog(b, `select a.attname from pg_attribute a join pg_class c on c.oid = a.attrelid where c.relname = $1 and a.attnum > 0`)
 }
+
+// NP-40: an UPDATE of a referenced parent row, in a schema of 200 other
+// tables. The statement's first changed row resolves the parent's
+// inbound foreign keys (Txn.ReferencingFKsShared), and that walks every
+// descriptor in the catalog, once per transaction. Each step used to
+// decode the name out of the key and Get the descriptor again, and the
+// result was deep-copied per call. The work is linear in schema size per
+// statement, so it is measured at the catalog size the D-47 benchmarks
+// use.
+func BenchmarkDLUpdateFKParent200(b *testing.B) {
+	e, err := bytdb.Open(filepath.Join(b.TempDir(), "fk.db"), bytdb.WithSyncNever())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer e.Close()
+	d := New(e)
+	for i := range 200 {
+		if _, err := d.Exec(fmt.Sprintf(`create table t%03d (id int primary key, name text, amount float, created timestamp, note text)`, i)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for _, q := range []string{
+		`create table p (id int primary key, v int)`,
+		`create table c1 (id int primary key, pid int references p(id))`,
+		`create table c2 (id int primary key, pid int references p(id) on delete cascade)`,
+	} {
+		if _, err := d.Exec(q); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := benchLoad(d, "p", 100, func(i int) string { return fmt.Sprintf("(%d, 0)", i) }); err != nil {
+		b.Fatal(err)
+	}
+	st, err := d.Prepare(`UPDATE p SET v = v + 1 WHERE id = $1`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		if _, err := st.Exec(int64(i % 100)); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

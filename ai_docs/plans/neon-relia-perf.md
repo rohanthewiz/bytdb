@@ -602,3 +602,80 @@ The sql suite came out at −5.8% geomean time, −12.4% allocations and
 - **What is left per row in the joins:** `DLIndexNLJoin`'s inner side is a
   point get on `cust` per outer row. `Txn.Get` decodes every column into
   a fresh slice and ignores the plan's mask (N-118).
+
+**NP-40** (measured 2026-12-14 against `28251e3`; same method as NP-38
+and NP-39: `git archive` base tree, prebuilt binaries, base/head
+alternating in two rounds of `-count=3`). The new
+`BenchmarkDLUpdateFKParent200` was copied into the base tree so that
+both sides run it. The tests, `-race`, the PG17 difftest (51 corpus
+files) and a `/verify` wire check (FK enforcement on both protocols, DDL
+churn under 4 concurrent readers) passed on the final code.
+
+| Benchmark | Time | Allocs/op | B/op |
+|---|---:|---:|---:|
+| root `DLEngineGet` | 404.4 → 343.7 ns (−15.0%) | 11 → 6 (−45%) | 399 → 303 (−24%) |
+| root `DLEngineGetParallel` | 179.0 → 147.5 ns (−17.6%) | 11 → 6 (−45%) | 399 → 303 (−24%) |
+| root `DLWriteTxnOneInsert` | ~ | 29 → 24 | −0.6% |
+| root `DLUpdateUnindexedCol` | ~ | 34 → 29 | −0.8% |
+| root `DLInsertIndexed` | ~ | 38 → 33 | −2.2% |
+| root `DLInsertIdentity` | ~ | 10 → 9.5 (~) | −1.9% |
+| sql `DLUpdateFKParent200` (new) | 69.64 → 20.05 µs (−71.2%) | 1,719 → 79 (−95.4%) | 50.9 → 11.8 KiB (−76.8%) |
+| sql `DLPointSelectPrepared` | 2.109 → 2.021 µs (−4.2%) | 69 → 64 | 4.36 → 4.26 KiB |
+| sql `DLPointSelect` / `DLUUIDPointSelect` | ~ / −4.3% | 69 → 64 / 66 → 61 | −2.3% / −2.2% |
+| sql `DLInList10PK` / `DLAnyArrayPK` | −1.4% / −1.3% | 198 → 193 / 164 → 159 | −1.3% / −1.1% |
+| sql 100k-row scans and joins | see below | same | same |
+| pgwire `DLWirePointRead` / `…Unix` | ~ | 103 → 98 | −1.1% |
+| pgwire `DLWireScan100k*` | ~ / −1.2% (Binary) | same | same |
+
+The root suite came out −19.7% in allocations; the sql suite −8.9%
+geomean time, −20.1% allocations and −9.9% bytes, most of it from the
+new benchmark.
+
+- **The plan's expectation holds, and the key cache takes it further.**
+  The plan asked for a 1-allocation `descKey`, and `descKey` now costs
+  exactly that (a stack buffer and the new `tuple.AppendString`). The
+  cache's per-name slot also keeps its key, so a resolution of a cached
+  table never builds one and allocates nothing at all. That is all 5
+  allocations `Get`, a point select, an insert and a wire point read
+  each lost. (`InsertIdentity` resolves once per 100-row transaction, so
+  it lost 0.05 per row, which flips its rounded count between 9 and 10.)
+- **Lock-free reads:** `EngineGetParallel` fell 17.6% against 15.0% for
+  the single-goroutine `EngineGet`. Part of the parallel gain is
+  `cacheMu.RLock` gone from every call. The cache map is copy-on-write
+  behind an `atomic.Pointer`, and each name's entry is swapped in place
+  in its own slot. So the common write, re-parsing a table after its
+  DDL, takes no lock and copies nothing. Only a new name or an eviction
+  copies the map. `Open` builds the whole map and publishes it once.
+- **Pointer-identity blob check:** btypedb returns the slice it stores,
+  so the cache now keeps that slice instead of a string copy, and
+  `sameBlob` compares pointers before bytes.
+  `TestNP40OpenFillsCache` pins that premise. A miss no longer copies
+  the descriptor JSON either.
+- **Catalog walks were the big one.** Every SQL DELETE, and every UPDATE
+  that changes a row, walks the whole catalog once per transaction for
+  the target's inbound FKs, referenced or not. Per table the walk
+  decoded the name out of the key (`tuple.Decode`), rebuilt the key, and
+  did a second `Get` for bytes `Ascend` had just yielded. Then
+  `ReferencingFKs` deep-copied every referencing descriptor. Now the
+  name is a substring of the key (`descNameFromKey`), the yielded bytes
+  go straight to the cache (`descFromBlob`), and the SQL layer reads the
+  memo through the new `Txn.ReferencingFKsShared`. Over 203 tables that
+  is 1,719 → 79 allocations per UPDATE and 3.5× faster. `DropTables`'
+  dependent walk takes the same path.
+- **Two 100k-row scans came out slightly slower,** and NP-40 does not
+  touch them per row. The first run showed `DLCountSum100k` +3.4% and
+  `DLGroupBy100k` +1.3%. A focused rerun (4 alternating rounds of
+  `-count=4`, n=16) gave +0.86% and +0.68%, significant but small. The
+  per-row code is unchanged, and the change per statement (one
+  descriptor resolution) is under a microsecond, against the ~75 µs that
+  +0.86% represents. Likely code layout; not investigated further. Their
+  allocations and bytes are unchanged.
+- **API, as built:** `Txn.ReferencingFKsShared` (read-only: the shared
+  descriptors and the transaction's memo slice) and
+  `tuple.AppendString`. **The next release notes must list both.**
+- **Not done here (raised):** `Engine.TableShared`'s memo still takes
+  `latestMu.RLock` per call, which matters for parallel SQL (N-119; no
+  parallel SQL benchmark yet). The wire check also found that pgwire
+  refuses 5–7% of extended-protocol reads racing a concurrent `ALTER`
+  with `0A000`, where Postgres makes the `ALTER` wait. The baseline
+  behaves the same, so it predates NP-40 (N-120).
