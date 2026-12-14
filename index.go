@@ -282,7 +282,7 @@ func (e *Engine) ScanIndex(table, index string, from, to []any) iter.Seq2[Row, e
 			yield(Row{}, serr.New("no such index", "table", table, "index", index))
 			return
 		}
-		scanIndexRows(t.tx, desc, idx, from, to, false, nil)(yield)
+		scanIndexRows(t.tx, desc, idx, from, to, false, nil, nil)(yield)
 	}
 }
 
@@ -308,14 +308,14 @@ func (e *Engine) ScanIndexRev(table, index string, from, to []any, toIncl bool) 
 			yield(Row{}, serr.New("no such index", "table", table, "index", index))
 			return
 		}
-		scanIndexRowsRev(t.tx, desc, idx, from, to, toIncl, nil)(yield)
+		scanIndexRowsRev(t.tx, desc, idx, from, to, toIncl, nil, nil)(yield)
 	}
 }
 
 // scanIndexRowsRev iterates an index's rows in descending order,
 // mirroring scanIndexRows (and scanRowsRev's bound handling, including
-// toIncl's prefix-group upper bound).
-func scanIndexRowsRev(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, toIncl bool, need []bool) iter.Seq2[Row, error] {
+// toIncl's prefix-group upper bound). need and buf are scanRows's.
+func scanIndexRowsRev(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, toIncl bool, need []bool, buf []any) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
 		prefix := indexPrefix(desc.ID, idx.ID)
 		start := string(prefix)
@@ -345,7 +345,7 @@ func scanIndexRowsRev(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any,
 			if k < start {
 				return
 			}
-			row, err := rowFromIndexEntry(v, desc, idx, k, val, need)
+			row, err := rowFromIndexEntry(v, desc, idx, k, val, need, buf)
 			if !yield(row, err) || err != nil {
 				return
 			}
@@ -356,8 +356,10 @@ func scanIndexRowsRev(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any,
 // scanIndexRows iterates an index's rows from any kv view. The view
 // serves both the entry scan and the entry -> row lookups, so it must
 // be a snapshot or transaction (never the bare DB, whose iteration
-// holds a read lock that the inner lookups would re-enter).
-func scanIndexRows(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, toIncl bool, need []bool) iter.Seq2[Row, error] {
+// holds a read lock that the inner lookups would re-enter). need and
+// buf are scanRows's: buf, when non-nil, receives every row the entries
+// resolve to (ScanOptions.ReuseVals).
+func scanIndexRows(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, toIncl bool, need []bool, buf []any) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
 		prefix := indexPrefix(desc.ID, idx.ID)
 		start := string(prefix)
@@ -384,7 +386,7 @@ func scanIndexRows(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, to
 			if k >= end {
 				return
 			}
-			row, err := rowFromIndexEntry(v, desc, idx, k, val, need)
+			row, err := rowFromIndexEntry(v, desc, idx, k, val, need, buf)
 			if !yield(row, err) || err != nil {
 				return
 			}
@@ -502,7 +504,10 @@ func indexBound(desc *TableDesc, idx *IndexDesc, prefix []byte, vals []any) (str
 // row was even fetched. Skipping and copying leaves one: the row key
 // string itself, which must be heap-owned because markRead retains it
 // in the transaction's read set.
-func rowFromIndexEntry(v kvView, desc *TableDesc, idx *IndexDesc, key string, val []byte, need []bool) (Row, error) {
+//
+// buf, when non-nil, is the slice the row is decoded into (see
+// decodeRowInto); nil decodes into a fresh one.
+func rowFromIndexEntry(v kvView, desc *TableDesc, idx *IndexDesc, key string, val []byte, need []bool, buf []any) (Row, error) {
 	// The skips below need []byte, and key is a string. Converting with
 	// []byte(key) heap-allocates for any key over 32 bytes — nearly every
 	// index entry (18 header bytes plus at least one indexed value and
@@ -563,5 +568,5 @@ func rowFromIndexEntry(v kvView, desc *TableDesc, idx *IndexDesc, key string, va
 	if !ok {
 		return Row{}, serr.New("index entry points at a missing row", "table", desc.Name, "index", idx.Name)
 	}
-	return decodeRowCols(desc, rk, rv, need)
+	return decodeRowInto(desc, rk, rv, need, buf)
 }

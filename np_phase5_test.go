@@ -301,12 +301,12 @@ func TestNP37IndexEntryAllocs(t *testing.T) {
 			key, val = k, v
 			break
 		}
-		row, err := rowFromIndexEntry(tx.tx, desc, idx, key, val, need)
+		row, err := rowFromIndexEntry(tx.tx, desc, idx, key, val, need, nil)
 		if err != nil || row.Vals[0] != int64(1000) {
 			t.Fatalf("%s: resolved to %v, %v", name, row.Vals, err)
 		}
 		got := testing.AllocsPerRun(100, func() {
-			rowFromIndexEntry(tx.tx, desc, idx, key, val, need) //nolint:errcheck
+			rowFromIndexEntry(tx.tx, desc, idx, key, val, need, nil) //nolint:errcheck
 		})
 		if got > base+1 {
 			t.Fatalf("%s: resolving an entry allocates %v times, the row alone %v; want at most one more", name, got, base)
@@ -534,5 +534,215 @@ func TestNP38KeyAndValueBuildAllocs(t *testing.T) {
 	}
 	if _, err := fullPKKey(desc, []any{"x"}); err == nil {
 		t.Fatal("string for an int key accepted")
+	}
+}
+
+// np39Engine builds the table the NP-39 engine tests scan: an int key,
+// a small int, a text column added after half the rows exist, and an
+// index on the small int. Of the later rows every third stores the
+// text, the rest store NULL; the earlier rows lack it altogether. A
+// reused row slice must read NULL for both kinds of missing value,
+// whatever the row before held.
+func np39Engine(t *testing.T) *Engine {
+	t.Helper()
+	e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+	if _, err := e.CreateTable("t", []Column{{Name: "id", Type: TInt}, {Name: "n", Type: TInt}}, "id"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 20 {
+		if err := e.Insert("t", int64(i), int64(i%4)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.AddColumn("t", Column{Name: "s", Type: TString}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 20; i < 40; i++ {
+		var s any
+		if i%3 == 0 {
+			s = fmt.Sprint("s", i)
+		}
+		if err := e.Insert("t", int64(i), int64(i%4), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.CreateIndex("t", "t_n", false, "n"); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// TestNP39ReuseValsMatchesOwnedScan: a ReuseVals scan yields exactly the
+// rows an ordinary scan does — through the primary key and an index, in
+// both directions, bounded and not, masked and not — while every row
+// arrives in the same slice. Values read out of a lent row stay valid
+// after the scan moves on: only the slice is reused.
+func TestNP39ReuseValsMatchesOwnedScan(t *testing.T) {
+	e := np39Engine(t)
+	defer e.Close()
+	shapes := []ScanOptions{
+		{},
+		{Reverse: true},
+		{From: []any{int64(15)}, To: []any{int64(31)}},
+		{From: []any{int64(15)}, To: []any{int64(31)}, ToIncl: true, Reverse: true},
+		{Index: "t_n"},
+		{Index: "t_n", Reverse: true},
+		{Index: "t_n", From: []any{int64(1)}, To: []any{int64(2)}, ToIncl: true},
+		{Cols: []bool{false, false, true}},
+		{Cols: []bool{false, false, true}, MaskKey: true},
+		{Index: "t_n", Cols: []bool{false, true, false}, MaskKey: true, Reverse: true},
+	}
+	for _, o := range shapes {
+		var want []string
+		var got []string
+		var kept []any // the s values, read out of lent rows
+		err := e.ReadTxn(func(tx *Txn) error {
+			for row, err := range tx.ScanWith("t", o) {
+				if err != nil {
+					return err
+				}
+				want = append(want, fmt.Sprint(row.Vals))
+			}
+			lent := o
+			lent.ReuseVals = true
+			var first *any
+			for row, err := range tx.ScanWith("t", lent) {
+				if err != nil {
+					return err
+				}
+				if first == nil {
+					first = &row.Vals[0]
+				} else if &row.Vals[0] != first {
+					t.Fatalf("%+v: a lent row arrived in a new slice", o)
+				}
+				got = append(got, fmt.Sprint(row.Vals))
+				kept = append(kept, row.Vals[2])
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Fatalf("%+v:\n lent  %v\n owned %v", o, got, want)
+		}
+		// The values kept from lent rows are the rows' own, intact.
+		var wantKept []string
+		for _, w := range want {
+			f := strings.Fields(strings.Trim(w, "[]"))
+			wantKept = append(wantKept, f[len(f)-1])
+		}
+		if gotKept := strings.Fields(strings.Trim(fmt.Sprint(kept), "[]")); strings.Join(gotKept, " ") != strings.Join(wantKept, " ") {
+			t.Fatalf("%+v: values kept from lent rows %v, want %v", o, gotKept, wantKept)
+		}
+	}
+}
+
+// TestNP39ScratchCarriesAcrossScans: a Scratch slot is filled by the
+// first scan and decoded into by the next; a slot of the wrong length
+// (another table's, or a stale one) is replaced rather than trusted, and
+// without ReuseVals the slot is left alone. Iterating one sequence
+// twice, one loop inside the other, gives each loop its own slice when
+// there is no slot.
+func TestNP39ScratchCarriesAcrossScans(t *testing.T) {
+	e := np39Engine(t)
+	defer e.Close()
+	err := e.ReadTxn(func(tx *Txn) error {
+		var slot []any
+		scan := func(o ScanOptions) *any {
+			var at *any
+			for row, err := range tx.ScanWith("t", o) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				at = &row.Vals[0]
+			}
+			return at
+		}
+		if scan(ScanOptions{Scratch: &slot}); slot != nil {
+			t.Fatalf("Scratch without ReuseVals was written: %v", slot)
+		}
+		at := scan(ScanOptions{ReuseVals: true, Scratch: &slot})
+		if len(slot) != 3 || at != &slot[0] {
+			t.Fatalf("first scan did not store its slice in the slot (len %d)", len(slot))
+		}
+		if again := scan(ScanOptions{ReuseVals: true, Scratch: &slot, Index: "t_n"}); again != at {
+			t.Fatal("second scan did not decode into the slot's slice")
+		}
+		stale := make([]any, 2)
+		slot = stale
+		if at := scan(ScanOptions{ReuseVals: true, Scratch: &slot}); len(slot) != 3 || at != &slot[0] || &slot[0] == &stale[0] {
+			t.Fatal("a slot of the wrong length was not replaced")
+		}
+		// Nested iterations of one sequence, without a slot.
+		seq := tx.ScanWith("t", ScanOptions{ReuseVals: true, To: []any{int64(3)}})
+		for outer, err := range seq {
+			if err != nil {
+				return err
+			}
+			id := outer.Vals[0]
+			for inner, err := range seq {
+				if err != nil {
+					return err
+				}
+				_ = inner
+			}
+			if outer.Vals[0] != id {
+				t.Fatalf("the inner iteration overwrote the outer row: %v, was %v", outer.Vals[0], id)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestNP39ReuseValsAllocs pins what ReuseVals removes: the row slice,
+// the one allocation per row left once a scan skips the key and reads a
+// small int (Go boxes ints below 256 without allocating). A lent scan's
+// allocations then do not grow with the row count at all: a 40-row
+// scan and a 4-row scan cost the same, through the primary key; through
+// an index each entry still allocates its row key (rowFromIndexEntry).
+func TestNP39ReuseValsAllocs(t *testing.T) {
+	e := np39Engine(t)
+	defer e.Close()
+	tx, err := e.readSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	cols := []bool{false, true, false}
+	count := func(o ScanOptions) float64 {
+		return testing.AllocsPerRun(50, func() {
+			for _, err := range tx.ScanWith("t", o) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+	var slot []any
+	for _, c := range []struct {
+		name string
+		o    ScanOptions
+	}{
+		{"primary", ScanOptions{Cols: cols, MaskKey: true}},
+		{"index", ScanOptions{Index: "t_n", Cols: cols, MaskKey: true}},
+	} {
+		owned := count(c.o)
+		lent := c.o
+		lent.ReuseVals, lent.Scratch = true, &slot
+		reused := count(lent)
+		// 40 rows: 40 slices saved.
+		if owned-reused != 40 {
+			t.Errorf("%s: %v allocations owned, %v lent; want exactly 40 fewer", c.name, owned, reused)
+		}
+		// Two bounded scans, so both pay for encoding their bound.
+		short, long := lent, lent
+		short.To, long.To = []any{int64(4)}, []any{int64(40)}
+		if s, l := count(short), count(long); c.o.Index == "" && s != l {
+			t.Errorf("%s: a 4-row lent scan allocates %v, a 40-row one %v; want equal", c.name, s, l)
+		}
 	}
 }

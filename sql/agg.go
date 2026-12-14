@@ -1663,7 +1663,11 @@ func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*gro
 		}
 		return true
 	}
-	err := runJoin(tx, fp, env, func(vals []any) bool {
+	// The joined rows are lent (NP-39): add reads each one — key values,
+	// accumulator inputs, both copied out as values — and keeps nothing
+	// of the slice, so a single-table aggregate decodes every row into
+	// one reused slice instead of allocating one per row.
+	err := runJoinLent(tx, fp, env, func(vals []any) bool {
 		env.row = vals
 		if keySet == nil {
 			return add(vals)

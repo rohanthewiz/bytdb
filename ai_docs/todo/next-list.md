@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-118
+**Next ID:** N-119
 
 ## Open
 
@@ -98,6 +98,18 @@ and N-049 are closed.
   `ScanOptions.MaskKey` (opt-in; `Cols` still always decodes the key
   without it), `tuple.SkipOne`, `tuple.DecodeInt`. Next is NP-39 (borrowed
   scan rows), then NP-40 and NP-41.
+  *NP-39 done 2026-12-14 (`2026-1214-0959-neon-np39-lent-rows`)*: scans
+  lend their rows (`ScanOptions.ReuseVals`, plus `ScanOptions.Scratch` to
+  carry the reused slice across scans). The SQL layer lends to aggregates,
+  subqueries, windows, top-N, the hash build and the FK probe. It hands
+  rows over as before where a consumer keeps every row, and for point
+  gets. Measured against `aa91c35`: CountSum100k 200.1k -> 100.1k allocs
+  (-66.6% with NP-38, as the plan predicted), -20% time and -91% bytes.
+  TopN, InSubquery, HashJoin, IndexNLJoin, GroupBy and StringAgg each
+  lose 100k allocs; the sql suite is -5.8% time, -12.4% allocs and -37%
+  bytes, and nothing regressed. Numbers are in the plan's Phase 8
+  "Measured". The next release notes must also list `ReuseVals` and
+  `Scratch`. Next is NP-40, then NP-41.
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
   **A subquery's name errors only surface when a row is evaluated.**
@@ -142,6 +154,23 @@ and N-049 are closed.
   (self-joins, aliases that shadow table names, correlated subqueries
   reading an outer `t.id`). Not part of the neon plan, but it moves the
   plan's IndexNLJoin target (40–60% fewer allocs).
+
+- **N-118** · raised `2026-1214-0959-neon-np39-lent-rows` · value low
+  **A point get decodes every column into a fresh row, whatever the
+  plan's mask.** `scanPlanOne`'s get path calls `tx.Get`, which decodes
+  the whole row (`decodeRow`, no mask) into a new slice. The plan's
+  `cols` mask is documented as ignored by point gets, and NP-39's row
+  lending cannot reach them. That is the inner side of every primary-key
+  nested-loop join and of every correlated subquery on a key, once per
+  outer row. `BenchmarkDLIndexNLJoin` (`... JOIN cust c ON c.id =
+  o.cust`) is ~7.9 allocations per outer row after NP-39. Each `cust` get
+  pays its row slice and the boxed `name` string (two allocations) for a
+  count that reads only `c.id`: an estimated ~2–3 of those 7.9, not yet
+  measured. Fix: add a `Txn.GetWith(table, opts, pk...)` taking `Cols`,
+  `MaskKey`, `ReuseVals` and `Scratch` as `ScanWith` does, and have the
+  get path pass the plan's mask and the join step's slot. Lent rows then
+  need the same `lent` flag at the yield as scans (`rec`). New public
+  API, so it belongs in the release notes.
 
 ## Validate
 

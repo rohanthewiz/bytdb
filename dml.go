@@ -506,12 +506,15 @@ func (e *Engine) ScanRange(table string, fromPK, toPK []any) iter.Seq2[Row, erro
 			yield(Row{}, err)
 			return
 		}
-		scanRows(t.tx, desc, fromPK, toPK, false, nil)(yield)
+		scanRows(t.tx, desc, fromPK, toPK, false, nil, nil)(yield)
 	}
 }
 
-// scanRows iterates a table's rows from any kv view.
-func scanRows(v kvView, desc *TableDesc, fromPK, toPK []any, toIncl bool, need []bool) iter.Seq2[Row, error] {
+// scanRows iterates a table's rows from any kv view. need is the column
+// mask (nil decodes every column); buf, when non-nil, is the slice every
+// row is decoded into (ScanOptions.ReuseVals), so each yielded Row's
+// Vals is lent for the yield only. nil gives every row its own slice.
+func scanRows(v kvView, desc *TableDesc, fromPK, toPK []any, toIncl bool, need []bool, buf []any) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
 		prefix := tablePrefix(desc.ID)
 		start := string(prefix)
@@ -541,7 +544,7 @@ func scanRows(v kvView, desc *TableDesc, fromPK, toPK []any, toIncl bool, need [
 			if k >= end {
 				return
 			}
-			row, err := decodeRowCols(desc, k, val, need)
+			row, err := decodeRowInto(desc, k, val, need, buf)
 			if !yield(row, err) || err != nil {
 				return
 			}
@@ -568,7 +571,7 @@ func (e *Engine) ScanRangeRev(table string, fromPK, toPK []any, toIncl bool) ite
 			yield(Row{}, err)
 			return
 		}
-		scanRowsRev(t.tx, desc, fromPK, toPK, toIncl, nil)(yield)
+		scanRowsRev(t.tx, desc, fromPK, toPK, toIncl, nil, nil)(yield)
 	}
 }
 
@@ -577,8 +580,9 @@ func (e *Engine) ScanRangeRev(table string, fromPK, toPK []any, toIncl bool) ite
 // upper bound: the first yield lands at or past it, so keys >= end are
 // skipped, and the walk stops once it drops below the inclusive lower
 // bound. toIncl widens the upper bound to the end of toPK's prefix
-// group (every key with that prefix sorts below its PrefixEnd).
-func scanRowsRev(v kvView, desc *TableDesc, fromPK, toPK []any, toIncl bool, need []bool) iter.Seq2[Row, error] {
+// group (every key with that prefix sorts below its PrefixEnd). need
+// and buf are scanRows's.
+func scanRowsRev(v kvView, desc *TableDesc, fromPK, toPK []any, toIncl bool, need []bool, buf []any) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
 		prefix := tablePrefix(desc.ID)
 		start := string(prefix)
@@ -608,7 +612,7 @@ func scanRowsRev(v kvView, desc *TableDesc, fromPK, toPK []any, toIncl bool, nee
 			if k < start {
 				return
 			}
-			row, err := decodeRowCols(desc, k, val, need)
+			row, err := decodeRowInto(desc, k, val, need, buf)
 			if !yield(row, err) || err != nil {
 				return
 			}
@@ -1164,7 +1168,30 @@ func decodeRow(desc *TableDesc, key string, val []byte) (Row, error) {
 // tuple.DecodeInt rather than DecodeOne, whose interface result boxed
 // every ID above 255.
 func decodeRowCols(desc *TableDesc, key string, val []byte, need []bool) (Row, error) {
-	vals := make([]any, len(desc.Columns))
+	return decodeRowInto(desc, key, val, need, nil)
+}
+
+// decodeRowInto is decodeRowCols decoding into dst instead of a fresh
+// slice, when dst is non-nil and has exactly one slot per column; any
+// other dst (nil included) gets a fresh slice, as decodeRowCols does.
+// It is what a ScanOptions.ReuseVals scan decodes with (NP-39): the
+// row slice was the one allocation left per row once masking took the
+// rest (NP-38), a third of an aggregate scan's allocations.
+//
+// dst is cleared first. Every slot is written or left nil by the
+// decode below — a column absent from the value is NULL, a masked one
+// nil — so a slot must not carry the previous row's value into this
+// one. The values themselves are never reused: each decoded string,
+// byte string or boxed number is a fresh allocation exactly as before,
+// so a consumer that keeps a value read from a lent row keeps it
+// safely; only the slice is shared from row to row.
+func decodeRowInto(desc *TableDesc, key string, val []byte, need []bool, dst []any) (Row, error) {
+	vals := dst
+	if vals == nil || len(vals) != len(desc.Columns) {
+		vals = make([]any, len(desc.Columns))
+	} else {
+		clear(vals)
+	}
 	// Every caller hands over a key it found under, or built from,
 	// tablePrefix(desc.ID), so its first indexPrefixLen bytes are that
 	// prefix; the length check only stops a foreign key from panicking.

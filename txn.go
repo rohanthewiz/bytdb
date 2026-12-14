@@ -799,7 +799,7 @@ func (t *Txn) ScanRange(table string, fromPK, toPK []any) iter.Seq2[Row, error] 
 			yield(Row{}, err)
 			return
 		}
-		scanRows(t.tx, desc, fromPK, toPK, false, nil)(yield)
+		scanRows(t.tx, desc, fromPK, toPK, false, nil, nil)(yield)
 	}
 }
 
@@ -817,7 +817,7 @@ func (t *Txn) ScanIndex(table, index string, from, to []any) iter.Seq2[Row, erro
 			yield(Row{}, serr.New("no such index", "table", table, "index", index))
 			return
 		}
-		scanIndexRows(t.tx, desc, idx, from, to, false, nil)(yield)
+		scanIndexRows(t.tx, desc, idx, from, to, false, nil, nil)(yield)
 	}
 }
 
@@ -831,7 +831,7 @@ func (t *Txn) ScanRangeRev(table string, fromPK, toPK []any, toIncl bool) iter.S
 			yield(Row{}, err)
 			return
 		}
-		scanRowsRev(t.tx, desc, fromPK, toPK, toIncl, nil)(yield)
+		scanRowsRev(t.tx, desc, fromPK, toPK, toIncl, nil, nil)(yield)
 	}
 }
 
@@ -866,6 +866,55 @@ type ScanOptions struct {
 	// set it when nothing downstream reads a key column Cols leaves out.
 	// Ignored when Cols is nil.
 	MaskKey bool
+	// ReuseVals lends each row instead of handing it over: the scan
+	// decodes every row into one slice, so a yielded Row's Vals is valid
+	// only until the loop body for that row returns. The next row
+	// overwrites it. It is for consumers that read each row and move on
+	// — an aggregate, a filter that keeps few rows, a stream to the
+	// wire — which otherwise pay one slice allocation per row, a third
+	// of an aggregate scan's allocations once Cols and MaskKey have
+	// taken the rest (NP-39).
+	//
+	// Only the slice is reused. The values in it are fresh per row, as
+	// without ReuseVals, so a value read out of a lent row (a string, a
+	// []byte, a boxed number) may be kept. To keep the row itself, copy
+	// Vals (slices.Clone) before the loop body returns; never keep Vals,
+	// a sub-slice of it, or a Row holding it.
+	//
+	//	for row, err := range tx.ScanWith("t", bytdb.ScanOptions{ReuseVals: true}) {
+	//		total += row.Vals[1].(int64)            // reading: fine
+	//		keep = append(keep, row.Vals[2])        // a value: fine
+	//		rows = append(rows, row.Vals)           // WRONG: overwritten next row
+	//		rows = append(rows, slices.Clone(row.Vals)) // a copy: fine
+	//	}
+	ReuseVals bool
+	// Scratch, with ReuseVals, carries the reused slice from one scan to
+	// the next. A scan decodes into *Scratch when its length is the
+	// table's column count; otherwise it allocates the slice and stores
+	// it in *Scratch for the next scan. A caller that runs many short
+	// scans of one table — the inner side of a nested-loop join, one
+	// probe per IN-list key — then allocates once for all of them
+	// instead of once per scan. nil gives each scan its own slice.
+	//
+	// The slice belongs to whichever scan is running: two scans sharing
+	// a Scratch must not be iterated at the same time (one nested in the
+	// other's loop body), or each overwrites the other's row. Ignored
+	// without ReuseVals.
+	Scratch *[]any
+}
+
+// scanScratch returns the slice a ReuseVals scan of an n-column table
+// decodes into: *slot when it fits, else a new slice, which is stored
+// in slot (if any) so the caller's next scan finds it there.
+func scanScratch(slot *[]any, n int) []any {
+	if slot != nil && len(*slot) == n {
+		return *slot
+	}
+	buf := make([]any, n)
+	if slot != nil {
+		*slot = buf
+	}
+	return buf
 }
 
 // ScanWith is the general form of the Txn scans: Scan, ScanRange,
@@ -890,11 +939,18 @@ func (t *Txn) ScanWith(table string, o ScanOptions) iter.Seq2[Row, error] {
 			// decoded, so mark it needed here.
 			need = withKeyCols(desc, need)
 		}
+		// The reused slice is taken here, inside the iterator, so a
+		// ScanWith sequence ranged over twice (or by two goroutines,
+		// without a Scratch) gives each iteration its own.
+		var buf []any
+		if o.ReuseVals {
+			buf = scanScratch(o.Scratch, len(desc.Columns))
+		}
 		if o.Index == "" {
 			if o.Reverse {
-				scanRowsRev(t.tx, desc, o.From, o.To, o.ToIncl, need)(yield)
+				scanRowsRev(t.tx, desc, o.From, o.To, o.ToIncl, need, buf)(yield)
 			} else {
-				scanRows(t.tx, desc, o.From, o.To, o.ToIncl, need)(yield)
+				scanRows(t.tx, desc, o.From, o.To, o.ToIncl, need, buf)(yield)
 			}
 			return
 		}
@@ -904,9 +960,9 @@ func (t *Txn) ScanWith(table string, o ScanOptions) iter.Seq2[Row, error] {
 			return
 		}
 		if o.Reverse {
-			scanIndexRowsRev(t.tx, desc, idx, o.From, o.To, o.ToIncl, need)(yield)
+			scanIndexRowsRev(t.tx, desc, idx, o.From, o.To, o.ToIncl, need, buf)(yield)
 		} else {
-			scanIndexRows(t.tx, desc, idx, o.From, o.To, o.ToIncl, need)(yield)
+			scanIndexRows(t.tx, desc, idx, o.From, o.To, o.ToIncl, need, buf)(yield)
 		}
 	}
 }
@@ -942,6 +998,6 @@ func (t *Txn) ScanIndexRev(table, index string, from, to []any, toIncl bool) ite
 			yield(Row{}, serr.New("no such index", "table", table, "index", index))
 			return
 		}
-		scanIndexRowsRev(t.tx, desc, idx, from, to, toIncl, nil)(yield)
+		scanIndexRowsRev(t.tx, desc, idx, from, to, toIncl, nil, nil)(yield)
 	}
 }

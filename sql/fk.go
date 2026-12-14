@@ -340,7 +340,15 @@ func (d *DB) fkRowExists(tx *bytdb.Txn, table string, cols []string, vals []any)
 		return false, err
 	}
 	found := false
-	err = scanPlan(d.ctx, tx, table, pl, d.tableEnv(tx, table, desc), func(bytdb.Row) bool {
+	// The row is never looked at, only whether one matched, so it is
+	// lent (NP-39): a probe of an unindexed column scans with a residual
+	// filter, and the rows it rejects then share one slice.
+	var scratch []any
+	var slot *[]any
+	if lendRows {
+		slot = &scratch
+	}
+	err = scanPlan(d.ctx, tx, table, pl, d.tableEnv(tx, table, desc), slot, func(bytdb.Row) bool {
 		found = true
 		return false
 	})

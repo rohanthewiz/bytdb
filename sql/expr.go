@@ -770,7 +770,7 @@ func runSubColumn(env *exEnv, sel *Select) ([]any, error) {
 	// probes it, so it is charged like any row set (see rowbudget.go).
 	budget := env.d.budget()
 	if !empty {
-		err = runJoin(env.tx, fp, sub, func(rowVals []any) bool {
+		err = runJoinLent(env.tx, fp, sub, func(rowVals []any) bool {
 			rowEnv := *sub
 			rowEnv.row = rowVals
 			var v any
@@ -2323,7 +2323,7 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 		sub := &exEnv{d: env.d, tx: env.tx, sc: fp.sc, outer: env}
 		var addErr error
 		if !empty {
-			err = runJoin(env.tx, fp, sub, func(vals []any) bool {
+			err = runJoinLent(env.tx, fp, sub, func(vals []any) bool {
 				sub.row = vals
 				addErr = acc.add(sub, vals)
 				return addErr == nil
@@ -2352,7 +2352,7 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 		var evalErr error
 		budget := env.d.budget()
 		if !empty {
-			err = runJoin(env.tx, fp, sub, func(rowVals []any) bool {
+			err = runJoinLent(env.tx, fp, sub, func(rowVals []any) bool {
 				rowEnv := *sub
 				rowEnv.row = rowVals
 				var v any
@@ -2408,7 +2408,7 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 	count := int64(0)
 	var evalErr error
 	if !empty {
-		err = runJoin(env.tx, fp, sub, func(vals []any) bool {
+		err = runJoinLent(env.tx, fp, sub, func(vals []any) bool {
 			if skip > 0 {
 				skip--
 				return true
@@ -2501,7 +2501,7 @@ func runArraySub(env *exEnv, sel *Select, typ bytdb.ColType) (any, error) {
 	// probes it, so it is charged like any row set (see rowbudget.go).
 	budget := env.d.budget()
 	if !empty {
-		err = runJoin(env.tx, fp, sub, func(rowVals []any) bool {
+		err = runJoinLent(env.tx, fp, sub, func(rowVals []any) bool {
 			rowEnv := *sub
 			rowEnv.row = rowVals
 			var v any
@@ -2569,7 +2569,7 @@ func runExistsSub(env *exEnv, sel *Select) (any, error) {
 	found := false
 	if !empty {
 		sub := &exEnv{d: env.d, tx: env.tx, sc: fp.sc, outer: env}
-		err = runJoin(env.tx, fp, sub, func([]any) bool {
+		err = runJoinLent(env.tx, fp, sub, func([]any) bool {
 			found = true
 			return false
 		})

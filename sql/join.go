@@ -602,9 +602,36 @@ func hashJoinKey(vals []any, ord func(hashEqKey) int, keys []hashEqKey) (string,
 // each combined row on which every ON and the WHERE are definitely
 // true. env is the evaluation environment for expression conditions
 // (its row is set per combined row). yield returning false stops the
-// whole join.
+// whole join. Each yielded row is the consumer's to keep.
 func runJoin(tx *bytdb.Txn, fp *fromPlan, env *exEnv, yield func([]any) bool) error {
-	j := &joinRun{tx: tx, fp: fp, env: env, yield: yield}
+	return runJoinWith(tx, fp, env, false, yield)
+}
+
+// runJoinLent is runJoin for a consumer that only reads each combined
+// row while yield runs and keeps nothing of it but values read out of
+// it: an aggregate feeding its accumulators, a subquery taking one
+// column's value, a window copying the row it keeps (NP-39). Rows are
+// then lent rather than handed over — a stored table's row may be the
+// scan's reused slice, a virtual table's its shared materialized row —
+// so none is copied for the consumer's sake. A consumer that keeps a
+// row, a sub-slice of one, or appends to one must use runJoin.
+//
+//	runJoin:      decode ─► [scratch] ─► WHERE ─► clone ─► yield (kept)
+//	runJoinLent:  decode ─► [scratch] ─► WHERE ─────────► yield (read, dropped)
+func runJoinLent(tx *bytdb.Txn, fp *fromPlan, env *exEnv, yield func([]any) bool) error {
+	return runJoinWith(tx, fp, env, true, yield)
+}
+
+// lendRows switches row lending on (NP-39): scans decode into reused
+// scratch slices and runJoinLent yields rows uncopied. Tests turn it
+// off to check a query's answer does not depend on it; off, no caller
+// passes scanPlan a scratch slot, so every scan hands over fresh rows,
+// and every row is handled as it was before lending.
+var lendRows = true
+
+// runJoinWith is runJoin and runJoinLent; lend says which.
+func runJoinWith(tx *bytdb.Txn, fp *fromPlan, env *exEnv, lend bool, yield func([]any) bool) error {
+	j := &joinRun{tx: tx, fp: fp, env: env, yield: yield, lend: lend && lendRows}
 	// Functions in FROM after the first step produce their rows now,
 	// once for this run: the nested loop reads a later step once per
 	// outer row, so its rows are held. Their arguments read only
@@ -628,12 +655,13 @@ func runJoin(tx *bytdb.Txn, fp *fromPlan, env *exEnv, yield func([]any) bool) er
 		j.fnRows[k] = rows
 	}
 	// A lone virtual table's rows reach the WHERE uncopied (see
-	// stepNext), so the ones that pass are copied on their way out.
+	// stepNext), so the ones that pass are copied on their way out —
+	// for a consumer that keeps them; see rec's lent.
 	j.borrowed = len(fp.steps) == 1 && fp.steps[0].st.rows != nil
 	if env != nil && env.d != nil {
 		j.ctx = env.d.ctx // the statement's cancellation scope, polled by each step's scan
 	}
-	j.rec(0, nil)
+	j.rec(0, nil, false)
 	return j.err
 }
 
@@ -660,7 +688,25 @@ type joinRun struct {
 	// view. Those rows are shared (a memoized catalog table's rows are
 	// shared by every session; see catmemo.go), so rec copies a row
 	// before yielding it to a consumer that may keep or change it.
+	// That copy now follows the row's own lent flag (rec), which
+	// covers these rows and lent scan rows alike; borrowed still tells
+	// virtualRows that the lone step's rows go to the WHERE unfiltered.
 	borrowed bool
+
+	// lend marks a consumer that only reads each yielded row while its
+	// yield runs (runJoinLent): rec then yields lent rows as they are,
+	// rather than copying them for a consumer that might keep them.
+	lend bool
+
+	// scratch holds, per step, the row slice that step's scans decode
+	// into (scanPlan's scratch, NP-39), so a nested loop's inner step
+	// reuses one slice across every outer row's scan. It is per run,
+	// like hashes and vrows: a run's steps scan one at a time and each
+	// step's scans one after another, while a fromPlan can outlive the
+	// run (a correlated subquery's prepared FROM is re-run per outer
+	// row), so its steps are no place for state a scan writes. nil
+	// until a step first scans.
+	scratch [][]any
 
 	// hashes are the hash-join steps' build tables, keyed by
 	// hashJoinKey, built lazily the first time each step runs.
@@ -685,7 +731,30 @@ func (j *joinRun) stepRows(k int) [][]any {
 	return j.fp.steps[k].st.rows
 }
 
-func (j *joinRun) rec(k int, partial []any) {
+// scratchFor is step k's scan scratch slot (see joinRun.scratch).
+func (j *joinRun) scratchFor(k int) *[]any {
+	if j.scratch == nil {
+		j.scratch = make([][]any, len(j.fp.steps))
+	}
+	return &j.scratch[k]
+}
+
+// rec extends partial, the combined row of steps 0..k-1, with step k's
+// candidates, and at the last step applies the WHERE and yields.
+//
+// lent records whether partial is a slice this run does not own: a
+// stored table's row in its scan's reused scratch, or a virtual table's
+// shared materialized row. Only a row that passed through stepNext
+// uncopied can be lent — a combination built from a non-empty partial
+// is a fresh slice — so the flag is decided where the combined row is
+// made and carried down with it:
+//
+//	step 0 row ─passthrough─► partial (lent) ─► step 1 ─fresh copy─► partial (not lent)
+//
+// At the leaf a lent row is copied before it reaches a consumer that
+// keeps rows (runJoin), and yielded as is to one that only reads them
+// (runJoinLent).
+func (j *joinRun) rec(k int, partial []any, lent bool) {
 	if k == len(j.fp.steps) {
 		t, err := evalPreds(j.fp.where, j.fp.b, j.env, partial)
 		if err != nil {
@@ -694,7 +763,7 @@ func (j *joinRun) rec(k int, partial []any) {
 		}
 		if t == triTrue {
 			row := partial
-			if j.borrowed {
+			if lent && !j.lend {
 				row = slices.Clone(partial)
 			}
 			if !j.yield(row) {
@@ -721,20 +790,24 @@ func (j *joinRun) rec(k int, partial []any) {
 
 	matched := false
 	if !skip {
-		next := func(rowVals []any) bool {
-			return j.stepNext(k, partial, rowVals, &matched)
+		// next offers one candidate row of this step; lent says whether
+		// the row is shared or reused (a virtual table's, a scan's) rather
+		// than fresh (a function's rows are made per call: see stream).
+		next := func(rowVals []any, lent bool) bool {
+			return j.stepNext(k, partial, rowVals, lent, &matched)
 		}
+		fresh := func(rowVals []any) bool { return next(rowVals, false) }
 		if step.st.fn != nil && k == 0 {
 			// A function in the first step, streamed (see runJoin). Its
 			// rows skip the static-conjunct prefilter virtualRows applies,
 			// which only saves work: the WHERE re-checks every conjunct.
-			if err := step.st.fn.stream(j.env, next); err != nil && j.err == nil {
+			if err := step.st.fn.stream(j.env, fresh); err != nil && j.err == nil {
 				j.err = err
 			}
 		} else if step.st.fn != nil && step.st.fn.lateral {
 			// A lateral function (N-083): run again for every combined
 			// row of the steps before it, its arguments reading that row.
-			if err := step.st.fn.streamAt(j.env, j.fp.sc.prefix(k), partial, next); err != nil && j.err == nil {
+			if err := step.st.fn.streamAt(j.env, j.fp.sc.prefix(k), partial, fresh); err != nil && j.err == nil {
 				j.err = err
 			}
 		} else if step.st.rows != nil {
@@ -745,7 +818,7 @@ func (j *joinRun) rec(k int, partial []any) {
 				return
 			}
 			for _, rv := range rows {
-				if !next(rv) {
+				if !next(rv, true) {
 					break
 				}
 			}
@@ -758,10 +831,37 @@ func (j *joinRun) rec(k int, partial []any) {
 					return
 				}
 			}
+			// The step's rows are lent (NP-39): decoded into the step's
+			// scratch slice, which stepNext either copies into a fresh
+			// combined row or passes through flagged lent, so a row the
+			// WHERE rejects costs no slice and an inner step reuses one
+			// across all of its scans. A point get has nothing to reuse —
+			// it returns a fresh row of its own, which is not lent, and
+			// copying it at the yield would only add an allocation — so a
+			// get plan is not given the slot, and a run whose steps are
+			// all gets (a correlated scalar subquery on a primary key, per
+			// outer row) allocates none. A plan is a get for all of its
+			// probes or for none (rebind keeps get), so the check holds
+			// for an IN-list too.
+			//
+			// Nor is a scan whose every row goes, as is, to a consumer
+			// that keeps rows: a step with nothing before it (its row
+			// passes through) and nothing after it, no ON, and no WHERE
+			// that could drop a row on the way. There every lent row
+			// would be copied at the yield — the same allocation, plus a
+			// clear and a copy per row (2-3% of a 100k-row wire scan) —
+			// so the scan hands its rows over, as it did before lending.
+			keepsAll := !j.lend && len(partial) == 0 && k == len(j.fp.steps)-1 &&
+				j.fp.where == nil && step.it.On == nil && pl.filter == nil
+			var slot *[]any
+			if pl.get == nil && lendRows && !keepsAll {
+				slot = j.scratchFor(k)
+			}
+			lent := slot != nil
 			// The pushed conjuncts are all plain Preds, so no
 			// environment is needed for this scan's residual filter.
-			err := scanPlan(j.ctx, j.tx, step.it.Table, pl, nil, func(r bytdb.Row) bool {
-				return next(r.Vals)
+			err := scanPlan(j.ctx, j.tx, step.it.Table, pl, nil, slot, func(r bytdb.Row) bool {
+				return next(r.Vals, lent)
 			})
 			if err != nil && j.err == nil {
 				j.err = err
@@ -774,7 +874,7 @@ func (j *joinRun) rec(k int, partial []any) {
 	if step.it.Join == JoinLeft && !matched {
 		vals := make([]any, len(partial)+len(step.st.desc.Columns))
 		copy(vals, partial)
-		j.rec(k+1, vals)
+		j.rec(k+1, vals, false)
 	}
 }
 
@@ -909,8 +1009,11 @@ func (step *joinStep) rowPlan(partial []any) (*plan, error) {
 
 // stepNext extends the outer row with one candidate inner row,
 // applies the step's ON, and recurses to the next step. Returns false
-// to stop the current step's row source.
-func (j *joinRun) stepNext(k int, partial, rowVals []any, matched *bool) bool {
+// to stop the current step's row source. rowLent says rowVals is not
+// the run's to keep (a scan's reused slice, a virtual table's shared
+// row); it carries over to the combined row when rowVals passes through
+// as is, and is dropped when the combined row is a fresh copy.
+func (j *joinRun) stepNext(k int, partial, rowVals []any, rowLent bool, matched *bool) bool {
 	if err := pollCancel(j.ctx, &j.polls); err != nil {
 		if j.err == nil {
 			j.err = err
@@ -919,13 +1022,18 @@ func (j *joinRun) stepNext(k int, partial, rowVals []any, matched *bool) bool {
 	}
 	step := &j.fp.steps[k]
 	var vals []any
+	lent := false
 	if len(partial) == 0 && (step.st.rows == nil || k == 0) {
 		// The first table's row IS the combined row, so it passes
 		// through instead of being copied.
 		//
-		// A stored table's row was decoded freshly for this call and
-		// nothing else holds it: about 10% of a one-table scan
-		// (deep-look D-44).
+		// A stored table's row used to be decoded freshly for this call,
+		// with nothing else holding it: copying it was about 10% of a
+		// one-table scan (deep-look D-44). Its scan now lends it — the
+		// step's reused scratch slice (NP-39) — so it is read-only here
+		// in the same way as a virtual table's row below, and rec copies
+		// it at the yield for a consumer that keeps rows. The copy moved
+		// from every decoded row to every row the WHERE keeps.
 		//
 		// A virtual table's row (k == 0 only) is a shared
 		// materialization, so it may only be read. Nothing below
@@ -940,7 +1048,7 @@ func (j *joinRun) stepNext(k int, partial, rowVals []any, matched *bool) bool {
 		// The k == 0 bound keeps a virtual table behind a zero-width
 		// first table (len(partial) is 0 there too) on the copying
 		// path, since borrowed covers single-step plans only.
-		vals = rowVals
+		vals, lent = rowVals, rowLent
 	} else {
 		vals = make([]any, len(partial)+len(rowVals))
 		copy(vals, partial)
@@ -957,7 +1065,7 @@ func (j *joinRun) stepNext(k int, partial, rowVals []any, matched *bool) bool {
 		}
 	}
 	*matched = true
-	j.rec(k+1, vals)
+	j.rec(k+1, vals, lent)
 	return !j.stop && j.err == nil
 }
 
@@ -974,8 +1082,16 @@ func (j *joinRun) hashStep(k int, partial []any) {
 	ht := j.hashes[k]
 	if ht == nil {
 		ht = map[string][][]any{}
-		add := func(rowVals []any) {
+		// add files one inner row under its key. A lent row (the build
+		// scan's reused slice) is copied as it goes in, and only then:
+		// a row with a NULL key never joins and is never held, so it
+		// costs no copy. A virtual table's rows are held as they are —
+		// shared and read-only, like everything else that reads them.
+		add := func(rowVals []any, lent bool) {
 			if key, ok := hashJoinKey(rowVals, func(h hashEqKey) int { return h.innerOrd }, step.hashEq); ok {
+				if lent {
+					rowVals = slices.Clone(rowVals)
+				}
 				ht[key] = append(ht[key], rowVals)
 			}
 		}
@@ -985,7 +1101,7 @@ func (j *joinRun) hashStep(k int, partial []any) {
 				return
 			}
 			for _, rv := range rows {
-				add(rv)
+				add(rv, false)
 			}
 		} else {
 			pl, err := planScan(step.st.desc, step.st.name, combineStatic(step.static), step.probes...)
@@ -1006,9 +1122,17 @@ func (j *joinRun) hashStep(k int, partial []any) {
 			var capErr error
 			n := 0
 			// Static conjuncts are plain Preds (conjuncts() only yields
-			// those), so the residual filter needs no environment.
-			err = scanPlan(j.ctx, j.tx, step.it.Table, pl, nil, func(r bytdb.Row) bool {
-				add(r.Vals)
+			// those), so the residual filter needs no environment. The
+			// rows are lent (NP-39) and add copies the ones it holds, so
+			// the rows the statics reject cost no slice. The build scan
+			// runs once per run, so its slot is a local, not a step's.
+			var scratch []any
+			var slot *[]any
+			if lendRows {
+				slot = &scratch
+			}
+			err = scanPlan(j.ctx, j.tx, step.it.Table, pl, nil, slot, func(r bytdb.Row) bool {
+				add(r.Vals, slot != nil)
 				n++
 				capErr = budget.check(n)
 				return capErr == nil
@@ -1026,8 +1150,9 @@ func (j *joinRun) hashStep(k int, partial []any) {
 
 	matched := false
 	if key, ok := hashJoinKey(partial, func(h hashEqKey) int { return h.srcOrd }, step.hashEq); ok {
+		// Bucket rows are shared by every probe, so they are lent.
 		for _, rowVals := range ht[key] {
-			if !j.stepNext(k, partial, rowVals, &matched) {
+			if !j.stepNext(k, partial, rowVals, true, &matched) {
 				break
 			}
 		}
@@ -1038,7 +1163,7 @@ func (j *joinRun) hashStep(k int, partial []any) {
 	if step.it.Join == JoinLeft && !matched {
 		vals := make([]any, len(partial)+len(step.st.desc.Columns))
 		copy(vals, partial)
-		j.rec(k+1, vals)
+		j.rec(k+1, vals, false)
 	}
 }
 

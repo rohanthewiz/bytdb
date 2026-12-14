@@ -539,3 +539,66 @@ comparable. `FuzzTupleOrder` (60 s, 21.8M execs) and `FuzzTupleRoundTrip`
 - **`DLIndexNLJoin`** fell 18% in allocations from NP-38 alone. NP-37
   doesn't touch it (it probes `cust`'s primary key), so the plan's NP-37
   evidence for it was wrong.
+
+**NP-39** (measured 2026-12-14 against `aa91c35`; same method as NP-38:
+`git archive` base tree, prebuilt binaries, base/head alternating in two
+rounds of `-count=3`). The first run exposed two regressions, both fixed
+before the numbers below (see the last bullets). The PG17 difftest (51
+corpus files), the `/verify` wire check and `-race` ran clean on the
+final code.
+
+| Benchmark | Time | Allocs/op | B/op |
+|---|---:|---:|---:|
+| sql `DLCountSum100k` | 10.68 → 8.55 ms (−19.9%) | 200.1k → 100.1k (−50.0%) | 8.40 MiB → 789 KiB (−90.8%) |
+| sql `DLGroupBy100k` | 19.84 → 17.86 ms (−10.0%) | 647.7k → 547.7k (−15.4%) | 19.5 → 11.8 MiB (−39.2%) |
+| sql `DLStringAgg100k` | 32.88 → 30.19 ms (−8.2%) | 1,037.4k → 937.4k (−9.6%) | 40.2 → 32.6 MiB (−19.0%) |
+| sql `DLTopNUnindexed` | 10.80 → 9.25 ms (−14.4%) | 299.8k → 199.8k (−33.4%) | 9.16 → 1.53 MiB (−83.3%) |
+| sql `DLHashJoin` | 25.67 → 23.37 ms (−9.0%) | 767.4k → 667.4k (−13.0%) | 29.6 → 21.9 MiB (−25.8%) |
+| sql `DLIndexNLJoin` | 50.52 → 48.91 ms (−3.2%) | 894.8k → 794.8k (−11.2%) | 32.0 → 24.4 MiB (−23.8%) |
+| sql `DLInSubquery` | 16.59 → 14.47 ms (−12.8%) | 501.1k → 400.6k (−20.1%) | 11.6 → 3.95 MiB (−66.0%) |
+| sql point selects, IN-lists, catalog | ~ | same | same |
+| root (all) | ~ | same | same |
+| pgwire `DLWireScan100k*` | ~ (Text +1.6%, two outlier samples) | same | same |
+| pgwire `DLWirePointRead` / `…Unix` | ~ | same | same |
+
+The sql suite came out at −5.8% geomean time, −12.4% allocations and
+−37.3% bytes.
+
+- **The plan's expectation holds exactly.** `DLCountSum100k` lost the
+  per-row `[]any` (100k), so with NP-38 it went 299.9k → 100.1k
+  allocations (−66.6%; the plan said ~67%). Its bytes fell 91%: the row
+  slices were nearly all of them. Each aggregate, join, top-N and IN
+  subquery above lost one slice per scanned row of its driving table.
+- **API, as built:** `ScanOptions.ReuseVals` (rows are lent: `Vals` is
+  valid only for the loop body; the values in it are fresh per row and
+  may be kept) plus `ScanOptions.Scratch *[]any`, a slot that carries the
+  reused slice from one scan to the next, so a nested loop's inner step
+  or an IN-list's probes allocate it once. Internally `decodeRowInto`
+  decodes into a cleared slice. **The next release notes must list
+  `ReuseVals` and `Scratch`.**
+- **SQL:** each join row carries a `lent` flag through `rec`/`stepNext`.
+  A row is lent when it is a scan's scratch slice or a virtual table's
+  shared row that passed through uncopied. At the yield, `runJoin`
+  copies a lent row (its consumer keeps rows) and `runJoinLent` doesn't.
+  `runJoinLent` serves aggregates, all six subquery shapes and the window
+  base copy. `execSelect` lends rows when it collects through top-N
+  (`topN.offer` copies only rows that enter the heap, and later winners
+  reuse the slice of the row they displace) or a set-returning select
+  list (which copies every row). The hash build copies only the rows it
+  holds. The FK existence probe lends.
+- **Point gets are not lent.** `tx.Get` returns a fresh row, and copying
+  it at the yield would add an allocation. A get plan therefore gets no
+  scratch slot. A plan is a get for every IN-list probe or for none.
+- **Regression 1 (fixed):** `execSelect` kept the top-N scratch row in a
+  closure-captured variable, which the closure also assigned. Go
+  heap-allocates such a variable on its own, so every SELECT paid +1
+  allocation (24 B): point selects, IN-lists, catalog queries, wire point
+  reads. The scratch now lives on the `topN`.
+- **Regression 2 (fixed):** `SELECT * FROM t` (the wire scans) keeps every
+  row. There lending saves nothing and costs a clear and a copy per row
+  (+2.7% on `DLWireScan100kText`). A scan step whose rows pass straight
+  to a keeping consumer, with no ON and no WHERE, now hands its rows over
+  as before (`keepsAll` in `rec`).
+- **What is left per row in the joins:** `DLIndexNLJoin`'s inner side is a
+  point get on `cust` per outer row. `Txn.Get` decodes every column into
+  a fresh slice and ignores the plan's mask (N-118).

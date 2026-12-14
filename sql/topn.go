@@ -39,6 +39,14 @@ type topN struct {
 	n    int64
 	h    topHeap
 	next int64
+
+	// ext is the caller's scratch for building a lent row to offer: the
+	// joined row extended by the select list's expressions (execSelect,
+	// NP-39). It lives here rather than in the caller's closure because
+	// a variable a closure captures and assigns gets a heap allocation
+	// of its own — one every SELECT paid, top-N or not — while a top-N
+	// is the only collector that is ever offered a lent row.
+	ext []any
 }
 
 // topHeap is a max-heap: the root is the worst row kept.
@@ -79,18 +87,44 @@ func (h *topHeap) Pop() any {
 	return last
 }
 
-// add offers one row.
-func (t *topN) add(row []any) {
+// add offers one row, which the collector then owns: it is held as is
+// if kept, and its slice may later be overwritten (see put).
+func (t *topN) add(row []any) { t.put(row, false) }
+
+// offer is add for a row the caller only lends (NP-39): a scan's reused
+// slice, or a scratch row built over one. It is copied only if it is
+// kept. Most rows of a large input are not — each must beat the worst
+// of the best n seen so far, and after the first n rows of a random
+// order only about n·ln(N/n) of N ever do — so the rows that lose cost
+// no slice at all.
+func (t *topN) offer(row []any) { t.put(row, true) }
+
+// put is add and offer: lent says whether row must be copied to be
+// kept.
+//
+// The row a newcomer displaces is dropped for good, and every held row
+// is the collector's own (added, or copied when offered), so its slice
+// is recycled for the newcomer's copy when it has room: past the first
+// n rows a lent input then costs no allocation even when it wins.
+func (t *topN) put(row []any, lent bool) {
 	if t.n <= 0 {
 		return
 	}
 	e := topEntry{row: row, seq: t.next}
 	t.next++
 	if int64(len(t.h.entries)) < t.n {
+		if lent {
+			e.row = slices.Clone(row)
+		}
 		heap.Push(&t.h, e)
 		return
 	}
 	if t.h.order(e, t.h.entries[0]) < 0 {
+		if lent {
+			// append into the displaced row's slice: it reallocates only
+			// when that slice is too short for this row.
+			e.row = append(t.h.entries[0].row[:0], row...)
+		}
 		t.h.entries[0] = e
 		heap.Fix(&t.h, 0)
 	}

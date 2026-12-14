@@ -259,7 +259,9 @@ func (d *DB) execSelectWindow(s *Select) (*Result, error) {
 		var base [][]any
 		budget := d.budget() // see rowbudget.go
 		var capErr error
-		if err = runJoin(tx, fp, env, func(vals []any) bool {
+		// Each kept row is a copy of the joined columns, so the joined
+		// rows themselves can be lent (NP-39) and copied once, here.
+		if err = runJoinLent(tx, fp, env, func(vals []any) bool {
 			base = append(base, append([]any(nil), vals[:sc.width]...))
 			capErr = budget.check(len(base))
 			return capErr == nil

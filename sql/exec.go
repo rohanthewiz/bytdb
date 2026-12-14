@@ -52,11 +52,22 @@ func pollCancel(ctx context.Context, n *int) error {
 // cancellation scope: it is polled at scan start — which alone bounds
 // correlated-subquery and inner-join-loop storms, since those re-enter
 // here per outer row — and every cancelEvery rows within one scan.
-func scanPlan(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *exEnv, yield func(bytdb.Row) bool) error {
+//
+// scratch chooses who owns the yielded rows (NP-39). nil hands each row
+// over: its Vals is a fresh slice the consumer may keep. Non-nil lends
+// them: rows are decoded into one slice carried in *scratch
+// (bytdb.ScanOptions.ReuseVals and Scratch), valid only until yield
+// returns, so a consumer that keeps a row must copy it. Rows the
+// residual filter or the stop checks reject then cost no slice at all,
+// and a caller scanning repeatedly — a join step per outer row, an
+// IN-list per key — reuses the one slice across its scans. A point get
+// (p.get) is not a scan and always hands its row over, which is a lent
+// row's contract too: only reading it is promised.
+func scanPlan(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *exEnv, scratch *[]any, yield func(bytdb.Row) bool) error {
 	if p.in != nil {
-		return scanProbes(ctx, tx, table, p, env, yield)
+		return scanProbes(ctx, tx, table, p, env, scratch, yield)
 	}
-	return scanPlanOne(ctx, tx, table, p, env, yield)
+	return scanPlanOne(ctx, tx, table, p, env, scratch, yield)
 }
 
 // scanProbes runs an IN-list plan once per key (inlist.go): each probe
@@ -64,7 +75,7 @@ func scanPlan(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *ex
 // probed column's scan direction, so walking them forward — or backward
 // for a reverse plan — visits rows in the order one scan of the path
 // would.
-func scanProbes(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *exEnv, yield func(bytdb.Row) bool) error {
+func scanProbes(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *exEnv, scratch *[]any, yield func(bytdb.Row) bool) error {
 	keys := p.in.keys
 	stopped := false
 	each := func(r bytdb.Row) bool {
@@ -81,7 +92,8 @@ func scanProbes(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *
 		}
 		p.in.pred.Val = k
 		p.rebind()
-		if err := scanPlanOne(ctx, tx, table, p, env, each); err != nil {
+		// The probes run one after another, so they share scratch.
+		if err := scanPlanOne(ctx, tx, table, p, env, scratch, each); err != nil {
 			return err
 		}
 		if stopped {
@@ -91,8 +103,8 @@ func scanProbes(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *
 	return nil
 }
 
-// scanPlanOne runs a plan's single access path.
-func scanPlanOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *exEnv, yield func(bytdb.Row) bool) error {
+// scanPlanOne runs a plan's single access path. scratch is scanPlan's.
+func scanPlanOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *exEnv, scratch *[]any, yield func(bytdb.Row) bool) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return serr.Wrap(err, "state", "statement canceled")
@@ -132,6 +144,9 @@ func scanPlanOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env 
 	// key columns included, so an unnamed key column is skipped too
 	// (NP-38; see colneed.go for why nothing reads it unnamed).
 	opts := bytdb.ScanOptions{Index: p.index, From: p.from, Reverse: p.reverse, Cols: p.cols, MaskKey: p.cols != nil}
+	if scratch != nil {
+		opts.ReuseVals, opts.Scratch = true, scratch
+	}
 	if p.reverse || len(p.stops) > 0 {
 		opts.To, opts.ToIncl = p.revEnd()
 	}
@@ -668,8 +683,16 @@ func (d *DB) execSelect(s *Select) (*Result, error) {
 		}
 		// project appends the evaluated expressions to one combined row
 		// and collects it; false stops the join (an error, or LIMIT
-		// reached with no sort to wait for).
-		project := func(vals []any) bool {
+		// reached with no sort to wait for). lent says vals is not this
+		// SELECT's to keep (runJoinLent below): it is then never appended
+		// to — a lent row may be a shared slice with spare capacity,
+		// which append would write into — and only top-N collects it,
+		// copying the rows it keeps (topN.offer). The extended row is
+		// built in top.ext, reused row to row.
+		project := func(vals []any, lent bool) bool {
+			if lent && len(exprs) > 0 {
+				vals = append(top.ext[:0], vals...)
+			}
 			for _, ex := range exprs {
 				v, e := evalEx(&rowEnv, ex)
 				if e != nil {
@@ -678,8 +701,15 @@ func (d *DB) execSelect(s *Select) (*Result, error) {
 				}
 				vals = append(vals, v)
 			}
+			if lent && len(exprs) > 0 {
+				top.ext = vals // keep any capacity the appends grew
+			}
 			if top != nil {
-				top.add(vals)
+				if lent {
+					top.offer(vals)
+				} else {
+					top.add(vals)
+				}
 				evalErr = budget.check(top.held())
 				return evalErr == nil
 			}
@@ -689,12 +719,23 @@ func (d *DB) execSelect(s *Select) (*Result, error) {
 			}
 			return len(keys) > 0 || s.Limit < 0 || int64(len(rows)) < satAdd(s.Offset, s.Limit)
 		}
+		// The joined rows are lent (NP-39) whenever nothing keeps them
+		// as they come: top-N copies only the rows that make its heap
+		// (for ORDER BY x LIMIT 10 over 100k rows, a few dozen), and a
+		// set-returning select list copies every row it expands. Every
+		// other row is kept as is in rows, so it is handed over (runJoin),
+		// which copies a lent scan row once the WHERE has passed it.
+		join := runJoin
+		if top != nil || srf != nil {
+			join = runJoinLent
+		}
+		lent := top != nil && srf == nil && lendRows
 		// With no ORDER BY the join order is the result order, so
 		// collection can end at OFFSET+LIMIT rows.
-		err = runJoin(tx, fp, env, func(vals []any) bool {
+		err = join(tx, fp, env, func(vals []any) bool {
 			rowEnv.row = vals[:sc.width]
 			if srf == nil {
-				return project(vals)
+				return project(vals, lent)
 			}
 			// Each step of the set functions is its own output row: a
 			// fresh copy of the joined columns, since the steps' rows are
@@ -704,7 +745,7 @@ func (d *DB) execSelect(s *Select) (*Result, error) {
 			if e := srf.run(&rowEnv, func() bool {
 				row := make([]any, sc.width, sc.width+len(exprs))
 				copy(row, vals[:sc.width])
-				more = project(row)
+				more = project(row, false)
 				return more
 			}); e != nil {
 				evalErr = e
@@ -1641,7 +1682,7 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 			if err != nil {
 				return err
 			}
-			err = scanPlan(d.ctx, tx, s.Table, pl, env, func(r bytdb.Row) bool {
+			err = scanPlan(d.ctx, tx, s.Table, pl, env, nil, func(r bytdb.Row) bool {
 				rows = append(rows, r.Vals)
 				capErr = charge(len(rows))
 				return capErr == nil
@@ -1936,7 +1977,7 @@ func (d *DB) tableEnv(tx *bytdb.Txn, table string, desc *bytdb.TableDesc) *exEnv
 func collectPKs(ctx context.Context, tx *bytdb.Txn, table string, desc *bytdb.TableDesc, pl *plan, env *exEnv, budget rowBudget, keep func([]any)) ([][]any, error) {
 	var pks [][]any
 	var capErr error
-	err := scanPlan(ctx, tx, table, pl, env, func(r bytdb.Row) bool {
+	err := scanPlan(ctx, tx, table, pl, env, nil, func(r bytdb.Row) bool {
 		pk := make([]any, len(desc.PKCols))
 		for i, ord := range desc.PKCols {
 			pk[i] = r.Vals[ord]
