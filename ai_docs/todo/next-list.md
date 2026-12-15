@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-132
+**Next ID:** N-140
 
 ## Open
 
@@ -234,6 +234,12 @@ and N-049 are closed.
   Declined: stack `[4]any` arguments (they escape through the function
   value). A bytdbd wire check of base against head (139 checks, both
   protocols) is equal. Raised N-129, N-130, N-131. Next is NP-46.
+  *NP-45's PG17 gates ran 2026-12-15 (N-130, closed;
+  `2026-1215-1407-n130-np45-pg17-checks`)*: the whole corpus passes
+  against PG17 (one older difference pinned `@todo N-132`), and a
+  three-way wire check of head, base `08ce005` and PG17 found head equal
+  to base on all 539 runs, so NP-45 changed no answer. Every difference
+  from PG17 predates NP-45 and is now N-132..N-139 or a note on N-124.
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
   **A subquery's name errors only surface when a row is evaluated.**
@@ -391,6 +397,18 @@ and N-049 are closed.
   functions, CASE/COALESCE and casts, as typecheck does for `TInt`
   widths, and add the lines the 9p corpus left out (it has no timestamp
   aggregate for this reason).
+  *N-130 (2026-12-15) found the same root under AT TIME ZONE.* On a
+  `timestamp` (without time zone) column or literal, `t at time zone
+  'America/New_York'` should read t as New York wall time and give an
+  instant (`2024-01-01 00:00` gives `05:00+00` in PG17). bytdb converts it
+  as if it were already an instant (`2023-12-31 19:00+00`), and so does
+  `timezone(z, t)`. `(ts at time zone z)::text` also renders `+00`, with
+  `pg_typeof` timestamptz, where Postgres gives a timestamp. The gotchas
+  document one timestamp type, so this is the documented divergence, but
+  carrying the column's kind as this item proposes would let AT TIME ZONE
+  take Postgres's direction for a `timestamp` column. The common idiom
+  `t at time zone 'UTC' at time zone 'X'` gives the right wall time with
+  the wrong type. base `08ce005` behaves the same.
 
 - **N-125** · raised `2026-1214-2127-neon-np43-window-frames` · value medium
   **Under a calendar-month RANGE offset, Postgres's frame head never
@@ -478,6 +496,152 @@ and N-049 are closed.
   pgwire Describe test, plus a corpus line if the harness gains
   parameters.
 
+- **N-132** · raised `2026-1215-1407-n130-np45-pg17-checks` · value low
+  **`->` and `->>` with an integer return NULL on a jsonb scalar, where
+  Postgres returns the scalar for 0 and -1.** Found by N-130's PG17 run
+  and pinned `@todo N-132` in `9r_expr_funcs.sql`. Postgres stores a
+  scalar as a one-element raw-scalar array, and `jsonb_array_element`
+  only checks `JB_ROOT_IS_ARRAY`. So `'"s"'::jsonb -> 0` and `-> -1` are
+  `"s"`, `->> 0` is `s`, `-> 1` is NULL, `'null'::jsonb -> 0` is jsonb
+  `null`, and a chained `'{"a":"s"}'::jsonb -> 'a' -> 0` is `"s"` too.
+  The path forms don't do this: `#> '{0}'` on a scalar is NULL, because
+  `get_jsonb_path_all` treats a raw scalar as a scalar. bytdb returns
+  NULL on both the NP-45 walk (`jsonbAccess`, `sql/jsonb_walk.go:305`)
+  and the decode path (`jsonbArith`, `sql/jsonb_ops.go:105`), and did
+  before NP-45. Fix both paths, leave `#>`/`#>>` as they are, and delete
+  the corpus `@todo` line. Also missing: `jsonb_array_element(jsonb,
+  int)` and `jsonb_array_element_text`, the functions behind the
+  operators (42883 here).
+
+- **N-133** · raised `2026-1215-1407-n130-np45-pg17-checks` · value medium
+  **`to_char` prints unsupported template patterns as literal text, and
+  doesn't recognize lowercase patterns.** `to_char(ts, 'yyyy-mm-dd
+  hh24:mi:ss')` returns the template unchanged, where Postgres reads
+  lowercase patterns. `toCharPatterns` (`sql/funcs.go:2205`) knows
+  MONTH/Month/month, HH24, HH12, YYYY, DAY/Day/day, MON/Mon/mon, DDD,
+  DY/Dy/dy, YY, MM, DD, HH, MI, SS, MS, US, AM/PM/am/pm, Q and D.
+  Everything else passes through as text or is misread:
+  - `FM` (`FMMonth` gives `F03onth`), `TH`/`th`;
+  - `IYYY`/`IYY`/`IY`/`I`, `IW`, `ID`, `WW`, `W`, `J`, `CC`;
+  - `Y,YYY`, `YYY`, `Y`, `RM`/`rm`;
+  - `SSSS`/`SSSSS` (`0707S`), `FF1`..`FF6`;
+  - `A.M.`/`a.m.`/`P.M.`/`p.m.` (only some are read);
+  - lowercase `hh`/`mi`/`ss`/`yyyy`/`mm`/`dd`;
+  - `TZ`/`tz`/`OF`.
+
+  Interval `to_char` has the same gaps (`FMDD`). Found by N-130's wire
+  check: 13 of 22 templates differ, and base `08ce005` gives the same
+  output. Postgres's own table is `DCH_keywords` in `formatting.c`. Port
+  it with its longest-match order and the FM/TH modifiers, and keep
+  `TestNP45ToCharMatchesOld` for the patterns that exist today.
+
+- **N-134** · raised `2026-1215-1407-n130-np45-pg17-checks` · value medium
+  **Regex character classes are ASCII-only, and case-insensitive
+  matching folds by Go's rules, not the database locale's.** Patterns
+  run on RE2. `docs/gotchas.md` documents that for backreferences and
+  lookaround, but three more differences aren't written down:
+  1. **ASCII-only classes.** `\w`, `\d`, `\s` and the POSIX classes
+     (`[[:alpha:]]`, `[[:upper:]]`, ...) match ASCII only in RE2, where
+     Postgres under `en_US.utf8` matches by locale.
+     `regexp_match('héllo wörld', '(\w+) (\w+)')` is `{llo,w}` here and
+     `{héllo,wörld}` in PG17, and `'ωΩ' ~ '[[:upper:]]'` is false here.
+     That is a silent wrong answer on non-ASCII text. Rewriting the
+     classes when the pattern is translated fixes most of it
+     (`buildRegexp`, `sql/expr.go:1004`): `\w` to `[\p{L}\p{N}_]`,
+     `[[:upper:]]` to `\p{Lu}`, and so on.
+  2. **ARE-only escapes.** `\m`, `\M`, `\y` and `\Y` fail with 2201B.
+  3. **Case folding.** `~*`, ILIKE and citext fold by Go's Unicode
+     orbits: ſ (U+017F) matches s, the Kelvin sign matches k and ς
+     matches σ, while İ (U+0130) does not match i. Postgres lowercases
+     both sides with the locale's `lower()` for ILIKE (İ becomes i; ſ and
+     ς stay), and for `~*` it takes case variants of the pattern only (so
+     the Kelvin sign does not match k). This depends on the database's
+     collation provider, so (3) wants a gotchas line rather than a fix.
+
+  Found by N-130's 30,251-pair LIKE/ILIKE cross and 4,225-pair regex
+  cross. Every differing pair involves one of these characters or
+  classes, and base `08ce005` answers the same.
+
+- **N-135** · raised `2026-1215-1407-n130-np45-pg17-checks` · value medium
+  **AT TIME ZONE ignores Postgres's time zone abbreviations and POSIX
+  zone strings, and timestamp text in a DST gap or overlap resolves to a
+  different instant.**
+  - **Abbreviations:** Postgres looks a zone name up in its abbreviation
+    table first and in tzdata second (`timestamptz_zone`), so `'CET'` is
+    a fixed +01 there. bytdb loads tzdata's `CET` with its DST, so
+    summer values come out an hour later, silently. `'PST'` and `'MSK'`
+    are refused here (XX000 `time zone "PST" not recognized`).
+  - **POSIX strings:** `'UTC+3'` and `'<+0330>-03:30'` are refused too.
+  - **DST overlap and gap on input:**
+    - `'2024-11-03 01:30 America/New_York'::timestamptz` (the repeated
+      hour) is `05:30+00` here and `06:30+00` in PG17, which takes
+      standard time.
+    - `'2024-03-10 02:30 America/New_York'` (the skipped hour) is
+      `06:30+00` here and `07:30+00` in PG17, which uses the offset
+      before the transition.
+
+  Code: `zoneLocation`/`loadZone` (`sql/funcs.go:1819`) and
+  `splitZoneName` (`types.go:104`). An abbreviation table needs
+  Postgres's `Default` set (`timezonesets/Default`), which is separate
+  data, not tzdata. Found by N-130; base `08ce005` behaves the same.
+  Related: N-129 (a zone loaded per value on input).
+
+- **N-136** · raised `2026-1215-1407-n130-np45-pg17-checks` · value low
+  **Three error messages go out as XX000, and an ambiguous column inside
+  a function call gets a misleading message.** From N-130's runs against
+  PG17:
+  - A LIKE pattern ending in its escape (`'abc' like 'a\'`) is 22025 in
+    Postgres.
+  - An unknown zone in AT TIME ZONE (`'Nowhere/Land'`,
+    `'posix/Europe/Berlin'`) is 22023.
+  - A non-default `ESCAPE` is refused by design (`parser.go:4635`,
+    documented) and should be 0A000, like the other unsupported features.
+
+  pgwire's map (`pgwire/errors.go`) has none of these messages.
+  Separately, `select split_part('a.b', c.n, n) from (values ('.')) c(n),
+  generate_series(1, 2) n` is 42883 `function split_part(unknown, text, )
+  does not exist` here. Postgres says 42702 `column reference "n" is
+  ambiguous`, as bytdb does for the same column outside a call. Once
+  these are fixed, the two bare `@error` lines in `9r_expr_funcs.sql` can
+  carry their codes.
+
+- **N-137** · raised `2026-1215-1407-n130-np45-pg17-checks` · value low
+  **`U&'...'` Unicode-escape string literals don't lex.** `select
+  U&'d\0061t\+000061'` is 42703 here, read as a column `U`; PG17 gives
+  `data`. `UESCAPE` and `U&"..."` identifiers are missing too. They are
+  rare in application SQL, but some SQL generators emit them for
+  non-ASCII text. Found by N-130.
+
+- **N-138** · raised `2026-1215-1407-n130-np45-pg17-checks` · value medium
+  **RETURNING cannot read the tables of `UPDATE ... FROM` or `DELETE ...
+  USING`.** Both of these fail with `no such table in FROM` (42P01),
+  where Postgres returns the joined columns:
+  - `update p set v = v + b.w from b where b.id = p.id returning p.id,
+    b.w`;
+  - `delete from a using b where b.id = a.id returning a.id, b.w`.
+
+  `prepareReturning` (`sql/exec.go:1184`) builds its scope from the
+  target table alone (`d.tableEnv`), so the FROM/USING rows the write
+  joined to are out of reach. The executor has them when it writes each
+  row. RETURNING needs the combined row and a scope with the FROM items,
+  in both statements and in Describe (`describeReturning`,
+  `sql/describe.go:290`). Found by N-130's DML checks; base `08ce005`
+  behaves the same.
+
+- **N-139** · raised `2026-1215-1407-n130-np45-pg17-checks` · value low
+  **text[] values compare as their text form.** `array['a b'] <
+  array['a']` is true here and false in Postgres, which compares element
+  by element, so `{a}` sorts before `{"a b"}` because "a" is a prefix of
+  "a b". `max()` and ORDER BY over a text[] follow the same wrong order:
+  - here: `{"a b"}`, `{"i "}`, `{ac}`, `{a}`;
+  - PG17: `{a}`, `{"a b"}`, `{ac}`, `{"i "}`.
+
+  Both use C collation. The quoting and braces of the output form decide
+  the order. Compare decoded elements in `compareVals`
+  (`sql/exec.go:538`), with a shorter prefix first and NULL elements
+  last, as `array_cmp` does. Found by N-130, through `regexp_matches`
+  ordered by its text[] result.
+
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -508,29 +672,6 @@ and N-049 are closed.
   1, itm_in)` appears to drop it the same way. The neon plan (NP-29 (2))
   called it a bug; kept for parity until a Postgres 17 run settles it.
   If Postgres prints `01:02:03.5`, use `MicrosPerSecond`.
-
-- **N-130** · raised `2026-1215-1253-neon-np45-expr-funcs` · value medium
-  **Run NP-45's Postgres 17 checks.** NP-45 was built on an Apple M5 with
-  no Postgres and no container runtime (no docker, nothing on :55433 or
-  :5432, no psql), so its two PG17 gates did not run. The new corpus
-  file `sql/difftest/corpus/9r_expr_funcs.sql` passes the format check,
-  and each of its statements runs on bytdb (both `@error` lines fail), but
-  it has never been compared. To do:
-  - run the whole corpus with `BYTDB_DIFF_PG_URL` against PG17;
-  - run a bytdbd-vs-PG17 wire check over the NP-45 shapes (LIKE / ILIKE
-    fast-path shapes and column-driven patterns, AT TIME ZONE with named
-    zones and POSIX offsets, chained jsonb accessors on escaped keys,
-    regexp functions with N and a start).
-
-  The lines most likely to differ, for reasons that predate NP-45:
-  - `at time zone '+05:30'` and `'-08'` (POSIX sign: positive is west;
-    bytdb gives 06:30 for 12:00 UTC at '+05:30');
-  - `doc ? 'just a string'` on a scalar string (bytdb: true);
-  - `split_part(ci, ' ', 2)` on an empty citext (bytdb: NULL, which is
-    the extension's array subscript).
-
-  A difference there is a new N item, not an NP-45 regression: the
-  oracle tests compare every NP-45 path with its old code.
 
 ## Roadmap
 
@@ -694,6 +835,44 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-130** · raised `2026-1215-1253-neon-np45-expr-funcs` · closed
+  2026-12-15, `2026-1215-1407-n130-np45-pg17-checks`. **NP-45's Postgres
+  17 checks ran**, on the Apple M3 against `bytdb-pg17` (PG 17.11).
+  **The difftest corpus:** 54 of 55 files passed at once.
+  `9r_expr_funcs.sql` differed on one row: a jsonb scalar's integer
+  subscript, which is older than NP-45 (the walk and the decode path both
+  give NULL). That row is now pinned `@todo N-132` while the rest of the
+  line is still compared, and the whole corpus passes. **The wire
+  check:** a scratch pgx client sent 192 statements to three servers:
+  head bytdbd (`7b683e7`), base bytdbd (`08ce005`, before NP-45) and
+  PG17. Each statement ran in up to three modes: the simple protocol,
+  the extended protocol with text results, and the extended protocol
+  with binary results (539 runs). Each run compared values, column names
+  and type classes. The statements covered:
+  - the whole `9r` file;
+  - 30,251 LIKE/ILIKE/NOT LIKE subject x pattern pairs (169 subjects, 179
+    segment-shape, escape, non-ASCII and random patterns), and 4,225
+    `~`/`~*` pairs;
+  - regexp functions at every start 1-9 and occurrence 1-3 on multibyte
+    text, under 14 flag sets;
+  - 508 instants x 16 zones (DST edges, Lord Howe, Chatham, POSIX
+    offsets, Etc/GMT), and 22 `to_char` templates;
+  - 400 random jsonb documents (escaped, empty and non-ASCII keys)
+    through every accessor, path, typeof and predicate, plus 31 constant
+    needles and keys;
+  - citext `replace`/`split_part` with regex metacharacters;
+  - the column memo through joins, windows, grouping and DML;
+  - the lexer: doubled quotes, a 10.8 KB literal and a 600-row VALUES;
+  - 27 `$n`-parameter queries.
+
+  **Head equals base on all 539 runs: no NP-45 regression.** 421 runs
+  match PG17. The other 118 predate NP-45 and became N-132..N-139, plus
+  a note on N-124 (AT TIME ZONE on a `timestamp`). The three lines this
+  item expected to differ all match PG17: the POSIX offset sign, `?` on
+  a scalar string, and citext `split_part` past the end. The client was
+  `/private/tmp/claude-501/s/146282618568/scratchpad/n130/client/main.go`
+  (the scratchpad may be cleared).
 
 - **N-116** · raised `2026-1213-2325-neon-phase5-np37-np38` · closed
   2026-12-14, `2026-1214-0917-n116-np38-measured`. **NP-38 measured and
