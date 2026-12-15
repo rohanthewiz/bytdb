@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"sort"
@@ -261,8 +262,18 @@ func (d *DB) execSelectWindow(s *Select) (*Result, error) {
 		var capErr error
 		// Each kept row is a copy of the joined columns, so the joined
 		// rows themselves can be lent (NP-39) and copied once, here.
+		//
+		// The copy leaves room for the select list and ORDER BY values
+		// the projection below appends to it (at most one each, star
+		// items aside, which read base columns), so building the
+		// combined row does not reallocate it: one allocation per row
+		// where there were two (NP-43). A guess too small only means
+		// append grows the row, as it always did.
+		room := sc.width + len(s.Items) + len(s.OrderBy)
 		if err = runJoinLent(tx, fp, env, func(vals []any) bool {
-			base = append(base, append([]any(nil), vals[:sc.width]...))
+			row := make([]any, sc.width, room)
+			copy(row, vals[:sc.width])
+			base = append(base, row)
 			capErr = budget.check(len(base))
 			return capErr == nil
 		}); err != nil {
@@ -304,10 +315,7 @@ func (d *DB) execSelectWindow(s *Select) (*Result, error) {
 		}
 
 		// Compute every window's value for every row.
-		winvals := make([][]any, len(base))
-		for i := range winvals {
-			winvals[i] = make([]any, len(wins))
-		}
+		winvals := newWinVals(len(base), len(wins))
 		for wi, w := range wins {
 			if err = computeWindow(env, sc, base, w, wi, winvals); err != nil {
 				return err
@@ -345,8 +353,10 @@ func (d *DB) execSelectWindow(s *Select) (*Result, error) {
 			return err
 		}
 		full = make([][]any, len(base))
+		// One environment copy serves every row, its row and window
+		// values moved along (a copy per row escaped: an allocation each).
+		rowEnv := *env
 		for i, row := range base {
-			rowEnv := *env
 			rowEnv.row = row
 			rowEnv.win = winvals[i]
 			combined := row
@@ -523,10 +533,7 @@ func (d *DB) execSelectAggWindow(s *Select) (*Result, error) {
 		}
 
 		// Compute every window's value for every group row.
-		winvals := make([][]any, len(base))
-		for i := range winvals {
-			winvals[i] = make([]any, len(wins2))
-		}
+		winvals := newWinVals(len(base), len(wins2))
 		for wi, w := range wins2 {
 			if err = computeWindow(env, sc, base, w, wi, winvals); err != nil {
 				return err
@@ -609,6 +616,61 @@ func (d *DB) execSelectAggWindow(s *Select) (*Result, error) {
 	return res, nil
 }
 
+// newWinVals makes the per-row window value slots, winvals[i][wi] for
+// base row i and window wi: rows slices over one backing array, so the
+// slots cost two allocations rather than one per row. Each slice is
+// capacity-cut to its own row (nothing appends to them; env.win only
+// reads).
+func newWinVals(rows, cols int) [][]any {
+	flat := make([]any, rows*cols)
+	out := make([][]any, rows)
+	for i := range out {
+		out[i] = flat[i*cols : (i+1)*cols : (i+1)*cols]
+	}
+	return out
+}
+
+// winExec is one window call's execution over all of its partitions:
+// the environment its per-row expressions evaluate in, the call and its
+// resolved frame, and scratch buffers each partition reuses (NP-43).
+//
+// env is a copy of the statement's environment whose row moves from row
+// to row. A fresh copy per evaluation, as the window code made before,
+// is a heap allocation each time (an exEnv escapes through evalEx), and
+// a sliding aggregate frame evaluated its argument once per frame row,
+// which made it one allocation per row of every frame.
+//
+// The scratch buffers (sort entries, key values, peer groups, frame
+// keys, memoized inputs) belong to the partition being assigned and are
+// overwritten by the next, so nothing that outlives assign may keep them.
+type winExec struct {
+	env     *exEnv
+	sc      *scope
+	w       *ExWindow
+	fs      frameSpec
+	wi      int
+	base    [][]any
+	winvals [][]any
+
+	ents    []winEnt
+	flat    []any
+	keys    [][]any
+	groups  []peerGroup
+	groupOf []int
+	fr      framer
+	segbuf  []seg
+
+	// agg is an aggregate window's per-call setup (window_agg.go), built
+	// by the first partition that needs it.
+	agg *aggWin
+}
+
+// eval evaluates e against one base row.
+func (wx *winExec) eval(e Expr, row []any) (any, error) {
+	wx.env.row = row
+	return evalEx(wx.env, e)
+}
+
 // computeWindow fills column wi of winvals with one window's per-row
 // values: resolve the frame, partition, sort each partition by the
 // window ORDER BY, then assign.
@@ -620,78 +682,171 @@ func computeWindow(env *exEnv, sc *scope, base [][]any, w *ExWindow, wi int, win
 	if err != nil {
 		return err
 	}
-	parts := map[string][]int{}
-	var order []string // first-seen partition order
-	for i, row := range base {
-		key, err := partitionKey(env, w.Partition, row)
+	re := *env
+	wx := &winExec{env: &re, sc: sc, w: w, fs: fs, wi: wi, base: base, winvals: winvals}
+	parts, err := wx.partitions()
+	if err != nil {
+		return err
+	}
+	for _, idxs := range parts {
+		keys, err := wx.sortPartition(idxs)
 		if err != nil {
 			return err
 		}
-		if _, ok := parts[key]; !ok {
-			order = append(order, key)
-		}
-		parts[key] = append(parts[key], i)
-	}
-	for _, key := range order {
-		idxs := parts[key]
-		if len(w.OrderBy) > 0 {
-			if err := sortPartition(env, w.OrderBy, base, idxs); err != nil {
-				return err
-			}
-		}
-		if err := assignWindow(env, sc, w, fs, wi, base, idxs, winvals); err != nil {
+		if err := wx.assign(idxs, keys); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// partitionKey encodes a row's PARTITION BY values into a map key with
-// the order-preserving tuple encoding (NULLs partition together). No
-// PARTITION BY means a single partition.
-func partitionKey(env *exEnv, part []Expr, row []any) (string, error) {
+// partitions splits the base rows into the window's partitions by their
+// PARTITION BY values, under the order-preserving tuple encoding GROUP
+// BY uses (NULLs partition together). Partitions come in first-seen
+// order, each listing its base row indexes ascending; no PARTITION BY
+// is one partition of every row.
+//
+// It is a counting sort over one index array, in two passes:
+//
+//	pass 1: row i -> partition number pid[i]; sizes[p] counts p's rows
+//	carve:  all = [ p0 rows | p1 rows | ... ], parts[p] = its stretch,
+//	        empty, with capacity sizes[p]
+//	pass 2: parts[pid[i]] = append(parts[pid[i]], i)  (never reallocates)
+//
+// so the partitions cost four allocations however many there are,
+// where a map of growing slices cost several per partition. The key is
+// built in one reused buffer and looked up in place; only a new
+// partition's key is copied, into the map (NP-42's probe pattern).
+func (wx *winExec) partitions() ([][]int, error) {
+	base, part := wx.base, wx.w.Partition
+	all := make([]int, len(base))
 	if len(part) == 0 {
-		return "", nil
+		for i := range all {
+			all[i] = i
+		}
+		return [][]int{all}, nil
 	}
-	vals, err := evalRow(env, part, row)
-	if err != nil {
-		return "", err
+	ids := map[string]int{}
+	var sizes []int
+	pid := make([]int32, len(base))
+	vals := make([]any, len(part))
+	var kb []byte
+	for i, row := range base {
+		wx.env.row = row
+		for j, e := range part {
+			v, err := evalEx(wx.env, e)
+			if err != nil {
+				return nil, err
+			}
+			vals[j] = v
+		}
+		var err error
+		if kb, err = appendHashKey(kb[:0], vals); err != nil {
+			return nil, serr.Wrap(err, "op", "encode window partition key")
+		}
+		id, ok := ids[string(kb)]
+		if !ok {
+			id = len(sizes)
+			ids[string(kb)] = id
+			sizes = append(sizes, 0)
+		}
+		sizes[id]++
+		pid[i] = int32(id)
 	}
-	kb, err := hashKey(vals...)
-	if err != nil {
-		return "", serr.Wrap(err, "op", "encode window partition key")
+	parts := make([][]int, len(sizes))
+	off := 0
+	for id, n := range sizes {
+		parts[id] = all[off : off : off+n]
+		off += n
 	}
-	return string(kb), nil
+	for i, id := range pid {
+		parts[id] = append(parts[id], i)
+	}
+	return parts, nil
 }
 
-// sortPartition stably orders a partition's row indices by the window
-// ORDER BY.
-func sortPartition(env *exEnv, ob []OrderItem, base [][]any, idxs []int) error {
-	ov := make(map[int][]any, len(idxs))
-	for _, ri := range idxs {
-		v, err := orderVals(env, ob, base[ri])
-		if err != nil {
-			return err
-		}
-		ov[ri] = v
+// winEnt is one partition row while the partition sorts: its base row
+// index and its window ORDER BY values.
+type winEnt struct {
+	ri  int
+	key []any
+}
+
+// sortPartition evaluates the window ORDER BY once per row of a
+// partition and sorts the partition by it. It leaves idxs in sorted
+// order and returns each sorted position's ORDER BY values, keys[n] for
+// position n; nil without ORDER BY, when the partition keeps base order.
+//
+// The values are evaluated once here and handed to everything that
+// reads them: the sort, rank's tie test, the peer groups and the RANGE
+// frame's key column. Each of those evaluated the ORDER BY again per row
+// before (NP-43), and the sort read the values from a map keyed by row
+// index, two lookups per comparison. The values of all rows share one
+// backing array, and the entries sorted carry their key slice along, so
+// a comparison reads two slices and no map.
+//
+// The sort is pdqsort, which is not stable, with the base row index as
+// the last key: idxs arrives ascending (partitions files rows in base
+// order), so that tiebreak is exactly the stable sort's order.
+func (wx *winExec) sortPartition(idxs []int) ([][]any, error) {
+	ob := wx.w.OrderBy
+	if len(ob) == 0 {
+		return nil, nil
 	}
-	slices.SortStableFunc(idxs, func(a, b int) int {
-		for k, o := range ob {
-			c := keyCmp(ov[a][k], ov[b][k], o.Desc, o.Nulls)
-			if c != 0 {
+	k, m := len(ob), len(idxs)
+	flat := slices.Grow(wx.flat[:0], m*k)[:m*k]
+	ents := slices.Grow(wx.ents[:0], m)[:m]
+	for n, ri := range idxs {
+		wx.env.row = wx.base[ri]
+		kv := flat[n*k : (n+1)*k : (n+1)*k]
+		for j := range ob {
+			v, err := evalEx(wx.env, ob[j].Ex)
+			if err != nil {
+				return nil, err
+			}
+			kv[j] = v
+		}
+		ents[n] = winEnt{ri: ri, key: kv}
+	}
+	if k == 1 {
+		desc, nulls := ob[0].Desc, ob[0].Nulls
+		slices.SortFunc(ents, func(a, b winEnt) int {
+			if c := keyCmp(a.key[0], b.key[0], desc, nulls); c != 0 {
 				return c
 			}
-		}
-		return 0
-	})
-	return nil
+			return cmp.Compare(a.ri, b.ri)
+		})
+	} else {
+		slices.SortFunc(ents, func(a, b winEnt) int {
+			for j := range ob {
+				if c := keyCmp(a.key[j], b.key[j], ob[j].Desc, ob[j].Nulls); c != 0 {
+					return c
+				}
+			}
+			return cmp.Compare(a.ri, b.ri)
+		})
+	}
+	keys := slices.Grow(wx.keys[:0], m)[:m]
+	for n, e := range ents {
+		idxs[n], keys[n] = e.ri, e.key
+	}
+	wx.flat, wx.ents, wx.keys = flat, ents, keys
+	return keys, nil
 }
 
-// assignWindow writes one window's value for each row of a single,
-// already-sorted partition. The ranking family and LAG/LEAD ignore
-// the frame (as in Postgres — a frame clause on them parses but has
-// no effect); everything else evaluates over each row's frame.
-func assignWindow(env *exEnv, sc *scope, w *ExWindow, fs frameSpec, wi int, base [][]any, idxs []int, winvals [][]any) error {
+// peers reports whether sorted positions a and b tie on the window
+// ORDER BY: always, without one (keys == nil).
+func peers(keys [][]any, a, b int) bool {
+	return keys == nil || equalVals(keys[a], keys[b])
+}
+
+// assign writes the window's value for each row of a single,
+// already-sorted partition (idxs, with keys as sortPartition returned
+// them). The ranking family and LAG/LEAD ignore the frame (as in
+// Postgres — a frame clause on them parses but has no effect);
+// everything else evaluates over each row's frame.
+func (wx *winExec) assign(idxs []int, keys [][]any) error {
+	w, wi, winvals := wx.w, wx.wi, wx.winvals
 	switch w.Win {
 	case WinRowNumber:
 		for n, ri := range idxs {
@@ -700,13 +855,8 @@ func assignWindow(env *exEnv, sc *scope, w *ExWindow, fs frameSpec, wi int, base
 		return nil
 	case WinRank, WinDenseRank:
 		var rank, dense int64
-		var prev []any
 		for n, ri := range idxs {
-			cur, err := orderVals(env, w.OrderBy, base[ri])
-			if err != nil {
-				return err
-			}
-			if prev == nil || !equalVals(prev, cur) {
+			if n == 0 || !peers(keys, n-1, n) {
 				dense++
 				rank = int64(n + 1)
 			}
@@ -715,13 +865,12 @@ func assignWindow(env *exEnv, sc *scope, w *ExWindow, fs frameSpec, wi int, base
 			} else {
 				winvals[ri][wi] = dense
 			}
-			prev = cur
 		}
 		return nil
 	case WinLag, WinLead:
-		return assignLagLead(env, w, base, idxs, wi, winvals)
+		return wx.assignLagLead(idxs)
 	case WinNtile:
-		return assignNtile(env, w, base, idxs, wi, winvals)
+		return wx.assignNtile(idxs)
 	case WinPercentRank, WinCumeDist:
 		// Both read the row's peer group (rows tying on the window ORDER
 		// BY; the whole partition without one) and ignore the frame, as
@@ -731,10 +880,7 @@ func assignWindow(env *exEnv, sc *scope, w *ExWindow, fs frameSpec, wi int, base
 		//	cume_dist    = (rows up to the last peer of this row) / rows
 		//
 		// rank is the peer group's first position, 1-based.
-		groups, groupOf, err := peerGroups(env, w, base, idxs)
-		if err != nil {
-			return err
-		}
+		groups, groupOf := wx.peerGroups(keys, len(idxs))
 		total := float64(len(idxs))
 		for n, ri := range idxs {
 			g := groups[groupOf[n]]
@@ -753,18 +899,12 @@ func assignWindow(env *exEnv, sc *scope, w *ExWindow, fs frameSpec, wi int, base
 	// windows. RANGE and GROUPS bounds resolve through peer groups (and
 	// RANGE offsets through the sort keys), so a framer bundles those
 	// once per partition here.
-	groups, groupOf, err := peerGroups(env, w, base, idxs)
-	if err != nil {
-		return err
-	}
-	fr, err := newFramer(env, w, fs, base, idxs, groups, groupOf)
-	if err != nil {
-		return err
-	}
+	groups, groupOf := wx.peerGroups(keys, len(idxs))
+	fr := wx.newFramer(keys, groups, groupOf)
 	if w.Win != WinNone {
-		return assignValueFrame(env, w, fr, base, idxs, wi, winvals)
+		return wx.assignValueFrame(fr, idxs)
 	}
-	return assignAggFrame(env, sc, w, fr, base, idxs, wi, winvals)
+	return wx.assignAggFrame(fr, idxs)
 }
 
 // assignNtile fills ntile(n) for one sorted partition: the rows split
@@ -777,11 +917,12 @@ func assignWindow(env *exEnv, sc *scope, w *ExWindow, fs frameSpec, wi int, base
 // than rows numbers the rows 1..rows. The frame is ignored.
 //
 //	7 rows, ntile(3):  rows/n = 2, rows%n = 1 ─▶  1 1 1 | 2 2 | 3 3
-func assignNtile(env *exEnv, w *ExWindow, base [][]any, idxs []int, wi int, winvals [][]any) error {
+func (wx *winExec) assignNtile(idxs []int) error {
+	w, wi, winvals := wx.w, wx.wi, wx.winvals
 	if len(idxs) == 0 {
 		return nil
 	}
-	nv, err := evalOn(env, w.Arg, base[idxs[0]])
+	nv, err := wx.eval(w.Arg, wx.base[idxs[0]])
 	if err != nil {
 		return err
 	}
@@ -824,11 +965,12 @@ func assignNtile(env *exEnv, w *ExWindow, base [][]any, idxs []int, wi int, winv
 // evaluated per row (it may be an expression), may be negative (which
 // flips direction, as in PG), and a NULL offset yields NULL. Rows past
 // either partition edge take the Default expression, or NULL.
-func assignLagLead(env *exEnv, w *ExWindow, base [][]any, idxs []int, wi int, winvals [][]any) error {
+func (wx *winExec) assignLagLead(idxs []int) error {
+	w, wi, winvals, base := wx.w, wx.wi, wx.winvals, wx.base
 	for n, ri := range idxs {
 		off := int64(1) // Postgres default offset
 		if w.Offset != nil {
-			ov, err := evalOn(env, w.Offset, base[ri])
+			ov, err := wx.eval(w.Offset, base[ri])
 			if err != nil {
 				return err
 			}
@@ -853,13 +995,13 @@ func assignLagLead(env *exEnv, w *ExWindow, base [][]any, idxs []int, wi int, wi
 			t = int64(n) - off
 		}
 		if t >= 0 && t < int64(len(idxs)) {
-			v, err := evalOn(env, w.Arg, base[idxs[t]])
+			v, err := wx.eval(w.Arg, base[idxs[t]])
 			if err != nil {
 				return err
 			}
 			winvals[ri][wi] = v
 		} else if w.Default != nil {
-			v, err := evalOn(env, w.Default, base[ri])
+			v, err := wx.eval(w.Default, base[ri])
 			if err != nil {
 				return err
 			}
@@ -1052,35 +1194,30 @@ type peerGroup struct{ lo, hi int }
 // groups[g] is group g's position range and groupOf[k] the group of
 // partition position k. With no ORDER BY every row is a peer — one
 // group spanning the partition — which is exactly what makes the
-// default frame cover the whole partition in that case.
-func peerGroups(env *exEnv, w *ExWindow, base [][]any, idxs []int) (groups []peerGroup, groupOf []int, err error) {
-	groupOf = make([]int, len(idxs))
-	if len(w.OrderBy) == 0 {
-		return []peerGroup{{0, len(idxs)}}, groupOf, nil
-	}
-	for i := 0; i < len(idxs); {
-		key0, err := orderVals(env, w.OrderBy, base[idxs[i]])
-		if err != nil {
-			return nil, nil, err
-		}
-		j := i + 1
-		for j < len(idxs) {
-			kj, err := orderVals(env, w.OrderBy, base[idxs[j]])
-			if err != nil {
-				return nil, nil, err
+// default frame cover the whole partition in that case. The peer test
+// reads the ORDER BY values sortPartition evaluated (keys), and both
+// slices are wx's scratch, valid for this partition only.
+func (wx *winExec) peerGroups(keys [][]any, size int) (groups []peerGroup, groupOf []int) {
+	groupOf = slices.Grow(wx.groupOf[:0], size)[:size]
+	groups = wx.groups[:0]
+	if keys == nil {
+		clear(groupOf)
+		groups = append(groups, peerGroup{0, size})
+	} else {
+		for i := 0; i < size; {
+			j := i + 1
+			for j < size && equalVals(keys[i], keys[j]) {
+				j++
 			}
-			if !equalVals(key0, kj) {
-				break
+			for k := i; k < j; k++ {
+				groupOf[k] = len(groups)
 			}
-			j++
+			groups = append(groups, peerGroup{lo: i, hi: j})
+			i = j
 		}
-		for k := i; k < j; k++ {
-			groupOf[k] = len(groups)
-		}
-		groups = append(groups, peerGroup{lo: i, hi: j})
-		i = j
 	}
-	return groups, groupOf, nil
+	wx.groupOf, wx.groups = groupOf, groups
+	return groups, groupOf
 }
 
 // framer computes per-row frames for one sorted partition. It bundles
@@ -1102,20 +1239,21 @@ type framer struct {
 	nnLo, nnHi int
 }
 
-// newFramer builds a partition's framer, evaluating the sort keys up
-// front when the frame has RANGE offset bounds.
-func newFramer(env *exEnv, w *ExWindow, fs frameSpec, base [][]any, idxs []int, groups []peerGroup, groupOf []int) (*framer, error) {
-	fr := &framer{fs: fs, size: len(idxs), groups: groups, groupOf: groupOf}
+// newFramer builds a partition's framer in wx's reused one, taking the
+// sort keys from the partition's ORDER BY values when the frame has
+// RANGE offset bounds (sortPartition evaluated them once; this read
+// them a second time per row before NP-43).
+func (wx *winExec) newFramer(keys [][]any, groups []peerGroup, groupOf []int) *framer {
+	fs, size := wx.fs, len(groupOf)
+	fr := &wx.fr
+	*fr = framer{fs: fs, size: size, groups: groups, groupOf: groupOf, keys: fr.keys[:0]}
 	if !fs.hasRangeOffsets() {
-		return fr, nil
+		return fr
 	}
-	fr.desc = w.OrderBy[0].Desc
-	fr.keys = make([]any, len(idxs))
-	for k, ri := range idxs {
-		v, err := evalOn(env, w.OrderBy[0].Ex, base[ri])
-		if err != nil {
-			return nil, err
-		}
+	fr.desc = wx.w.OrderBy[0].Desc
+	fr.keys = slices.Grow(fr.keys, size)[:size]
+	for k := range size {
+		v := keys[k][0]
 		// A date key is held as its midnight timestamp (N-064), which
 		// is what Postgres's in_range_date_interval compares: it
 		// converts both dates with date2timestamp and defers to the
@@ -1130,14 +1268,14 @@ func newFramer(env *exEnv, w *ExWindow, fs frameSpec, base [][]any, idxs []int, 
 		fr.keys[k] = v
 	}
 	// Trim the NULL run off whichever end it sorted to.
-	fr.nnLo, fr.nnHi = 0, len(idxs)
+	fr.nnLo, fr.nnHi = 0, size
 	for fr.nnHi > fr.nnLo && fr.keys[fr.nnHi-1] == nil {
 		fr.nnHi--
 	}
 	for fr.nnLo < fr.nnHi && fr.keys[fr.nnLo] == nil {
 		fr.nnLo++
 	}
-	return fr, nil
+	return fr
 }
 
 // bounds computes the frame of the row at partition position n as a
@@ -1608,8 +1746,10 @@ func intervalThreshold(v any, off bytdb.Interval, sub bool) any {
 // (the famous PG surprise — not the partition end); explicit bounds
 // (or an EXCLUDE clause, which can hollow the frame into segments)
 // can make any frame, including an empty one, which yields NULL.
-func assignValueFrame(env *exEnv, w *ExWindow, fr *framer, base [][]any, idxs []int, wi int, winvals [][]any) error {
-	var segbuf []seg
+func (wx *winExec) assignValueFrame(fr *framer, idxs []int) error {
+	w, wi, winvals, base := wx.w, wx.wi, wx.winvals, wx.base
+	segbuf := wx.segbuf[:0]
+	defer func() { wx.segbuf = segbuf }()
 	for n, ri := range idxs {
 		segbuf = fr.segs(n, segbuf[:0])
 		total := 0
@@ -1629,7 +1769,7 @@ func assignValueFrame(env *exEnv, w *ExWindow, fr *framer, base [][]any, idxs []
 			}
 			t = segbuf[len(segbuf)-1].hi - 1
 		default: // NTH_VALUE: n evaluates per row, so peers can differ
-			nv, err := evalOn(env, w.Offset, base[ri])
+			nv, err := wx.eval(w.Offset, base[ri])
 			if err != nil {
 				return err
 			}
@@ -1648,7 +1788,7 @@ func assignValueFrame(env *exEnv, w *ExWindow, fr *framer, base [][]any, idxs []
 			}
 			t = segPos(segbuf, int(nth)-1)
 		}
-		v, err := evalOn(env, w.Arg, base[idxs[t]])
+		v, err := wx.eval(w.Arg, base[idxs[t]])
 		if err != nil {
 			return err
 		}
@@ -1657,156 +1797,14 @@ func assignValueFrame(env *exEnv, w *ExWindow, fr *framer, base [][]any, idxs []
 	return nil
 }
 
-// assignAggFrame fills an aggregate window for one sorted partition.
-// A frame anchored at the partition start (UNBOUNDED PRECEDING) only
-// ever grows — every end-bound type is nondecreasing in the row
-// position (RANGE offset ends included: sorted keys make the
-// thresholds, and so the searched edges, monotone) — so one
-// accumulator extends forward and the common default frame stays
-// O(rows). A moving start invalidates that (min/max can't retract),
-// so those frames recompute per distinct [lo, hi), memoizing the last
-// range since consecutive rows often share a frame (always, for
-// RANGE/GROUPS peers); a sliding ROWS frame is O(rows x frame width).
-// An EXCLUDE clause hollows a hole that moves with the current row,
-// which defeats the anchored fast path too, so exclusion always takes
-// the recompute-with-memoization road — under EXCLUDE GROUP whole
-// peer groups still share segment lists, so the memo keeps RANGE/
-// GROUPS frames at one aggregation per group.
-func assignAggFrame(env *exEnv, sc *scope, w *ExWindow, fr *framer, base [][]any, idxs []int, wi int, winvals [][]any) error {
-	var argType bytdb.ColType
-	if w.Arg != nil {
-		argType = exprType(sc, w.Arg)
-	}
-	// sum over a known bigint totals as numeric (N-094).
-	tot := argType
-	if w.Arg != nil {
-		tot = sumArgType(w.Agg, argType, int8Expr(sc.colLookup(), w.Arg))
-	}
-	intSum, numArg := intSumType(tot), tot == bytdb.TNumeric
-	// The parts past the classic five (N-104), shared by every
-	// accumulator this window makes: FILTER gates each frame row,
-	// string_agg's delimiter evaluates per row, and array_agg renders
-	// its elements by the argument's type, as in a group.
-	spec := &accumSpec{filter: w.Filter, sepEx: w.Sep, elemType: argType}
-	newAcc := func() *accum {
-		a := &accum{fn: w.Agg, ord: -1, argEx: w.Arg, intSum: intSum, numArg: numArg, distinct: w.Distinct,
-			money: argType == bytdb.TMoney, spec: spec}
-		if a.distinct {
-			// Dedup state is per accumulation: the anchored fast path
-			// reuses one accumulator over a growing frame (its seen set
-			// grows with it), while the recompute paths start fresh per
-			// frame, exactly matching each frame's distinct value set.
-			a.seen = map[string]bool{}
-		}
-		return a
-	}
-	// Recomputing frames (sliding bounds, EXCLUDE) is O(rows x frame)
-	// with no scan underneath to notice a cancel, so every
-	// accumulation step polls (NP-19).
-	ctx, polls := env.ctx(), 0
-	add := func(acc *accum, ri int) error {
-		if err := pollCancel(ctx, &polls); err != nil {
-			return err
-		}
-		re := *env
-		re.row = base[ri]
-		return acc.add(&re, base[ri])
-	}
-	if fr.fs.exclude != ExcludeNoOthers {
-		var lastSegs, segbuf []seg
-		var lastV any
-		have := false // guards the first row: empty segs == empty memo otherwise
-		for n, ri := range idxs {
-			segbuf = fr.segs(n, segbuf[:0])
-			if !have || !slices.Equal(segbuf, lastSegs) {
-				acc := newAcc()
-				for _, s := range segbuf {
-					for k := s.lo; k < s.hi; k++ {
-						if err := add(acc, idxs[k]); err != nil {
-							return err
-						}
-					}
-				}
-				lastV, have = acc.value(), true
-				lastSegs = append(lastSegs[:0], segbuf...)
-			}
-			winvals[ri][wi] = lastV
-		}
-		return nil
-	}
-	if fr.fs.start == BoundUnboundedPreceding {
-		acc := newAcc()
-		done := 0 // rows accumulated so far: the frame is idxs[0:done]
-		for n, ri := range idxs {
-			_, hi := fr.bounds(n)
-			// hi is non-decreasing for nearly every frame, which makes
-			// this loop O(rows) overall. Calendar arithmetic breaks that:
-			// under RANGE ... 1 mon PRECEDING over timestamps,
-			// 2024-03-30 12:00 - 1 mon = 02-29 12:00 but the next row's
-			// 2024-03-31 00:00 - 1 mon = 02-29 00:00, so the frame end
-			// moves back. Aggregates cannot remove rows, so start over
-			// (NP-24): kept as-is, rows past the new end leaked in.
-			if hi < done {
-				acc, done = newAcc(), 0
-			}
-			for ; done < hi; done++ {
-				if err := add(acc, idxs[done]); err != nil {
-					return err
-				}
-			}
-			winvals[ri][wi] = acc.value()
-		}
-		return nil
-	}
-	lastLo, lastHi := -1, -1
-	var lastV any
-	for n, ri := range idxs {
-		lo, hi := fr.bounds(n)
-		if lo != lastLo || hi != lastHi {
-			acc := newAcc()
-			for k := lo; k < hi; k++ {
-				if err := add(acc, idxs[k]); err != nil {
-					return err
-				}
-			}
-			lastV, lastLo, lastHi = acc.value(), lo, hi
-		}
-		winvals[ri][wi] = lastV
-	}
-	return nil
-}
-
-// evalOn evaluates a single expression against one base row.
+// evalOn evaluates a single expression against one row in a copy of
+// env, leaving the caller's row alone. Only the frame offsets use it,
+// once per window; per-row evaluation goes through winExec.eval, whose
+// one environment copy serves every row.
 func evalOn(env *exEnv, e Expr, row []any) (any, error) {
-	vs, err := evalRow(env, []Expr{e}, row)
-	if err != nil {
-		return nil, err
-	}
-	return vs[0], nil
-}
-
-// orderVals evaluates a window ORDER BY's expressions on one row.
-func orderVals(env *exEnv, ob []OrderItem, row []any) ([]any, error) {
-	exprs := make([]Expr, len(ob))
-	for i, o := range ob {
-		exprs[i] = o.Ex
-	}
-	return evalRow(env, exprs, row)
-}
-
-// evalRow evaluates a list of expressions against a single base row.
-func evalRow(env *exEnv, exprs []Expr, row []any) ([]any, error) {
-	out := make([]any, len(exprs))
 	re := *env
 	re.row = row
-	for i, e := range exprs {
-		v, err := evalEx(&re, e)
-		if err != nil {
-			return nil, err
-		}
-		out[i] = v
-	}
-	return out, nil
+	return evalEx(&re, e)
 }
 
 // equalVals reports whether two value slices are equal under the

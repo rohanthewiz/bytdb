@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-124
+**Next ID:** N-126
 
 ## Open
 
@@ -163,6 +163,30 @@ and N-049 are closed.
   (new `9o_hash_keys.sql`) and a 41-check wire check equal. The next
   release notes must list `tuple.AppendFloat`. Raised N-123. Next is
   NP-43.
+  *NP-43 done 2026-12-14 (`2026-1214-2127-neon-np43-window-frames`)*:
+  window execution evaluates each per-row expression in one reused
+  environment. Partitions come from a counting sort with in-place key
+  lookups. The window ORDER BY is evaluated once and its values shared by
+  the sort, rank, the peer groups and the RANGE framer; the sort is
+  pdqsort with a row-index tiebreak, which is the old stable order.
+  Aggregate frames (new `sql/window_agg.go`) retract instead of
+  recomputing: count, int/numeric sum and avg, money, bool_and/or/every
+  and bit_xor slide in O(rows), EXCLUDE included (retract the hole, read,
+  add back). min/max use a monotonic deque. Everything else (floats,
+  string_agg, array_agg, DISTINCT) recomputes as before, with memoized
+  inputs. Any retraction that would not leave exactly the fresh state
+  (int64 overflow, a numeric NaN/infinity or the last value at the
+  total's scale, floats) rebuilds the frame. A volatile argument is
+  neither memoized nor moved. Measured against `6876098`: sliding int
+  sum and max -97% time and allocs, EXCLUDE CURRENT ROW over 2k rows
+  166.6 -> 0.81 ms, float sliding sum -82%, rank over 10k partitions
+  -60%, row_number over 100k -42%; the sql suite -49.3% time, -56.2%
+  allocs, non-window benchmarks flat. A 1,500-query random oracle
+  against the old computation, PG17 difftest (new
+  `9p_window_frames.sql`) and a 19-check wire check are all equal. No
+  new API. Raised N-124 (timestamp aggregates described as timestamptz)
+  and N-125 (Postgres never moves a calendar-month RANGE frame head back;
+  decision needed). Next is NP-44.
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
   **A subquery's name errors only surface when a row is evaluated.**
@@ -302,6 +326,44 @@ and N-049 are closed.
   step's combination copies it, `rowPlan` reads values out of it, LEFT
   JOIN null-extension copies it, and a lateral function reads it while
   it runs.
+
+- **N-124** · raised `2026-1214-2127-neon-np43-window-frames` · value medium
+  **An aggregate or window value over a `timestamp` column is described,
+  and rendered, as timestamptz.** Against PG17 (found writing the NP-43
+  corpus): `select max(ts) from t`, `max(ts) over ()`, `first_value(ts)
+  over ()` and `lag(ts) over ()`, grouped or not, all describe OID 1184
+  where Postgres says 1114. The text form carries the zone too
+  (`2024-02-29 12:00:00+00`, Postgres `2024-02-29 12:00:00`), so a driver
+  hands back an aware datetime where the column is naive. A bare `ts`
+  column reads right. `pgwire/values.go` `oidForType` maps every
+  `TTimestamp` to timestamptz ("stored instants are UTC"). Only a column
+  read carries the "without time zone" refinement, and a derived
+  expression loses it, the way `int` columns' width survives a column
+  read but not `max(id)` (int8 there, a type-class match difftest
+  accepts). Carry the column's timestamp kind through min/max, the value
+  functions, CASE/COALESCE and casts, as typecheck does for `TInt`
+  widths, and add the lines the 9p corpus left out (it has no timestamp
+  aggregate for this reason).
+
+- **N-125** · raised `2026-1214-2127-neon-np43-window-frames` · value medium
+  **Under a calendar-month RANGE offset, Postgres's frame head never
+  moves back, and bytdb's does.** `sum(x) over (order by ts range between
+  '1 mon' preceding and current row)`: `ts - 1 mon` clamps to the shorter
+  month, so `03-29 22:00` gives `02-29 22:00` but the next key,
+  `03-30 00:00`, gives `02-29 00:00`. bytdb binary-searches each row's
+  exact edge (rangeEdge) and takes the rows from `02-29 00:00`, which is
+  the SQL definition. Postgres's update_frameheadpos resumes from the
+  previous row's head and only advances, so it keeps `02-29 22:00`.
+  Found by the NP-43 wire check over 20k rows (id 153: bytdb -6075,
+  PG17 -6821). Postgres's own plain `sum(x) where ts between '2024-02-29
+  06:00' and '2024-03-30 06:00'` is -6075, and -6821 is exactly the sum
+  from `max(ts - 1 mon)` over the rows sorted up to it. This predates
+  NP-43: the recompute path gives -6075 too. Decide whether bytdb
+  follows its reference here: start edges as `max(edge, previous edge)`
+  (and end edges likewise, if update_frametailpos also only advances,
+  which NP-24's "start over when hi < done" would then contradict). Or
+  keep the definition and list the difference in `docs/gotchas.md`.
+  Either way, pin it in the corpus with month-end data.
 
 ## Validate
 

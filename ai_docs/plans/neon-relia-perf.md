@@ -897,3 +897,135 @@ The sql suite came out at −24.9% geomean time, −39.7% allocations and
   string_agg (running, partitioned, sliding), and the catalog oid join.
 - **API, as built:** `tuple.AppendFloat`. **The next release notes must
   list it.**
+
+**NP-43** (measured 2026-12-14 against `6876098`; same method as NP-38
+to NP-42: `git archive` base tree, prebuilt binaries, base/head
+alternating in two rounds of `-count=3`). The new `bench_np43_test.go`
+was copied into the base tree so that both sides run it. Only the sql
+suite ran: root and pgwire have no changed path. The following passed on
+the final code:
+- the tests, `-race` on sql, vet and staticcheck
+- the PG17 difftest: 53 files, with the new `9p_window_frames.sql`
+  (mutation-checked: dropping the numeric-scale guard fails its sliding
+  sum line)
+- a 19-check bytdbd-vs-PG17 wire check over 20k rows (below)
+
+| Benchmark | Time | Allocs/op | B/op |
+|---|---:|---:|---:|
+| sql `DLWindowRowNumber100k` (one partition, 2-key sort) | 66.41 → 38.62 ms (−41.9%) | 999.9k → 499.6k (−50.0%) | 86.9 → 42.9 MiB |
+| sql `DLWindowRankPart100k` (10k partitions) | 58.53 → 23.42 ms (−60.0%) | 1,677.6k → 407.6k (−75.7%) | 120.4 → 35.7 MiB |
+| sql `DLWindowRunningSum100k` (default frame) | 68.01 → 28.35 ms (−58.3%) | 2,100.4k → 699.9k (−66.7%) | 157.5 → 41.9 MiB |
+| sql `DLWindowSlidingSumInt20k` (201 rows wide) | 176.8 → 4.55 ms (−97.4%) | 4,289k → 99.4k (−97.7%) | 575.3 → 10.0 MiB |
+| sql `DLWindowSlidingSumFloat20k` (recomputed) | 176.3 → 31.1 ms (−82.4%) | 4,290k → 99.9k (−97.7%) | 575.3 → 10.0 MiB |
+| sql `DLWindowSlidingMax20k` (deque) | 187.1 → 4.38 ms (−97.7%) | 4,270k → 79.9k (−98.1%) | 575.2 → 9.9 MiB |
+| sql `DLWindowSlidingRangeCount20k` | 25.98 → 9.44 ms (−63.7%) | 738.2k → 118.4k (−84.0%) | 83.4 → 9.6 MiB |
+| sql `DLWindowExcludeCurrent2k` (whole partition) | 166.6 → 0.81 ms (−99.5%) | 4,044k → 27.6k (−99.3%) | 551.9 → 1.3 MiB |
+| sql `DLWindowExcludeGroup2k` | 4.27 → 0.51 ms (−87.9%) | 106.5k → 9.1k (−91.5%) | 13.1 → 0.8 MiB |
+| sql `DLWindowNthValueSliding20k` | 11.48 → 4.26 ms (−62.9%) | 339.9k → 79.9k (−76.5%) | 30.6 → 9.5 MiB |
+| sql `DLStringAggWindow2k` (NP-42's, running frame) | 1.09 → 0.51 ms (−53.2%) | 31.9k → 11.9k (−62.8%) | 2.74 → 0.98 MiB |
+| sql, the 21 non-window benchmarks | ~ (−2.7% … +1.2%) | same | same |
+
+The sql suite came out at −49.3% geomean time, −56.2% allocations and
+−59.0% bytes. Among the unchanged paths, `DLGroupBy100k` (+1.16%,
+p=0.026), `DLUUIDPointSelect` (+1.13%) and `DLPointSelect` (+0.44%) run
+no code NP-43 changed, and others moved the other way (`DLHashJoin`
+−2.7%, `DLCatalogAttributes200` −1.2%). Read as layout noise.
+
+- **The plan's mechanism holds.** Each part is described below.
+- **Partitions (`winExec.partitions`):** a counting sort over one index
+  array. The key is built in a reused buffer and a lookup reads it in
+  place (NP-42's probe pattern), so 10k partitions cost four
+  allocations, not several each.
+- **Sort and keys (`sortPartition`):** the window ORDER BY is evaluated
+  once per row into one flat backing array. The sort entries carry
+  their key slice, so a comparison reads no map. The sort is pdqsort
+  with the base row index as its last key, which is the old stable
+  order, since rows arrive ascending. A mutant without the tiebreak
+  fails `TestNP43TiesKeepScanOrder`. rank's tie test, the peer groups
+  and the RANGE framer's key column read the same values. Before, each
+  of them evaluated the ORDER BY again.
+- **One environment:** `winExec.env` is one copy of the statement's env
+  whose row moves along. Every per-row evaluation copied it before, and
+  the copy escaped (144 B each). In a sliding frame that was one
+  allocation per row of every frame: the 4.29M of `SlidingSum`.
+  `execSelectWindow`'s projection likewise keeps one env. The window
+  value slots are one flat array (`newWinVals`), and each base row is
+  copied with room for the appended outputs. Those three took a further
+  3 allocations a row, which is `RowNumber100k`'s 50%.
+- **Aggregate frames (`window_agg.go`), four strategies:**
+  - **anchored:** unchanged; one accumulator that only grows.
+  - **moving** (`mover`): count, integer and numeric sum/avg, money,
+    bool_and/or/every and integer bit_xor. Each step retracts the rows
+    that left the head, then adds the rows that entered the tail
+    (Postgres's order).
+  - **deque** (min/max): a monotonic deque.
+  - **recompute:** everything else.
+  - EXCLUDE with an invertible aggregate slides to the bounds,
+    retracts the hole, reads the value and adds the hole back
+    (`hollow`).
+- **When a retraction declines:** `mover.pull` declines whenever a
+  retraction would not leave exactly the fresh state. The frame is then
+  rebuilt from scratch, which is the recompute strategy's own step.
+  The cases:
+  - an int64 total that would overflow
+  - a numeric NaN or infinity
+  - the last numeric at the total's scale (Postgres's
+    do_numeric_discard declines there too)
+  - floats, intervals and bit strings
+- **Floats keep the per-frame recompute,** as in Postgres (a float sum
+  has no inverse transition). They gain only from memoized inputs and
+  the shared env: −82%.
+- **Memoized inputs:** each position's FILTER verdict and argument
+  value are evaluated the first time a frame needs it, in the order
+  the recompute would reach it, so errors surface at the same row. A
+  call whose argument or FILTER calls a volatile function (pg_proc
+  `provolatile = 'v'`, found through subqueries too) is neither
+  memoized nor moved. It evaluates per frame row as before, as
+  Postgres does.
+- **One order-dependence remains, and it is documented in the code.**
+  An int or money total whose fresh running sum leaves int64 part-way,
+  though the frame's total fits, errors when recomputed but not when
+  moved. Postgres's moving mode (cash_pl/cash_mi) has the same property.
+- **Tests (`np43_window_test.go`):**
+  - `TestNP43StrategiesMatchRecompute`: 1,500 random window aggregates.
+    It covers 38 aggregate forms with and without FILTER, ROWS / RANGE /
+    GROUPS frames of every bound shape, and every EXCLUDE, over 60 rows
+    of NULLs, ties, mixed-scale numerics with NaN and ±Infinity, bigints
+    near 2^63, money, floats and month-end timestamps.
+  - It compares each query against `windowStrategies = false` (the
+    pre-NP-43 computation). 1,160 run, and the rest are refused frame
+    shapes, which error the same way on both sides.
+  - Counted during development: 4.5k moving partitions with 50k
+    retractions (744 declined), 17k hollowed EXCLUDE frames and 1.3k
+    deque partitions.
+  - The numeric-scale and deque-tie mutants fail it, along with
+    `TestNP43MovingValues`, which pins those values.
+  - `TestNP43AllocsPerRow` bounds the growth in allocations per row
+    from 1k to 2k rows. The other tests cover calendar RANGE moving
+    back, volatility and stability.
+  - `TestNP19CancelInMemoryLoops`'s sliding case now sums a float. The
+    int sum it used finishes inside the 100 ms deadline since NP-43, so
+    it no longer tested cancellation.
+- **Corpus `9p_window_frames.sql` (30 queries):** every moving and
+  deque aggregate over sliding, shrinking and skipping ROWS frames.
+  - RANGE over int, numeric, float, timestamp and date keys, GROUPS
+    frames and every EXCLUDE.
+  - A divide-by-zero that only an excluded row reaches, which neither
+    side evaluates.
+  - The 22012 counterpart.
+  - ROWS frames over tied keys output only tie-blind columns, since
+    each engine orders ties its own way.
+- **Wire check (bytdbd vs PG17, 19 checks, all equal):** 15
+  simple-protocol queries compared as raw text bytes and 4
+  extended-protocol queries with `$n` parameters (frame offsets
+  included), over a 20k-row table, 8.85 MB in all.
+  - Sliding, partitioned, shrinking and RANGE/GROUPS frames.
+  - Every EXCLUDE mode, ranking and value functions, grouped windows,
+    and timestamp RANGE offsets by days and hours.
+- **Found on the way, both older than NP-43:**
+  - A first wire run with `'1 mon' PRECEDING` differed on one row:
+    Postgres's frame head never moves back, and bytdb takes the exact
+    edge (N-125, decision needed).
+  - The corpus could not include `max(ts)`: an aggregate over a
+    timestamp is described and rendered as timestamptz (N-124).
+- **No new API.**

@@ -140,8 +140,11 @@ func TestNP19CancelInMemoryLoops(t *testing.T) {
 		"cte cross join": `with a as (select x from big), b as (select x from big) select count(*) from a cross join b`,
 		// One skewed hash bucket: every row joins on the same key.
 		"skewed hash join": `with a as (select 1 as k, id from big), b as (select 1 as k, id from big) select count(*) from a join b on a.k = b.k`,
-		// A sliding frame recomputed per row: O(rows x frame).
-		"sliding window": `select sum(x) over (order by id rows between 19999 preceding and current row exclude current row) from big`,
+		// A sliding frame recomputed per row: O(rows x frame). The sum is
+		// a float's: an integer sum retracts the rows leaving the frame
+		// since NP-43, which makes the same frame O(rows), while a float
+		// total has no exact inverse and still recomputes each frame.
+		"sliding window": `select sum(x::float8) over (order by id rows between 19999 preceding and current row exclude current row) from big`,
 	}
 	for name, q := range cases {
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
