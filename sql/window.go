@@ -250,6 +250,7 @@ func (d *DB) execSelectWindow(s *Select) (*Result, error) {
 		if err != nil {
 			return err
 		}
+		fp.flip = true      // base rows are partitioned and sorted, whatever their order (NP-44)
 		fp.readColumnsOf(s) // scans decode only what s can read (D-39)
 		sc := fp.sc
 		env := &exEnv{d: d, tx: tx, sc: sc, subs: newSubMemo(), outer: d.outer}
@@ -443,6 +444,7 @@ func (d *DB) execSelectAggWindow(s *Select) (*Result, error) {
 		if err != nil {
 			return err
 		}
+		fp.flip = true                                     // groups take rows in any order (NP-44)
 		if s, err = expandAggStars(fp.sc, s); err != nil { // N-107
 			return err
 		}

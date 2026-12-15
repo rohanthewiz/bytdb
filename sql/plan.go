@@ -36,7 +36,7 @@ type plan struct {
 type stopKind int
 
 const (
-	stopNE stopKind = iota // stop when col != val (an equality prefix has ended)
+	stopNE stopKind = iota // stop when col != val (an equality prefix has ended); val nil: col IS NULL, stop at the first non-NULL
 	stopGE                 // stop when col >= val (pushed: col < val)
 	stopGT                 // stop when col > val  (pushed: col <= val)
 	stopLE                 // stop when col <= val (pushed: col > val, descending column)
@@ -112,14 +112,33 @@ func planScanOrdered(desc *bytdb.TableDesc, alias string, where BoolExpr, keys [
 		return nil, err
 	}
 
-	// First usable conjunct per column, by kind. Only literals that
-	// fit the column type are pushed; column-to-column comparisons and
-	// the rest stay residual-only.
+	// One usable conjunct per column, by kind. Only literals that fit
+	// the column type are pushed; column-to-column comparisons and the
+	// rest stay residual-only.
+	//
+	// An equality keeps the first conjunct: two different equalities on
+	// one column match nothing, and the residual filter, which holds
+	// both, finds that out. Range bounds keep the tightest (NP-44):
+	// WHERE x > 5 AND x > 10 used to scan from 5. Any pushed bound is
+	// one of the conjuncts the residual filter re-checks, so the choice
+	// only changes how much is read, never which rows match.
+	//
+	// col IS NULL is an equality on NULL (NP-44): the key encoding sorts
+	// a column's NULLs together (first ascending, last descending), so
+	// the NULL group of an index column is a key region like any value's.
+	// Only a nullable non-key column can hold one: a primary-key column
+	// never does, and a point get or primary-key bound refuses NULL.
 	eq := map[int]*Pred{}
 	lo := map[int]*Pred{}
 	hi := map[int]*Pred{}
 	for _, pr := range conjuncts(where) {
 		ord := p.binds[pr].l
+		if pr.Op == OpIsNull && pr.RItem == nil && nullableKeyCol(desc, ord) {
+			if _, ok := eq[ord]; !ok {
+				eq[ord] = pr
+			}
+			continue
+		}
 		if pr.RItem != nil || pr.Val == nil || !litFits(pr.Val, desc.Columns[ord].Type) {
 			continue
 		}
@@ -129,11 +148,11 @@ func planScanOrdered(desc *bytdb.TableDesc, alias string, where BoolExpr, keys [
 				eq[ord] = pr
 			}
 		case OpGT, OpGE:
-			if _, ok := lo[ord]; !ok {
+			if cur, ok := lo[ord]; !ok || tighterBound(pr, cur, true) {
 				lo[ord] = pr
 			}
 		case OpLT, OpLE:
-			if _, ok := hi[ord]; !ok {
+			if cur, ok := hi[ord]; !ok || tighterBound(pr, cur, false) {
 				hi[ord] = pr
 			}
 		}
@@ -142,6 +161,7 @@ func planScanOrdered(desc *bytdb.TableDesc, alias string, where BoolExpr, keys [
 	// col LIKE 'prefix%' on a text column bounds a scan by its literal
 	// prefix: [prefix, successor(prefix)). The LIKE itself stays in the
 	// residual filter, which decides each row in range (deep-look D-44).
+	// Its bounds compete with the column's other bounds like any other.
 	for _, pr := range conjuncts(where) {
 		if pr.Op != OpLike || pr.RItem != nil {
 			continue
@@ -155,11 +175,15 @@ func planScanOrdered(desc *bytdb.TableDesc, alias string, where BoolExpr, keys [
 		if !ok {
 			continue
 		}
-		if _, has := lo[ord]; !has {
-			lo[ord] = &Pred{Item: pr.Item, Op: OpGE, Val: from}
+		l := &Pred{Item: pr.Item, Op: OpGE, Val: from}
+		if cur, has := lo[ord]; !has || tighterBound(l, cur, true) {
+			lo[ord] = l
 		}
-		if _, has := hi[ord]; !has && bounded {
-			hi[ord] = &Pred{Item: pr.Item, Op: OpLT, Val: to}
+		if bounded {
+			h := &Pred{Item: pr.Item, Op: OpLT, Val: to}
+			if cur, has := hi[ord]; !has || tighterBound(h, cur, false) {
+				hi[ord] = h
+			}
 		}
 	}
 
@@ -334,18 +358,87 @@ func eqPrefix(cols []int, eq map[int]*Pred) int {
 	return k
 }
 
+// tighterBound reports whether cand bounds a column more narrowly than
+// cur, both on the same side: lower bounds (> and >=) when lower, upper
+// bounds (< and <=) otherwise. A larger lower bound or a smaller upper
+// bound is tighter; at the same value the strict operator is, since it
+// leaves the value's own rows out (x > 10 inside x >= 10). Values that
+// do not compare (kinds compareVals cannot order) keep cur: either bound
+// is correct, the residual filter holds both.
+//
+// Comparing the bounds by compareVals is comparing them in key order:
+// litFits admits only values whose key order is their comparison order
+// (the property stopped relies on). A descending index column needs no
+// special case: lo and hi name value bounds, and the plan maps them
+// onto the walk direction afterwards.
+func tighterBound(cand, cur *Pred, lower bool) bool {
+	c, ok := compareVals(cand.Val, cur.Val)
+	if !ok {
+		return false
+	}
+	if !lower {
+		c = -c
+	}
+	if c != 0 {
+		return c > 0
+	}
+	return (cand.Op == OpGT || cand.Op == OpLT) && cur.Op != cand.Op
+}
+
+// nullableKeyCol reports whether column ord may hold NULL and is not a
+// primary-key column: the columns whose IS NULL can drive an index scan
+// (see planScanOrdered). A NOT NULL column has an empty NULL group, and
+// a primary-key column is NOT NULL and keys rows by value, which the
+// engine refuses to bound by NULL.
+func nullableKeyCol(desc *bytdb.TableDesc, ord int) bool {
+	return !desc.Columns[ord].NotNull && !slices.Contains(desc.PKCols, ord)
+}
+
+// pathScore rates an access path by its equality prefix (4 a column)
+// and the range bounds on the next column (1 each).
+//
+// An IS NULL in the prefix (NP-44) counts 3, one less than a value
+// equality, and only beside something else: a path whose pushed
+// conditions are all IS NULL scores 0, so the planner keeps the full
+// scan. Without statistics no condition's selectivity is known, but a
+// NULL group's is the least predictable: a queue's processed_at IS NULL
+// picks a few rows, a soft delete's deleted_at IS NULL nearly all of
+// them, and an index scan reads a row several times slower than a full
+// scan (measured, 100k rows 99% NULL, count(*): index 22 ms, full scan
+// 4.7 ms). Beside a value equality or a range on the same index, the
+// NULL group only narrows a region the path reads anyway:
+//
+//	(deleted_at, user_id)  deleted_at IS NULL AND user_id = 5   7: both pushed
+//	(user_id, deleted_at)  user_id = 5 AND deleted_at IS NULL   7: the IS NULL narrows user_id = 5
+//	(deleted_at, created)  deleted_at IS NULL AND created > $1  4: the NULL group past $1
+//	(deleted_at)           deleted_at IS NULL                   0: a full scan, as before NP-44
+//
+// And with each column indexed alone, WHERE user_id = 5 AND deleted_at
+// IS NULL takes the user_id index, whichever index was created first.
 func pathScore(cols []int, eq, lo, hi map[int]*Pred) int {
 	k := eqPrefix(cols, eq)
-	score := 4 * k
-	if k < len(cols) {
-		if _, ok := lo[cols[k]]; ok {
-			score++
-		}
-		if _, ok := hi[cols[k]]; ok {
-			score++
+	score, values := 0, 0
+	for _, ord := range cols[:k] {
+		if eq[ord].Op == OpIsNull {
+			score += 3
+		} else {
+			score += 4
+			values++
 		}
 	}
-	return score
+	bounds := 0
+	if k < len(cols) {
+		if _, ok := lo[cols[k]]; ok {
+			bounds++
+		}
+		if _, ok := hi[cols[k]]; ok {
+			bounds++
+		}
+	}
+	if values == 0 && bounds == 0 {
+		return 0 // nothing but IS NULL: not worth an index walk on its own
+	}
+	return score + bounds
 }
 
 // litFits reports whether a parsed literal can be pushed into a scan
@@ -416,8 +509,15 @@ func litFits(v any, t bytdb.ColType) bool {
 		// Keys order by span, as the comparison does (N-053).
 		_, ok := v.(bytdb.Interval)
 		return ok
+	case bytdb.TBytes:
+		// Keys hold the bytes escaped so that they sort as bytes.Compare
+		// orders them, which is how compareVals and Postgres's byteacmp
+		// order bytea. A bytea primary key or index was never used: a
+		// lookup by key was a full scan (NP-44).
+		_, ok := v.([]byte)
+		return ok
 	}
-	return false // TBytes, arrays, jsonb: no ordered key pushdown
+	return false // arrays, jsonb: no ordered key pushdown
 }
 
 // likePrefixRange derives the key range a LIKE pattern's literal prefix

@@ -77,6 +77,7 @@ func (d *DB) prepareUpsert(tx *bytdb.Txn, table string, desc *bytdb.TableDesc, o
 		},
 		width: 2 * w,
 	}, subs: newSubMemo()}
+	u.env.subs.writesBetween = true // DO UPDATE runs per conflict, after earlier rows' writes (keepHashes)
 	u.b = binds{}
 	if err := u.b.bind(oc.Where, u.env.sc); err != nil {
 		return nil, err

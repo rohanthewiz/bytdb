@@ -286,9 +286,12 @@ Four semantic notes that surprise people (all Postgres-faithful):
   predicate pushdown into a view and no index on a view. Joins against them
   are hash joins (linear), but a view over a huge table is still a huge
   materialization.
-- **Hash joins need hash-compatible types.** An equijoin whose operands need
-  dynamic coercion (text vs non-text) falls back to a nested loop; so do
-  non-equality joins.
+- **Hash joins need hash-compatible types.** Integers, floats and numerics
+  hash together; so does an integer with a date or timestamp. An equality
+  whose operands need dynamic coercion (text against a non-text) cannot be a
+  hash key: when the join has another equality that can, the join hashes on
+  that one and checks the odd one per bucket row (NP-44); when it has none,
+  it falls back to a nested loop, as non-equality joins do.
 
 ## Schema-change edges
 

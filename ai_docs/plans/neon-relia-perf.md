@@ -1029,3 +1029,121 @@ no code NP-43 changed, and others moved the other way (`DLHashJoin`
   - The corpus could not include `max(ts)`: an aggregate over a
     timestamp is described and rendered as timestamptz (N-124).
 - **No new API.**
+
+**NP-44** (measured 2026-12-14 against `24dd014`; same method as NP-38
+to NP-43: `git archive` base tree, prebuilt binaries, base/head
+alternating in two rounds of `-count=3`). The new `bench_np44_test.go`
+was copied into the base tree so that both sides run it. The sql and
+pgwire suites ran; root has no changed path (only the new
+`Txn.CountUpTo`). The following passed on the final code:
+- the tests (root, sql, stdlib, tuple, replicate, pgwire), `-race` on
+  sql, vet and staticcheck
+- the PG17 difftest: 54 files, with the new `9q_planner_pushdown.sql`
+  (mutation-checked: dropping the IS NULL stop case fails its IS NULL
+  lines)
+- a 51-check bytdbd-vs-PG17 wire check over 20k-row tables (below)
+
+| Benchmark | Time | Allocs/op | B/op |
+|---|---:|---:|---:|
+| sql `DLCastPointSelect` (`id = 5::int4`) | 11.86 ms → 1.92 µs (−99.98%) | 199.8k → 62 | 1.53 MiB → 4.3 KiB |
+| sql `DLHashJoinBuildLeft` (10k JOIN 100k, unindexed) | 19.52 → 15.92 ms (−18.4%) | 357.4k → 227.4k (−36.4%) | 30.8 → 16.9 MiB (−45.1%) |
+| sql `DLCorrSubHashJoin` (200 outer rows, 10k build) | 335.2 → 2.10 ms (−99.4%) | 11.98M → 68.4k (−99.4%) | 543.5 → 3.17 MiB |
+| sql `DLIsNullIndex` (`c IS NULL AND k >= 50000`, index (c, k)) | 12.85 ms → 168 µs (−98.7%) | 147.1k → 1.1k | 2.27 MiB → 27 KiB |
+| sql `DLTightBounds` (`k > 10 AND k > 99000`) | 25.97 ms → 391 µs (−98.5%) | 199.9k → 2.1k | 3.82 MiB → 46 KiB |
+| sql `DLByteaPointSelect` (bytea primary key) | 845 → 2.02 µs (−99.8%) | 29.8k → 60 | 392 → 4.2 KiB |
+| sql `DLHashJoinNumericKey` (numeric = indexed int, 1k × 1k) | 156.1 ms → 551 µs (−99.6%) | 749.1k → 5.9k | 5.9 MiB → 429 KiB |
+| sql `DLHashJoinSkippedKey` (int key + uuid = bytea, 1k × 1k) | 202.3 ms → 644 µs (−99.7%) | 3.98M → 10.6k | 53.6 MiB → 522 KiB |
+| sql, the 32 existing benchmarks | ~ (−1.3% … +1.7%) | same | +16 B a statement |
+| pgwire (all four) | ~ | same | point reads +0.6% (+48 B in the first run) |
+
+- **The plan's mechanism holds, with two parts narrowed after measuring
+  (below).** Each part, as built:
+- **Casts (`foldCastPred`):** every type `litFits` admits folds when the
+  cast's type is the column's: int widths, text and varchar, numeric and
+  numeric(p,s), float8 and float4, bool, bytea, citext, money, interval,
+  bit and varbit, as well as D-37's timestamp, date and uuid. The fold
+  cannot change an answer (the Cond's ExCmp and the Pred both decide
+  through checkPred, with the very value the cast evaluates to), and
+  typing runs per execution, so `$1::int4` folds after binding as well.
+  `TestNP44FoldCastsMatchCond` compares 300+ queries folded and as Conds
+  (`foldAllCasts=false`).
+- **bytea keys:** `litFits` admits `[]byte` for a bytea column (keys sort
+  as bytes.Compare, as compareVals and byteacmp do). Point gets, ranges,
+  ordered walks and index nested-loop joins on bytea keys follow.
+- **IS NULL:** an equality on NULL for a nullable non-key column, stopped
+  by `stopped`'s new nil-value case. **Narrowed:** it scores 3 (a value
+  equality 4) and nothing on its own. With 100k rows 99% NULL, an index
+  scan over the NULL group was 4.6× slower than the full scan (22 vs
+  4.7 ms, 99k vs 1.1k allocations), and without statistics bytdb cannot
+  tell a soft delete's `deleted_at IS NULL` from a queue's selective
+  `processed_at IS NULL`. Beside a value equality or a range on the same
+  index it only narrows a region the path reads anyway. The −1 also
+  keeps `user_id = 5 AND deleted_at IS NULL` on the user_id index
+  whichever index was created first. The per-row index cost is N-128.
+- **Bounds:** `tighterBound` keeps the largest lower and smallest upper
+  bound (strict wins a tie), LIKE prefix bounds included.
+- **Hash joins:** numeric joins the float line in `hashCompatible`
+  (equal values round to one float64: Decimal.Float64 rounds correctly,
+  and compareVals compares numeric with float as float). An index blocks
+  the hash join only if `srcCanPush` says the outer values could probe it
+  (a numeric can't probe an int key). An incompatible equality is left
+  out of the key and checked by ON/WHERE (`isHashKey` keeps EXPLAIN's
+  Hash Cond to the real keys). `TestNP44NumericAndSkippedHashKeys`
+  compares 216 joins with the nested loop (`hashJoins=false`).
+- **Smaller build side:** a two-table inner hash join builds its left
+  table when the right holds at least twice its rows and at least 1,024
+  (`flipShape`, `buildLeft`, `runFlipped`). Only plans whose consumer
+  ignores row order allow it (SELECT, aggregate, window, their EXPLAIN;
+  not UPDATE ... FROM, not subqueries), and only with nothing pushed into
+  the right table, so its count is its build. Sizes come from the new
+  **`Txn.CountUpTo`** (a capped key walk that records no read), galloping
+  by ×8 caps: 130 µs for 100k against 10k (0.8% of `DLHashJoin`, flat in
+  the run). EXPLAIN counts the same way and draws the scanned table
+  first.
+- **Kept build tables:** a correlated subquery's hash step whose build
+  reads nothing of the outer row (no correlated template, not a FROM
+  function) keeps its table in the statement's memo
+  (`joinStep.keepHash`, `subMemo.hashes`), as Postgres keeps a hash
+  join's table across rescans. **Narrowed:** a statement that writes
+  between runs (ON CONFLICT DO UPDATE per conflict, RETURNING per row)
+  keeps nothing (`subMemo.writesBetween`). Each run there reads the
+  earlier writes (Postgres's would not: N-127), so a kept table, frozen
+  at its first run, would change the answer.
+- **+16 B a statement:** `subMemo`'s six maps filled the 48-byte size
+  class exactly, and the new flag and map move it to 64. Allocation
+  counts are unchanged and time is flat (the first run, at +48 B with
+  the tables on `fromPlan`, read p=1.000 on point selects). NP-47's lazy
+  subMemo maps will save more than this.
+- **Tests (`np44_planner_test.go`, `count_upto_test.go`):** besides the
+  oracles above:
+  - `TestNP44IndexPathsMatchFullScan`: 600 random conjunctions over
+    ascending, descending and unique indexes against an unindexed copy.
+  - `TestNP44FlipMatchesWrittenOrder` and `TestNP44NoFlip`, plus an
+    execution-order check that the run flips as EXPLAIN says.
+  - `TestNP44BuildLeft`: 13 size pairs at the decision's edges.
+  - `TestNP44KeptHashTables`: 9 subquery shapes, and 103 allocations per
+    outer row kept against 19,438 rebuilt.
+  - `TestNP44NoKeptTablesAcrossWrites`, `TestNP44IsNullRanksBelowValue`.
+  - `TestCountUpTo`, including a serializable commit that `Count`'s read
+    makes conflict and `CountUpTo`'s does not.
+  - 13 mutants, all caught. Among them: unswapped flip keys, the flipped
+    probe skipping ON, kept tables ignoring correlation, the upsert
+    opt-out, the IS NULL score and its alone-rule, no stop for IS NULL.
+- **Corpus `9q_planner_pushdown.sql` (106 queries):** casts on every
+  pushable type, IS NULL beside equalities on ascending, descending and
+  unique indexes, stacked bounds, bytea keys and a join on them, numeric
+  hash joins, small-first joins and kept-table subqueries.
+- **Wire check (bytdbd vs PG17, 51 checks, all equal):** 36
+  simple-protocol queries compared as raw text, 9 extended-protocol
+  queries with `$n::type` parameters (int4, uuid, bytea, numeric), and 6
+  EXPLAIN checks that bytdbd runs the pushed and flipped plans. 871 KB
+  compared.
+- **Found on the way, all older than NP-44:**
+  - `to_hex`, `encode` and `decode` don't exist (N-126). The corpus
+    builds its bytea values by casting text.
+  - ON CONFLICT DO UPDATE and RETURNING subqueries see the statement's
+    own earlier writes (N-127).
+  - An index scan costs 4.6× a full scan per row: one row-key string
+    and one B-tree get per entry (N-128).
+- **API, as built:** `Txn.CountUpTo`. **The next release notes must
+  list it.**

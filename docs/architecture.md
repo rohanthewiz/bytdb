@@ -324,12 +324,26 @@ serves `ORDER BY`. The whole WHERE is re-checked row by row regardless, so
 pushdown is purely an optimization — correctness never depends on it.
 
 A conjunct pushes when it compares a key column with a constant of the
-column's own type: integer, float, text, boolean, timestamp, date and uuid
-keys all qualify (the last three since deep-look D-37; they used to be full
-scans). A typed literal — `id = '…'::uuid`, `day >= '2024-01-01'::date` — is
-folded to the constant by the bind pass and pushes like a bare one. A cast
-on the *column* side (`day < '…'::timestamptz`, where Postgres compares the
-date as a timestamp) is an expression, not a key range, and filters instead.
+column's own type: integer, float, numeric, text, citext, boolean, money,
+interval, bit string, timestamp, date, uuid and bytea keys all qualify
+(timestamp, date and uuid since deep-look D-37, bytea since NP-44; they used
+to be full scans). A typed literal of the column's type — `id = 5::int4`,
+`name = 'a'::text`, `id = '…'::uuid`, `day >= '2024-01-01'::date` — is
+folded to the constant by the bind pass and pushes like a bare one (every
+type since NP-44, timestamp, date and uuid before). A cast on the *column*
+side (`day < '…'::timestamptz`, where Postgres compares the date as a
+timestamp) is an expression, not a key range, and filters instead.
+
+`col IS NULL` on a nullable index column counts as an equality beside a
+value equality or a range on the same index: the key encoding keeps a
+column's NULLs together (first ascending, last descending), so
+`deleted_at IS NULL AND user_id = 5` on `(deleted_at, user_id)` scans just
+that group's slice (NP-44). Alone it stays a filter on a full scan. With no
+statistics a NULL group's size is unknown, and a soft delete's covers
+nearly every row, which an index scan reads several times slower than a
+full scan does. When several bounds constrain one column (`x > 5 AND x > 10`,
+or a LIKE prefix beside `x >= 'b'`), the tightest pushes and the others
+filter.
 
 `col LIKE 'abc%'` on a text column bounds the scan to `[abc, abd)` — the
 pattern's literal prefix and its successor — and the LIKE itself filters
@@ -351,7 +365,14 @@ and a constant list in a filter is checked through a hash set built once per
 statement rather than walked per row.
 
 Join steps choose between index nested loop and hash join per step (decision
-diagram on the [Features](features.md#joins) page); `EXPLAIN` prints the
+diagram on the [Features](features.md#joins) page). A two-table inner hash
+join hashes whichever table holds fewer rows: when the right table holds at
+least twice the left's (and at least 1,024), the left is built and the right
+streamed through it (NP-44). The sizes come from capped key counts
+(`Txn.CountUpTo`), each walked only as far as the decision needs, which
+costs about 1% of the join and records no serializable read. A correlated
+subquery keeps a hash step's table across outer rows when the build reads
+nothing of the outer row. `EXPLAIN` prints the
 Postgres-shaped plan tree (`Point Get`, `Index Scan [Backward]`, `Seq Scan`,
 `Nested Loop`, `Hash Join`, `HashAggregate`, `WindowAgg`, `Sort`, `Unique`,
 `Limit`, `Append`) without invented costs.

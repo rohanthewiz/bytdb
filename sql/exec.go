@@ -183,6 +183,16 @@ func scanPlanOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env 
 // reached while the equality prefix before it still holds.
 func stopped(stops []stop, row bytdb.Row) bool {
 	for _, st := range stops {
+		if st.kind == stopNE && st.val == nil {
+			// A pushed col IS NULL (planScanOrdered, NP-44): the region is
+			// the column's NULL group, and the first non-NULL value has
+			// left it. compareVals cannot decide NULL against NULL, so
+			// this is the one equality it does not handle.
+			if row.Vals[st.ord] != nil {
+				return true
+			}
+			continue
+		}
 		c, ok := compareVals(row.Vals[st.ord], st.val)
 		if !ok {
 			switch st.kind {
@@ -638,6 +648,7 @@ func (d *DB) execSelect(s *Select) (*Result, error) {
 		if err != nil {
 			return err
 		}
+		fp.flip = true      // rows are unordered until sorted: either hash build will do (NP-44)
 		fp.readColumnsOf(s) // scans decode only what s can read (D-39)
 		sc := fp.sc
 		var exprs []Expr // evaluated per row, appended after the combined columns
@@ -1164,6 +1175,7 @@ func (d *DB) prepareReturning(tx *bytdb.Txn, table string, desc *bytdb.TableDesc
 		return nil, nil
 	}
 	env := d.tableEnv(tx, table, desc)
+	env.subs.writesBetween = true // RETURNING runs per row, after its write (keepHashes)
 	proj, exprs, err := projectSelect(env.sc, r.retSelect(), res)
 	if err != nil {
 		return nil, err

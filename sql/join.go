@@ -336,6 +336,16 @@ type fromPlan struct {
 	steps []joinStep
 	where BoolExpr
 	b     binds // combined-space bindings for the WHERE and every ON
+
+	// flip lets a two-table inner hash join hash its left table instead
+	// of its right one when the left holds fewer rows (flipShape,
+	// buildLeft; NP-44). Only callers that promise nothing about row
+	// order set it: a SELECT, an aggregate, a window's base rows, and
+	// their EXPLAIN. UPDATE ... FROM and DELETE ... USING take each
+	// target row's first match, and a correlated subquery's plan
+	// (corrsub.go) keeps its right table's build across outer rows,
+	// which a left build would rebuild per row.
+	flip bool
 }
 
 // joinStep scans one table once per combination of the tables before
@@ -360,6 +370,11 @@ type joinStep struct {
 	// sits beside colsDone, in that bool's padding, so joinStep (copied
 	// into every fromPlan) stays the size it was before NP-42.
 	hashInts bool
+	// keepHash keeps this hash step's build table across runs of its
+	// plan, in the statement's subquery memo (subMemo.hashes): a
+	// correlated subquery's step whose build reads nothing of the outer
+	// row (keepHashes, NP-44). In the same padding as hashInts.
+	keepHash bool
 
 	// probes are IN-list conjuncts on this table's columns (col IN
 	// (constants), col = ANY(array)). They are Conds, so they cannot join
@@ -484,7 +499,7 @@ func prepareFrom(lk tableLookup, items []FromItem, where BoolExpr) (*fromPlan, e
 		}
 		// A lateral function's rows differ per outer row, so they can
 		// never be built into a hash table once (N-083).
-		if k > 0 && !(st.fn != nil && st.fn.lateral) {
+		if k > 0 && hashJoins && !(st.fn != nil && st.fn.lateral) {
 			step.hashEq = chooseHashJoin(sc, &step)
 			step.hashInts = intHashKeys(sc, &step)
 		}
@@ -501,6 +516,19 @@ func prepareFrom(lk tableLookup, items []FromItem, where BoolExpr) (*fromPlan, e
 // better plan — it reads only the matching region and builds
 // nothing). Virtual tables (CTEs, derived tables, views, catalog
 // tables) have no indexes at all, so any equality qualifies them.
+//
+// Two refinements (NP-44):
+//
+//   - An index "could serve" an equality only if the outer value can be
+//     pushed into it: a numeric outer column against an indexed int
+//     column brings Decimals, which litFits refuses for an int key, so
+//     the nested loop scanned the whole inner table per outer row while
+//     an index it could never use kept the hash join away. srcCanPush
+//     asks the static version of litFits's question.
+//   - An equality whose sides do not hash compatibly no longer gives up
+//     on the other keys: it is left out of the key, and the step's ON or
+//     the WHERE, which hold every template, still decide it per bucket
+//     row. Only when no key is left does the step stay a nested loop.
 func chooseHashJoin(sc *scope, step *joinStep) []hashEqKey {
 	var keys []hashEqKey
 	for _, tp := range step.tmpls {
@@ -511,17 +539,72 @@ func chooseHashJoin(sc *scope, step *joinStep) []hashEqKey {
 		if innerOrd < 0 {
 			return nil // resolution failed; leave it to the nested loop's error
 		}
-		if !hashCompatible(step.st.desc.Columns[innerOrd].Type, sc.column(tp.srcOrd).Type) {
-			// Sides that only compare through dynamic coercion cannot
-			// share a hash key; the nested loop keeps exact semantics.
+		innerT, srcT := step.st.desc.Columns[innerOrd].Type, sc.column(tp.srcOrd).Type
+		if step.st.rows == nil && indexServes(step.st.desc, innerOrd) && srcCanPush(innerT, srcT) {
 			return nil
 		}
-		if step.st.rows == nil && indexServes(step.st.desc, innerOrd) {
-			return nil
+		if !hashCompatible(innerT, srcT) {
+			// Sides that only compare through dynamic coercion cannot
+			// share a hash key; ON/WHERE keep exact semantics for this
+			// one, over whatever the other keys select.
+			continue
 		}
 		keys = append(keys, hashEqKey{innerOrd: innerOrd, srcOrd: tp.srcOrd})
 	}
 	return keys
+}
+
+// srcCanPush reports whether values of an outer column of type src can
+// be pushed into a key bound on an inner column of type inner: litFits
+// asked of the Go type src's values have at run time. It answers true
+// whenever it cannot rule pushing out — an untyped or unknown source
+// (a virtual table's expression column), a bytea source against a uuid
+// key (16-byte values push, others do not) — so the hash join is only
+// chosen over an index the nested loop provably cannot use.
+func srcCanPush(inner, src bytdb.ColType) bool {
+	var v any
+	switch src {
+	case bytdb.TInt, bytdb.TDate, bytdb.TTimestamp, bytdb.TMoney:
+		v = int64(0)
+	case bytdb.TFloat:
+		v = float64(0)
+	case bytdb.TNumeric:
+		v = bytdb.Decimal{}
+	case bytdb.TString, bytdb.TBit, bytdb.TVarBit:
+		v = ""
+	case bytdb.TBool:
+		v = false
+	case bytdb.TUUID:
+		v = make([]byte, 16)
+	case bytdb.TBytes:
+		if inner == bytdb.TUUID {
+			return true
+		}
+		v = []byte{}
+	case bytdb.TCIText:
+		v = bytdb.CIText("")
+	case bytdb.TInterval:
+		v = bytdb.Interval{}
+	default:
+		return true
+	}
+	return litFits(v, inner)
+}
+
+// isHashKey reports whether template tp is one of the step's hash-join
+// key equalities. Not every equality template is one since NP-44: one
+// whose sides do not hash compatibly is left to ON/WHERE (chooseHashJoin).
+func (step *joinStep) isHashKey(tp predTmpl) bool {
+	if tp.op != OpEQ {
+		return false
+	}
+	inner := step.st.desc.ColIndex(tp.item.Col.Name)
+	for _, k := range step.hashEq {
+		if k.innerOrd == inner && k.srcOrd == tp.srcOrd {
+			return true
+		}
+	}
+	return false
 }
 
 // indexServes reports whether an equality on the column could push
@@ -540,8 +623,8 @@ func indexServes(d *bytdb.TableDesc, ord int) bool {
 }
 
 // hashCompatible reports whether equal values of the two column types
-// always encode to the same hash key. Identical types do; ints and
-// floats do via the float64 normalization in hashJoinKey, and so does an
+// always encode to the same hash key. Identical types do; ints, floats
+// and numerics do via the float line in appendJoinKey, and so does an
 // int against a date or timestamp (compared as the day or microsecond
 // count, which the typed bind pass accepts). A date against a timestamp
 // does not: their int64s count different units, so they must never
@@ -549,11 +632,21 @@ func indexServes(d *bytdb.TableDesc, ord int) bool {
 // takes such a join off the hash path anyway. Everything else — notably
 // text against a non-text — compares through coercion the key cannot
 // reproduce.
+//
+// Numeric joined NP-44. Two equal numbers land in one bucket because
+// each goes to the float line by correct rounding: an int64 by Go's
+// conversion, a numeric by Decimal.Float64 (an exact quotient or
+// strconv's parse), a float as itself, with -0 and every NaN
+// canonicalized by tuple.AppendFloat. Equal exact values round to the
+// same float64. Postgres compares numeric with float8 as float8, which
+// that rounding is, and numeric with an integer exactly; rounding can
+// only merge distinct values into one bucket, and ON/WHERE compare every
+// bucket row exactly.
 func hashCompatible(a, b bytdb.ColType) bool {
 	if a == b {
 		return true
 	}
-	num := func(t bytdb.ColType) bool { return t == bytdb.TInt || t == bytdb.TFloat }
+	num := func(t bytdb.ColType) bool { return t == bytdb.TInt || t == bytdb.TFloat || t == bytdb.TNumeric }
 	if num(a) && num(b) {
 		return true
 	}
@@ -646,6 +739,14 @@ func newJoinTable(keys []hashEqKey, ints bool) *joinTable {
 // specializeJoins switches the int-key mode on. Tests turn it off to
 // check that the generic table joins exactly as it does.
 var specializeJoins = true
+
+// hashJoins switches hash joins on. Tests turn it off to check a hash
+// join's answer against the nested loop's (NP-44).
+var hashJoins = true
+
+// flipJoins lets a two-table hash join build its left table (flipShape).
+// Tests turn it off to check a flipped join against the written order.
+var flipJoins = true
 
 // add files one build row under its key; a row that cannot join (a NULL
 // key value) is dropped. A lent row (the build scan's reused slice) is
@@ -816,6 +917,16 @@ func runJoinWith(tx *bytdb.Txn, fp *fromPlan, env *exEnv, lend bool, yield func(
 	j.borrowed = len(fp.steps) == 1 && fp.steps[0].st.rows != nil
 	if env != nil && env.d != nil {
 		j.ctx = env.d.ctx // the statement's cancellation scope, polled by each step's scan
+	}
+	if fp.flipShape() {
+		flip, err := buildLeft(tx, fp.steps[0].it.Table, fp.steps[1].it.Table)
+		if err != nil {
+			return err
+		}
+		if flip {
+			j.runFlipped()
+			return j.err
+		}
 	}
 	j.rec(0, nil, false)
 	return j.err
@@ -1236,6 +1347,21 @@ func (j *joinRun) hashStep(k int, partial []any) {
 		j.hashes = make([]*joinTable, len(j.fp.steps))
 	}
 	ht := j.hashes[k]
+	// A correlated subquery's step whose build reads nothing of the outer
+	// row keeps its table across runs (keepHashes, NP-44): the first run
+	// builds it, every later one probes it. The table is only probed
+	// after its build — rows() and toGeneric touch its scratch buffer
+	// and keys, never its contents' meaning — and runs of one plan
+	// follow one another, so the reuse is the same as a second probe in
+	// one run.
+	var memo *subMemo
+	if step.keepHash && j.env != nil {
+		memo = j.env.subMemo()
+	}
+	if ht == nil && memo != nil {
+		ht = memo.hashes[step]
+		j.hashes[k] = ht
+	}
 	if ht == nil {
 		ht = newJoinTable(step.hashEq, step.hashInts)
 		// add files one inner row under its key. A lent row (the build
@@ -1295,6 +1421,12 @@ func (j *joinRun) hashStep(k int, partial []any) {
 			}
 		}
 		j.hashes[k] = ht
+		if memo != nil { // built in full: a failed build (budget, cancel) returned above
+			if memo.hashes == nil {
+				memo.hashes = map[*joinStep]*joinTable{}
+			}
+			memo.hashes[step] = ht
+		}
 	}
 
 	matched := false
@@ -1311,6 +1443,199 @@ func (j *joinRun) hashStep(k int, partial []any) {
 		vals := make([]any, len(partial)+len(step.st.desc.Columns))
 		copy(vals, partial)
 		j.rec(k+1, vals, false)
+	}
+}
+
+// Build-side choice for a two-table inner hash join (NP-44).
+//
+// A hash step hashes the table it joins (the right one) and streams the
+// one before it (the left one) through probes. Written as
+// FROM customers c JOIN orders o ON o.cust = c.id with orders.cust
+// unindexed, that hashed every order to probe it once per customer:
+// against the same join written the other way round, 82% more bytes,
+// 57% more allocations and 22% more time at 10k customers and 100k
+// orders. Building costs a held copy of each row and a map insert;
+// probing a lent row costs a key and a lookup. So the smaller table
+// should be the one built, as Postgres's planner arranges.
+//
+// flipShape says when the roles may be exchanged. buildLeft decides by
+// counting. runFlipped runs the exchanged join. Rows come out in the
+// right table's scan order, then each bucket's (left) order, where the
+// unflipped join gives left order, then right; no ORDER BY-less join
+// promises either.
+const (
+	// flipRatio is how many times the left table's rows the right must
+	// hold before the left is built. At equal sizes the choice saves
+	// nothing, and keeping the written order keeps plans stable.
+	flipRatio = 2
+	// flipMinRows is the fewest rows the right table must hold. Below
+	// it either build is cheap, and small joins keep their written order.
+	flipMinRows = 1024
+	// flipFirstCap is buildLeft's first counting cap (see there).
+	flipFirstCap = 1024
+)
+
+// flipShape reports whether the plan is a join buildLeft may turn
+// around:
+//
+//   - a caller that allows it (fromPlan.flip),
+//   - exactly two tables, both stored (a virtual table's rows are
+//     already in memory, a function's are produced per run),
+//   - the second a hash step of an inner or cross join (in a LEFT JOIN
+//     each left row probes to learn whether anything matched, and is
+//     NULL-extended when nothing did; built on the left, that would only
+//     be known once the whole right table had been scanned),
+//   - nothing pushed into the right table's scan (no static conjunct,
+//     no IN-list probe), so its row count is exactly what it would
+//     build; a filtered right table may build far fewer rows than it
+//     holds, and the written order already builds that,
+//   - no order-aware plan on the left table (orderedScan sets one only
+//     for single-table plans; checked anyway, since a flipped join
+//     would not keep that order).
+//
+// The left table may be filtered: its count can only overstate what
+// it would build, which errs toward the written order.
+func (fp *fromPlan) flipShape() bool {
+	if !fp.flip || !flipJoins || len(fp.steps) != 2 {
+		return false
+	}
+	l, r := &fp.steps[0], &fp.steps[1]
+	return len(r.hashEq) > 0 && r.it.Join != JoinLeft &&
+		l.st.rows == nil && l.st.fn == nil && r.st.rows == nil && r.st.fn == nil &&
+		len(r.static) == 0 && len(r.probes) == 0 && l.plan == nil
+}
+
+// buildLeft decides whether a flipShape join should hash its left
+// table: when the right holds at least flipRatio times the left's rows,
+// and at least flipMinRows.
+//
+// Neither size is known, and counting a table walks its keys (about
+// 6 ns a key: 0.63 ms for 100k rows), so each is counted only as far as
+// the answer needs, under caps that grow eightfold:
+//
+//	cap c: count left up to c
+//	         fewer than c ─► left is exact (nl): build left iff right
+//	                         holds max(flipRatio·nl, flipMinRows) rows
+//	         else count right up to flipRatio·c
+//	                fewer ──► right < flipRatio·c <= flipRatio·left: build right
+//	                else ───► c *= 8, again
+//
+// The rounds end once c passes the left table or half the right one,
+// whichever is smaller, so the walk is a small multiple (under about
+// ten) of that smaller count. Each counted key is a row the join then
+// decodes, at well over ten times a key step, so deciding costs at most
+// a few percent of the join it decides: about 1% for 100k orders
+// against 10k customers. CountUpTo records no read, so the decision
+// adds nothing to a serializable transaction's read set.
+func buildLeft(tx *bytdb.Txn, left, right string) (bool, error) {
+	for c := flipFirstCap; ; c *= 8 {
+		nl, err := tx.CountUpTo(left, c)
+		if err != nil {
+			return false, err
+		}
+		if nl < c {
+			need := max(flipRatio*nl, flipMinRows)
+			nr, err := tx.CountUpTo(right, need)
+			return nr >= need, err
+		}
+		nr, err := tx.CountUpTo(right, flipRatio*c)
+		if err != nil {
+			return false, err
+		}
+		if nr < flipRatio*c {
+			return false, nil
+		}
+	}
+}
+
+// flipKeys turns the right step's hash keys around for a left build:
+// the left table sits at offset 0, so a key's outer (probe) ordinal is
+// the left column's own ordinal, and the right row arrives by itself,
+// so its column is the key's inner ordinal. joinTable reads build rows
+// by innerOrd and probe rows by srcOrd, so the two swap.
+func flipKeys(keys []hashEqKey) []hashEqKey {
+	out := make([]hashEqKey, len(keys))
+	for i, k := range keys {
+		out[i] = hashEqKey{innerOrd: k.srcOrd, srcOrd: k.innerOrd}
+	}
+	return out
+}
+
+// runFlipped runs a flipShape join with the roles exchanged: the left
+// table, filtered by its static conjuncts and probes as its scan would
+// be, is built into the hash table, and the right table is scanned once
+// with each row probing it.
+//
+//	unflipped: scan left ─► probe ─► [hash of right] ─► ON ─► WHERE ─► yield
+//	flipped:   scan right ─► probe ─► [hash of left] ─► ON ─► WHERE ─► yield
+//
+// Each match goes through stepNext exactly as a bucket row of the
+// unflipped join does: the combined row is the left row then the right
+// row (the scope's layout), the right step's ON decides it, and rec
+// applies the WHERE and yields. So every conjunct is checked on every
+// combined row either way; only the order and the memory held differ.
+// An empty build ends the join without reading the right table, as an
+// empty left table does unflipped.
+func (j *joinRun) runFlipped() {
+	l, r := &j.fp.steps[0], &j.fp.steps[1]
+	ht := newJoinTable(flipKeys(r.hashEq), r.hashInts)
+	lp, err := l.rowPlan(nil)
+	if err != nil {
+		j.err = err
+		return
+	}
+	// The build table is charged to the row budget as hashStep charges
+	// its own (see rowbudget.go).
+	var d *DB
+	if j.env != nil {
+		d = j.env.d
+	}
+	budget := d.budget()
+	var capErr error
+	n := 0
+	// Both scans lend their rows (NP-39): add copies the left rows it
+	// keeps, and stepNext builds each match's combined row afresh, so
+	// the right row is only read.
+	var lscratch, rscratch []any
+	var lslot, rslot *[]any
+	if lendRows {
+		lslot, rslot = &lscratch, &rscratch
+	}
+	err = scanPlan(j.ctx, j.tx, l.it.Table, lp, nil, lslot, func(row bytdb.Row) bool {
+		ht.add(row.Vals, lslot != nil)
+		n++
+		capErr = budget.check(n)
+		return capErr == nil
+	})
+	if err == nil {
+		err = capErr
+	}
+	if err != nil {
+		j.err = err
+		return
+	}
+	if len(ht.buckets) == 0 {
+		return
+	}
+	// flipShape guarantees the right step pushes nothing, so its scan is
+	// the whole table, decoding only what the statement reads.
+	rp, err := planScan(r.st.desc, r.st.name, nil)
+	if err != nil {
+		j.err = err
+		return
+	}
+	rp.cols = r.needCols()
+	matched := false // an inner join never NULL-extends; stepNext wants somewhere to say so
+	err = scanPlan(j.ctx, j.tx, r.it.Table, rp, nil, rslot, func(row bytdb.Row) bool {
+		for _, lrow := range ht.rows(row.Vals) {
+			if !j.stepNext(1, lrow, row.Vals, rslot != nil, &matched) {
+				return false
+			}
+		}
+		return true
+	})
+	if err != nil && j.err == nil {
+		j.err = err
 	}
 }
 

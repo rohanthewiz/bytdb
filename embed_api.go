@@ -475,6 +475,41 @@ func (t *Txn) Count(table string) (int64, error) {
 	return n, nil
 }
 
+// CountUpTo counts table's rows in the transaction's view, as Count
+// does, but stops at limit: the answer is min(rows, limit), and the walk
+// costs at most limit key steps. A limit of zero or less counts nothing.
+//
+// It is a planning aid, and it records no read: under serializable
+// tracking it conflicts with nothing. Use it only for decisions that
+// cannot change a result, such as which side of a join to hash (the SQL
+// layer's use). A count a result depends on must use Count, which
+// claims the table's range as a scan does.
+//
+// Capping is what makes it cheap enough to ask about two tables when
+// only their relative size matters: walking both up to a bound costs
+// time in proportion to the bound, not to the larger table.
+func (t *Txn) CountUpTo(table string, limit int) (int, error) {
+	desc, err := t.desc(table)
+	if err != nil {
+		return 0, err
+	}
+	if limit <= 0 {
+		return 0, nil
+	}
+	prefix := tablePrefix(desc.ID)
+	start, end := string(prefix), string(tuple.PrefixEnd(prefix))
+	n := 0
+	for k := range t.tx.Ascend(start) {
+		if k >= end {
+			break
+		}
+		if n++; n >= limit {
+			break
+		}
+	}
+	return n, nil
+}
+
 // Exists reports whether a row with the given primary key exists, from
 // the committed state at the call, without decoding it.
 func (e *Engine) Exists(table string, pkVals ...any) (bool, error) {

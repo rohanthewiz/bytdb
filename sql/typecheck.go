@@ -1247,15 +1247,25 @@ func (t *typer) pred(n *Pred, ts *tscope, having bool) (BoolExpr, error) {
 
 // foldCastPred turns col <op> 'literal'::type (either way round) into
 // a Pred leaf carrying the cast's value, when the cast's type is the
-// column's own timestamp, date or uuid type. The parser lowers only a
-// bare literal to a Pred; a cast stays a Cond the planner cannot push,
-// so WHERE id = '…'::uuid — the usual way to write a typed literal in
-// Postgres, and what ORMs emit as $1::uuid — was a full scan while
-// WHERE id = '…' was a point get (deep-look D-37). The cast is
+// column's own type and the value can bound a key (litFits). The parser
+// lowers only a bare literal to a Pred; a cast stays a Cond the planner
+// cannot push, so WHERE id = '…'::uuid — the usual way to write a typed
+// literal in Postgres, and what ORMs emit as $1::uuid — was a full scan
+// while WHERE id = '…' was a point get (deep-look D-37). The cast is
 // evaluated once here; its value is the column's runtime form, which
 // both the planner (litFits) and the residual comparison take as is.
 // Anything else, including a cast that fails (its error stays with the
 // executor, as before), returns nil.
+//
+// D-37 folded timestamp, date and uuid casts only, so WHERE id = 5::int4,
+// name = 'a'::text and price = 9.99::numeric were still full scans
+// (NP-44). Every type litFits admits now folds. The fold cannot change
+// an answer: the Cond's ExCmp and the Pred both decide through
+// checkPred, the column value is the same row value either way, and the
+// right operand is the very value the cast evaluates to. Typing runs
+// once per execution (typeStatement), so a cast that reads session
+// state ('now'::timestamp, 'pg_class'::regclass, a time zone) is
+// evaluated in the execution it serves, as the Cond would be.
 func (t *typer) foldCastPred(ex Expr, ts *tscope) *Pred {
 	cmp, ok := ex.(*ExCmp)
 	if !ok || !orderingOp(cmp.Op) {
@@ -1284,10 +1294,8 @@ func (t *typer) foldCastPred(ex Expr, ts *tscope) *Pred {
 		return nil
 	}
 	to := castColType(cast.Type)
-	switch to {
-	case bytdb.TTimestamp, bytdb.TDate, bytdb.TUUID:
-	default:
-		return nil
+	if !foldAllCasts && to != bytdb.TTimestamp && to != bytdb.TDate && to != bytdb.TUUID {
+		return nil // the D-37 set only: the reference NP-44's tests compare against
 	}
 	if _, ct, err := t.expr(c, ts); err != nil || ct != to {
 		return nil
@@ -1298,6 +1306,10 @@ func (t *typer) foldCastPred(ex Expr, ts *tscope) *Pred {
 	}
 	return &Pred{Item: SelectItem{Col: c.Col}, Op: op, Val: v}
 }
+
+// foldAllCasts lets foldCastPred fold every pushable type. Tests turn it
+// off to compare a folded predicate's answers with the Cond's (NP-44).
+var foldAllCasts = true
 
 // patternOp reports whether op is one of the LIKE or regex operators.
 func patternOp(op PredOp) bool {

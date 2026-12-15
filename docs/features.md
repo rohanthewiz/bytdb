@@ -506,8 +506,8 @@ flowchart TD
     eq -- no --> nl[Nested Loop<br/>re-evaluating ON per pair]
     eq -- yes --> idx{"index or PK serves the<br/>inner side's equality column?"}
     idx -- yes --> inl[Index Nested Loop:<br/>point get / bounded scan per outer row]
-    idx -- "no — includes every join against a<br/>CTE, derived table, or view" --> hc{operand types<br/>hash-compatible?}
-    hc -- yes --> hj[Hash Join: build inner side once,<br/>probe per outer row — linear, not quadratic]
+    idx -- "no — includes every join against a<br/>CTE, derived table, or view" --> hc{"any equality's operand<br/>types hash-compatible?"}
+    hc -- yes --> hj[Hash Join: build one side once,<br/>probe per row of the other — linear, not quadratic]
     hc -- "no (dynamic coercion needed)" --> nl
 ```
 
@@ -516,7 +516,15 @@ flowchart TD
 - When no index can serve an equijoin, a **hash join** builds the (filtered)
   inner side once into a hash table and probes it — every bucket row is
   re-verified through the full ON/WHERE evaluation, so the hash only ever
-  narrows work, never decides semantics. NULL keys never join.
+  narrows work, never decides semantics. NULL keys never join. An index the
+  outer values cannot probe (a numeric against an indexed integer column)
+  does not count, and an equality whose types cannot share a key is checked
+  per bucket row while the others hash.
+- In a two-table inner join, the hashed side is the smaller one: written
+  `FROM small JOIN big`, the small table is built and the big one streamed
+  through it once it holds at least twice the rows (and at least 1,024).
+  Rows then come out in the big table's order — as always without `ORDER
+  BY`, the order is unspecified.
 - `EXPLAIN` names them: `Nested Loop [Left Join]`, `Hash Join` / `Hash Left
   Join` with a `Hash Cond:` line. *(verified in `sql/hashjoin_test.go`,
   including a 3000×3000-row unindexed join as the linearity guard)*

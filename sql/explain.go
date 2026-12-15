@@ -289,6 +289,7 @@ func (x *explainer) coreNodeInner(s *Select) (*planNode, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	fp.flip = true                        // as execSelect, execSelectAgg and the window paths set it
 	x.step0Plan, x.orderElim = nil, false // reset per core (UNION reuses the explainer)
 	if s.isAggregate() {
 		n, err := x.fromNode(fp)
@@ -443,6 +444,18 @@ func (x *explainer) fromNode(fp *fromPlan) (*planNode, error) {
 	// Conjuncts a step consumed (pushed or per-scan filter); whatever
 	// remains of the WHERE applies at the top of the join.
 	claimed := map[BoolExpr]bool{}
+	// A two-table hash join that execution would build on its left
+	// table (NP-44) is shown that way round: the scanned (probe) table
+	// first and the hashed one second, as every hash join is drawn here
+	// and in Postgres. buildLeft counts as execution does, against the
+	// same transaction, so the plan shown is the plan run.
+	flipped := false
+	if fp.flipShape() {
+		var err error
+		if flipped, err = buildLeft(x.tx, fp.steps[0].it.Table, fp.steps[1].it.Table); err != nil {
+			return nil, err
+		}
+	}
 	var n *planNode
 	for k := range fp.steps {
 		step := &fp.steps[k]
@@ -466,17 +479,24 @@ func (x *explainer) fromNode(fp *fromPlan) (*planNode, error) {
 			}
 			var conds []string
 			for _, tp := range step.tmpls {
-				if tp.op != OpEQ {
-					continue
+				if !step.isHashKey(tp) {
+					continue // an equality left out of the key renders as Join Filter or Filter
 				}
 				src := fp.sc.tableOf(tp.srcOrd)
 				st := fp.sc.tables[src]
-				conds = append(conds, "("+tp.item.Col.String()+" = "+
-					st.name+"."+st.desc.Columns[tp.srcOrd-st.off].Name+")")
+				// The hashed table's column comes first.
+				inner, outer := tp.item.Col.String(), st.name+"."+st.desc.Columns[tp.srcOrd-st.off].Name
+				if flipped {
+					inner, outer = outer, inner
+				}
+				conds = append(conds, "("+inner+" = "+outer+")")
 			}
 			hashCond = strings.Join(conds, " AND ")
 		}
 		loop := &planNode{title: title, children: []*planNode{n, scan}}
+		if flipped {
+			loop.children = []*planNode{scan, n}
+		}
 		if hashCond != "" {
 			loop.details = append(loop.details, "Hash Cond: "+hashCond)
 		}
@@ -514,11 +534,12 @@ func (x *explainer) stepScan(fp *fromPlan, step *joinStep, claimed map[BoolExpr]
 		claimed[e] = true
 	}
 	for _, tp := range step.tmpls {
-		// A hash step consumes its equality templates as the hash
-		// condition (rendered on the join node), not as per-row scan
-		// predicates; its other templates fall through to Join Filter.
+		// A hash step consumes its key equalities as the hash condition
+		// (rendered on the join node), not as per-row scan predicates;
+		// its other templates, an equality left out of the key (NP-44)
+		// included, fall through to Join Filter.
 		if len(step.hashEq) > 0 {
-			if tp.op == OpEQ {
+			if step.isHashKey(tp) {
 				claimed[tp.pr] = true
 			}
 			continue

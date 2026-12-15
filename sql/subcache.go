@@ -51,6 +51,22 @@ type subMemo struct {
 	// lists holds constant IN lists as hash sets (inlist.go, D-38); a
 	// nil entry records a list that is not constant.
 	lists map[*ExIn]*subSet
+	// writesBetween marks a statement that writes between the runs of
+	// one subquery: INSERT ... ON CONFLICT DO UPDATE evaluates its SET
+	// and WHERE per conflicting row, and RETURNING per affected row,
+	// each after the rows before it were written. A correlated
+	// subquery's run reads those writes (Postgres's, under the
+	// statement snapshot, would not: N-127), so its hash steps keep no
+	// table across runs (keepHashes): a kept table would read the
+	// writes made before its first run and none after, changing the
+	// answer.
+	writesBetween bool
+	// hashes holds the build tables of correlated subqueries' hash steps
+	// that read nothing of the outer row (joinStep.keepHash, keepHashes),
+	// by step: the plan cached in plans runs once per outer row, and
+	// each run probes the table the first one built (NP-44). nil until
+	// a table is kept.
+	hashes map[*joinStep]*joinTable
 }
 
 func newSubMemo() *subMemo {

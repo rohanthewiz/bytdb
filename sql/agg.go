@@ -2075,6 +2075,7 @@ func (d *DB) execSelectAgg(s *Select) (*Result, error) {
 		if err != nil {
 			return err
 		}
+		fp.flip = true                                     // groups and accumulators take rows in any order (NP-44)
 		if s, err = expandAggStars(fp.sc, s); err != nil { // N-107
 			return err
 		}

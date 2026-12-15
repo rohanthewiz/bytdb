@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-126
+**Next ID:** N-129
 
 ## Open
 
@@ -187,6 +187,27 @@ and N-049 are closed.
   new API. Raised N-124 (timestamp aggregates described as timestamptz)
   and N-125 (Postgres never moves a calendar-month RANGE frame head back;
   decision needed). Next is NP-44.
+  *NP-44 done 2026-12-14 (`2026-1214-2319-neon-np44-planner-joins`)*: typed literals of
+  every pushable type fold to key bounds (`id = 5::int4`, `$1::uuid`,
+  `name = 'a'::text`); bytea keys push; the tightest of several bounds on
+  a column pushes; IS NULL is an equality beside a value equality or a
+  range on the same index (alone it stays a filter: an index scan over a
+  99%-NULL group was 4.6x slower than the full scan). Numeric joins hash
+  with int and float; an index blocks the hash join only if the outer
+  values can probe it; an incompatible equality is checked per bucket
+  row instead of forcing the nested loop. A two-table inner hash join
+  builds the smaller table, from capped key counts (new
+  `Txn.CountUpTo`, no read recorded). A correlated subquery keeps an
+  uncorrelated hash step's table across outer rows, except where the
+  statement writes between runs (ON CONFLICT DO UPDATE, RETURNING).
+  Measured against `24dd014`: cast point select 11.9 ms -> 1.9 us, small-
+  first join -18% time / -45% bytes, correlated subquery over a 10k
+  build -99.4%, IS NULL + range -98.7%, stacked bounds -98.5%, bytea key
+  -99.8%, numeric and skipped-key joins -99.7%; existing benchmarks flat
+  (+16 B a statement: subMemo crossed a size class). PG17 difftest (new
+  `9q_planner_pushdown.sql`) and a 51-check wire check equal. The next
+  release notes must list `Txn.CountUpTo`. Raised N-126, N-127, N-128.
+  Next is NP-45.
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
   **A subquery's name errors only surface when a row is evaluated.**
@@ -364,6 +385,46 @@ and N-049 are closed.
   which NP-24's "start over when hi < done" would then contradict). Or
   keep the definition and list the difference in `docs/gotchas.md`.
   Either way, pin it in the corpus with month-end data.
+
+- **N-126** · raised `2026-1214-2319-neon-np44-planner-joins` · value low
+  **`to_hex`, `encode` and `decode` don't exist.** Found writing the NP-44
+  corpus: `to_hex(g % 7)` fails 42883 (and generate_series yields bigint
+  where Postgres's yields int, so even an int-only `to_hex` would need the
+  bigint variant), and `decode(text, 'hex')` / `encode(bytea, 'hex')` are
+  missing too. The corpus builds bytea values as `('\x' || ...)::bytea`
+  instead. Postgres has `to_hex(int)` and `to_hex(bigint)`, and
+  `encode`/`decode` with `hex`, `base64` and `escape`. They are common in
+  application SQL (tokens, digests) and in dump/restore scripts.
+
+- **N-127** · raised `2026-1214-2319-neon-np44-planner-joins` · value medium
+  **Subqueries in ON CONFLICT DO UPDATE and RETURNING see the statement's
+  own earlier writes; Postgres's don't.** `insert into t values (1, ...),
+  (3, ...), (2, ...) on conflict (id) do update set v = (select count(*)
+  from u join t t2 on t2.k = u.k where u.id = excluded.id)`, with rows 1
+  and 2 already present: bytdb counts row 3 (inserted between the two
+  conflicts) for row 2's update, giving 3 where PG17 gives 2. Postgres
+  runs every subquery of the statement under its snapshot, which excludes
+  the statement's own writes. bytdb evaluates DO UPDATE per conflicting
+  row and RETURNING per affected row, each after the rows before it were
+  written. The uncorrelated subquery memo already freezes at its first
+  run (so it sees the writes before that run only), and NP-44 keeps no
+  hash table under these statements (`subMemo.writesBetween`) so as not
+  to change their answers. A fix would run these subqueries against a
+  snapshot taken at statement start (btypedb's shared read snapshots,
+  N-046), as UPDATE's pass 1 does by evaluating before writing (D-29).
+
+- **N-128** · raised `2026-1214-2319-neon-np44-planner-joins` · value low
+  **A secondary-index scan costs about 4.6x a full scan per row.**
+  Measured for NP-44: 100k rows, 99% in the scanned group, `count(*)`:
+  index 22 ms and 99k allocations, full scan 4.7 ms and 1.1k. Each entry
+  becomes a row-key string (`rowFromIndexEntry`, `index.go:571`, one
+  allocation) and a B-tree `Get`, and the serializable read mark takes
+  the same string. A non-selective value equality on an indexed column
+  (`status = 'active'` where most rows are active) pays this today, and
+  it is why NP-44 pushes IS NULL only beside another condition. Look at
+  a `[]byte` get in btypedb (no string), skipping the mark outside
+  serializable mode, and fetching rows in key order (sorted pk batches)
+  for long index ranges.
 
 ## Validate
 

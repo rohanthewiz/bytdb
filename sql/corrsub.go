@@ -155,6 +155,7 @@ func buildSubFrom(env *exEnv, sel *Select, sp *subPrep) (*fromPlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	var corr []bool // steps given a template: their scans read the outer row
 	for _, spec := range specs {
 		ord, err := sc.resolve(spec.item.Col)
 		if err != nil {
@@ -173,8 +174,65 @@ func buildSubFrom(env *exEnv, sel *Select, sp *subPrep) (*fromPlan, error) {
 		pred := &Pred{Item: spec.item, Op: spec.op}
 		step.static = append(step.static, pred)
 		sp.tmpls = append(sp.tmpls, corrTmpl{step: k, pred: pred, ref: spec.ref})
+		if corr == nil {
+			corr = make([]bool, len(fp.steps))
+		}
+		corr[k] = true
+	}
+	if m := env.subMemo(); sp != nil && m != nil && !m.writesBetween {
+		keepHashes(fp, corr)
 	}
 	return fp, nil
+}
+
+// keepHashTables switches keepHashes on. Tests turn it off to check a
+// kept table's answers against a table built per outer row.
+var keepHashTables = true
+
+// keepHashes marks the hash-join steps of a correlated subquery's plan
+// whose build table may serve every outer row (joinStep.keepHash, NP-44).
+// The tables are kept in the statement's memo, beside the plan cached
+// there (subMemo.plans), so they live exactly as long.
+// The plan runs once per outer row, and each run used to hash its
+// tables afresh: (SELECT count(*) FROM a JOIN b ON a.x = b.y
+// WHERE a.id = outer.id) rebuilt b's whole table per outer row, though
+// nothing about b depends on that row.
+//
+// A step's build reads its table (stored, or a virtual table's rows),
+// its static conjuncts and its IN-list probes. Within one statement:
+//
+//   - a stored table reads the statement's snapshot (UPDATE and DELETE
+//     evaluate every row's expressions before writing, D-29, as the
+//     memo of uncorrelated subqueries already relies on);
+//   - a virtual table here is one this plan keeps across runs anyway (a
+//     derived table that reads the outer row is deferred and runs
+//     through the full executor per row, see deferredRefs, so it never
+//     reaches a plan cached here);
+//   - static conjuncts are Preds against literals or parameters,
+//     except the correlated templates attached here, which take a new
+//     outer value each run (corr marks their steps);
+//   - IN-list probes hold constants only (inShape).
+//
+// So a hash step is kept unless it carries a template or is a FROM
+// function, whose rows a run produces from the outer row. Postgres
+// keeps a hash join's table across rescans the same way, when the
+// rescan changes no parameter of its inner side.
+//
+// The snapshot argument fails where a statement writes between runs
+// (ON CONFLICT DO UPDATE, RETURNING): those memos are marked
+// writesBetween, and buildSubFrom keeps nothing under them. A plan
+// with no memo is rebuilt per run, so it has nothing to keep for.
+func keepHashes(fp *fromPlan, corr []bool) {
+	if !keepHashTables {
+		return
+	}
+	for k := range fp.steps {
+		step := &fp.steps[k]
+		if len(step.hashEq) == 0 || step.st.fn != nil || (corr != nil && corr[k]) {
+			continue
+		}
+		step.keepHash = true
+	}
 }
 
 // decorrelateCollect is decorrelate plus template extraction at
