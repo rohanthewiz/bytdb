@@ -316,18 +316,29 @@ func jsonbDeleteVal(doc any, key any) (any, error) {
 }
 
 // jsonbPredicate evaluates a jsonb boolean operator for checkPred; doc
-// is the left operand's canonical text, arg the right side (jsonb text
-// for containment, a key or a '{...}' key list for existence).
-func jsonbPredicate(op PredOp, doc, arg string) (bool, error) {
+// is the left operand's text, arg the right side (jsonb text for
+// containment, a key or a '{...}' key list for existence). canonical
+// says doc is a JSONB value's canonical text, which the predicates
+// other than <@ then walk without decoding it (NP-45, jsonb_walk.go);
+// the decoded right side comes from a cache either way.
+func jsonbPredicate(op PredOp, doc string, canonical bool, arg string) (bool, error) {
+	if canonical {
+		if hit, ok, err := jsonbPredicateText(op, doc, arg); ok || err != nil {
+			return hit, err
+		}
+	}
 	d, err := parseJSONB(doc)
 	if err != nil {
 		return false, err
 	}
 	switch op {
 	case OpContains, OpContainedBy:
-		o, err := parseJSONB(arg)
+		o, err := jsonbDocOf(arg)
 		if err != nil {
 			return false, err
+		}
+		if _, isNull := o.(jsonbNull); isNull {
+			o = nil
 		}
 		if op == OpContainedBy {
 			d, o = o, d
@@ -336,7 +347,7 @@ func jsonbPredicate(op PredOp, doc, arg string) (bool, error) {
 	case OpKeyExists:
 		return jsonbKeyExists(d, arg), nil
 	case OpKeyExistsAny, OpKeyExistsAll:
-		keys, err := bytdb.ParseTextArray(arg)
+		keys, err := jsonbPathOf(arg)
 		if err != nil {
 			return false, err
 		}

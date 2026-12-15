@@ -43,6 +43,9 @@ func TestMain(m *testing.M) {
 	if np44Dir != "" {
 		os.RemoveAll(np44Dir)
 	}
+	if np45Dir != "" {
+		os.RemoveAll(np45Dir)
+	}
 	os.Exit(code)
 }
 

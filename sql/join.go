@@ -37,6 +37,17 @@ type scope struct {
 	// table's (equal to the right's, or the left row's own when the
 	// right side is NULL-extended).
 	merged map[string]int
+	// colMemo remembers the ordinal each column-reference node resolved
+	// to in this scope (NP-45; exEnv.colVal), so a statement resolves a
+	// node by name once rather than once per row. It is written during
+	// evaluation, which is safe because a scope belongs to one statement
+	// running on one goroutine: scopes are built per execution and never
+	// cached across statements. A cache that shares a scope between
+	// goroutines must drop this memo (or copy the scope) first.
+	// Every entry stays true for the scope's life: tables, width and
+	// merged are only written while buildScope builds the scope.
+	// It is a pointer to keep scope in its size class (see colMemo).
+	colMemo *colMemo
 }
 
 type scopeTable struct {

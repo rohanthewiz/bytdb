@@ -19,9 +19,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rohanthewiz/bytdb"
 	"github.com/rohanthewiz/bytdb/interval"
@@ -140,7 +139,13 @@ func (d *DB) intervalStyle() interval.Style {
 // that level's error, as Postgres's name resolution does; climbing on
 // would silently bind an outer query's x instead of reporting the
 // ambiguity (scope.resolveIn makes the same stop).
-func (env *exEnv) lookupVal(c ColRef) (any, error) {
+func (env *exEnv) lookupVal(c ColRef) (any, error) { return env.lookupIn(c, nil) }
+
+// lookupIn is lookupVal for a reference that is the node n (nil when
+// the caller has only the ColRef). When n resolves in env's own scope,
+// the scope remembers the ordinal (scope.remember), and colVal serves
+// n's later rows from that memo without resolving the name again.
+func (env *exEnv) lookupIn(c ColRef, n *ExCol) (any, error) {
 	var firstErr error
 	for e := env; e != nil; e = e.outer {
 		ord, err := e.sc.resolve(c)
@@ -148,13 +153,10 @@ func (env *exEnv) lookupVal(c ColRef) (any, error) {
 			return nil, err
 		}
 		if err == nil {
-			if e.gkeys != nil {
-				return e.groupColVal(ord)
+			if n != nil && e == env && colMemoOn {
+				e.sc.remember(n, ord)
 			}
-			if ord >= len(e.row) {
-				return nil, serr.New("column is not yet available here", "column", c.String())
-			}
-			return e.row[ord], nil
+			return e.ordVal(ord, c)
 		}
 		if firstErr == nil {
 			firstErr = err
@@ -163,13 +165,102 @@ func (env *exEnv) lookupVal(c ColRef) (any, error) {
 	return nil, firstErr
 }
 
+// ordVal reads ordinal ord of env's scope for the current row, or for
+// the current group in an aggregate query's group phase. c names the
+// column in the error an ON condition's partial row raises.
+func (env *exEnv) ordVal(ord int, c ColRef) (any, error) {
+	if env.gkeys != nil {
+		return env.groupColVal(ord)
+	}
+	if ord >= len(env.row) {
+		return nil, serr.New("column is not yet available here", "column", c.String())
+	}
+	return env.row[ord], nil
+}
+
+// colVal is evalEx's column reference (NP-45). Resolving a name walks
+// the scope's tables and looks the name up in each descriptor's index,
+// ~7.5 ns per reference per row on a one-table scan and more on a join,
+// where a qualifier is matched first. Resolution is a pure function of
+// the scope and the reference, so the first row's answer holds for
+// every later row: the scope remembers each node that resolved in it,
+// and a later evaluation of the same node in the same scope reads the
+// ordinal from that memo.
+//
+// The memo only replays lookupIn's level-0 success: the same ordinal,
+// read through ordVal, so group phases and partial ON rows behave as
+// before. A node that resolved outward (an outer reference) or did not
+// resolve is never remembered and takes the full climb every time.
+//
+// The plan (NP-45) proposed rewriting each statement's trees with
+// *ExCol bound to *exOrd. The memo gets the same per-row saving without
+// copying any tree, so cached ASTs stay shared and untouched, and it
+// covers every place an expression is evaluated, not only the ones a
+// rewrite pass would visit.
+func (env *exEnv) colVal(n *ExCol) (any, error) {
+	if sc := env.sc; sc != nil && sc.colMemo != nil && colMemoOn {
+		ents := sc.colMemo.ents
+		for i := range ents {
+			if ents[i].col == n {
+				return env.ordVal(ents[i].ord, n.Col)
+			}
+		}
+	}
+	return env.lookupIn(n.Col, n)
+}
+
+// colMemoOn is a test switch: off, every evaluation resolves by name,
+// the reference the memo is compared against.
+var colMemoOn = true
+
+// colMemoMax bounds a scope's column memo. The memo is searched
+// linearly by pointer, which beats resolving the name only while it is
+// short; a statement whose per-row expressions name more column nodes
+// than this resolves the rest by name, as before.
+const colMemoMax = 32
+
+// colMemoEntry is one remembered resolution: node col is ordinal ord
+// of the scope holding the entry.
+type colMemoEntry struct {
+	col *ExCol
+	ord int
+}
+
+// colMemo is a scope's memo table. The scope holds a pointer to it, not
+// the slice itself: a 24-byte slice header took scope from 72 to 96
+// bytes, out of the 80-byte size class, and every scope of every
+// statement paid 16 bytes for it, memo or not (+32 B a point select,
+// which builds two). The pointer keeps scope at 80. The first 8 entries
+// live in buf, so filling the table takes one allocation (160 B); ents
+// moves to the heap only past 8.
+type colMemo struct {
+	ents []colMemoEntry // buf[:n] until it outgrows buf
+	buf  [8]colMemoEntry
+}
+
+// remember records that node n resolved to ordinal ord in sc. The memo
+// is allocated on the first record, so a statement that never evaluates
+// a column expression (a point select of plain columns) pays nothing.
+func (sc *scope) remember(n *ExCol, ord int) {
+	m := sc.colMemo
+	if m == nil {
+		m = new(colMemo)
+		m.ents = m.buf[:0]
+		sc.colMemo = m
+	}
+	if len(m.ents) >= colMemoMax {
+		return
+	}
+	m.ents = append(m.ents, colMemoEntry{col: n, ord: ord})
+}
+
 // evalEx evaluates an expression for the environment's current row.
 func evalEx(env *exEnv, e Expr) (any, error) {
 	switch n := e.(type) {
 	case *ExLit:
 		return n.Val, nil
 	case *ExCol:
-		return env.lookupVal(n.Col)
+		return env.colVal(n)
 	case *exSRFRef:
 		if n.idx >= len(env.srf) {
 			return nil, errSRFContext()
@@ -326,6 +417,14 @@ func evalEx(env *exEnv, e Expr) (any, error) {
 		// strictness below: NULL || array is the array.
 		if arrayKind(n.Kind) {
 			return arrayConcat(env, n)
+		}
+		// The jsonb accessors walk a JSONB operand's canonical text, and
+		// a chain of them (doc->'a'->>'b') hands each step's span to the
+		// next without copying it (NP-45, jsonb_walk.go). They are
+		// NULL-strict and evaluate in the order below, as before.
+		switch n.Op {
+		case "->", "->>", "#>", "#>>":
+			return evalJSONBAccess(env, n, true)
 		}
 		// Every other arithmetic/concat operator is NULL-strict, so a
 		// NULL left operand decides the result without evaluating the
@@ -835,26 +934,31 @@ func evalCase(env *exEnv, n *ExCase) (any, error) {
 
 // --- regex matching (~, !~, ~*, !~*) ---
 
-// reCache memoizes compiled patterns. It is bounded because patterns
-// are not always plan constants: WHERE a LIKE b compiles one pattern
-// per distinct row value, and an unbounded package-level cache would
-// pin every one of them for the life of the process. On overflow the
-// whole cache resets — crude, but the steady state (a bounded set of
-// literal patterns) re-compiles each survivor exactly once, and the
-// data-driven case that trips the cap gets no benefit from any smarter
-// eviction.
-const reCacheMax = 1024
-
-// patCache memoizes compiled patterns, regexes and LIKE patterns alike,
-// keyed by the pattern as written plus how it is read. It is a sync.Map
-// (read-mostly: a hit takes no lock), where it was a map behind a global
-// RWMutex that every row of every pattern-matching query in the process
-// read-locked; and LIKE patterns are keyed before their translation to
-// a regex, which used to run per row (deep-look D-44). size counts
-// entries for the reset at reCacheMax.
+// patCache memoizes compiled regexes by patKey, for compilePattern.
+// The per-row paths use string-keyed caches instead (likeCaches,
+// reOpCaches below; pgreCache, ciNeedleCache, jsonbDocCache elsewhere):
+// sync.Map hashes a key as an interface, and for a struct of a string
+// and flags the runtime's generic typehash walks the fields one by one,
+// about 43 ns a lookup against 6 ns for a string (NP-45 measured it on
+// an M5). Every row of a LIKE or ~ predicate paid that, about a third
+// of a LIKE's cost per row. So each flag combination gets its own cache,
+// and the hashed key is the pattern text alone. A key also maps to one
+// value type that way: LIKE matchers and regexes never share a cache.
+// The caches are bounded because
+// patterns are not always plan constants: WHERE a LIKE b compiles one
+// pattern per distinct row value, and an unbounded package-level cache
+// would pin every one of them for the life of the process. It used to
+// clear itself whenever it reached 1,024 entries, so one such query
+// made every other query's constant patterns recompile, over and over;
+// the two-generation boundedCache (boundcache.go, NP-45) keeps patterns
+// in use and ages out the one-offs, with the same bound of 1,024.
+//
+// Keys are the pattern as written plus how it is read, so LIKE patterns
+// are keyed before their translation, which used to run per row
+// (deep-look D-44). Hits take no lock and do not allocate.
 type patKey struct {
 	pat         string
-	like        bool // a LIKE pattern, translated by likeRegex
+	like        bool // a LIKE pattern, translated to a regex here
 	insensitive bool
 	// fn marks a regexp_* function's pattern (N-074, regexp_funcs.go):
 	// prefix is its flags' Go spelling ("(?is)"), longest asks for
@@ -865,15 +969,39 @@ type patKey struct {
 }
 
 var (
-	patCache sync.Map // patKey -> *regexp.Regexp
-	patSize  atomic.Int64
+	patCache = newBoundedCache[patKey](512)
+	// likeCaches and reOpCaches are indexed by case-insensitivity
+	// (b2i(insensitive)) and keyed by the pattern as written.
+	likeCaches = [2]*boundedCache[string]{newBoundedCache[string](512), newBoundedCache[string](512)}
+	reOpCaches = [2]*boundedCache[string]{newBoundedCache[string](512), newBoundedCache[string](512)}
 )
 
-// compilePattern returns k's compiled regex, compiling it on a miss.
+// b2i indexes a two-entry cache array by a flag.
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// compilePattern returns k's compiled regex, compiling it on a miss. A
+// LIKE key gets the pattern's regex translation; the LIKE operators
+// themselves go through compileLike, which avoids the regex when it
+// can, and the ~ operators through compileRegexOp.
 func compilePattern(k patKey) (*regexp.Regexp, error) {
-	if re, ok := patCache.Load(k); ok {
+	if re, ok := patCache.load(k); ok {
 		return re.(*regexp.Regexp), nil
 	}
+	re, err := buildRegexp(k)
+	if err != nil {
+		return nil, err
+	}
+	return patCache.store(k, re).(*regexp.Regexp), nil
+}
+
+// buildRegexp compiles k's regex: a regexp_* function's pattern under
+// its flags, a LIKE pattern's translation, or a ~ operator's pattern.
+func buildRegexp(k patKey) (*regexp.Regexp, error) {
 	src := k.pat
 	switch {
 	case k.fn:
@@ -908,14 +1036,227 @@ func compilePattern(k patKey) (*regexp.Regexp, error) {
 	if k.longest {
 		re.Longest()
 	}
-	if patSize.Add(1) > reCacheMax {
-		// Data-driven patterns (WHERE a LIKE b) would grow the cache
-		// without bound; start over. Racing resets only cost recompiles.
-		patCache.Clear()
-		patSize.Store(1)
-	}
-	patCache.Store(k, re)
 	return re, nil
+}
+
+// likeMatcher is a compiled LIKE pattern (NP-45). A pattern made of
+// literal text and % alone, the everyday shapes, matches without a
+// regex:
+//
+//	'abc'      exact      s == "abc"
+//	'abc%'     prefix     HasPrefix(s, "abc")
+//	'%abc'     suffix     HasSuffix(s, "abc")
+//	'%abc%'    contains   Index(s, "abc") >= 0
+//	'a%b%c'    in order   prefix a, suffix c, b found between them
+//
+// segs holds the literal runs between the %s, escapes resolved. With at
+// least one %, segs[0] must start s, the last must end it, and each one
+// between must occur, in order, in what lies between: the leftmost
+// occurrence of each is the right choice, since a later one only leaves
+// less room for the rest (the usual greedy glob match, exact for *).
+//
+// RE2 ran ^(?s)abc.*$ for 'abc%' through its backtracker, and the
+// leading .* of '%abc%' made it try every start: 300 ns a row, where
+// the search takes tens.
+//
+// The fast path must decide exactly what the regex decides, and RE2
+// reads runes where the search compares bytes. They agree when every
+// segment is valid UTF-8 holding no U+FFFD: likeRegex turns an invalid
+// pattern byte into U+FFFD, which also matches an invalid byte of s (RE2
+// decodes it to U+FFFD), so such a pattern keeps the regex. Otherwise a
+// byte match is a rune match: a segment starts on a lead or ASCII byte,
+// which no continuation byte equals, and every such position of s is one
+// the regex's .* can stop at; an invalid byte of s, read as U+FFFD,
+// matches no segment rune, as it matches no segment byte.
+//
+// ILIKE (and LIKE on citext) is the regex's (?i), Unicode simple case
+// folding. The fast path folds ASCII only, so it needs ASCII segments;
+// it stores them lower-cased and lower-cases s's bytes as it compares.
+// That is the same match because an ASCII letter's fold orbit is its two
+// cases, except k (K, U+212A KELVIN SIGN) and s (S, U+017F LONG S): a
+// segment holding k or s keeps the fast path only for an ASCII s
+// (foldKS), and the regex takes the rest. A byte >= 0x80 folds to no
+// ASCII byte, and RE2 folds no non-ASCII rune onto an ASCII one other
+// than those two (TestNP45FoldOrbits pins that).
+//
+// _ needs a rune count, so a pattern holding one keeps the regex.
+type likeMatcher struct {
+	segs   []string       // nil: re decides every match
+	anyPct bool           // the pattern holds a %
+	fold   bool           // compare with ASCII case folding; segs are lower case
+	foldKS bool           // fold, and a segment holds k or s: a non-ASCII s takes re
+	re     *regexp.Regexp // the regex form, when some subject needs it
+}
+
+// compileLike returns the matcher for a LIKE pattern, building it on a
+// miss. insensitive is ILIKE's (or citext's) case folding.
+func compileLike(pat string, insensitive bool) (*likeMatcher, error) {
+	c := likeCaches[b2i(insensitive)]
+	if m, ok := c.load(pat); ok {
+		return m.(*likeMatcher), nil
+	}
+	m, err := buildLike(patKey{pat: pat, like: true, insensitive: insensitive})
+	if err != nil {
+		return nil, err
+	}
+	return c.store(pat, m).(*likeMatcher), nil
+}
+
+// compileRegexOp returns the compiled regex of a ~ or ~* operator's
+// pattern (with ~'s flags, see buildRegexp), compiling it on a miss.
+func compileRegexOp(pat string, insensitive bool) (*regexp.Regexp, error) {
+	c := reOpCaches[b2i(insensitive)]
+	if re, ok := c.load(pat); ok {
+		return re.(*regexp.Regexp), nil
+	}
+	re, err := buildRegexp(patKey{pat: pat, insensitive: insensitive})
+	if err != nil {
+		return nil, err
+	}
+	return c.store(pat, re).(*regexp.Regexp), nil
+}
+
+// buildLike classifies a LIKE pattern (see likeMatcher), compiling the
+// regex only when some subject will need it.
+func buildLike(k patKey) (*likeMatcher, error) {
+	m := &likeMatcher{fold: k.insensitive}
+	segs, anyPct, ok, err := likeSegments(k.pat)
+	if err != nil {
+		return nil, err
+	}
+	if ok && k.insensitive {
+		for i, sg := range segs {
+			if !isASCII(sg) {
+				ok = false
+				break
+			}
+			if strings.ContainsAny(sg, "kKsS") {
+				m.foldKS = true
+			}
+			segs[i] = strings.ToLower(sg)
+		}
+	}
+	if ok {
+		m.segs, m.anyPct = segs, anyPct
+	}
+	if !ok || m.foldKS {
+		re, err := buildRegexp(k)
+		if err != nil {
+			return nil, err
+		}
+		m.re = re
+	}
+	return m, nil
+}
+
+// likeSegments splits a LIKE pattern at its unescaped %s, resolving
+// backslash escapes. ok is false when the pattern needs the regex: it
+// holds a _, or is not valid UTF-8, or holds U+FFFD (see likeMatcher).
+// A trailing backslash is Postgres's error, as in likeRegex.
+func likeSegments(pat string) (segs []string, anyPct, ok bool, err error) {
+	ok = utf8.ValidString(pat) && !strings.ContainsRune(pat, utf8.RuneError)
+	var b strings.Builder
+	for i := 0; i < len(pat); i++ {
+		switch c := pat[i]; c {
+		case '\\':
+			if i+1 >= len(pat) {
+				return nil, false, false, serr.New("LIKE pattern must not end with escape character")
+			}
+			// The escaped character is literal, whatever it is; a
+			// multi-byte one is copied whole by the loop's next turns,
+			// since its continuation bytes are never % _ or \.
+			i++
+			b.WriteByte(pat[i])
+		case '%':
+			anyPct = true
+			segs = append(segs, b.String())
+			b.Reset()
+		case '_':
+			ok = false
+			b.WriteByte(c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	segs = append(segs, b.String())
+	return segs, anyPct, ok, nil
+}
+
+// match reports whether s matches the pattern.
+func (m *likeMatcher) match(s string) bool {
+	if m.segs == nil || (m.foldKS && !isASCII(s)) {
+		return m.re.MatchString(s)
+	}
+	segs := m.segs
+	if !m.anyPct {
+		return likeEqual(s, segs[0], m.fold)
+	}
+	first, last := segs[0], segs[len(segs)-1]
+	if len(s) < len(first)+len(last) ||
+		!likeEqual(s[:len(first)], first, m.fold) ||
+		!likeEqual(s[len(s)-len(last):], last, m.fold) {
+		return false
+	}
+	mid := s[len(first) : len(s)-len(last)]
+	for _, sg := range segs[1 : len(segs)-1] {
+		j := likeIndex(mid, sg, m.fold)
+		if j < 0 {
+			return false
+		}
+		mid = mid[j+len(sg):]
+	}
+	return true
+}
+
+// likeEqual is s == seg, or under fold s's bytes lower-cased (ASCII)
+// equal seg, which is lower case already.
+func likeEqual(s, seg string, fold bool) bool {
+	if !fold {
+		return s == seg
+	}
+	if len(s) != len(seg) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if lowerASCII(s[i]) != seg[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// likeIndex is strings.Index, or under fold its ASCII case-folding
+// form against a lower-case seg.
+func likeIndex(s, seg string, fold bool) int {
+	if !fold {
+		return strings.Index(s, seg)
+	}
+	if seg == "" {
+		return 0
+	}
+	for i := 0; i+len(seg) <= len(s); i++ {
+		if lowerASCII(s[i]) == seg[0] && likeEqual(s[i:i+len(seg)], seg, true) {
+			return i
+		}
+	}
+	return -1
+}
+
+func lowerASCII(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+// isASCII reports whether s holds only ASCII bytes.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 // likeRegex translates a LIKE pattern to the anchored regex that
@@ -1861,7 +2202,7 @@ func evalFunc(env *exEnv, name string, args []any) (any, error) {
 		return nil, nil
 	case "length", "char_length", "character_length":
 		if s, ok := argN(0).(string); ok {
-			return int64(len([]rune(s))), nil
+			return int64(utf8.RuneCountInString(s)), nil
 		}
 		if b, ok := argN(0).([]byte); ok && name == "length" {
 			return int64(len(b)), nil // length(bytea) counts bytes

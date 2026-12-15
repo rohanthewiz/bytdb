@@ -70,6 +70,8 @@ The 11 fuzz targets, by layer:
 | `FuzzJSONBCanon` | jsonb canonicalization is stable and round-trips |
 | `FuzzFormatJSONB` | the single-pass jsonb output renderer agrees with a decode-and-re-encode reference |
 | `FuzzKey` (package jsonb) | two JSON numbers have equal jsonb keys exactly when `big.Rat` says they are equal, and every key is a JSON number of the same value that is its own key |
+| `FuzzNP45Like` | the LIKE / ILIKE segment matcher agrees with the regex the pattern compiles to, errors included |
+| `FuzzNP45JsonbWalk` | the jsonb accessors and predicates that read canonical text agree with decoding the document, on any JSON the canonicalizer accepts |
 | `FuzzTextArrayCanon` | text[] array-literal canonicalization round-trips |
 | `FuzzTimestampRoundTrip` | timestamp codec round-trips across text/binary/key encodings |
 | `FuzzUUIDRoundTrip` | uuid codec round-trips across text/binary/key encodings |

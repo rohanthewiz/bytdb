@@ -377,6 +377,40 @@ Postgres-shaped plan tree (`Point Get`, `Index Scan [Backward]`, `Seq Scan`,
 `Nested Loop`, `Hash Join`, `HashAggregate`, `WindowAgg`, `Sort`, `Unique`,
 `Limit`, `Append`) without invented costs.
 
+### Evaluating expressions
+
+Expressions are evaluated by walking the shared parsed tree once per row;
+nothing is compiled. The per-row costs are kept down without writing to that
+tree, which the parse cache shares between sessions (NP-45):
+
+- **Column references** resolve by name once. The statement's scope keeps a
+  small memo from each column node to the row position it found (up to 32
+  nodes), so later rows skip the name search. Outer references, which a
+  correlated subquery reads from another scope, are never remembered.
+- **Process-wide bounded caches** hold what depends only on a constant:
+  LIKE matchers and `~` regexes (512 for each case mode), regexp function
+  patterns (256, each with its compiled form per flag set), citext
+  needles (256), time zones (256), parsed `to_char` templates (128), and
+  decoded jsonb constants and text-array paths (256 each). The caches
+  read on every row are keyed by the text alone, one cache per flag
+  combination, because `sync.Map` hashes a struct key about seven times
+  slower than a string. Each cache keeps two generations: when the
+  current one fills, it becomes the previous, and a hit there moves
+  back. A pattern used on every row stays compiled while a column-driven
+  `LIKE` passes thousands of one-off patterns through.
+- **LIKE** splits the pattern at its `%` wildcards and matches the pieces
+  with substring searches: exact, prefix, suffix and ordered middle pieces.
+  `ILIKE` and citext fold ASCII by hand. Patterns with `_` or invalid UTF-8
+  go to the regex. So does a folded `k` or `s` matched against non-ASCII
+  text, because their Unicode fold partners (K, the Kelvin sign, and ſ)
+  are not ASCII.
+- **jsonb operators** read the stored text, which is canonical (keys sorted
+  and unique, compact, no HTML escaping), instead of decoding it. `->`,
+  `->>`, `#>`, `#>>`, `jsonb_typeof`, `jsonb_array_length`, `@>`, `?`,
+  `?|` and `?&` skip over the values they don't need. A chain like
+  `doc->'a'->>'b'` walks the document once, and only the final result is
+  copied. `<@`, and documents that are not stored jsonb, decode as before.
+
 ### Virtual tables: one mechanism, four users
 
 CTEs, derived tables (desugared into synthetic CTEs at parse), persistent

@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-129
+**Next ID:** N-131
 
 ## Open
 
@@ -208,6 +208,31 @@ and N-049 are closed.
   `9q_planner_pushdown.sql`) and a 51-check wire check equal. The next
   release notes must list `Txn.CountUpTo`. Raised N-126, N-127, N-128.
   Next is NP-45.
+  *NP-45 done 2026-12-15 (`2026-1215-1253-neon-np45-expr-funcs`)*: per-row expression and
+  function costs. A statement's scope remembers which row position
+  each column node resolved to (the plan's `*exOrd` rewrite would have
+  written the tree the parse cache shares). Zones, LIKE matchers,
+  regexes (with each regexp function pattern's forms per flag set),
+  citext needles, `to_char` templates and decoded jsonb constants sit
+  in two-generation bounded caches, keyed by text: a struct key cost
+  42.6 ns a hit in `sync.Map` against 6.1 ns. LIKE matches the pieces
+  between `%` wildcards without a regex. The regexp functions stop at
+  the occurrence asked for and compile their offset form on first use.
+  jsonb accessors, `jsonb_typeof`, `jsonb_array_length`, `@>`, `?`,
+  `?|` and `?&` walk the stored canonical text instead of decoding it.
+  `to_char`, `translate` and the lexer's quoted literals lost their
+  per-call allocations. Measured against `08ce005` on an M5: AT TIME
+  ZONE -98.8% (named zone) and -99.2% (offset), jsonb accessors -80% to
+  -86%, `jsonb_typeof` on 10 KB documents -98.5%, `@>` -82%, `?` -88%,
+  LIKE -37% to -73% (`_` patterns -23%, `~` -25%), `to_char` -74%,
+  citext replace -49%, the lexer -43%, column arithmetic -13%; the sql
+  suite -32.3% time. No existing benchmark slower. A statement that
+  reads a column through an expression makes one more allocation
+  (160 B). Oracles against every old path, two fuzz targets and 36
+  mutants pass. **The PG17 difftest (new `9r_expr_funcs.sql`) and wire
+  check did not run: no Postgres on this machine (N-130).** No new API.
+  Declined: stack `[4]any` arguments (they escape through the function
+  value). Raised N-129, N-130. Next is NP-46.
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
   **A subquery's name errors only surface when a row is evaluated.**
@@ -426,6 +451,19 @@ and N-049 are closed.
   serializable mode, and fetching rows in key order (sorted pk batches)
   for long index ranges.
 
+- **N-129** · raised `2026-1215-1253-neon-np45-expr-funcs` · value low
+  **Timestamp text ending in a zone name loads the zone on every value.**
+  `splitZoneName` (`types.go:115`) calls `time.LoadLocation` for each
+  timestamp literal ending in an IANA name (`'2024-01-02 03:04
+  America/New_York'`). That reads and parses the zone's file every time:
+  NP-45 measured about 12 µs per call (on an M5) for the same call in
+  `AT TIME ZONE`, which it now caches (`sql/funcs.go` `zoneLocation`,
+  128.9 ms → 1.5 ms over 10k rows). A bulk INSERT or COPY of such text
+  still pays it per value. The sql package's `boundedCache` is unexported,
+  and root can't import sql. Either move the cache to an internal package
+  both import, or give root its own small cache. Cache only successes, as
+  `zoneLocation` does.
+
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -456,6 +494,29 @@ and N-049 are closed.
   1, itm_in)` appears to drop it the same way. The neon plan (NP-29 (2))
   called it a bug; kept for parity until a Postgres 17 run settles it.
   If Postgres prints `01:02:03.5`, use `MicrosPerSecond`.
+
+- **N-130** · raised `2026-1215-1253-neon-np45-expr-funcs` · value medium
+  **Run NP-45's Postgres 17 checks.** NP-45 was built on an Apple M5 with
+  no Postgres and no container runtime (no docker, nothing on :55433 or
+  :5432, no psql), so its two PG17 gates did not run. The new corpus
+  file `sql/difftest/corpus/9r_expr_funcs.sql` passes the format check,
+  and each of its statements runs on bytdb (both `@error` lines fail), but
+  it has never been compared. To do:
+  - run the whole corpus with `BYTDB_DIFF_PG_URL` against PG17;
+  - run a bytdbd-vs-PG17 wire check over the NP-45 shapes (LIKE / ILIKE
+    fast-path shapes and column-driven patterns, AT TIME ZONE with named
+    zones and POSIX offsets, chained jsonb accessors on escaped keys,
+    regexp functions with N and a start).
+
+  The lines most likely to differ, for reasons that predate NP-45:
+  - `at time zone '+05:30'` and `'-08'` (POSIX sign: positive is west;
+    bytdb gives 06:30 for 12:00 UTC at '+05:30');
+  - `doc ? 'just a string'` on a scalar string (bytdb: true);
+  - `split_part(ci, ' ', 2)` on an empty citext (bytdb: NULL, which is
+    the extension's array subscript).
+
+  A difference there is a new N item, not an NP-45 regression: the
+  oracle tests compare every NP-45 path with its old code.
 
 ## Roadmap
 

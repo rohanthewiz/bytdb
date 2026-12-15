@@ -1147,3 +1147,176 @@ pgwire suites ran; root has no changed path (only the new
     and one B-tree get per entry (N-128).
 - **API, as built:** `Txn.CountUpTo`. **The next release notes must
   list it.**
+
+**NP-45** (measured 2026-12-15 against `08ce005`, on an **Apple M5**. The
+entries above were measured on an M3, so both sides were measured fresh
+here. Method as for NP-38 to NP-44, a `git archive` base tree and
+prebuilt binaries, except that base and head alternate on every run,
+`-count=1` × 6, not by rounds of `-count=3`: see "How it was measured"
+below.) The new `bench_np45_test.go` (26 benchmarks) was copied into
+the base tree so that both sides run it. The sql and pgwire suites ran;
+root has no changed path. The following passed on the final code:
+- the tests (root, sql, stdlib, tuple, replicate, pgwire), `-race` on
+  sql, vet and staticcheck
+- the new oracle tests (`np45_test.go`, below), 36 mutants, 60 s of
+  `FuzzNP45Like` (360k inputs, and 30 s more on the final code) and
+  60 s of `FuzzNP45JsonbWalk` (1.64M inputs, and 30 s more on the
+  final code)
+
+**Not run: the PG17 difftest and the wire check.** This machine has no
+Postgres and no container runtime (N-130). The new
+`9r_expr_funcs.sql` passes the corpus format check and each of its
+statements runs on bytdb, but it has not been compared.
+
+| Benchmark | Time | Allocs/op | B/op |
+|---|---:|---:|---:|
+| sql `DLExprArith100k` (`sum(a * 2 + b)` over 100k rows) | 12.72 → 11.06 ms (−13.1%) | same | same |
+| sql `DLExprWhere100k` (`where a + 1 > b`) | 12.12 → 10.62 ms (−12.4%) | same | same |
+| sql `DLExprCase100k` (`case when a % 2 = 0 then s end`) | 12.99 → 11.35 ms (−12.6%) | same | same |
+| sql `DLExprJoinQualified` (`sum(o.amount + c.region)`, index join) | 42.93 → 41.50 ms (−3.3%) | same | same |
+| sql `DLAtTimeZone10k` (`America/New_York`) | 128.9 → 1.49 ms (−98.8%) | 179.8k → 39.8k | 83.1 MiB → 550 KiB |
+| sql `DLAtTimeZoneOffset10k` (`'+05:30'`) | 174.1 → 1.42 ms (−99.2%) | 209.8k → 39.8k | 396.5 MiB → 550 KiB |
+| sql `DLLikePrefix100k` (`'note number 12%'`) | 14.96 → 9.46 ms (−36.7%) | same | same |
+| sql `DLLikeContains100k` (`'%ber 12%'`) | 32.46 → 10.34 ms (−68.1%) | same | same |
+| sql `DLLikeSuffix100k` (`'%99'`) | 31.44 → 9.53 ms (−69.7%) | same | same |
+| sql `DLLikeUnderscore100k` (`'note _umber 12%'`, still a regex) | 17.95 → 13.86 ms (−22.8%) | same | same |
+| sql `DLILikeContains100k` (`'%NUMBER 12%'`) | 39.07 → 10.39 ms (−73.4%) | same | same |
+| sql `DLRegexMatch100k` (`s ~ 'ber 12'`) | 15.57 → 11.65 ms (−25.2%) | same | same |
+| sql `DLRegexpReplace10k` (`regexp_replace(s, '[0-9]+', 'N')`) | 4.85 → 3.64 ms (−24.9%) | 99.8k → 79.8k (−20.0%) | 1.84 → 1.53 MiB |
+| sql `DLRegexpSubstrN10k` (`regexp_substr(s, '[0-9]', 1, 2)`) | 6.22 → 3.78 ms (−39.3%) | 128.6k → 79.8k (−37.9%) | 3.85 → 2.06 MiB |
+| sql `DLJsonbArrowText100k` (`doc->>'name'`) | 91.0 → 14.1 ms (−84.6%) | 3.10M → 400k | 183.7 → 11.4 MiB |
+| sql `DLJsonbArrowChain100k` (`doc->'nested'->>'x'`) | 162.3 → 22.0 ms (−86.4%) | 5.40M → 600k | 331.0 → 13.7 MiB |
+| sql `DLJsonbPathText100k` (`doc#>>'{nested,x}'`) | 110.5 → 22.4 ms (−79.7%) | 3.90M → 500k | 196.1 → 12.2 MiB |
+| sql `DLJsonbTypeofLarge` (2k docs of 10 KB) | 126.4 → 1.93 ms (−98.5%) | 2.84M → 8.1k | 287.7 → 19.6 MiB |
+| sql `DLJsonbContains100k` (`doc @> '{"tags":["b"]}'`) | 166.9 → 29.8 ms (−82.2%) | 5.80M → 200k | 407.9 → 9.2 MiB |
+| sql `DLJsonbKeyExists100k` (`doc ? 'nested'`) | 167.0 → 19.8 ms (−88.2%) | 5.80M → 200k | 355.2 → 9.2 MiB |
+| sql `DLLength100k` (`sum(length(s))`) | 12.70 → 11.66 ms (−8.1%) | same | same |
+| sql `DLToChar10k` (`'YYYY-MM-DD HH24:MI:SS'`) | 8.80 → 2.32 ms (−73.7%) | 89.8k → 49.8k (−44.5%) | 1.53 MiB → 863 KiB |
+| sql `DLTranslate100k` (`translate(s, 'aeiou', 'AEIOU')`) | 21.45 → 19.16 ms (−10.7%) | same | same |
+| sql `DLCitextReplace10k` (`replace(ci, 'NOTE', 'n')`) | 8.38 → 4.31 ms (−48.6%) | 249.8k → 99.8k (−60.0%) | 16.6 → 3.8 MiB |
+| sql `DLCitextSplitPart10k` (`split_part(ci, ' ', 2)`) | 6.02 → 3.53 ms (−41.4%) | 229.8k → 109.8k (−52.2%) | 12.1 → 4.7 MiB |
+| sql `DLLexStrings` (lex a 1,000-row INSERT) | 228.8 → 130.0 µs (−43.2%) | 11.0k → 5.0k (−54.5%) | 1.21 → 1.07 MiB |
+| sql, the 58 existing benchmarks | none slower; window benchmarks −3.4% … −9.2%, `NumericTPCHQ1` −8.1% (float −12.5%), `DLInSubquery` −6.7% | +1 on a statement that reads a column through an expression (`DLInList10PK`, `DLAnyArrayPK`, `DLUpdateFKParent200`); point selects same | +160 B with that allocation; point selects and catalog reads same |
+| pgwire (all four) | ~ | same | same |
+
+The sql suite's geometric mean is −32.3% in time, −26.4% in
+allocations and −33.6% in bytes. **How it was measured:** the first
+full run alternated base and head by rounds of `-count=3`, and about
+ten benchmarks that NP-45 doesn't touch read +1.5% … +3.4%. Re-run with
+base and head alternating on every run (`-count=1` × 8), all but the
+two regex paths came out flat (see struct keys, below), so the round
+order had let thermal drift fall on head. The final full run above
+alternates on every run (× 6). The column memo then moved behind a
+pointer, and the 17 benchmarks that change could move (point selects,
+the catalog, IN lists, FK updates, the expression and window
+benchmarks, `NumericTPCHQ1`) and the wire point reads were measured
+again the same way. They match the table: the expression benchmarks
+−13.1% … −13.7%, point selects back to base's bytes.
+
+- **The plan's mechanism holds, with three parts changed after checking
+  (below) and one declined.** Each part, as built:
+- **Column references (1), changed:** the plan's `*ExCol → *exOrd`
+  rewrite would write the tree the parse cache shares between sessions,
+  or need a per-statement copy that every walker of the tree (typing,
+  decorrelation, windows, EXPLAIN) understands. Instead each statement's
+  scope keeps a memo from column node to row position (`scope.colMemo`,
+  at most 32 nodes, searched by pointer), filled the first time a node
+  resolves by name. A pointer is only remembered in the scope that
+  owns it, so an outer reference in a correlated subquery never is.
+  Name resolution was 12% of `DLExprArith100k` (7.5 ns a reference).
+  The memo sits behind a pointer with its first 8 entries inline: as a
+  slice it took `scope` from 72 to 96 bytes, out of its size class,
+  and both full runs showed +32 B on every point select. Behind the
+  pointer, a statement that uses the memo makes one allocation of
+  160 B, and one that doesn't pays nothing.
+- **Zones (2):** `zoneLocation` caches the zones it loads (256, failures
+  not cached). A named zone cost about 12 µs a row (its file read and
+  parsed), and an offset like `'+05:30'` 41 KB a row, because
+  `LoadLocation` searches every zoneinfo source before the offset is
+  tried. The root package's own `LoadLocation`, for timestamp text
+  ending in a zone name, is N-129.
+- **Bounded caches (3's eviction):** `boundedCache` (`boundcache.go`)
+  keeps two generations of `sync.Map`: a full current generation
+  becomes the previous one, and a hit there is copied forward. It
+  replaces patCache's clear-at-1,024, under which one column-driven
+  LIKE made every constant pattern in the process recompile. Hits make
+  no allocation (the cache is generic over its key, which an `any` key
+  would let escape on the promotion path).
+- **Found while measuring: struct keys.** The first full run had the two
+  regex paths (`_` LIKE, `~`) +1.1–1.8% after interleaving. A cache hit
+  cost 42.6 ns with the `patKey` struct as key, and 6.1 ns with a
+  string: `sync.Map` hashes a key as an interface, and for a struct the
+  runtime's generic typehash walks it field by field. That was about a
+  third of a LIKE row, and base paid it too. Every per-row cache is now
+  keyed by the text alone, with one cache per flag combination:
+  `likeCaches` and `reOpCaches` by case mode, `ciNeedleCache`,
+  `jsonbDocCache` and `jsonbPathCache`, and `pgreCache` with 32 flag
+  slots under each pattern. That took LIKE prefix from −9.4% to −36.7%,
+  `_` LIKE from +1.8% to −22.8%, and `~` from +1.1% to −25.2%. It also
+  keeps LIKE matchers and regexes in separate caches: in one cache,
+  `compilePattern` on a LIKE key found the `*likeMatcher` and panicked
+  (no caller did that, but a test did).
+- **LIKE (3):** `likeMatcher` splits the pattern at its unescaped `%`
+  and matches the pieces with `strings.Index` and prefix and suffix
+  checks; ILIKE and citext compare with ASCII folding. A pattern with
+  `_`, invalid UTF-8 or U+FFFD keeps the regex. So does a folded `k` or
+  `s` against a non-ASCII subject (the Kelvin sign and long s fold to
+  them); `TestNP45FoldOrbits` pins that no other ASCII letter folds
+  outside ASCII. citext `replace` and `split_part` compile their
+  needle once.
+- **regexp (4):** a `pgRegexp` is cached by pattern and flags. Its
+  `(?s:.)(P)` form for offset searches compiles on the first such
+  search (compare-and-swap). The match loop stops at the occurrence
+  asked for (`regexp_instr`, `regexp_substr`, `regexp_replace` with N).
+  One behavior change, more permissive: a pattern whose shifted form
+  alone exceeds RE2's limits now fails only when an offset search needs
+  that form.
+- **jsonb (5), changed:** stored jsonb is canonical text (keys sorted
+  and unique, compact, no HTML escaping), so `->`, `->>`, `#>`, `#>>`,
+  `jsonb_typeof`, `jsonb_array_length`, `@>`, `?`, `?|` and `?&` walk
+  it (`jsonb_walk.go`) instead of decoding. Inside a chain each step
+  passes a span of the document and only the final result is copied,
+  so a small result never pins a large document. The plan's "memoize
+  constant right sides in subMemo" became the process-wide caches
+  above, since a decoded needle depends only on its text. `<@` and
+  non-stored jsonb still decode, and anything the walk finds
+  non-canonical goes to the old decoder.
+- **Small functions (6):** `length` counts with `RuneCountInString`.
+  The old `len([]rune(s))` did not allocate either (the compiler counts
+  in place), so `DLLength100k`'s gain is the column memo's. `to_char`
+  caches its parsed template (128) and renders into a stack buffer
+  without `fmt`. `translate` maps ASCII through a table. The lexer
+  returns a literal without a doubled quote as a substring of the
+  source. **Declined: stack `[4]any` arguments in `evalEx`.** The
+  arguments escape through the `f.eval` function-value call
+  (`-gcflags=-m`), so a stack array would move to the heap anyway.
+- **Tests (`np45_test.go`):** each new path against the old one, kept
+  as the reference:
+  - the memo against resolution by name (`colMemoOn=false`): 17 queries
+    (joins, USING, correlated at two levels, grouped, windows, CASE, a
+    missing column, ON naming a later table) and a writing sequence
+    (UPDATE ... FROM, RETURNING, ON CONFLICT, CHECK)
+  - the matcher against the LIKE regex: 38 hand cases, 20,000 random
+    pairs over an alphabet of wildcards, escapes, `ß`, K, ſ, U+FFFD and
+    invalid bytes, and `FuzzNP45Like`
+  - the jsonb walk against decoding (`jsonbWalk=false`): 3,000 random
+    documents with escaped keys, numbers spelled several ways,
+    containment needles derived from each document, `FuzzNP45JsonbWalk`,
+    and 8 SQL queries over 300 rows
+  - `to_char`, `translate` and the lexer against their old code (kept in
+    the test file); limited regexp loops against unlimited ones; the
+    zone cache against `loadZone`; the 32 flag slots against fresh
+    compiles; and the cache's bound, promotion, aging and races
+  - `TestNP45HitsDoNotAllocate`, for every per-row cache
+  - 36 mutants: 34 caught. The other two are equivalent: a container
+    check in `jsonbEqualText`, and an object check in
+    `jsonbElemMatchText`, each already decided by its caller.
+- **Corpus `9r_expr_funcs.sql` (50 compared statements, 2 errors):**
+  column references through joins and subqueries, LIKE shapes and
+  column-driven patterns, citext needles with metacharacters, regexp
+  functions with N and a start offset on multibyte text, AT TIME ZONE
+  across DST changes and POSIX offsets, jsonb accessors and predicates,
+  and `length`, `translate`, `to_char` and quoted literals. Not compared
+  with Postgres yet (N-130).
+- **API:** none. Two unexported test switches, `colMemoOn` and
+  `jsonbWalk`.

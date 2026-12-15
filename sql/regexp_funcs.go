@@ -45,6 +45,7 @@ import (
 	"regexp/syntax"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
@@ -109,16 +110,66 @@ func parseREFlags(fn, flags string, allowGlobal bool) (reFlags, error) {
 }
 
 // pgRegexp is one compiled pattern: re for a search from the start of
-// the text, shifted for a search from a later offset (see the file
-// comment), and the number of P's own capture groups.
+// the text, the number of P's own capture groups, and shifted for a
+// search from a later offset (see the file comment).
+//
+// shifted is compiled on first use (NP-45): regexp_like, regexp_match
+// and a first-match regexp_replace never search from an offset, so a
+// pattern that varies per row compiles once instead of twice. Wrapping
+// a pattern that compiled in (?s:.)( ) can still fail RE2's nesting or
+// size limits, so that compile reports its error where it happens,
+// through find. The cache shares a pgRegexp across goroutines, hence
+// the atomic: racing first uses each compile, and one result wins.
 type pgRegexp struct {
-	re, shifted *regexp.Regexp
+	re          *regexp.Regexp
 	groups      int
+	shiftedKey  patKey
+	shiftedOnce atomic.Pointer[regexp.Regexp]
 }
 
-// compilePGRegexp compiles pat under f, through the shared pattern
-// cache (patCache), so a constant pattern compiles once per process.
+// pgreCache holds compiled regexp_* patterns (NP-45). compilePGRegexp
+// used to rebuild the flags prefix, look both regexes up in patCache
+// and allocate a pgRegexp on every call, which is every row; a hit here
+// does none of that.
+//
+// It is keyed by the pattern text alone, and each entry holds one slot
+// per combination of the five flags that shape compilation (global only
+// steers the match loop): a struct key of the pattern and the flags
+// hashes about 7x slower in sync.Map (see patCache).
+//
+//	pgreCache: "[0-9]+" ──► pgreSet{byFlags: [32]slot}
+//	                          slot 0  (no flags)  ──► *pgRegexp
+//	                          slot 1  (i)         ──► *pgRegexp
+//	                          ...                     (nil until used)
+var pgreCache = newBoundedCache[string](256)
+
+// pgreSet is a pattern's compiled forms, by reFlags.index. A slot is
+// filled once, by compare-and-swap, and then only read.
+type pgreSet struct {
+	byFlags [32]atomic.Pointer[pgRegexp]
+}
+
+// index numbers the flag combinations that shape compilation, for
+// pgreSet's slots.
+func (f reFlags) index() int {
+	return b2i(f.insensitive) | b2i(f.nlStop)<<1 | b2i(f.nlAnchor)<<2 |
+		b2i(f.quote)<<3 | b2i(f.expanded)<<4
+}
+
+// compilePGRegexp compiles pat under f, through pgreCache, so a
+// constant pattern compiles once per process. A pattern that fails to
+// compile leaves its slot empty: errors are not cached.
 func compilePGRegexp(pat string, f reFlags) (*pgRegexp, error) {
+	fi := f.index()
+	var set *pgreSet
+	if v, ok := pgreCache.load(pat); ok {
+		set = v.(*pgreSet)
+		if r := set.byFlags[fi].Load(); r != nil {
+			return r, nil
+		}
+	} else {
+		set = pgreCache.store(pat, &pgreSet{}).(*pgreSet)
+	}
 	switch {
 	case f.quote:
 		pat = regexp.QuoteMeta(pat)
@@ -142,15 +193,31 @@ func compilePGRegexp(pat string, f reFlags) (*pgRegexp, error) {
 		prefix = ""
 	}
 	longest := !hasNonGreedy(pat)
-	re, err := compilePattern(patKey{pat: pat, fn: true, prefix: prefix, longest: longest})
+	re, err := buildRegexp(patKey{pat: pat, fn: true, prefix: prefix, longest: longest})
 	if err != nil {
 		return nil, err
 	}
-	shifted, err := compilePattern(patKey{pat: pat, fn: true, prefix: prefix, longest: longest, shifted: true})
+	r := &pgRegexp{re: re, groups: re.NumSubexp(),
+		shiftedKey: patKey{pat: pat, fn: true, prefix: prefix, longest: longest, shifted: true}}
+	// Racing first uses each compile; the first stored wins, so every
+	// caller shares one pgRegexp (and its lazily compiled shifted form).
+	if !set.byFlags[fi].CompareAndSwap(nil, r) {
+		return set.byFlags[fi].Load(), nil
+	}
+	return r, nil
+}
+
+// shifted returns the `(?s:.)(P)` form, compiling it on first use.
+func (r *pgRegexp) shifted() (*regexp.Regexp, error) {
+	if sh := r.shiftedOnce.Load(); sh != nil {
+		return sh, nil
+	}
+	sh, err := buildRegexp(r.shiftedKey)
 	if err != nil {
 		return nil, err
 	}
-	return &pgRegexp{re: re, shifted: shifted, groups: re.NumSubexp()}, nil
+	r.shiftedOnce.CompareAndSwap(nil, sh)
+	return r.shiftedOnce.Load(), nil
 }
 
 // reCompileErr words a pattern RE2 refuses as Postgres's 2201B does:
@@ -173,19 +240,24 @@ func reCompileErr(pat string, err error) error {
 
 // find returns the leftmost match at or after byte offset pos, as
 // absolute submatch indexes (pairs; -1 for a group that took no part),
-// or nil. pos must be a character boundary.
-func (r *pgRegexp) find(s string, pos int) []int {
+// or nil. pos must be a character boundary. The error is the shifted
+// form's compile failure (see pgRegexp).
+func (r *pgRegexp) find(s string, pos int) ([]int, error) {
 	if pos == 0 {
-		return r.re.FindStringSubmatchIndex(s)
+		return r.re.FindStringSubmatchIndex(s), nil
 	}
 	if pos > len(s) {
-		return nil
+		return nil, nil
+	}
+	sh, err := r.shifted()
+	if err != nil {
+		return nil, err
 	}
 	_, w := utf8.DecodeLastRuneInString(s[:pos])
 	base := pos - w
-	m := r.shifted.FindStringSubmatchIndex(s[base:])
+	m := sh.FindStringSubmatchIndex(s[base:])
 	if m == nil {
-		return nil
+		return nil, nil
 	}
 	// Group 1 of the shifted pattern is P's match; P's groups follow.
 	out := m[2:]
@@ -194,25 +266,31 @@ func (r *pgRegexp) find(s string, pos int) []int {
 			out[i] += base
 		}
 	}
-	return out
+	return out, nil
 }
 
 // matches is setup_regexp_matches: every match from byte offset start
 // (or the first only, when !global). ignoreDegenerate drops empty
 // matches at either end of the text or right after a match, as the
-// split functions do.
-func (r *pgRegexp) matches(s string, start int, global, ignoreDegenerate bool) [][]int {
+// split functions do. limit > 0 stops after that many matches: the
+// callers that read only the N'th (regexp_instr, regexp_substr, a
+// regexp_replace of the N'th) pass N, so the search ends there rather
+// than running to the end of the text (NP-45).
+func (r *pgRegexp) matches(s string, start int, global, ignoreDegenerate bool, limit int) ([][]int, error) {
 	var out [][]int
 	prevEnd := 0
 	for pos := start; pos <= len(s); {
-		m := r.find(s, pos)
+		m, err := r.find(s, pos)
+		if err != nil {
+			return nil, err
+		}
 		if m == nil {
 			break
 		}
 		if !ignoreDegenerate || (m[0] < len(s) && m[1] > prevEnd) {
 			out = append(out, m)
 			prevEnd = m[1]
-			if !global {
+			if !global || len(out) == limit {
 				break
 			}
 		}
@@ -227,7 +305,7 @@ func (r *pgRegexp) matches(s string, start int, global, ignoreDegenerate bool) [
 			pos += w
 		}
 	}
-	return out
+	return out, nil
 }
 
 // hasNonGreedy reports whether a pattern has a non-greedy quantifier
@@ -470,7 +548,8 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 		if err != nil {
 			return nil, err
 		}
-		return re.find(str(a[0]), 0) != nil, nil
+		m, err := re.find(str(a[0]), 0)
+		return m != nil, err
 	}
 
 	// match is regexp_match: the first match's groups, or the whole
@@ -481,9 +560,9 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 			return nil, err
 		}
 		s := str(a[0])
-		m := re.find(s, 0)
-		if m == nil {
-			return nil, nil
+		m, err := re.find(s, 0)
+		if m == nil || err != nil {
+			return nil, err
 		}
 		if re.groups == 0 {
 			return bytdb.FormatTextArray([]any{s[m[0]:m[1]]}), nil
@@ -508,7 +587,11 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 		s := str(a[0])
 		var elems []any
 		last := 0
-		for _, m := range re.matches(s, 0, true, true) {
+		all, err := re.matches(s, 0, true, true, 0)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range all {
 			elems = append(elems, s[last:m[0]])
 			last = m[1]
 		}
@@ -543,7 +626,11 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 		}
 		s := str(a[0])
 		var rows []any
-		for _, m := range re.matches(s, 0, f.global, false) {
+		all, err := re.matches(s, 0, f.global, false, 0)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range all {
 			if re.groups == 0 {
 				rows = append(rows, bytdb.FormatTextArray([]any{s[m[0]:m[1]]}))
 				continue
@@ -592,7 +679,12 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 		if off < 0 {
 			return s, nil
 		}
-		all := re.matches(s, off, true, false)
+		// Only the N'th match is replaced when N > 0, so the search
+		// stops there; N = 0 replaces them all.
+		all, err := re.matches(s, off, true, false, int(n))
+		if err != nil {
+			return nil, err
+		}
 		var b strings.Builder
 		last := 0
 		for i, m := range all {
@@ -618,8 +710,9 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 
 	// fromStart returns the matches of a[1] in a[0] from the start
 	// argument at startIdx, with the flags at flagsIdx, for
-	// regexp_count, regexp_instr and regexp_substr.
-	fromStart := func(fn string, a []any, startIdx, flagsIdx int) ([][]int, *pgRegexp, string, error) {
+	// regexp_count, regexp_instr and regexp_substr: all of them, or the
+	// first limit when limit > 0 (the N'th is all instr and substr read).
+	fromStart := func(fn string, a []any, startIdx, flagsIdx int, limit int64) ([][]int, *pgRegexp, string, error) {
 		start := optInt(a, startIdx, 1)
 		if start <= 0 {
 			return nil, nil, "", badParam("start", start)
@@ -633,7 +726,8 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 		if off < 0 {
 			return nil, re, s, nil
 		}
-		return re.matches(s, off, true, false), re, s, nil
+		all, err := re.matches(s, off, true, false, int(limit))
+		return all, re, s, err
 	}
 
 	// group is the [start, end) of the subexpr'th group of m (0: the
@@ -663,7 +757,7 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 		return splitTable(a, optText(a, 2))
 	}}
 	lib["regexp_count"] = &scalarFunc{min: 2, max: 4, typ: regexpTyp(bytdb.TInt, 2), eval: func(a []any) (any, error) {
-		all, _, _, err := fromStart("regexp_count", a, 2, 3)
+		all, _, _, err := fromStart("regexp_count", a, 2, 3, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -680,7 +774,7 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 		case sub < 0:
 			return nil, badParam("subexpr", sub)
 		}
-		all, re, s, err := fromStart("regexp_instr", a, 2, 5)
+		all, re, s, err := fromStart("regexp_instr", a, 2, 5, n)
 		if err != nil || n > int64(len(all)) {
 			return int64(0), err
 		}
@@ -702,7 +796,7 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 		case sub < 0:
 			return nil, badParam("subexpr", sub)
 		}
-		all, re, s, err := fromStart("regexp_substr", a, 2, 4)
+		all, re, s, err := fromStart("regexp_substr", a, 2, 4, n)
 		if err != nil || n > int64(len(all)) {
 			return nil, err
 		}

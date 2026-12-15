@@ -384,16 +384,26 @@ func checkPred(v any, op PredOp, lit any) (tri, error) {
 		if !okS || !okP {
 			return triUnknown, serr.New("pattern match requires text operands")
 		}
-		// LIKE patterns become regexes (once per distinct pattern, in
-		// the compile cache); both families then share one match path.
-		// Case-insensitivity is a compile flag, not a pattern rewrite.
+		// Patterns compile once per distinct pattern, in the compile
+		// cache: a LIKE pattern to a likeMatcher, which matches the
+		// everyday shapes ('abc%', '%abc%') without a regex (NP-45),
+		// and a ~ pattern to a regex. Case-insensitivity is a compile
+		// flag, not a pattern rewrite.
 		insensitive := ci || op == OpRegexI || op == OpNotRegexI || op == OpILike || op == OpNotILike
-		like := op == OpLike || op == OpNotLike || op == OpILike || op == OpNotILike
-		re, err := compilePattern(patKey{pat: pat, like: like, insensitive: insensitive})
-		if err != nil {
-			return triUnknown, err
+		var hit bool
+		if op == OpLike || op == OpNotLike || op == OpILike || op == OpNotILike {
+			m, err := compileLike(pat, insensitive)
+			if err != nil {
+				return triUnknown, err
+			}
+			hit = m.match(s)
+		} else {
+			re, err := compileRegexOp(pat, insensitive)
+			if err != nil {
+				return triUnknown, err
+			}
+			hit = re.MatchString(s)
 		}
-		hit := re.MatchString(s)
 		switch op {
 		case OpNotRegex, OpNotRegexI, OpNotLike, OpNotILike:
 			hit = !hit
@@ -417,7 +427,8 @@ func checkPred(v any, op PredOp, lit any) (tri, error) {
 			return triUnknown, serr.New("jsonb operator requires text operands",
 				"op", opText(op))
 		}
-		hit, err := jsonbPredicate(op, doc, arg)
+		_, canonical := v.(bytdb.JSONB)
+		hit, err := jsonbPredicate(op, doc, canonical, arg)
 		if err != nil {
 			return triUnknown, err
 		}

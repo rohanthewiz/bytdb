@@ -238,7 +238,20 @@ func blockCommentLen(s string) int {
 // scanQuoted scans a q-delimited region starting at s[0] == q, where a
 // doubled qq is an escaped q. It returns the unescaped content and the
 // number of source bytes consumed.
+//
+// Content without a doubled quote, nearly every literal, is returned as
+// a substring of the source, found with IndexByte (NP-45): no copy and
+// no allocation, where a builder copied it byte by byte. That is how a
+// 1,000-row INSERT of text values lexes without 2,000 string copies.
+// The substring shares the source's memory, as a lower-case identifier
+// token (strings.ToLower returns its argument unchanged) already did.
 func scanQuoted(s string, q byte) (string, int, error) {
+	if j := strings.IndexByte(s[1:], q); j >= 0 {
+		end := 1 + j
+		if end+1 >= len(s) || s[end+1] != q {
+			return s[1:end], end + 1, nil
+		}
+	}
 	var b strings.Builder
 	i := 1
 	for i < len(s) {

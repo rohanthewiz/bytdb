@@ -364,17 +364,48 @@ func bitFunc(ret bytdb.ColType, intArgs ...int) func(f *funcCall) (bytdb.ColType
 // translateRunes is Postgres's translate over characters: a rune of s
 // that occurs in from maps to the rune at its first position there in
 // to, and is dropped when to has no rune at that position.
+//
+// An ASCII byte of s, the common case, maps through a table built from
+// from's ASCII runes (NP-45); it used to search from rune by rune for
+// every character of s. Other runes still search from. An invalid byte
+// of s reads as U+FFFD and is written as U+FFFD, as ranging over s did.
 func translateRunes(s, from, to string) string {
 	fr, tr := []rune(from), []rune(to)
+	// tab[c] is 1 + the first index of ASCII rune c in fr, 0 if absent:
+	// filling from the end leaves the first index.
+	var tab [utf8.RuneSelf]int32
+	wide := false // fr holds a non-ASCII rune
+	for i := len(fr) - 1; i >= 0; i-- {
+		if r := fr[i]; r < utf8.RuneSelf {
+			tab[r] = int32(i) + 1
+		} else {
+			wide = true
+		}
+	}
 	var b strings.Builder
 	b.Grow(len(s))
-	for _, c := range s {
-		i := slices.Index(fr, c)
+	for i := 0; i < len(s); {
+		if c := s[i]; c < utf8.RuneSelf {
+			i++
+			switch k := int(tab[c]) - 1; {
+			case k < 0:
+				b.WriteByte(c)
+			case k < len(tr):
+				b.WriteRune(tr[k])
+			}
+			continue
+		}
+		c, w := utf8.DecodeRuneInString(s[i:])
+		i += w
+		k := -1
+		if wide {
+			k = slices.Index(fr, c)
+		}
 		switch {
-		case i < 0:
+		case k < 0:
 			b.WriteRune(c)
-		case i < len(tr):
-			b.WriteRune(tr[i])
+		case k < len(tr):
+			b.WriteRune(tr[k])
 		}
 	}
 	return b.String()
@@ -386,9 +417,23 @@ func translateRunes(s, from, to string) string {
 // by Unicode simple folding, as Postgres's regex engine does per
 // character. An empty needle matches the empty string at every
 // position, as Postgres's empty pattern does.
+//
+// It compiles once per needle, through ciNeedleCache (NP-45): it used
+// to compile on every call, which is every row of replace(citext_col,
+// ...). The cache is keyed by the needle as given, so a hit neither
+// quotes it nor hashes a struct (see patCache).
 func ciLiteralRegexp(needle string) (*regexp.Regexp, error) {
-	return regexp.Compile("(?i)" + regexp.QuoteMeta(needle))
+	if re, ok := ciNeedleCache.load(needle); ok {
+		return re.(*regexp.Regexp), nil
+	}
+	re, err := buildRegexp(patKey{pat: regexp.QuoteMeta(needle), fn: true, prefix: "(?i)"})
+	if err != nil {
+		return nil, err
+	}
+	return ciNeedleCache.store(needle, re).(*regexp.Regexp), nil
 }
+
+var ciNeedleCache = newBoundedCache[string](256)
 
 // pgRegexpRepl expands a regexp_replace replacement string for one
 // match m: \& is the match, \\ a backslash, \1..\9 a capture group
@@ -1623,6 +1668,13 @@ func init() {
 
 		// --- jsonb ---
 		"jsonb_typeof": {min: 1, max: 1, ret: bytdb.TString, eval: func(a []any) (any, error) {
+			// A JSONB is canonical text, whose first byte names its kind
+			// (NP-45): no decoding, whatever the document's size.
+			if d, ok := a[0].(bytdb.JSONB); ok {
+				if kind := jsonbKindOf(string(d)); kind != "" {
+					return kind, nil
+				}
+			}
 			doc, err := jsonbParse(a[0])
 			if err != nil {
 				return nil, err
@@ -1642,6 +1694,13 @@ func init() {
 			return "null", nil
 		}},
 		"jsonb_array_length": {min: 1, max: 1, ret: bytdb.TInt, eval: func(a []any) (any, error) {
+			// A JSONB array's elements are counted on its canonical text
+			// (NP-45); a document that is not an array errors below.
+			if d, ok := a[0].(bytdb.JSONB); ok && len(d) > 0 && d[0] == '[' && jsonbWalk {
+				if n, ok := jsonbLen(string(d)); ok {
+					return int64(n), nil
+				}
+			}
 			doc, err := jsonbParse(a[0])
 			if err != nil {
 				return nil, err
@@ -1758,6 +1817,33 @@ func nullIfNoPart[T any](v T, err error) (any, error) {
 // zoneLocation reads AT TIME ZONE's zone: UTC/GMT/Z, an IANA name, or a
 // numeric offset (+05, -08:00).
 func zoneLocation(name string) (*time.Location, error) {
+	if loc, ok := zoneCache.load(name); ok {
+		return loc.(*time.Location), nil
+	}
+	loc, err := loadZone(name)
+	if err != nil {
+		return nil, err
+	}
+	return zoneCache.store(name, loc).(*time.Location), nil
+}
+
+// zoneCache memoizes zoneLocation by the zone text as written (NP-45).
+// time.LoadLocation reads and parses the zone's file on every call (Go
+// caches only UTC and Local), so AT TIME ZONE 'America/New_York' cost a
+// file open, read and parse per row (~12 µs). An offset such as
+// '+05:30' was worse: LoadLocation first searches every zoneinfo source
+// for a zone of that name, the last being Go's embedded zoneinfo.zip,
+// whose directory it reads and fails in, ~41 KB allocated per row.
+//
+// A *time.Location is immutable and safe to share. Only names that
+// resolve are cached, so a bad name still errors through loadZone. The
+// bound (two generations of 256: about 600 IANA names exist, offsets
+// and case variants add more) keeps a data-driven zone column from
+// pinning every distinct text it holds.
+var zoneCache = newBoundedCache[string](256)
+
+// loadZone is zoneLocation without the cache.
+func loadZone(name string) (*time.Location, error) {
 	switch strings.ToUpper(strings.TrimSpace(name)) {
 	case "UTC", "GMT", "Z", "ZULU":
 		return time.UTC, nil
@@ -2124,17 +2210,134 @@ var toCharPatterns = []string{
 
 // toChar renders a timestamp with a Postgres to_char template (the
 // common date/time patterns; text in double quotes is literal).
+//
+// The template is split into tokens once per distinct template and
+// cached (toCharTokens), and the fields are appended with strconv, not
+// fmt (NP-45). It used to rescan the template against every pattern at
+// every position, format each field through fmt.Fprintf, and build a
+// map literal per AM/PM, for every row: 10 allocations and ~880 ns for
+// 'YYYY-MM-DD HH24:MI:SS'. The output is byte for byte the same
+// (TestNP45ToCharMatchesOld runs the old renderer as the oracle).
 func toChar(micros int64, layout string) string {
 	t := time.UnixMicro(micros).UTC()
-	var b strings.Builder
+	year, month, day := t.Date()
+	hour, minute, sec := t.Clock()
+	h12 := hour % 12
+	if h12 == 0 {
+		h12 = 12
+	}
+	var tmp [64]byte
+	b := tmp[:0]
+	for _, tk := range toCharTokens(layout) {
+		switch tk.pat {
+		case "":
+			b = append(b, tk.lit...)
+		// Years count BC from 1, as Postgres's ADJUST_YEAR does (NP-36):
+		// the astronomical year 0 is 1 BC and -49 is 50 BC. Go's Year
+		// is astronomical, so YYYY printed "-049" and YY "-49" where
+		// Postgres prints 0050 and 50.
+		case "YYYY":
+			b = appendZeroPad(b, calendarYear(year), 4)
+		case "YY":
+			b = appendZeroPad(b, calendarYear(year)%100, 2)
+		case "MM":
+			b = appendZeroPad(b, int(month), 2)
+		case "DD":
+			b = appendZeroPad(b, day, 2)
+		case "DDD":
+			b = appendZeroPad(b, t.YearDay(), 3)
+		case "D":
+			b = strconv.AppendInt(b, int64(t.Weekday())+1, 10)
+		case "Q":
+			b = strconv.AppendInt(b, int64((int(month)-1)/3+1), 10)
+		case "HH24":
+			b = appendZeroPad(b, hour, 2)
+		case "HH", "HH12":
+			b = appendZeroPad(b, h12, 2)
+		case "MI":
+			b = appendZeroPad(b, minute, 2)
+		case "SS":
+			b = appendZeroPad(b, sec, 2)
+		case "MS":
+			b = appendZeroPad(b, t.Nanosecond()/1e6, 3)
+		case "US":
+			b = appendZeroPad(b, t.Nanosecond()/1e3, 6)
+		case "AM", "PM":
+			if hour >= 12 {
+				b = append(b, "PM"...)
+			} else {
+				b = append(b, "AM"...)
+			}
+		case "am", "pm":
+			if hour >= 12 {
+				b = append(b, "pm"...)
+			} else {
+				b = append(b, "am"...)
+			}
+		case "MONTH":
+			b = appendSpacePad(b, strings.ToUpper(month.String()), 9)
+		case "Month":
+			b = appendSpacePad(b, month.String(), 9)
+		case "month":
+			b = appendSpacePad(b, strings.ToLower(month.String()), 9)
+		case "MON":
+			b = append(b, strings.ToUpper(month.String()[:3])...)
+		case "Mon":
+			b = append(b, month.String()[:3]...)
+		case "mon":
+			b = append(b, strings.ToLower(month.String()[:3])...)
+		case "DAY":
+			b = appendSpacePad(b, strings.ToUpper(t.Weekday().String()), 9)
+		case "Day":
+			b = appendSpacePad(b, t.Weekday().String(), 9)
+		case "day":
+			b = appendSpacePad(b, strings.ToLower(t.Weekday().String()), 9)
+		case "DY":
+			b = append(b, strings.ToUpper(t.Weekday().String()[:3])...)
+		case "Dy":
+			b = append(b, t.Weekday().String()[:3]...)
+		case "dy":
+			b = append(b, strings.ToLower(t.Weekday().String()[:3])...)
+		}
+	}
+	return string(b)
+}
+
+// toCharTok is one piece of a parsed to_char template: literal text
+// (pat "") or a pattern from toCharPatterns.
+type toCharTok struct {
+	lit string
+	pat string
+}
+
+// toCharTemplates caches parsed templates by their text. A template is
+// a constant in nearly every query; a data-driven one ages out.
+var toCharTemplates = newBoundedCache[string](128)
+
+// toCharTokens parses a to_char template as toChar always read it: text
+// in double quotes is literal (an unclosed quote runs to the end), a
+// pattern is the longest of toCharPatterns at that position, and any
+// other byte is itself. Adjacent literal pieces are merged.
+func toCharTokens(layout string) []toCharTok {
+	if v, ok := toCharTemplates.load(layout); ok {
+		return v.([]toCharTok)
+	}
+	var toks []toCharTok
+	lit := func(s string) {
+		if n := len(toks); n > 0 && toks[n-1].pat == "" {
+			toks[n-1].lit += s
+			return
+		}
+		toks = append(toks, toCharTok{lit: s})
+	}
 	for i := 0; i < len(layout); {
 		if layout[i] == '"' {
 			j := strings.IndexByte(layout[i+1:], '"')
 			if j < 0 {
-				b.WriteString(layout[i+1:])
+				lit(layout[i+1:])
 				break
 			}
-			b.WriteString(layout[i+1 : i+1+j])
+			lit(layout[i+1 : i+1+j])
 			i += j + 2
 			continue
 		}
@@ -2146,77 +2349,40 @@ func toChar(micros int64, layout string) string {
 			}
 		}
 		if matched == "" {
-			b.WriteByte(layout[i])
+			lit(layout[i : i+1])
 			i++
 			continue
 		}
+		toks = append(toks, toCharTok{pat: matched})
 		i += len(matched)
-		h12 := t.Hour() % 12
-		if h12 == 0 {
-			h12 = 12
-		}
-		switch matched {
-		// Years count BC from 1, as Postgres's ADJUST_YEAR does (NP-36):
-		// the astronomical year 0 is 1 BC and -49 is 50 BC. Go's Year
-		// is astronomical, so YYYY printed "-049" and YY "-49" where
-		// Postgres prints 0050 and 50.
-		case "YYYY":
-			fmt.Fprintf(&b, "%04d", calendarYear(t.Year()))
-		case "YY":
-			fmt.Fprintf(&b, "%02d", calendarYear(t.Year())%100)
-		case "MM":
-			fmt.Fprintf(&b, "%02d", int(t.Month()))
-		case "DD":
-			fmt.Fprintf(&b, "%02d", t.Day())
-		case "DDD":
-			fmt.Fprintf(&b, "%03d", t.YearDay())
-		case "D":
-			fmt.Fprintf(&b, "%d", int(t.Weekday())+1)
-		case "Q":
-			fmt.Fprintf(&b, "%d", (int(t.Month())-1)/3+1)
-		case "HH24":
-			fmt.Fprintf(&b, "%02d", t.Hour())
-		case "HH", "HH12":
-			fmt.Fprintf(&b, "%02d", h12)
-		case "MI":
-			fmt.Fprintf(&b, "%02d", t.Minute())
-		case "SS":
-			fmt.Fprintf(&b, "%02d", t.Second())
-		case "MS":
-			fmt.Fprintf(&b, "%03d", t.Nanosecond()/1e6)
-		case "US":
-			fmt.Fprintf(&b, "%06d", t.Nanosecond()/1e3)
-		case "AM", "PM":
-			b.WriteString(map[bool]string{true: "PM", false: "AM"}[t.Hour() >= 12])
-		case "am", "pm":
-			b.WriteString(map[bool]string{true: "pm", false: "am"}[t.Hour() >= 12])
-		case "MONTH":
-			fmt.Fprintf(&b, "%-9s", strings.ToUpper(t.Month().String()))
-		case "Month":
-			fmt.Fprintf(&b, "%-9s", t.Month().String())
-		case "month":
-			fmt.Fprintf(&b, "%-9s", strings.ToLower(t.Month().String()))
-		case "MON":
-			b.WriteString(strings.ToUpper(t.Month().String()[:3]))
-		case "Mon":
-			b.WriteString(t.Month().String()[:3])
-		case "mon":
-			b.WriteString(strings.ToLower(t.Month().String()[:3]))
-		case "DAY":
-			fmt.Fprintf(&b, "%-9s", strings.ToUpper(t.Weekday().String()))
-		case "Day":
-			fmt.Fprintf(&b, "%-9s", t.Weekday().String())
-		case "day":
-			fmt.Fprintf(&b, "%-9s", strings.ToLower(t.Weekday().String()))
-		case "DY":
-			b.WriteString(strings.ToUpper(t.Weekday().String()[:3]))
-		case "Dy":
-			b.WriteString(t.Weekday().String()[:3])
-		case "dy":
-			b.WriteString(strings.ToLower(t.Weekday().String()[:3]))
-		}
 	}
-	return b.String()
+	return toCharTemplates.store(layout, toks).([]toCharTok)
+}
+
+// appendZeroPad appends v in decimal, zero-padded to width digits as
+// fmt's %0*d pads (a minus sign counts toward the width).
+func appendZeroPad(b []byte, v, width int) []byte {
+	var tmp [20]byte
+	d := strconv.AppendInt(tmp[:0], int64(v), 10)
+	if v < 0 {
+		b = append(b, '-')
+		d = d[1:]
+		width--
+	}
+	for n := len(d); n < width; n++ {
+		b = append(b, '0')
+	}
+	return append(b, d...)
+}
+
+// appendSpacePad appends s left-justified in width bytes, as fmt's %-9s
+// does for the ASCII month and day names.
+func appendSpacePad(b []byte, s string, width int) []byte {
+	b = append(b, s...)
+	for n := len(s); n < width; n++ {
+		b = append(b, ' ')
+	}
+	return b
 }
 
 // calendarYear maps an astronomical year (…, -1, 0, 1, …) to the

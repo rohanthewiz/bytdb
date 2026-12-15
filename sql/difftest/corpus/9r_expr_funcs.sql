@@ -1,0 +1,120 @@
+-- Expression and built-in function fast paths (NP-45): each keeps the
+-- answer and finds it faster, so each is compared with Postgres on
+-- inputs that reach the fast path's edges.
+--
+-- Column references through joins, USING, correlated subqueries and
+-- grouped queries (the per-scope column memo). LIKE, ILIKE and NOT LIKE
+-- shapes the segment matcher answers without a regex (exact, prefix,
+-- suffix, contains, several segments, escaped % and _, empty) and the
+-- one it hands back (_), on text, citext, NULL, and patterns read from
+-- rows. citext replace and split_part with regex metacharacters in the
+-- needle. regexp functions with an occurrence N (the limited match
+-- loop) and a start offset (the lazily compiled shifted form), on
+-- multibyte text. AT TIME ZONE through to_char, named zones across DST
+-- changes and POSIX offsets, on every row (the zone cache). jsonb
+-- accessors alone and chained, on escaped and empty keys and negative
+-- indexes; jsonb_typeof; the existence and containment operators on
+-- objects, arrays and scalars. length, translate, to_char templates,
+-- and string literals with doubled quotes (the lexer).
+
+-- @setup
+create extension if not exists citext;
+create table xf (id int primary key, a int, s text, ci citext, ts timestamptz, doc jsonb);
+insert into xf values
+  (1, 3, 'note number 12', 'Note Number 12', '2024-01-15 12:34:56+00',
+   '{"a":{"b":[1,{"c":"deep"}],"k":"v"},"n":1,"tags":["a","b"]}'),
+  (2, 7, 'Note 2', 'NOTE 2', '2024-07-01 00:00:00+00',
+   '{"a":[1,2,3],"q\"t":"x\ny","n":2.5,"tags":[]}'),
+  (3, 0, '50% off_now', '50% OFF_now', '1999-12-31 23:59:59.5+00',
+   '[1,"two",{"three":3},null,true]'),
+  (4, null, null, null, null, null),
+  (5, -2, '', '', '2024-03-10 07:30:00+00', '"just a string"'),
+  (6, 12, 'héllo wörld', 'HÉLLO', '2024-11-03 05:59:59+00', '{"":0,"a":null,"é":"ü","n":7}');
+create table xg (id int primary key, xid int, b int, s text);
+insert into xg select g, g % 7, g % 5, 'g' || (g % 3) from generate_series(1, 40) g;
+
+-- @queries
+-- Column references: joins, USING, correlated and grouped.
+select xf.id, xf.a + xg.b, xg.s from xf join xg on xg.xid = xf.id where xf.a + xg.b > 3;
+select id, (select count(*) from xg where xg.xid = xf.id and xg.b > xf.a) from xf;
+select a, (select count(*) from xg where xg.b > xf.a) from xf group by a;
+select xid, sum(b), (select min(id) from xf where xf.a > xg.xid) from xg group by xid;
+select id, s from xf join (select id, b from xg) g using (id);
+select x.id, coalesce(g.b, -1) * x.a from xf x left join xg g on g.xid = x.id and g.b > 2;
+
+-- LIKE shapes: segments, escapes, underscore, case, NULL, citext.
+select id from xf where s like 'note%';
+select id from xf where s like '%12';
+select id from xf where s like '%number%';
+select id from xf where s like '%o%e%r%';
+select id from xf where s like '%';
+select id from xf where s like '';
+select id from xf where s like '50\%%';
+select id from xf where s like '%\_now';
+select id from xf where s like '%_now';
+select id from xf where s like 'N_te%';
+select id from xf where s not like '%o%';
+select id from xf where s like '%ö%';
+select id from xf where s ilike 'NOTE%';
+select id from xf where s ilike '%NUMBER 1_';
+select id from xf where ci like 'note%';
+select id from xf where ci like '%off\_%';
+select id, s like s, s ilike upper(s), s like s || '%' from xf;
+select a.id, b.id from xf a join xf b on a.s like '%' || b.s || '%';
+select a.id, b.id from xf a join xf b on a.s ilike b.s || '%';
+-- @error
+select 'abc' like 'a\';
+
+-- citext replace and split_part: the needle is quoted, matched without case.
+select id, replace(ci, '.', '*'), replace(ci, 'n', '[N]'), replace(ci, '%', '\&\&'), split_part(ci, ' ', 2) from xf;
+
+-- regexp functions with N and a start offset.
+select id, regexp_substr(s, '[a-z]+', 1, 2), regexp_instr(s, '[a-z]+', 1, 3), regexp_count(s, 'o'),
+  regexp_replace(s, 'o', '0', 1, 2), regexp_replace(s, '[aeiou]', '*', 3, 0) from xf;
+select regexp_substr('a1b22c333', '[0-9]+', 1, 2), regexp_instr('a1b22c333', '[0-9]+', 1, 4),
+  regexp_substr('a1b22c333', '[0-9]+', 4, 1), regexp_count('a1b22c333', '[0-9]', 5);
+select regexp_instr('abcabc', 'b', 1, 2, 1), regexp_substr('ABCabc', 'b', 1, 2, 'i'),
+  regexp_replace('ABCabc', 'b', 'X', 1, 2, 'i');
+
+-- AT TIME ZONE on every row: named zones (across DST changes) and POSIX offsets.
+-- @ordered
+select id, to_char(ts at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  to_char(ts at time zone 'America/New_York', 'YYYY-MM-DD HH24:MI'),
+  to_char(ts at time zone 'Asia/Kolkata', 'HH24:MI'), to_char(ts at time zone '+05:30', 'HH24:MI'),
+  to_char(ts at time zone '-08', 'HH24:MI'), to_char(timezone('Europe/Berlin', ts), 'YYYY-MM-DD HH24:MI')
+  from xf order by id;
+-- @error
+select now() at time zone 'Nowhere/Land';
+
+-- jsonb accessors, alone and chained.
+-- @ordered
+select id, doc->'a', doc->>'a', doc->'a'->'b', doc->'a'->'b'->1->>'c', doc#>'{a,b,1}', doc#>>'{a,k}',
+  doc->'a' ->> -1 from xf order by id;
+-- @ordered
+select id, doc->0, doc->-1, doc->>1, doc->2->>'three', doc->'q"t', doc->>'q"t', doc->>'é', doc->'' from xf order by id;
+-- @ordered
+select id, jsonb_typeof(doc), jsonb_typeof(doc->'a'), jsonb_typeof(doc->'n'), jsonb_array_length(doc->'tags')
+  from xf where id <> 3 and id <> 5 order by id;
+
+-- jsonb existence and containment.
+select id from xf where doc @> '{"a":{"k":"v"}}';
+select id from xf where doc @> '{"tags":["b"]}';
+select id from xf where doc @> '{"tags":[]}';
+select id from xf where doc @> '[{"three":3}]';
+select id from xf where doc @> '[1, null]';
+select id from xf where doc @> '{"n":2.50}';
+select id from xf where doc @> '1';
+select id from xf where doc @> '"just a string"';
+select id from xf where doc ? 'a';
+select id from xf where doc ? 'two';
+select id from xf where doc ? 'just a string';
+select id from xf where doc ?| '{n,missing}';
+select id from xf where doc ?& '{a,n}';
+select id from xf where doc <@ '{"a":[1,2,3],"q\"t":"x\ny","n":2.5,"tags":[],"z":1}';
+
+-- length, translate, to_char templates, quoted literals.
+select id, length(s), char_length(ci), octet_length(s), translate(s, 'oe', '0'), translate(s, 'öé', 'oe') from xf;
+-- @ordered
+select id, to_char(ts at time zone 'UTC', 'Day, DD Month YYYY'), to_char(ts at time zone 'UTC', 'DY dy Dy MON mon Q DDD D'),
+  to_char(ts at time zone 'UTC', 'HH12:MI:SS.MS am "at" YY'), to_char(ts at time zone 'UTC', 'US') from xf order by id;
+select 'it''s', 'plain', '''', '', 'a''''b';
