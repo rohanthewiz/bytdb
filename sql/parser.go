@@ -20,6 +20,12 @@ func Parse(src string) (Statement, error) {
 	return st, err
 }
 
+// parseHook, when set, is called with every text parseNoticed parses.
+// Tests set it to count parses (TestNP46ViewBodiesParsedOnce); the sql
+// tests never run in parallel, so it needs no lock. A nil check costs
+// nothing beside a parse.
+var parseHook func(src string)
+
 // parseNoticed is Parse that also returns the lexer's notices, one line
 // per identifier it truncated (N-063). They belong to the statement
 // text, not to an execution: the parse cache keeps them with the tree,
@@ -28,6 +34,9 @@ func Parse(src string) (Statement, error) {
 // Postgres raises them at PREPARE (or the wire Parse) and not again at
 // each EXECUTE.
 func parseNoticed(src string) (Statement, []string, error) {
+	if parseHook != nil {
+		parseHook(src)
+	}
 	toks, notices, err := lexNoticed(src)
 	if err != nil {
 		return nil, nil, err

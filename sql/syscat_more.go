@@ -394,15 +394,19 @@ func moreSysTables() map[string]*sysTableDef {
 				sysCol("indexname", str), sysCol("tablespace", str),
 				sysCol("indexdef", str)),
 			rows: func(d *DB) [][]any {
+				// Each index is rendered from the descriptor in hand
+				// (formatIndexDef), not looked up by oid (indexdef walks
+				// every table to find one): O(tables × indexes), not
+				// O(tables² × indexes) (NP-46).
 				var rows [][]any
-				add := func(desc *bytdb.TableDesc, name string, oid int64) {
-					def, _ := indexdef(d, oid, 0).(string)
-					rows = append(rows, []any{"public", desc.Name, name, nil, def})
-				}
 				for _, desc := range d.userDescs() {
-					add(desc, bytdb.PKConstraintName(desc.Name), indexOID(desc.ID, 0))
-					for _, ix := range desc.Indexes {
-						add(desc, ix.Name, indexOID(desc.ID, ix.ID))
+					pk := bytdb.PKConstraintName(desc.Name)
+					rows = append(rows, []any{"public", desc.Name, pk, nil,
+						formatIndexDef(desc, pk, desc.PKCols, nil, true)})
+					for i := range desc.Indexes {
+						ix := &desc.Indexes[i]
+						rows = append(rows, []any{"public", desc.Name, ix.Name, nil,
+							formatIndexDef(desc, ix.Name, ix.Cols, ix.Desc, ix.Unique)})
 					}
 				}
 				return rows
@@ -448,9 +452,10 @@ func moreSysTables() map[string]*sysTableDef {
 					}
 				}
 				sort.Strings(names)
-				var rows [][]any
+				get := d.settingGetter() // live values once, not per name
+				rows := make([][]any, 0, len(names))
 				for _, n := range names {
-					v, _ := d.settingValue(n)
+					v, _ := get(strings.ToLower(n)) // as settingValue folds it
 					source := "default"
 					if _, set := vars[n]; set {
 						source = "session"
@@ -473,6 +478,7 @@ func moreSysTables() map[string]*sysTableDef {
 		// Postgres has them (N-093). COMMENT ON is accepted and ignored,
 		// so there are no others.
 		"pg_catalog.pg_description": {
+			static: true, // NP-46: built once per process (sysTableDef.static)
 			desc: sysDesc("pg_description",
 				sysCol("objoid", i64), sysCol("classoid", i64),
 				sysCol("objsubid", i64), sysCol("description", str)),
@@ -504,6 +510,7 @@ func moreSysTables() map[string]*sysTableDef {
 			},
 		},
 		"information_schema.schemata": {
+			static: true, // NP-46: built once per process (sysTableDef.static)
 			desc: sysDesc("schemata",
 				sysCol("catalog_name", str), sysCol("schema_name", str),
 				sysCol("schema_owner", str), sysCol("default_character_set_catalog", str),

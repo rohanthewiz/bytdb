@@ -95,6 +95,7 @@ func psqlSysTables() map[string]*sysTableDef {
 		// (pg_get_function_arguments and pg_get_functiondef carry the
 		// defaults and bodies as Postgres prints them).
 		"pg_catalog.pg_proc": {
+			static: true, // NP-46: built once per process (sysTableDef.static)
 			desc: sysDesc("pg_proc",
 				c("oid", i64), c("proname", str), c("pronamespace", i64),
 				c("proowner", i64), c("prolang", i64), c("procost", f64),
@@ -128,6 +129,7 @@ func psqlSysTables() map[string]*sysTableDef {
 		// \dL lists procedural languages only (lanispl), so it stays
 		// empty, as bytdb has none; \dLS lists these three.
 		"pg_catalog.pg_language": {
+			static: true, // NP-46: built once per process (sysTableDef.static)
 			desc: sysDesc("pg_language",
 				c("oid", i64), c("lanname", str), c("lanowner", i64),
 				c("lanispl", boolean), c("lanpltrusted", boolean), c("lanplcallfoid", i64),
@@ -150,6 +152,7 @@ func psqlSysTables() map[string]*sysTableDef {
 		// cannot. oprcom and oprnegate keep Postgres's values, so they
 		// can name an operator bytdb does not list.
 		"pg_catalog.pg_operator": {
+			static: true, // NP-46: built once per process (sysTableDef.static)
 			desc: sysDesc("pg_operator",
 				c("oid", i64), c("oprname", str), c("oprnamespace", i64),
 				c("oprowner", i64), c("oprkind", str), c("oprcanmerge", boolean),
@@ -174,6 +177,7 @@ func psqlSysTables() map[string]*sysTableDef {
 		// list: the typmod-applying ones (numeric(numeric, integer))
 		// take two arguments, which no function-style cast does.
 		"pg_catalog.pg_cast": {
+			static: true, // NP-46: built once per process (sysTableDef.static)
 			desc: sysDesc("pg_cast",
 				c("oid", i64), c("castsource", i64), c("casttarget", i64),
 				c("castfunc", i64), c("castcontext", str), c("castmethod", str),

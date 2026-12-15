@@ -26,8 +26,9 @@ import "sync"
 //     sequence's options, which change only through ALTER SEQUENCE,
 //     so those two are memoized.)
 //
-// The constant tables (pg_namespace, pg_type, pg_am, ...) are cheap to
-// build and stay unmarked.
+// The constant tables (pg_proc, pg_type, pg_namespace, ...) are marked
+// static instead (NP-46): built once per process, on first use, and
+// shared by every DB, since nothing about them depends on a catalog.
 //
 // Sharing: the memo hangs off the DB that New returns and rides every
 // copy of it (sessions, per-statement copies), so all sessions of one
@@ -55,7 +56,26 @@ type catalogMemo struct {
 // bump not yet visible), never older. A statement that still reads v
 // gets the newer rows, which it could have seen anyway, and the bump
 // sends every later statement to a rebuild.
+//
+// "At least as new as v" holds only if the build reads the engine's
+// latest catalog, so the build runs on a copy of the DB with no
+// transaction and no statement CTEs (NP-46), whatever statement
+// triggered it. Since NP-46 that includes statements in transaction
+// blocks, whose snapshot can predate another session's DDL (their DB
+// had no cat before). Every builder reads d.e today, with one
+// exception that does not show: view shapes are typed through
+// newTyper, which resolves tables in d.tx when one is set, but the
+// columns and their types come from describeSelect, which reads d.e,
+// and the typing pass tolerates a table the snapshot lacks
+// (TestNP46BlockCatalogFollowsLatest passes with or without this).
+// Clearing tx keeps the protocol true by construction rather than by
+// that accident; it costs one copy of the DB per build. viewColumns
+// clears vtabs itself; clearing them here covers any later builder
+// that resolves names.
 func (d *DB) sysRows(st *sysTableDef) [][]any {
+	if st.static {
+		return st.staticRows()
+	}
 	if !st.byVersion || d.cat == nil {
 		return st.rows(d)
 	}
@@ -63,7 +83,9 @@ func (d *DB) sysRows(st *sysTableDef) [][]any {
 	if rows, ok := d.cat.get(ver, st); ok {
 		return rows
 	}
-	rows := st.rows(d)
+	bd := *d
+	bd.tx, bd.vtabs = nil, nil
+	rows := st.rows(&bd)
 	if rows == nil {
 		// Normalize here so a hit and a miss return the same thing;
 		// lookup would turn nil into an empty slice anyway.

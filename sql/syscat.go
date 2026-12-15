@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/rohanthewiz/bytdb"
 	"github.com/rohanthewiz/serr"
@@ -183,6 +184,35 @@ type sysTableDef struct {
 	// it unset for anything that reads live state: sessions, settings,
 	// sequence positions.
 	byVersion bool
+
+	// static marks rows that never change while the process runs: the
+	// built-in functions, operators, casts and their descriptions, the
+	// types, and the fixed namespaces, roles, databases and
+	// tablespaces. lookup builds them once, on first use, and every
+	// statement of every DB shares the slice (NP-46). pg_proc alone is
+	// 999 rows of 29 columns, about 5,000 allocations and 120 µs per
+	// query that names it, and drivers look types up in pg_type on
+	// every connection. The builder is called with a nil DB, so one
+	// that starts reading the DB fails loudly instead of freezing one
+	// DB's state into every other's catalog (TestNP46StaticCatalogs
+	// builds each one that way).
+	static bool
+	once   sync.Once // builds built, for static tables
+	built  [][]any
+}
+
+// staticRows returns a static table's rows, building them on first
+// use. They are shared the way catmemo.go's are: the executor never
+// writes through a virtual table's rows.
+func (st *sysTableDef) staticRows() [][]any {
+	st.once.Do(func() {
+		rows := st.rows(nil)
+		if rows == nil {
+			rows = [][]any{} // as sysRows normalizes, so a hit and a miss agree
+		}
+		st.built = rows
+	})
+	return st.built
 }
 
 func sysDesc(name string, cols ...bytdb.Column) *bytdb.TableDesc {
@@ -489,6 +519,7 @@ func seqTypeOID(t string) int64 {
 
 var sysTables = map[string]*sysTableDef{
 	"pg_catalog.pg_namespace": {
+		static: true, // NP-46: built once per process (sysTableDef.static)
 		// nspacl is NULL (default privileges), text[] for the same
 		// reason as pg_class.relacl; psql's \dn+ reads it.
 		desc: sysDesc("pg_namespace", sysCol("oid", bytdb.TInt),
@@ -643,6 +674,7 @@ var sysTables = map[string]*sysTableDef{
 		},
 	},
 	"pg_catalog.pg_type": {
+		static: true, // NP-46: built once per process (sysTableDef.static)
 		// The columns after typcollation are the ones psql's \dT and
 		// \dD read (N-091). Every type is in pg_catalog, a base type or
 		// (N-093) one of the pseudo-types built-in functions are declared
@@ -758,6 +790,7 @@ var sysTables = map[string]*sysTableDef{
 	// real rows): bytdb has no collations, inheritance, policies,
 	// extended statistics, or publications.
 	"pg_catalog.pg_am": {
+		static: true, // NP-46: built once per process (sysTableDef.static)
 		desc: sysDesc("pg_am",
 			sysCol("oid", bytdb.TInt), sysCol("amname", bytdb.TString),
 			sysCol("amtype", bytdb.TString)),
@@ -1004,6 +1037,7 @@ var sysTables = map[string]*sysTableDef{
 	// and later read against the version bytdb advertises (N-081), and
 	// daticulocale (trailing) is 16's, which psql 15 and 16 read for \l.
 	"pg_catalog.pg_database": {
+		static: true, // NP-46: built once per process (sysTableDef.static)
 		desc: sysDesc("pg_database",
 			sysCol("oid", bytdb.TInt), sysCol("datname", bytdb.TString),
 			sysCol("datdba", bytdb.TInt), sysCol("encoding", bytdb.TInt),
@@ -1032,6 +1066,7 @@ var sysTables = map[string]*sysTableDef{
 	// it costs nothing. pg_class.reltablespace stays 0, Postgres's
 	// "the database's default" (N-089).
 	"pg_catalog.pg_tablespace": {
+		static: true, // NP-46: built once per process (sysTableDef.static)
 		desc: sysDesc("pg_tablespace",
 			sysCol("oid", bytdb.TInt), sysCol("spcname", bytdb.TString),
 			sysCol("spcowner", bytdb.TInt), sysCol("spcacl", bytdb.TTextArray),
@@ -1044,6 +1079,7 @@ var sysTables = map[string]*sysTableDef{
 		},
 	},
 	"pg_catalog.pg_roles": {
+		static: true, // NP-46: built once per process (sysTableDef.static)
 		desc: sysDesc("pg_roles",
 			sysCol("oid", bytdb.TInt), sysCol("rolname", bytdb.TString),
 			sysCol("rolsuper", bytdb.TBool), sysCol("rolinherit", bytdb.TBool),

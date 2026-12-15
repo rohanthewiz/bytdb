@@ -136,6 +136,23 @@ func (d *DB) withViews(st Statement) (*DB, error) {
 	return dw, nil
 }
 
+// parseView parses a view's stored query through the DB's statement
+// cache (NP-46). Every statement that reads a view parsed its text
+// again: twice for a SELECT (viewsWriteSequences, then
+// materializeView), and once more for each view typing or describing
+// reaches (staticView), 2.5 µs for a four-column view. The text is the
+// same until the view is replaced, so the cache serves it like any
+// repeated statement. Sharing the tree is sound for the reason every
+// cached tree is (parsecache.go): typing rebuilds what it changes and
+// execution never writes to it (TestNP46ViewTreesStayPristine).
+// Notices are dropped, as the Parse call this replaced dropped them:
+// they belong to the CREATE VIEW that stored the text, not to the
+// statements that read the view.
+func (d *DB) parseView(query string) (Statement, error) {
+	st, _, err := d.parse(query)
+	return st, err
+}
+
 // materializeView parses and runs one view's stored query, first
 // materializing any views it references itself, and registers the
 // result under the view's name.
@@ -150,7 +167,7 @@ func (dw *DB) materializeView(name string, depth int) error {
 	if depth >= maxViewDepth {
 		return serr.New("views nest too deeply (circular view definitions?)", "view", name)
 	}
-	st, err := Parse(vd.Query)
+	st, err := dw.parseView(vd.Query)
 	if err != nil {
 		return serr.Wrap(err, "op", "parse view", "view", name)
 	}
@@ -352,7 +369,7 @@ func (d *DB) viewsWriteSequences(st Statement) bool {
 		if vd == nil {
 			return false
 		}
-		vst, err := Parse(vd.Query)
+		vst, err := d.parseView(vd.Query)
 		if err != nil {
 			return false // materialization reports it
 		}
@@ -465,7 +482,7 @@ func (d *DB) staticView(name string, depth int) (*DB, error) {
 	if depth >= maxViewDepth {
 		return nil, serr.New("views nest too deeply (circular view definitions?)", "view", name)
 	}
-	st, err := Parse(vd.Query)
+	st, err := d.parseView(vd.Query)
 	if err != nil {
 		return nil, serr.Wrap(err, "op", "parse view", "view", name)
 	}

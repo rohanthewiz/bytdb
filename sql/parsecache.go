@@ -1,7 +1,7 @@
 package sql
 
-// parsecache.go: an LRU of parsed statements keyed by SQL text
-// (deep-look D-40 step 4).
+// parsecache.go: a bounded cache of parsed statements keyed by SQL
+// text (deep-look D-40 step 4; lock-free since NP-46).
 //
 // Every unprepared statement — DB.Exec, a Session's statement, each
 // statement of a wire simple-protocol query, each wire Parse message
@@ -18,36 +18,48 @@ package sql
 // checks it for the statement kinds cached here; DDL, transaction
 // control and the rest are cheap to parse, rarely repeated in a hot
 // loop, and not cached.
+//
+// Concurrency (NP-46): a hit takes no lock and writes no shared
+// memory. The cache used to be an LRU list behind a sync.Mutex, so
+// every hit locked it and moved its entry to the front: every
+// statement of every session serialized on one lock, and the lock's
+// word and the list's head bounced between cores. With 8 goroutines
+// reading one hot text, a hit cost 95 ns. It is now a boundedCache
+// (boundcache.go), whose hits are a sync.Map read: an atomic load and
+// a map lookup. The plan proposed an RWMutex with a clock bit, but
+// RLock is itself an atomic add on one shared word, the cost NP-40
+// removed from the engine's descriptor cache.
+//
+// Eviction changes with it, from least recently used to two
+// generations: a full generation of parseCacheSize entries becomes the
+// previous one, and an entry hit there is copied forward. A working
+// set of up to parseCacheSize texts stays cached however many one-off
+// texts pass through, as with the LRU, and a text unused for two
+// generations is dropped. At most about twice parseCacheSize trees
+// are held, against parseCacheSize before.
 
-import (
-	"container/list"
-	"strings"
-	"sync"
-)
+import "strings"
 
-// parseCacheSize bounds the number of cached statements per DB (shared
-// by its sessions). maxCachedQueryLen keeps one giant generated query
-// (a 10,000-row INSERT) from pinning megabytes of tree for nothing: a
-// text that long is rarely sent twice.
+// parseCacheSize bounds the number of cached statements per generation
+// (see above) for each DB, shared by its sessions. maxCachedQueryLen
+// keeps one giant generated query (a 10,000-row INSERT) from pinning
+// megabytes of tree for nothing: a text that long is rarely sent twice.
 const (
 	parseCacheSize    = 512
 	maxCachedQueryLen = 8 << 10
 )
 
 type parseCache struct {
-	mu  sync.Mutex
-	ll  *list.List // front: most recently used; values are *parseEntry
-	ent map[string]*list.Element
+	c *boundedCache[string] // query text -> *parseEntry
 }
 
 type parseEntry struct {
-	query   string
 	st      Statement
 	notices []string // the lexer's, raised again on every hit (see parse)
 }
 
 func newParseCache() *parseCache {
-	return &parseCache{ll: list.New(), ent: map[string]*list.Element{}}
+	return &parseCache{c: newBoundedCache[string](parseCacheSize)}
 }
 
 // parse returns query's parsed statement and the lexer's notices (an
@@ -58,37 +70,33 @@ func newParseCache() *parseCache {
 // every statement it receives, so it raises a truncation NOTICE each
 // time the text is sent; returning them from the cache does the same
 // without lexing again. The slice is shared and must not be modified.
+//
+// Two sessions that miss on one text together both parse it, and the
+// first to store wins: both return that entry, so a cached text always
+// yields one shared tree.
 func (c *parseCache) parse(query string) (Statement, []string, error) {
 	if c == nil || len(query) > maxCachedQueryLen {
 		return parseNoticed(query)
 	}
-	c.mu.Lock()
-	if el, ok := c.ent[query]; ok {
-		c.ll.MoveToFront(el)
-		ent := el.Value.(*parseEntry)
-		c.mu.Unlock()
+	if v, ok := c.c.load(query); ok {
+		ent := v.(*parseEntry)
 		return ent.st, ent.notices, nil
 	}
-	c.mu.Unlock()
-
 	st, notices, err := parseNoticed(query)
 	if err != nil || !cacheableStatement(st) {
 		return st, notices, err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if el, ok := c.ent[query]; ok { // another session parsed it meanwhile
-		c.ll.MoveToFront(el)
-		ent := el.Value.(*parseEntry)
-		return ent.st, ent.notices, nil
+	ent := c.c.store(query, &parseEntry{st: st, notices: notices}).(*parseEntry)
+	return ent.st, ent.notices, nil
+}
+
+// get returns query's cached entry without parsing (tests).
+func (c *parseCache) get(query string) (*parseEntry, bool) {
+	v, ok := c.c.load(query)
+	if !ok {
+		return nil, false
 	}
-	c.ent[query] = c.ll.PushFront(&parseEntry{query: query, st: st, notices: notices})
-	if c.ll.Len() > parseCacheSize {
-		old := c.ll.Back()
-		c.ll.Remove(old)
-		delete(c.ent, old.Value.(*parseEntry).query)
-	}
-	return st, notices, nil
+	return v.(*parseEntry), true
 }
 
 // cacheableStatement reports whether a statement kind may be shared

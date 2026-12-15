@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-140
+**Next ID:** N-145
 
 ## Open
 
@@ -240,6 +240,28 @@ and N-049 are closed.
   three-way wire check of head, base `08ce005` and PG17 found head equal
   to base on all 539 runs, so NP-45 changed no answer. Every difference
   from PG17 predates NP-45 and is now N-132..N-139 or a note on N-124.
+  *NP-46 done 2026-12-15 (`2026-1215-1705-neon-np46-caches-catalog`)*: caches,
+  catalog builds and multicore scaling. A transaction block's DB is now
+  a full copy of the session's, so it keeps the catalog memo and the
+  parse cache (both were dropped); memo rows are always built from the
+  latest catalog. `pg_indexes` formats each index from its descriptor
+  (O(T*I), was O(T^2*I)); `pg_settings` computes its live values once;
+  twelve constant catalogs (`pg_proc`, `pg_type`, `pg_description`, ...)
+  are built once per process. Typed CHECKs and literal defaults are kept
+  per descriptor (`desccache.go`; `now()` and mutable values per
+  statement). View bodies parse through the parse cache, which is now
+  lock-free (NP-45's two-generation `boundedCache`, not the plan's
+  RWMutex). Measured against `e21f4cb` (M3, per-run alternation x6):
+  catalog queries in a block -85% / -76%, `pg_indexes` build -96%,
+  `pg_proc` -84%, `pg_type` -45%, view point select -34%, insert with
+  checks and defaults -15% (115 -> 58 allocs), update -9%, contended
+  parse-cache hit 83 -> 2.5 ns; the 85 existing sql benchmarks and
+  pgwire flat. **One regression: the unprepared point select from 8
+  goroutines is +4..15% on the M3 (N-144, kept by decision).** PG17 difftest (new
+  `9s_catalog_caches.sql`) passes; a three-way wire check (head, base,
+  PG17; 333 steps, 567 runs) has head equal to base everywhere, and a
+  16-connection stress found no mismatch. 27 mutants, 23 caught, 4
+  equivalent. No new API. Raised N-141..N-144; N-140 found on the way.
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
   **A subquery's name errors only surface when a row is evaluated.**
@@ -641,6 +663,82 @@ and N-049 are closed.
   (`sql/exec.go:538`), with a shorter prefix first and NULL elements
   last, as `array_cmp` does. Found by N-130, through `regexp_matches`
   ordered by its text[] result.
+
+- **N-140** · raised `2026-1215-1705-neon-np46-caches-catalog` · value medium
+  **A string-literal DEFAULT on a uuid, bytea or citext column is stored
+  as `null`, so inserts silently get NULL.** `create table t (id int
+  primary key, u uuid default '00000000-0000-4000-8000-000000000001', b
+  bytea default '\x0102', c citext default 'Q')` stores the text `null`
+  as each column's `Default`, and `insert into t (id) values (1)` gives
+  three NULLs, where Postgres stores and applies the values. CREATE
+  TABLE renders the coerced default with `renderLit`
+  (`sql/parser.go:1480`), which has no case for the engine's form of
+  uuid and bytea (`[]byte`) or for `bytdb.CIText`, and falls through to
+  `"null"`. N-099 fixed the same gap for jsonb. Found by NP-46 while
+  listing the Go types defaults coerce to; base `e21f4cb` does the same.
+  Fix: render `[]byte` by the column's type (uuid text, bytea `'\x..'`
+  hex) and CIText quoted; check ALTER COLUMN SET DEFAULT and ADD COLUMN
+  ... DEFAULT take the same path; a descriptor already holding `null`
+  keeps meaning no default. Add a corpus line (`9s_catalog_caches.sql`
+  has the shape). `TestNP46MutableDefaultsNotShared` builds its bytea
+  and uuid defaults by hand because of this. **Same root, visible in the
+  catalog:** a timestamp or date literal default is stored as the
+  engine's integer (`created timestamp default '2024-01-01 00:00:00'`
+  stores `1704067200000000`), so inserts are right but
+  `information_schema.columns.column_default` and `pg_attrdef` show the
+  raw microseconds, where Postgres shows `'2024-01-01
+  00:00:00'::timestamp without time zone` (NP-46's wire check, base the
+  same). Rendering by column type fixes both; old descriptors keep their
+  integer text, which reads back correctly.
+
+- **N-141** · raised `2026-1215-1705-neon-np46-caches-catalog` · value low
+  **`pg_get_indexdef(oid, n, true)` returns a key column's name
+  unquoted.** For an index on `("Odd Col" desc, id)`, column 1 is `Odd
+  Col` here and `"Odd Col"` in Postgres, which prints the column as an
+  identifier. The full form quotes correctly. `indexdef`
+  (`sql/expr.go`, the `colNo > 0` branch) returns the bare name, which
+  its comment calls deliberate. Pinned `@todo N-141` in
+  `9s_catalog_caches.sql`. Fix: `quoteIdent` the name there, and check
+  that psql's `\d` index listing still reads right.
+
+- **N-142** · raised `2026-1215-1705-neon-np46-caches-catalog` · value low
+  **Catalog functions like `pg_get_indexdef` have no result type, so
+  `regexp_replace(pg_get_indexdef(oid), ...)` fails with 42883.** The
+  typer finds no `funcTypes` entry (`sql/expr.go`) for
+  `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_viewdef` or
+  `pg_get_expr` (it has `pg_indexes_size` and the other size
+  functions), so their result is untyped and overload resolution for
+  an enclosing function fails: `function regexp_replace(, unknown,
+  unknown) does not exist`. Postgres types them text. Pinned `@todo
+  N-142` in `9s_catalog_caches.sql`; casting to text works around it.
+  Fix: add the catalog functions' result types and sweep `funcs.go`'s
+  list for others missing.
+
+- **N-143** · raised `2026-1215-1705-neon-np46-caches-catalog` · value low
+  **`pg_settings` lists every name in lower case.** Postgres lists
+  `DateStyle`, `IntervalStyle` and `TimeZone` in mixed case, so
+  `select setting from pg_settings where name = 'DateStyle'` finds a row
+  there and none here (`SHOW` and `current_setting` fold case and
+  work). Found by NP-46's wire check. Fix: keep the canonical spelling
+  for the listing (in `showDefaults` or a name map), lower case only for
+  lookup.
+
+- **N-144** · raised `2026-1215-1705-neon-np46-caches-catalog` · value medium
+  **The unprepared point select from 8 goroutines is 4-15% slower with
+  NP-46's lock-free parse cache, on the M3.** `DLPointSelectParallel`:
+  797 -> 914 ns in the per-run alternated A/B, 957 -> 997 ns in a later
+  run; flat to 1% faster at GOMAXPROCS 1, 2 and 4. The cache hit itself
+  went from 83 to 2.5 ns under contention. Mutex and block profiles show
+  no Go-level waiting on either build: the time goes to runtime-internal
+  locks (allocator, sweep, scheduler: `_LostContendedRuntimeLock` 2.27 s
+  on base, 3.80 s on head), and only about 2.8 cores are busy. The old
+  mutex parked some goroutines, which kept fewer queued on the runtime's
+  locks; macOS runtime locks are pthread-based and degrade as waiters
+  grow. A Linux run in docker (8 vCPUs) was too noisy to decide (spread
+  of 100% and more). **The user decided 2026-12-15 to keep the lock-free
+  cache:** the bottleneck is the statement's 64-70 allocations, which
+  NP-47 cuts. Open to re-measure after NP-47, and on quiet Linux
+  hardware.
 
 ## Validate
 

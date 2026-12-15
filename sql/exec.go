@@ -1232,6 +1232,9 @@ func (rp *retProj) row(vals []any) ([]any, error) {
 // granular cousin of Postgres freezing now() per transaction. The
 // stored marker text is unquoted, so it can never collide with a
 // constant string default (renderLit quotes those).
+//
+// DML reads them through cachedDefaults (desccache.go), which keeps the
+// literal ones per descriptor and calls columnDefault for the rest.
 func columnDefaults(desc *bytdb.TableDesc) ([]any, error) {
 	out := make([]any, len(desc.Columns))
 	now := time.Now().UTC()
@@ -1240,29 +1243,40 @@ func columnDefaults(desc *bytdb.TableDesc) ([]any, error) {
 		if c.Default == "" {
 			continue
 		}
-		var v any
-		var err error
-		switch c.Default {
-		case string(DefaultRandomUUID):
-			// Per row, not per statement: the insert path evaluates an
-			// expression value for each row it fills (resolveExprValues),
-			// so every row draws its own uuid.
-			out[i] = &ExFunc{Name: "gen_random_uuid"}
-			continue
-		case string(DefaultNow):
-			v = now
-		case string(DefaultCurrentDate):
-			// Truncate before coercing: on a timestamp column the date
-			// must land as midnight UTC, not the current instant.
-			v = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-		default:
-			if v, err = parseStoredLiteral(c.Default); err != nil {
-				return nil, serr.Wrap(err, "op", "parse column default", "column", c.Name)
-			}
+		v, err := columnDefault(c, now)
+		if err != nil {
+			return nil, err
 		}
-		if out[i], err = coerceLitCol(v, c); err != nil {
+		out[i] = v
+	}
+	return out, nil
+}
+
+// columnDefault is one column's insert-ready default (c.Default is
+// set), with now the statement's clock for now() and current_date.
+func columnDefault(c *bytdb.Column, now time.Time) (any, error) {
+	var v any
+	var err error
+	switch c.Default {
+	case string(DefaultRandomUUID):
+		// Per row, not per statement: the insert path evaluates an
+		// expression value for each row it fills (resolveExprValues),
+		// so every row draws its own uuid.
+		return &ExFunc{Name: "gen_random_uuid"}, nil
+	case string(DefaultNow):
+		v = now
+	case string(DefaultCurrentDate):
+		// Truncate before coercing: on a timestamp column the date
+		// must land as midnight UTC, not the current instant.
+		v = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	default:
+		if v, err = parseStoredLiteral(c.Default); err != nil {
 			return nil, serr.Wrap(err, "op", "parse column default", "column", c.Name)
 		}
+	}
+	out, err := coerceLitCol(v, c)
+	if err != nil {
+		return nil, serr.Wrap(err, "op", "parse column default", "column", c.Name)
 	}
 	return out, nil
 }
@@ -1342,11 +1356,11 @@ func (d *DB) execInsert(s *Insert) (*Result, error) {
 				ords = append(ords, ord)
 			}
 		}
-		checks, err := tableChecks(desc)
+		checks, err := cachedChecks(desc) // per descriptor (desccache.go)
 		if err != nil {
 			return err
 		}
-		defaults, err := columnDefaults(desc)
+		defaults, err := cachedDefaults(desc)
 		if err != nil {
 			return err
 		}
@@ -1625,7 +1639,7 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 		// RETURNING accumulates one output row per affected row; it is
 		// a result set like any SELECT's and held to the same budget.
 		retBudget := d.budget()
-		checks, err := tableChecks(desc)
+		checks, err := cachedChecks(desc) // per descriptor (desccache.go)
 		if err != nil {
 			return err
 		}
@@ -2748,7 +2762,7 @@ func resolveSetDefaults(desc *bytdb.TableDesc, set map[string]any, setEx map[str
 	if !hasDefaultMarker(set) {
 		return set, setEx, nil
 	}
-	defaults, err := columnDefaults(desc)
+	defaults, err := cachedDefaults(desc) // read only below
 	if err != nil {
 		return nil, nil, err
 	}

@@ -58,7 +58,7 @@ func TestParseCacheTreesStayPristine(t *testing.T) {
 				t.Fatalf("%s %v: %v", s.q, args, err)
 			}
 		}
-		el, ok := d.parses.ent[s.q]
+		ent, ok := d.parses.get(s.q)
 		if !ok {
 			t.Fatalf("not cached: %s", s.q)
 		}
@@ -66,31 +66,50 @@ func TestParseCacheTreesStayPristine(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cached := el.Value.(*parseEntry).st; !reflect.DeepEqual(cached, fresh) {
+		if cached := ent.st; !reflect.DeepEqual(cached, fresh) {
 			t.Errorf("execution modified the cached tree of %s", s.q)
 		}
 	}
 }
 
+// TestParseCacheLRU: the cache's bound and eviction. It was an LRU
+// list until NP-46 and is two generations now (parsecache.go); the
+// name is kept for history. A working set used while one-off texts
+// stream through stays cached, one-off texts age out, and the cache
+// never holds much more than two generations.
 func TestParseCacheLRU(t *testing.T) {
 	c := newParseCache()
-	for i := range parseCacheSize + 10 {
+	hot := []string{"select 'hot1'", "select 'hot2'", "select 'hot3'"}
+	for i := range 5*parseCacheSize + 10 {
 		if _, _, err := c.parse(fmt.Sprintf("select %d", i)); err != nil {
 			t.Fatal(err)
 		}
+		if i%50 == 0 { // the working set, used now and then
+			for _, q := range hot {
+				cachedParse(c, q)
+			}
+		}
 	}
-	if c.ll.Len() != parseCacheSize || len(c.ent) != parseCacheSize {
-		t.Fatalf("cache holds %d/%d entries, want %d", c.ll.Len(), len(c.ent), parseCacheSize)
+	if n := c.c.size(); n > 2*parseCacheSize+8 {
+		t.Fatalf("cache holds %d entries, want at most about %d", n, 2*parseCacheSize)
 	}
-	if _, ok := c.ent["select 0"]; ok {
-		t.Fatal("least recently used entry survived")
+	if _, ok := c.get("select 0"); ok {
+		t.Fatal("a one-off text from five generations ago survived")
+	}
+	for _, q := range hot {
+		if _, ok := c.get(q); !ok {
+			t.Fatalf("working-set text %q was evicted", q)
+		}
 	}
 	// Uncacheable kinds, parse errors and oversized texts stay out.
 	c.parse("begin")
 	c.parse("select from from")
-	c.parse("select '" + strings.Repeat("x", maxCachedQueryLen) + "'")
-	if _, ok := c.ent["begin"]; ok || c.ll.Len() != parseCacheSize {
-		t.Fatal("uncacheable statement cached")
+	long := "select '" + strings.Repeat("x", maxCachedQueryLen) + "'"
+	c.parse(long)
+	for _, q := range []string{"begin", "select from from", long} {
+		if _, ok := c.get(q); ok {
+			t.Fatalf("uncacheable statement cached: %.20s", q)
+		}
 	}
 	// Concurrent use is race-free and returns one shared tree per text.
 	var wg sync.WaitGroup

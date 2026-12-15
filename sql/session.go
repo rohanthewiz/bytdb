@@ -915,11 +915,23 @@ func (s *Session) txnControl(ctx context.Context, tc *TxnControl) (*Result, erro
 		}
 		s.tx, s.readOnly, s.aborted, s.saves = tx, readOnly, false, nil
 		s.txIso, s.txStmts = iso, false
-		// The block's DB carries the session's per-connection state along
-		// with the transaction: sequence functions, session functions and
-		// advisory locks, and pg_stat_activity's provider.
-		s.sdb = &DB{e: s.db.e, tx: tx, seq: s.db.seq, ss: s.db.ss, adv: s.db.adv,
-			activity: s.db.activity}
+		// The block's DB is the session's DB with the transaction
+		// threaded in: sequence functions, session functions and
+		// advisory locks, pg_stat_activity's provider, and the caches
+		// every session of the DB shares (parsed statements, catalog
+		// rows). It used to be built field by field, and the list had
+		// left out the two caches (NP-46): every catalog query inside a
+		// block rebuilt its rows from the whole catalog, so an ORM
+		// introspecting one table at a time inside a transaction paid
+		// O(tables²), and view bodies were parsed again by every
+		// statement. A whole copy carries any field added later too.
+		// The session's DB never holds per-statement state (ctx, vtabs,
+		// outer and the rest are set on run's copies), so nothing else
+		// rides along; serial only picks the autocommit write path,
+		// which a block never takes.
+		sdb := *s.db
+		sdb.tx = tx
+		s.sdb = &sdb
 		return &Result{}, nil
 	case TxnCommit:
 		if s.tx == nil {

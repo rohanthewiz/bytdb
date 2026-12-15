@@ -2520,29 +2520,40 @@ func indexdef(d *DB, oid int64, colNo int64) any {
 		if !found {
 			continue
 		}
-		names := make([]string, len(cols))
-		keys := make([]string, len(cols))
-		for i, o := range cols {
-			names[i] = desc.Columns[o].Name
-			keys[i] = quoteIdent(names[i]) // identifiers quoted as pg_get_indexdef quotes them
-			if i < len(descs) && descs[i] {
-				keys[i] += " DESC"
-			}
-		}
 		if colNo > 0 { // the per-column form returns the bare column name
-			if int(colNo) <= len(names) {
-				return names[colNo-1]
+			if int(colNo) <= len(cols) {
+				return desc.Columns[cols[colNo-1]].Name
 			}
 			return ""
 		}
-		u := ""
-		if unique {
-			u = "UNIQUE "
-		}
-		return fmt.Sprintf("CREATE %sINDEX %s ON public.%s USING btree (%s)",
-			u, quoteIdent(name), quoteIdent(desc.Name), strings.Join(keys, ", "))
+		return formatIndexDef(desc, name, cols, descs, unique)
 	}
 	return nil
+}
+
+// formatIndexDef renders pg_get_indexdef's text for one index of desc:
+// its name, key columns (ordinals) in key order, which of them order
+// descending (nil: none) and whether it is unique. The primary key's
+// index is (PKConstraintName, PKCols, nil, true).
+//
+// It is indexdef's body, split out for pg_indexes (NP-46), which holds
+// the descriptor and the index already. pg_indexes used to call
+// indexdef by oid for every index, and indexdef finds an oid by walking
+// every table: O(tables² × indexes) per build, rebuilt after every DDL.
+func formatIndexDef(desc *bytdb.TableDesc, name string, cols []int, descs []bool, unique bool) string {
+	keys := make([]string, len(cols))
+	for i, o := range cols {
+		keys[i] = quoteIdent(desc.Columns[o].Name) // identifiers quoted as pg_get_indexdef quotes them
+		if i < len(descs) && descs[i] {
+			keys[i] += " DESC"
+		}
+	}
+	u := ""
+	if unique {
+		u = "UNIQUE "
+	}
+	return fmt.Sprintf("CREATE %sINDEX %s ON public.%s USING btree (%s)",
+		u, quoteIdent(name), quoteIdent(desc.Name), strings.Join(keys, ", "))
 }
 
 // constraintdef renders pg_get_constraintdef for a pg_constraint oid,

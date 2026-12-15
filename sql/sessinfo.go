@@ -290,16 +290,26 @@ func advisoryFunc(xact, try bool) func(env *exEnv, args []any) (any, error) {
 // session's SET state over the defaults, or the defaults alone for a
 // bare DB.
 func (d *DB) settingValue(name string) (string, bool) {
-	name = strings.ToLower(name)
+	return d.settingGetter()(strings.ToLower(name))
+}
+
+// settingGetter returns settingValue's answer for any number of
+// (lowercase) names, with the live parameters computed once. pg_settings
+// asks for every parameter, and computing the live map per name (a map
+// of four entries, built for each of ~100 rows) was most of its build
+// (NP-46).
+func (d *DB) settingGetter() func(name string) (string, bool) {
 	if d.ss != nil && d.ss.ses != nil {
 		s := d.ss.ses
-		return showValue(name, s.vars, s.timeout, s.liveParams())
+		live := s.liveParams()
+		return func(name string) (string, bool) { return showValue(name, s.vars, s.timeout, live) }
 	}
 	lvl := isoDefault(d.e.ConcurrentWrites())
-	return showValue(name, nil, 0, map[string]string{
+	live := map[string]string{
 		"transaction_isolation":         lvl,
 		"default_transaction_isolation": lvl,
-	})
+	}
+	return func(name string) (string, bool) { return showValue(name, nil, 0, live) }
 }
 
 // quoteIdent quotes an identifier when it would not survive unquoted:

@@ -291,7 +291,7 @@ flowchart TD
 ```
 
 Two caches keep the per-statement front half cheap (deep-look D-40). A
-**parse cache** (512 texts per `sql.DB`, shared by its sessions) hands every
+**parse cache** (per `sql.DB`, shared by its sessions) hands every
 repeat of a `SELECT`/`INSERT`/`UPDATE`/`DELETE` text the same parsed tree —
 execution binds parameters into a copy and typing rebuilds only what it
 changes, so the shared tree is never written (a test deep-compares cached
@@ -301,6 +301,24 @@ opens a storage snapshot per name; the next DDL commit invalidates it all.
 The typed tree itself is not cached: typing runs after parameters are bound,
 because it converts their values (a text `$1` compared with a `uuid` column
 becomes 16 bytes), so it is redone per execution.
+
+The parse cache's hits take no lock (NP-46). It keeps two generations of 512
+texts in `sync.Map`s, like the expression caches below: a hit is an atomic
+load and a map lookup, so sessions on different cores never contend for it.
+It used to be an LRU list behind a mutex that every hit locked to move its
+entry, and with eight goroutines on one text a hit cost 95 ns instead of 12.
+A working set of up to 512 texts stays cached; at most about 1,024 trees
+are held. Stored view bodies are parsed through it too, so reading a view
+no longer parses its text on every statement.
+
+What DML derives from a table's descriptor is kept per descriptor (NP-46):
+its CHECK constraints parsed and typed, and its literal defaults parsed and
+coerced. The key is the `*TableDesc` pointer, which DDL replaces, so a
+changed table misses. `now()` and `current_date` defaults are still taken
+per statement, and a default whose value could be written through (a
+`[]byte`) is still built per statement. This took a prepared single-row
+insert into a table with three checks and six defaults from 115 to 57
+allocations.
 
 ### The planner's decision ladder
 
@@ -420,6 +438,16 @@ tables and flow through the ordinary join/aggregate machinery. Joins against
 them are hash joins automatically, since they can have no indexes.
 `Prepare`/`Describe`/`EXPLAIN` resolve shapes statically without executing
 anything.
+
+A catalog table built from the schema (`information_schema.columns`,
+`pg_attribute`, `pg_indexes`, ...) is memoized per catalog version and
+shared by every session of the DB (deep-look D-47). Since NP-46 that
+includes statements inside transaction blocks, which used to rebuild the
+rows each time, and the rows are always built from the latest catalog, the
+one the version names. Tables whose rows never change (`pg_proc`,
+`pg_operator`, `pg_cast`, `pg_description`, `pg_type`, the fixed
+namespaces, roles and tablespaces) are built once per process and shared by
+every DB.
 
 ## Compaction
 

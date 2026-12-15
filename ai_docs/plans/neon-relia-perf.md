@@ -1328,3 +1328,154 @@ again the same way. They match the table: the expression benchmarks
   with Postgres yet (N-130).
 - **API:** none. Two unexported test switches, `colMemoOn` and
   `jsonbWalk`.
+
+**NP-46** (measured 2026-12-15 against `e21f4cb` on the **Apple M3**,
+4 performance and 4 efficiency cores. Same method as NP-45: a `git
+archive` base tree with the new `bench_np46_test.go` copied in,
+prebuilt binaries, base and head alternating on every run, `-count=1` ×
+6, the order swapped each round. The full sql and pgwire suites ran;
+root has no changed path.) The following passed on the final code:
+- the tests (root, sql, stdlib, tuple, replicate, decimal, interval,
+  jsonb, citext, pgwire and its commands), `-race` on sql and stdlib,
+  vet and staticcheck
+- the new oracle tests (`np46_test.go`, below) and 27 mutants (23
+  caught, 4 equivalent)
+- **the PG17 difftest**, the whole corpus with the new
+  `9s_catalog_caches.sql` (two older differences pinned, N-141 and
+  N-142)
+- **a three-way wire check** of head bytdbd, base bytdbd (`e21f4cb`) and
+  PG17: 333 steps and 567 runs over the simple, extended-text and
+  extended-binary protocols, two connections per server (one holding a
+  block while the other runs DDL). Head equals base on every run, so
+  NP-46 changed no answer; 380 runs match PG17 and the other 187 differ
+  the same way on base (below). A 16-connection stress of 4,800
+  statements per server had no mismatch.
+
+| Benchmark | Time | Allocs/op | B/op |
+|---|---:|---:|---:|
+| sql `DLCatalogColumnsInBlock200` (`information_schema.columns` for one table, in a block, 200 tables) | 149.9 → 23.1 µs (−84.6%) | 5,482 → 68 | 590 → 6.2 KiB |
+| sql `DLCatalogAttributesInBlock200` (`pg_attribute` ⋈ `pg_class`, in a block) | 363.8 → 87.8 µs (−75.9%) | 11,062 → 230 | 1,239 → 17.6 KiB |
+| sql `DLPgIndexesBuild200` (the row builder: 200 tables, 802 indexes) | 5.42 → 0.225 ms (−95.9%) | 22.9k → 7.4k | 11.0 MiB → 280 KiB |
+| sql `DLPgSettings` (in a session with two SETs) | 19.2 → 15.7 µs (−18.4%) | 505 → 436 | 46.0 → 34.4 KiB |
+| sql `DLPgProcByName` | 105.0 → 16.7 µs (−84.1%) | 4,990 → 129 | 297 → 8.1 KiB |
+| sql `DLPgTypeByOID` | 10.5 → 5.8 µs (−44.8%) | 334 → 129 | 24.5 → 7.9 KiB |
+| sql `DLPgDescriptionCount` | 114.9 → 17.9 µs (−84.4%) | 3,610 → 175 | 112 → 9.9 KiB |
+| sql `DLInsertChecksDefaults` (prepared, 3 CHECKs, 6 defaults) | 16.6 → 14.2 µs (−14.6%) | 115 → 58 | 18.6 → 15.9 KiB |
+| sql `DLUpdateChecks` (prepared, by key) | 24.1 → 21.9 µs (−9.3%) | 138 → 99 | 23.2 → 20.7 KiB |
+| sql `DLViewPointSelect` (a view over 10 rows) | 27.4 → 18.1 µs (−34.0%) | 497 → 350 | 34.5 → 21.4 KiB |
+| sql `DLParseCacheHitParallel` (8 goroutines, one text) | 83.3 → 2.5 ns (−97.0%) | 0 | 0 |
+| sql `DLPointSelectParallel` (unprepared, 8 goroutines) | **796.5 → 913.7 ns (+14.7%)** | same | same |
+| sql, the 85 existing benchmarks | flat; point selects −1.6% … −2.2%, `DLCountDistinct100k` +1.5% (p=0.041, ±23% on head) | same | same |
+| pgwire (all nine) | flat | same | same |
+
+The sql suite's geometric mean is −14.5% in time and −17.6% in
+allocations, all of it from the new benchmarks.
+
+- **The regression (N-144).** `DLPointSelectParallel` is the one
+  benchmark slower, and the parse cache is the only NP-46 change on its
+  path. Re-run across GOMAXPROCS: flat to 1% faster at 1, 2 and 4,
+  +4..6% at 6 and 8 (957 → 997 ns in that run). Mutex and block
+  profiles show no Go-level waiting on either build; the waits are in
+  runtime-internal locks (allocator, sweep, scheduler:
+  `_LostContendedRuntimeLock` 2.27 s on base, 3.80 s on head), and only
+  about 2.8 of 8 cores are busy. The old mutex parked some goroutines,
+  which kept fewer queued on the runtime's locks. GOGC=400 speeds both
+  up and leaves head ~10% behind. A Linux run in docker was too noisy to
+  decide either way (spreads of 100% and more; the parse-cache hit fell
+  96% there too). The user chose to keep the lock-free cache (N-144):
+  the bottleneck is the statement's allocations, which NP-47 cuts.
+- **Where head differs from PG17 (187 runs, all the same on base):** the
+  schema name in `indexdef` (60 runs; the harness's schema, not a bug);
+  `timestamp` columns described as `timestamp with time zone` (a
+  documented gotcha) and timestamp defaults shown as raw microseconds in
+  `column_default` (N-140, same root as the uuid/bytea/citext defaults);
+  the serializable default isolation (documented); lower-case
+  `pg_settings` names (N-143); a varchar RETURNING column typed text;
+  and N-141, N-142.
+- **The plan's mechanism holds, with two parts changed after checking
+  (below).** Each part, as built:
+- **The block's DB (1):** BEGIN now copies the session's whole DB and
+  sets `tx` (`session.go`), instead of naming five fields. The list had
+  left out `cat` and `parses`, so every catalog query inside a block
+  rebuilt its rows from the whole catalog, and every view read parsed
+  its body. A whole copy also carries any field added later;
+  `TestNP46BlockDBCarriesSessionState` compares every field.
+- **Memo builds read the latest catalog:** with blocks now reaching the
+  memo, `sysRows` builds on a copy of the DB with `tx` and `vtabs`
+  cleared, so the rows stored under version v come from the catalog the
+  version names, as catmemo's protocol assumes. Checked by probing: view
+  shapes typed in an old snapshot came out the same, because
+  `describeSelect` reads the latest catalog and the typing pass
+  tolerates a missing table. So the guard changes nothing visible today
+  (its mutants survive, recorded as equivalent); it keeps the protocol
+  true by construction.
+- **Parse cache (2), changed:** the plan's RWMutex with a clock bit
+  would still write one shared word per hit (RLock's reader count), the
+  cost NP-40 took out of the descriptor cache. The cache is now NP-45's
+  `boundedCache`: two generations of 512 texts, a hit an atomic load and
+  a `sync.Map` read. Eviction goes from LRU to generations; a working set
+  of up to 512 texts stays, and at most about 1,024 trees are held
+  (before: 512).
+- **Catalog builds (3):** `pg_indexes` renders each index with the new
+  `formatIndexDef` from the descriptor in hand; `indexdef` (by oid) keeps
+  its walk and uses the same formatter. `pg_settings` takes a getter with
+  the live values computed once (`settingGetter`). Twelve constant
+  tables are marked `static` and built once per process (`pg_proc`,
+  `pg_operator`, `pg_cast`, `pg_description`, `pg_language`, `pg_type`,
+  `pg_namespace`, `pg_am`, `pg_database`, `pg_tablespace`, `pg_roles`,
+  `information_schema.schemata`); a static builder gets a nil DB, so one
+  that starts reading the DB fails the test that builds each one.
+  `pg_amop` and `pg_amproc`, which the plan named, are empty tables now
+  (no rows to build).
+- **Checks and defaults (4), changed:** the plan said "version-
+  invalidated"; the key is the descriptor pointer instead
+  (`desccache.go`), since DDL publishes a new `*TableDesc` and the old
+  one is never mutated. `cachedChecks` keeps the parsed and typed checks;
+  `cachedDefaults` keeps literal defaults coerced and rebuilds `now()`,
+  `current_date` and any value of a mutable Go type per statement
+  (`shareableDefault`). `columnDefaults` was split into `columnDefault`
+  per column for that. ALTER COLUMN TYPE's edited clone and the other
+  DDL paths still call `tableChecks` directly. Typed trees had never
+  been shared across goroutines before (N-045 declined caching them);
+  check trees can be because they have no parameters, and evaluation
+  writes nothing into a node (the colMemo is per scope).
+- **View bodies (4's second half):** `materializeView`, `staticView` and
+  `viewsWriteSequences` parse through the parse cache (`parseView`). A
+  view read parsed its text at least twice per statement.
+- **Tests (`np46_test.go`):** each part against the old path or an
+  independent statement of the same fact:
+  - `TestNP46BlockDBCarriesSessionState`: every DB field but `tx` equal
+    after BEGIN.
+  - `TestNP46CatalogMemoInBlock`, `TestNP46BlockCatalogFollowsLatest`
+    (a block opened before another session's ADD COLUMN, CREATE TABLE
+    and CREATE VIEW; the block and later autocommit both read the new
+    catalog).
+  - `TestNP46StaticCatalogs`: each static table built with a nil DB,
+    equal to a fresh build, built once and shared across DBs.
+  - `TestNP46PgIndexesMatchesIndexdef` (each row against
+    `pg_get_indexdef`) and `TestNP46PgSettingsMatchesSettingValue` (bare
+    DB, session, read-only block).
+  - `TestNP46ChecksDefaultsMatchPerStatement`: 32 statements, with DDL
+    that changes checks and defaults between them, on twin databases
+    with the cache on and off (`descDerivedOn`).
+  - `TestNP46ClockDefaultsPerStatement`, `TestNP46MutableDefaultsNotShared`,
+    `TestNP46CachedChecksStayPristine` (8 writers, `-race`),
+    `TestNP46HitsDoNotAllocate`.
+  - `TestNP46ViewTreesStayPristine` and `TestNP46ViewBodiesParsedOnce`
+    (counts parses through the new `parseHook`).
+  - `TestNP46ParseCacheOneTreePerText` (concurrent misses return the
+    stored winner); `TestParseCacheLRU` now tests the generations.
+  - 27 mutants, 23 caught. The 4 survivors are equivalent today:
+    clearing `tx`, `vtabs` or both on the memo build, and building a
+    static table with an empty DB instead of nil.
+- **Corpus `9s_catalog_caches.sql`:** `pg_indexes` and `pg_get_indexdef`
+  over unique, descending, multi-column, quoted and constraint indexes;
+  catalog tables and `pg_settings` inside read-only and writable
+  blocks; the built-in catalogs; CHECKs and literal defaults through
+  ALTER SET/DROP DEFAULT, ADD/DROP CONSTRAINT and ADD COLUMN; views read
+  repeatedly, nested and in a block.
+- **Found on the way, all older than NP-46:** N-140 (uuid, bytea and
+  citext literal defaults stored as null; timestamp defaults as raw
+  microseconds), N-141, N-142, N-143.
+- **API:** none. Two unexported test switches: `descDerivedOn` and
+  `parseHook`.
