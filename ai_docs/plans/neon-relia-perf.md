@@ -1163,10 +1163,18 @@ root has no changed path. The following passed on the final code:
   60 s of `FuzzNP45JsonbWalk` (1.64M inputs, and 30 s more on the
   final code)
 
-**Not run: the PG17 difftest and the wire check.** This machine has no
-Postgres and no container runtime (N-130). The new
+**Not run: the PG17 difftest and the wire check against PG17.** This
+machine has no Postgres and no container runtime (N-130). The new
 `9r_expr_funcs.sql` passes the corpus format check and each of its
-statements runs on bytdb, but it has not been compared.
+statements runs on bytdb, but it has not been compared. **Run instead,
+after the commit: a wire check of base bytdbd (`08ce005`) against head
+(`88fe390`).** It covered the corpus in both protocols, 2,000-row
+column-driven LIKE joins, memo-heavy correlated and windowed queries,
+jsonb over 2,000 documents, and 16 queries with `$n` parameters. All 139
+checks were equal in values and column OIDs, as were 8 hand-checked
+edges (POSIX offset, DST, regexp N, doubled quotes, ILIKE with `k`). It
+found N-131, which is older than NP-45: `doc ? $1` describes `$1` as
+jsonb.
 
 | Benchmark | Time | Allocs/op | B/op |
 |---|---:|---:|---:|

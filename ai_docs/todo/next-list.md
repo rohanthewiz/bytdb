@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-131
+**Next ID:** N-132
 
 ## Open
 
@@ -232,7 +232,8 @@ and N-049 are closed.
   mutants pass. **The PG17 difftest (new `9r_expr_funcs.sql`) and wire
   check did not run: no Postgres on this machine (N-130).** No new API.
   Declined: stack `[4]any` arguments (they escape through the function
-  value). Raised N-129, N-130. Next is NP-46.
+  value). A bytdbd wire check of base against head (139 checks, both
+  protocols) is equal. Raised N-129, N-130, N-131. Next is NP-46.
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
   **A subquery's name errors only surface when a row is evaluated.**
@@ -463,6 +464,19 @@ and N-049 are closed.
   and root can't import sql. Either move the cache to an internal package
   both import, or give root its own small cache. Cache only successes, as
   `zoneLocation` does.
+
+- **N-131** · raised `2026-1215-1253-neon-np45-expr-funcs` · value medium
+  **`doc ? $1`, `?|` and `?&` describe their placeholder as jsonb.**
+  Found by NP-45's wire check: `select id from xf where doc ? $1` with
+  pgx (extended protocol, args encoded by the described OID) fails with
+  `invalid input syntax for type json` (22P02), on base `08ce005` too.
+  `inferPredParams` (`sql/describe.go:513`) gives any placeholder in a
+  leaf predicate the left item's type, whatever the operator. Postgres
+  types the right side of `?` as text, and of `?|` and `?&` as text[].
+  `@>` and `<@` are right as jsonb. Workaround: cast it, as in
+  `doc ? $1::text`. Fix: switch on `pr.Op` there, and pin it with a
+  pgwire Describe test, plus a corpus line if the harness gains
+  parameters.
 
 ## Validate
 

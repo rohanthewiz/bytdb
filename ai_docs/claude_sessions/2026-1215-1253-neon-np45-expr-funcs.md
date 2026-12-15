@@ -57,7 +57,9 @@ Measured against `08ce005`, alternating base and head on every run (× 6):
 No existing benchmark is slower. pgwire is flat. A statement that reads a column through an
 expression makes one more allocation (160 B). Point selects are byte-identical to base.
 
-**The PG17 difftest and wire check did not run** (no Postgres). They are N-130.
+**The PG17 difftest and the wire check against PG17 did not run** (no Postgres). They
+are N-130. A wire check of base bytdbd against head ran instead, after the commit: 139
+checks, all equal (see Wire check).
 
 ## Changes
 
@@ -215,8 +217,35 @@ expression makes one more allocation (160 B). Point selects are byte-identical t
   - named zone: about 12 µs and 8.5 KB per row (the zone file read and parsed);
   - `'+05:30'`: 41 KB per row (`LoadLocation` searches every zoneinfo source first).
 
+## Wire check (base vs head bytdbd, run after the commit)
+
+- `/verify` belongs before the commit. It was run after `88fe390` was pushed, which was
+  missed at commit time.
+- **Setup:** base bytdbd (`08ce005`) on :5440 and head (`88fe390`) on :5439, each on a fresh
+  scratch db. One pgx v5.10.0 client sent the same statements to both and compared every
+  value and column OID. NP-45 must not change answers, so base is the oracle.
+- **Statements:**
+  - the whole `9r_expr_funcs.sql`, in the simple protocol and again in the extended one;
+  - a 2,000-row table: column-driven LIKE/ILIKE/citext joins (hundreds of distinct
+    patterns), `~` and `~*` in one statement, correlated, grouped and windowed queries
+    through the column memo, and jsonb accessors and predicates;
+  - 16 extended-protocol queries with `$n` parameters (LIKE patterns, a jsonb needle, a
+    text[] path, regexp N, AT TIME ZONE, translate, citext replace, quoted literals).
+- **Result:** 139 checks, 0 differences, 26 KB compared. All 8 hand-checked edges matched:
+  POSIX `'+05:30'` gives 06:30, New York's DST switch gives 03:30, `regexp_replace` with N=2,
+  `regexp_instr` counts characters, doubled quotes, `'Kelvin' ilike 'k%'`, chained
+  accessors, `length`/`translate` on `é`.
+- **Found (older than NP-45):** `doc ? $1` fails over the extended protocol on both builds.
+  `inferPredParams` describes `$1` as jsonb, so pgx sends `'a'` as jsonb (22P02). Raised as
+  N-131; the check casts with `$1::text`.
+- My first expected values used OID 23 for `length`, `regexp_instr` and
+  `jsonb_array_length`. bytdb reports 20 by design (no int4 in expressions; the difftest
+  harness compares type classes), so the expectations were corrected.
+
 ## Found on the way
 
+- **N-131:** `doc ? $1` (and `?|`, `?&`) describe the placeholder as jsonb. Found by the
+  wire check; details there.
 - **N-129:** `splitZoneName` (`types.go:115`) still calls `time.LoadLocation` for each
   timestamp literal ending in an IANA name.
 - **Latent panic, fixed:** LIKE matchers and regexes shared `patCache` by `patKey`, so
@@ -274,6 +303,11 @@ expression makes one more allocation (160 B). Point selects are byte-identical t
   - `ab4.sh`: the memo-affected re-run.
   - `ab.sh` / `ab2.sh`: the round-based run and the first re-run.
   - `base/`, `bin/` and `benchstat.*.txt` sit next to them. The scratchpad may be cleared.
+- **Wire check client:**
+  `/private/tmp/claude-501/s/278239341060/scratchpad/np45/verify/client/main.go`.
+  - Run it with `GOWORK=off go run . <repo>/sql/difftest/corpus/9r_expr_funcs.sql`.
+  - It needs `bytdbd.head` on :5439 and `bytdbd.base` on :5440 (`-sync never`, fresh
+    `-db` files).
 - **Mutation helper:**
   `/private/tmp/claude-501/s/278239341060/scratchpad/np45/mutate.py <file> <old> <new> <test regex>`.
 - **benchstat:**
@@ -285,5 +319,5 @@ expression makes one more allocation (160 B). Point selects are byte-identical t
 
 ## Next
 
-Closed: None. Declined: None. Raised: N-129, N-130. Deferred: None. Promoted: None.
+Closed: None. Declined: None. Raised: N-129, N-130, N-131. Deferred: None. Promoted: None.
 Moved: None. Updated: N-112. Full list: `ai_docs/todo/next-list.md`.
