@@ -367,3 +367,52 @@ func TestAlterColumnNotNull(t *testing.T) {
 		}
 	}
 }
+
+// TestN140TypedLiteralDefaults: a quoted DEFAULT on a uuid, bytea or
+// citext column is stored as its quoted output text and applied, where
+// renderLit used to fall through to "null" (inserts silently got NULL).
+// Timestamp and date defaults are stored as text too, so the catalogs
+// show '2024-01-01 00:00:00+00' instead of raw microseconds. ADD COLUMN
+// backfills existing rows through the engine's reader of the same text,
+// and ALTER COLUMN TYPE carries a bytea default across.
+func TestN140TypedLiteralDefaults(t *testing.T) {
+	d := openDB(t)
+	exec(t, d, `create table t (id int primary key,
+		u uuid default '00000000-0000-4000-8000-000000000001',
+		b bytea default '\x0102',
+		c citext default 'Q''s',
+		ts timestamp default '2024-01-01 00:00:00',
+		dd date default '2024-02-03')`)
+	exec(t, d, `insert into t (id) values (1)`)
+	exec(t, d, `alter table t add column b2 bytea default '\xff'`)
+	exec(t, d, `alter table t add column c2 citext default 'k'`)
+	exec(t, d, `insert into t (id) values (2)`)
+	res := exec(t, d, `select u::text, b, c::text, ts::text, dd::text, b2, c2::text from t order by id`)
+	row := []any{"00000000-0000-4000-8000-000000000001", []byte{1, 2}, "Q's",
+		"2024-01-01 00:00:00+00", "2024-02-03", []byte{0xff}, "k"}
+	if want := [][]any{row, row}; !reflect.DeepEqual(res.Rows, want) {
+		t.Fatalf("defaults: got %v, want %v", res.Rows, want)
+	}
+
+	res = exec(t, d, `select column_name, column_default from information_schema.columns
+		where table_name = 't' and column_name in ('u', 'b', 'c', 'ts', 'dd') order by ordinal_position`)
+	want := [][]any{
+		{"u", "'00000000-0000-4000-8000-000000000001'"},
+		{"b", `'\x0102'`},
+		{"c", "'Q''s'"},
+		{"ts", "'2024-01-01 00:00:00+00'"},
+		{"dd", "'2024-02-03'"},
+	}
+	if !reflect.DeepEqual(res.Rows, want) {
+		t.Fatalf("column_default: got %v, want %v", res.Rows, want)
+	}
+
+	// ALTER COLUMN TYPE between bytea and itself keeps the default (the
+	// []byte arm of castDefault), and the default still applies.
+	exec(t, d, `alter table t alter column b type bytea`)
+	exec(t, d, `insert into t (id) values (3)`)
+	res = exec(t, d, `select b from t where id = 3`)
+	if !reflect.DeepEqual(res.Rows, [][]any{{[]byte{1, 2}}}) {
+		t.Fatalf("after ALTER TYPE: got %v", res.Rows)
+	}
+}

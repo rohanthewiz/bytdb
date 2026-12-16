@@ -734,8 +734,18 @@ func castDefault(oldCol, newCol *Column) (string, error) {
 		out = "'" + strings.ReplaceAll(string(x), "'", "''") + "'"
 	case JSONB:
 		out = "'" + strings.ReplaceAll(string(x), "'", "''") + "'"
+	case []byte:
+		// bytea and uuid defaults are stored as their quoted output text
+		// since N-140, which default.go reads back for both types.
+		if newCol.Type != TBytes && newCol.Type != TUUID {
+			return "", fail(nil)
+		}
+		text, err := castToText(x, newCol.Type)
+		if err != nil {
+			return "", fail(err)
+		}
+		out = "'" + text + "'" // hex digits and uuid text hold no quotes
 	default:
-		// []byte (bytea, uuid) has no literal form default.go reads.
 		return "", fail(nil)
 	}
 	probe := *newCol

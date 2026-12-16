@@ -460,33 +460,6 @@ and N-049 are closed.
   last, as `array_cmp` does. Found by N-130, through `regexp_matches`
   ordered by its text[] result.
 
-- **N-140** · raised `2026-1215-1705-neon-np46-caches-catalog` · value medium
-  **A string-literal DEFAULT on a uuid, bytea or citext column is stored
-  as `null`, so inserts silently get NULL.** `create table t (id int
-  primary key, u uuid default '00000000-0000-4000-8000-000000000001', b
-  bytea default '\x0102', c citext default 'Q')` stores the text `null`
-  as each column's `Default`, and `insert into t (id) values (1)` gives
-  three NULLs, where Postgres stores and applies the values. CREATE
-  TABLE renders the coerced default with `renderLit`
-  (`sql/parser.go:1480`), which has no case for the engine's form of
-  uuid and bytea (`[]byte`) or for `bytdb.CIText`, and falls through to
-  `"null"`. N-099 fixed the same gap for jsonb. Found by NP-46 while
-  listing the Go types defaults coerce to; base `e21f4cb` does the same.
-  Fix: render `[]byte` by the column's type (uuid text, bytea `'\x..'`
-  hex) and CIText quoted; check ALTER COLUMN SET DEFAULT and ADD COLUMN
-  ... DEFAULT take the same path; a descriptor already holding `null`
-  keeps meaning no default. Add a corpus line (`9s_catalog_caches.sql`
-  has the shape). `TestNP46MutableDefaultsNotShared` builds its bytea
-  and uuid defaults by hand because of this. **Same root, visible in the
-  catalog:** a timestamp or date literal default is stored as the
-  engine's integer (`created timestamp default '2024-01-01 00:00:00'`
-  stores `1704067200000000`), so inserts are right but
-  `information_schema.columns.column_default` and `pg_attrdef` show the
-  raw microseconds, where Postgres shows `'2024-01-01
-  00:00:00'::timestamp without time zone` (NP-46's wire check, base the
-  same). Rendering by column type fixes both; old descriptors keep their
-  integer text, which reads back correctly.
-
 - **N-141** · raised `2026-1215-1705-neon-np46-caches-catalog` · value low
   **`pg_get_indexdef(oid, n, true)` returns a key column's name
   unquoted.** For an index on `("Odd Col" desc, id)`, column 1 is `Odd
@@ -789,6 +762,44 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-140** · raised `2026-1215-1705-neon-np46-caches-catalog` · closed
+  2026-12-16, `SESSDOC`. **Fixed: a quoted DEFAULT on a uuid, bytea or
+  citext column is stored as its quoted output text and applied; timestamp
+  and date defaults are stored as text too.** `renderDefault`
+  (`sql/sql.go`) renders the coerced value through the new
+  `typedDefaultText`; the engine's `columnDefaultValue` reads `'\x..'`
+  text into bytea for ADD COLUMN backfills, and `castDefault` carries
+  bytea and uuid defaults across ALTER COLUMN TYPE. Old descriptors
+  holding `null` keep meaning no default. Checked by
+  `TestN140TypedLiteralDefaults` and a `9s_catalog_caches.sql` block (PG17
+  17.11 on the M1 Pro passes). `column_default` still omits Postgres's
+  `::type` suffix, as for every literal default. Original entry:
+  **A string-literal DEFAULT on a uuid, bytea or citext column is stored
+  as `null`, so inserts silently get NULL.** `create table t (id int
+  primary key, u uuid default '00000000-0000-4000-8000-000000000001', b
+  bytea default '\x0102', c citext default 'Q')` stores the text `null`
+  as each column's `Default`, and `insert into t (id) values (1)` gives
+  three NULLs, where Postgres stores and applies the values. CREATE
+  TABLE renders the coerced default with `renderLit`
+  (`sql/parser.go:1480`), which has no case for the engine's form of
+  uuid and bytea (`[]byte`) or for `bytdb.CIText`, and falls through to
+  `"null"`. N-099 fixed the same gap for jsonb. Found by NP-46 while
+  listing the Go types defaults coerce to; base `e21f4cb` does the same.
+  Fix: render `[]byte` by the column's type (uuid text, bytea `'\x..'`
+  hex) and CIText quoted; check ALTER COLUMN SET DEFAULT and ADD COLUMN
+  ... DEFAULT take the same path; a descriptor already holding `null`
+  keeps meaning no default. Add a corpus line (`9s_catalog_caches.sql`
+  has the shape). `TestNP46MutableDefaultsNotShared` builds its bytea
+  and uuid defaults by hand because of this. **Same root, visible in the
+  catalog:** a timestamp or date literal default is stored as the
+  engine's integer (`created timestamp default '2024-01-01 00:00:00'`
+  stores `1704067200000000`), so inserts are right but
+  `information_schema.columns.column_default` and `pg_attrdef` show the
+  raw microseconds, where Postgres shows `'2024-01-01
+  00:00:00'::timestamp without time zone` (NP-46's wire check, base the
+  same). Rendering by column type fixes both; old descriptors keep their
+  integer text, which reads back correctly.
 
 - **N-112** · raised `2026-1213-0922-neon-phase2-dos-hardening` · closed
   2026-12-16, `2026-1216-1519-neon-np48-50-wire-streaming`. **The plan is finished: Phase 7 (NP-48..50)

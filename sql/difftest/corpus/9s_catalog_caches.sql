@@ -124,6 +124,25 @@ insert into dk (id) values (16) returning extra;
 -- @ordered
 select id, qty, price, status, extra from dk order by id;
 
+-- String-literal defaults on uuid, bytea, timestamp and date columns
+-- (N-140): uuid and bytea were stored as null, so inserts got NULL;
+-- timestamp and date showed raw microseconds and days in the catalogs.
+-- ADD COLUMN backfills existing rows from the same stored text. ts is
+-- timestamptz because a timestamp column's RETURNING is described as
+-- timestamptz (N-124).
+create table dl (id int primary key,
+  u uuid default '00000000-0000-4000-8000-000000000001',
+  b bytea default '\x0102',
+  ts timestamptz default '2024-01-01 00:00:00+00',
+  d date default '2024-02-03');
+insert into dl (id) values (1) returning u, b, ts, d;
+alter table dl add column b2 bytea default '\xff';
+alter table dl add column u2 uuid default 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
+alter table dl alter column b set default '\x03';
+insert into dl (id) values (2);
+-- @ordered
+select id, u, b, ts, d, b2, u2 from dl order by id;
+
 -- Views, read again and again, through another view and in a block.
 -- @ordered
 select * from v1 order by id;

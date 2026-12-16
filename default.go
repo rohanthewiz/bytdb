@@ -2,6 +2,7 @@ package bytdb
 
 import (
 	crand "crypto/rand"
+	"encoding/hex"
 	"strconv"
 	"strings"
 	"time"
@@ -74,6 +75,23 @@ func columnDefaultValue(col *Column, now time.Time) (any, error) {
 	if str, ok := v.(string); ok && (col.Type == TFloat || col.Type == TNumeric) {
 		if d, err := decimal.Parse(strings.TrimSpace(str)); err == nil {
 			v = d
+		}
+	}
+	// A bytea default is stored as its quoted output text ('\x0102',
+	// N-140), and coerce does not read text into bytes (a string handed
+	// to a bytes column is a type error there, not input syntax). Read it
+	// as the SQL layer's coerceLit does: \x hex, else the bytes as
+	// written.
+	if str, ok := v.(string); ok && col.Type == TBytes {
+		if strings.HasPrefix(str, `\x`) {
+			b, err := hex.DecodeString(str[2:])
+			if err != nil {
+				return nil, serr.New("invalid input syntax for type bytea",
+					"column", col.Name, "default", col.Default)
+			}
+			v = b
+		} else {
+			v = []byte(str)
 		}
 	}
 	cv, err := coerceColumn(v, col)

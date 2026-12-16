@@ -443,6 +443,7 @@ package sql
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"strconv"
 	"strings"
@@ -810,7 +811,46 @@ func renderDefault(v any, typ bytdb.ColType, colName string) (string, error) {
 		// Parsing it above checked that it reads at all.
 		return renderLit(s), nil
 	}
+	if text, ok := typedDefaultText(cv, typ); ok {
+		return renderLit(text), nil
+	}
 	return renderLit(cv), nil
+}
+
+// typedDefaultText is the text form of a coerced default whose engine
+// value renderLit cannot spell as a literal of its own: uuid and bytea
+// ([]byte), citext (bytdb.CIText), and timestamp and date (int64 counts
+// that would read back right but showed as raw microseconds or days in
+// column_default and pg_attrdef). Each is stored as its output text,
+// quoted, which the insert path (parseStoredLiteral, then coerceLitCol)
+// and the engine's AddColumn backfill (decodeDefaultLiteral) both read
+// back into the same value, the way Postgres stores '...'::type.
+//
+// Before N-140 renderLit fell through to "null" for the first three, so
+// inserts relying on such a DEFAULT silently got NULL. Descriptors
+// written then still say null, which keeps meaning "no default".
+func typedDefaultText(v any, typ bytdb.ColType) (string, bool) {
+	switch x := v.(type) {
+	case []byte:
+		switch typ {
+		case bytdb.TUUID:
+			if len(x) == 16 {
+				return bytdb.FormatUUID(x), true
+			}
+		case bytdb.TBytes:
+			return `\x` + hex.EncodeToString(x), true
+		}
+	case bytdb.CIText:
+		return string(x), true
+	case int64:
+		switch typ {
+		case bytdb.TTimestamp:
+			return bytdb.FormatTimestamp(x), true
+		case bytdb.TDate:
+			return bytdb.FormatDate(x), true
+		}
+	}
+	return "", false
 }
 
 // autocommitRetries is how many times an autocommit statement that

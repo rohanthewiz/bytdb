@@ -683,8 +683,8 @@ func TestNP46ParseCacheOneTreePerText(t *testing.T) {
 
 // TestNP46MutableDefaultsNotShared: a default whose coerced value is a
 // []byte is built per statement, so no two statements hold one slice.
-// No CREATE TABLE stores such a default today (a bytea or uuid literal
-// default is stored as null, N-140), so the descriptor is built by hand.
+// The descriptor is built by hand, in the form CREATE TABLE stores since
+// N-140 (before it, such a default was stored as null).
 func TestNP46MutableDefaultsNotShared(t *testing.T) {
 	desc := &bytdb.TableDesc{Name: "mb", Columns: []bytdb.Column{
 		{Name: "id", Type: bytdb.TInt},
