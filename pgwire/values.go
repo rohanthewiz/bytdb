@@ -257,11 +257,7 @@ func appendValue(dst []byte, v any, format int, t bytdb.ColType) ([]byte, error)
 			if format == fmtText {
 				return append(dst, x...), nil
 			}
-			enc, err := encodeTextArrayBinary(x)
-			if err != nil {
-				return dst, err
-			}
-			return append(dst, enc...), nil
+			return appendTextArrayBinary(dst, x)
 		}
 	case bytdb.TJSONB:
 		// The stored value is the canonical compact JSON text; the wire
@@ -786,42 +782,53 @@ func decodeIntervalBinary(raw []byte) (bytdb.Interval, error) {
 // so encoding is a straight walk over the parsed literal and decoding
 // re-renders the canonical literal string the engine stores.
 
-func encodeTextArrayBinary(literal string) ([]byte, error) {
-	elems, err := bytdb.ParseTextArray(literal)
+// appendTextArrayBinary appends literal's binary array form to dst.
+// On a malformed literal it returns dst as it was, with the error.
+//
+// The elements go straight from the literal into dst through
+// bytdb.EachTextArrayElem (NP-48): no element slice, no string per
+// element, no intermediate buffer. The header's has-nulls flag and
+// dimension length are known only after the walk, so they are written
+// as placeholders and patched:
+//
+//	start
+//	│ ndim=1 │ hasNull? │ oid=25 │ len? │ lbound=1 │ (len, bytes)…
+//	  +0       +4         +8       +12    +16       +20
+//
+// An empty array has no dimension at all (ndim 0, so no len and no
+// lower bound), as Postgres encodes it and clients expect; the walk
+// finding no element rewrites the header to that shorter form.
+func appendTextArrayBinary(dst []byte, literal string) ([]byte, error) {
+	start := len(dst)
+	dst = binary.BigEndian.AppendUint32(dst, 1) // ndim
+	dst = binary.BigEndian.AppendUint32(dst, 0) // has-nulls, patched
+	dst = binary.BigEndian.AppendUint32(dst, oidText)
+	dst = binary.BigEndian.AppendUint32(dst, 0) // dimension length, patched
+	dst = binary.BigEndian.AppendUint32(dst, 1) // lower bound: Postgres arrays are 1-based
+	n, hasNull := 0, false
+	err := bytdb.EachTextArrayElem(literal, func(e bytdb.TextArrayElem) {
+		n++
+		if e.Null {
+			hasNull = true
+			dst = binary.BigEndian.AppendUint32(dst, math.MaxUint32) // -1: NULL
+			return
+		}
+		dst = binary.BigEndian.AppendUint32(dst, uint32(e.Len()))
+		dst = e.AppendTo(dst)
+	})
 	if err != nil {
-		return nil, err
+		return dst[:start], err
 	}
-	i32 := func(buf []byte, n int32) []byte {
-		return binary.BigEndian.AppendUint32(buf, uint32(n))
+	if n == 0 {
+		dst = binary.BigEndian.AppendUint32(dst[:start], 0) // ndim 0
+		dst = binary.BigEndian.AppendUint32(dst, 0)
+		return binary.BigEndian.AppendUint32(dst, oidText), nil
 	}
-	hasNull := int32(0)
-	for _, e := range elems {
-		if e == nil {
-			hasNull = 1
-		}
+	if hasNull {
+		binary.BigEndian.PutUint32(dst[start+4:], 1)
 	}
-	// Postgres encodes an empty array with zero dimensions (no dim
-	// header at all), and clients expect exactly that.
-	if len(elems) == 0 {
-		buf := i32(nil, 0)
-		buf = i32(buf, 0)
-		return i32(buf, oidText), nil
-	}
-	buf := i32(nil, 1) // ndim
-	buf = i32(buf, hasNull)
-	buf = i32(buf, oidText)
-	buf = i32(buf, int32(len(elems))) // dimension length
-	buf = i32(buf, 1)                 // lower bound: Postgres arrays are 1-based
-	for _, e := range elems {
-		if e == nil {
-			buf = i32(buf, -1)
-			continue
-		}
-		s := e.(string)
-		buf = i32(buf, int32(len(s)))
-		buf = append(buf, s...)
-	}
-	return buf, nil
+	binary.BigEndian.PutUint32(dst[start+12:], uint32(n))
+	return dst, nil
 }
 
 func decodeTextArrayBinary(raw []byte) (string, error) {

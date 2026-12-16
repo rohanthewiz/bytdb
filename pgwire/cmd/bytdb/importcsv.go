@@ -1,8 +1,8 @@
 package main
 
 // importcsv.go: .import FILE TABLE — loading delimited text into a
-// table. bytdb has no COPY, so the shell parses the file and runs a
-// prepared INSERT per row.
+// table. bytdb has no COPY, so the shell parses the file and runs
+// prepared multi-row INSERTs (see importBatchRows).
 //
 // Semantics, chosen to match what DuckDB's read_csv and Postgres's COPY
 // make people expect:
@@ -57,6 +57,44 @@ import (
 // a later row that contradicts the inferred type fails the import (and
 // rolls it back) with its line number.
 const importSampleRows = 10_000
+
+// importSampleBytes also bounds the inference sample: 10,000 rows of a
+// wide file can be hundreds of megabytes, held before anything is
+// inserted (NP-50). The sample stops at whichever limit comes first.
+const importSampleBytes = 16 << 20
+
+// importBatchRows is how many records one INSERT carries (NP-50). A
+// prepared statement per row paid the statement's whole fixed cost
+// (bind, type, plan, its transaction bookkeeping) once per record; a
+// batch pays it once per 128. A table so wide that 128 rows would pass
+// the protocol's 65,535-parameter ceiling gets smaller batches
+// (importMaxParams).
+//
+// The error a bad record gets must still name its line, and a
+// multi-row INSERT reports only that it failed. So each batch runs
+// under a savepoint: when it fails, the import rolls back to the
+// savepoint and replays that batch's records one at a time, and the
+// one that fails reports its line exactly as before. The import then
+// fails whole, as always.
+//
+//	read ─► pending (≤ batch) ─► SAVEPOINT ─► INSERT … VALUES (…),(…),… ─► RELEASE
+//	                                               │ error
+//	                                               └► ROLLBACK TO ─► one INSERT per record ─► line N: …
+//
+// A variable only so tests can run the same import one record per
+// statement, the twin the batched path is checked against.
+var importBatchRows = 128
+
+// importMaxParams caps the parameters in one batched INSERT, the wire
+// protocol's limit on a Bind (bytdb itself has none, but staying under
+// it keeps the statement one a Postgres client could send).
+const importMaxParams = 65_535
+
+// importSavepoint names the savepoint each batch runs under. Savepoint
+// names may repeat in bytdb (and Postgres): RELEASE and ROLLBACK TO take
+// the newest of the name, so a user's own savepoint of the same name in
+// an enclosing block is untouched.
+const importSavepoint = "bytdb_import_batch"
 
 // importOpts are the parsed .import arguments.
 type importOpts struct {
@@ -153,10 +191,18 @@ func (s *Shell) importFile(args []string) error {
 	desc := s.eng.Table(table)
 
 	// Read the inference sample, header candidate included. The sample
-	// doubles as the first batch of rows to insert.
+	// doubles as the first batch of rows to insert. An existing table
+	// infers nothing: it needs only the header candidate and the first
+	// record (importTarget compares its width), so it reads two rows
+	// where it used to read 10,001 (NP-50).
+	sampleCap := importSampleRows + 1
+	if desc != nil {
+		sampleCap = 2
+	}
 	var sample [][]string
 	var sampleLines []int
-	for len(sample) < importSampleRows+1 {
+	sampleBytes := 0
+	for len(sample) < sampleCap && (sampleBytes < importSampleBytes || len(sample) < 2) {
 		rec, err := r.Read()
 		if errors.Is(err, io.EOF) {
 			break
@@ -167,6 +213,9 @@ func (s *Shell) importFile(args []string) error {
 		line, _ := r.FieldPos(0)
 		sample = append(sample, rec)
 		sampleLines = append(sampleLines, line)
+		for _, f := range rec {
+			sampleBytes += len(f)
+		}
 	}
 	if len(sample) > 0 && len(sample[0]) > 0 {
 		sample[0][0] = strings.TrimPrefix(sample[0][0], "\ufeff") // Excel's UTF-8 BOM
@@ -234,17 +283,12 @@ func (s *Shell) importFile(args []string) error {
 		}
 	}
 
-	quoted := make([]string, len(target))
-	params := make([]string, len(target))
-	for i, c := range target {
-		quoted[i] = quoteIdent(c)
-		params[i] = "$" + strconv.Itoa(i+1)
-	}
-	st, err := s.db.Prepare("INSERT INTO " + quoteIdent(table) + " (" + strings.Join(quoted, ", ") +
-		") VALUES (" + strings.Join(params, ", ") + ")")
+	batch := importBatch(len(target))
+	st, err := s.db.Prepare(importInsertSQL(table, target, 1))
 	if err != nil {
 		return s.importAbort(created, table, err)
 	}
+	var batchSt *bsql.Stmt // the full batch's INSERT, prepared on first use
 
 	// One transaction for the whole file, unless the user's own block is
 	// already open (then the rows join it, and their COMMIT decides).
@@ -256,27 +300,97 @@ func (s *Shell) importFile(args []string) error {
 	}
 	ctx, done := s.statementContext() // Ctrl-C cancels the import
 	defer done()
-	vals := make([]any, len(target))
+	vals := make([]any, 0, batch*len(target))
 	n := 0
+	// pending holds the records read but not yet inserted, at most one
+	// batch, with their line numbers.
+	var pending [][]string
+	var pendingLines []int
+	// exec runs one INSERT over recs, the parameters in record order (an
+	// empty field is NULL).
+	exec := func(st *bsql.Stmt, recs [][]string) error {
+		vals = vals[:0]
+		for _, rec := range recs {
+			for _, v := range rec {
+				if v == "" {
+					vals = append(vals, nil)
+				} else {
+					vals = append(vals, v)
+				}
+			}
+		}
+		_, err := s.sess.ExecStmtCtx(ctx, st, vals...)
+		return err
+	}
+	canceled := func(err error) error {
+		if errors.Is(err, context.Canceled) {
+			s.aborted = true
+			return errors.New("import canceled by user request")
+		}
+		return nil
+	}
+	// oneByOne inserts records singly: the tail shorter than a batch, and
+	// a failed batch's replay, where the record that fails names its line.
+	oneByOne := func(recs [][]string, lines []int) error {
+		for i, rec := range recs {
+			if err := exec(st, [][]string{rec}); err != nil {
+				if c := canceled(err); c != nil {
+					return c
+				}
+				return fmt.Errorf("line %d: %s", lines[i], bytdb.ErrText(err))
+			}
+			n++
+		}
+		return nil
+	}
+	// flush inserts the pending records: one batched INSERT when there
+	// is a whole batch, else one by one.
+	flush := func() error {
+		recs, lines := pending, pendingLines
+		pending, pendingLines = pending[:0], pendingLines[:0]
+		if len(recs) < batch || batch == 1 {
+			return oneByOne(recs, lines)
+		}
+		if batchSt == nil {
+			if batchSt, err = s.db.Prepare(importInsertSQL(table, target, batch)); err != nil {
+				return err
+			}
+		}
+		if _, err := s.sess.Exec("SAVEPOINT " + importSavepoint); err != nil {
+			return err
+		}
+		if err := exec(batchSt, recs); err != nil {
+			if c := canceled(err); c != nil {
+				return c
+			}
+			// Find the record: undo the batch and replay it singly. A
+			// record that fails there reports its line; the import then
+			// rolls back whole (fail).
+			if _, err := s.sess.Exec("ROLLBACK TO SAVEPOINT " + importSavepoint); err != nil {
+				return err
+			}
+			if _, err := s.sess.Exec("RELEASE SAVEPOINT " + importSavepoint); err != nil {
+				return err
+			}
+			return oneByOne(recs, lines)
+		}
+		if _, err := s.sess.Exec("RELEASE SAVEPOINT " + importSavepoint); err != nil {
+			return err
+		}
+		n += len(recs)
+		return nil
+	}
+	// insert queues one record, checking its width at once so the error
+	// names the line as it is read.
 	insert := func(rec []string, line int) error {
 		if len(rec) != len(target) {
 			return fmt.Errorf("line %d: %d fields, want %d", line, len(rec), len(target))
 		}
-		for i, v := range rec {
-			if v == "" {
-				vals[i] = nil
-			} else {
-				vals[i] = v
-			}
+		pending = append(pending, rec)
+		pendingLines = append(pendingLines, line)
+		if len(pending) == batch {
+			return flush()
 		}
-		if _, err := s.sess.ExecStmtCtx(ctx, st, vals...); err != nil {
-			if errors.Is(err, context.Canceled) {
-				s.aborted = true
-				return errors.New("import canceled by user request")
-			}
-			return fmt.Errorf("line %d: %s", line, bytdb.ErrText(err))
-		}
-		n++
 		return nil
 	}
 	fail := func(err error) error {
@@ -303,6 +417,9 @@ func (s *Shell) importFile(args []string) error {
 			return fail(err)
 		}
 	}
+	if err := flush(); err != nil { // the tail
+		return fail(err)
+	}
 	if ownTx {
 		if _, err := s.sess.Exec("COMMIT"); err != nil {
 			return s.importAbort(created, table, err)
@@ -310,6 +427,46 @@ func (s *Shell) importFile(args []string) error {
 	}
 	fmt.Fprintf(s.stdout, "imported %d rows into %s%s\n", n, table, createdNote)
 	return nil
+}
+
+// importBatch is the records per batched INSERT for ncols columns:
+// importBatchRows, fewer when that many would pass importMaxParams.
+func importBatch(ncols int) int {
+	if ncols < 1 {
+		return 1
+	}
+	return max(1, min(importBatchRows, importMaxParams/ncols))
+}
+
+// importInsertSQL is the INSERT of rows records into cols of table, its
+// parameters numbered record by record: ($1, $2), ($3, $4), ...
+func importInsertSQL(table string, cols []string, rows int) string {
+	var b strings.Builder
+	b.WriteString("INSERT INTO " + quoteIdent(table) + " (")
+	for i, c := range cols {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(quoteIdent(c))
+	}
+	b.WriteString(") VALUES ")
+	p := 1
+	for r := range rows {
+		if r > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteByte('(')
+		for i := range cols {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteByte('$')
+			b.WriteString(strconv.Itoa(p))
+			p++
+		}
+		b.WriteByte(')')
+	}
+	return b.String()
 }
 
 // namesColumns reports whether every field of rec names a column of

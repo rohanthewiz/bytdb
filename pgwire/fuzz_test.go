@@ -133,7 +133,14 @@ func FuzzMessageParse(f *testing.F) {
 		// The same dispatch loop as conn.run, minus startup, deadlines,
 		// and the recover fence. Keep the switch in sync with run.
 		for {
-			typ, body, err := readMessage(c.r)
+			// Bodies go through the connection's reused buffer, as in
+			// run (NP-48), so a handler that kept a slice of one body
+			// would see the next frame's bytes.
+			typ, err := c.r.ReadByte()
+			if err != nil {
+				return
+			}
+			body, err := readBodyInto(c.r, maxMsgLen, &c.readBuf)
 			if err != nil {
 				return // error-or-dispatch; EOF and bad frames land here
 			}

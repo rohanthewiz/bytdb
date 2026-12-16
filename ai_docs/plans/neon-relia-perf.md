@@ -1683,3 +1683,158 @@ allocations.
   (a point get decodes every column), N-147, N-148.
 - **API:** none public. Three unexported test switches: `fkPlanOnce`,
   `streamDistinct` and `unionArmLimits`.
+
+**NP-48, NP-49, NP-50** (measured 2026-12-16 against `18b8b33` on an
+**Apple M1 Pro**, so the times are not comparable with the M3 rows
+above; the deltas are.) Method: a `git archive` base tree with the new
+`bench_np48_test.go` copied in, and three prebuilt pgwire test binaries:
+base, NP-48 alone, and NP-48+49. They ran in rotating order, three
+rounds of `-count 2`. `NP48ConnectRaw` ran on its own, six rounds with
+35 s pauses, because back-to-back connects ran out of ephemeral ports;
+the first attempt's samples were thrown away. The following passed on
+the final code:
+- the tests (root, sql, stdlib, replicate, replicate/s3, pgwire and its
+  commands), `-race` on root, sql, stdlib, replicate, pgwire and its
+  commands, vet, and staticcheck (v0.8.2)
+- the fuzz targets, 60 s each: `FuzzNP48AppendFloat` (3.39M execs),
+  `FuzzNP48ParseTextArray` (3.48M), `FuzzNP48TextArrayBinary` (1.40M),
+  and `FuzzMessageParse` (2.39M) on the new body reader
+- mutants, all caught: NP-48 3 of 3, NP-49 3 of 3, the late
+  RowDescription change 1 of 1, NP-50 10 of 10
+- **the PG17 difftest**, the whole corpus (57 files), against a
+  throwaway `postgres:17` (17.11) container
+- **a three-way wire check** of head bytdbd, base bytdbd (`18b8b33`) and
+  PG17: 26 steps and 66 runs over the simple, extended-text and
+  extended-binary protocols, raw Execute-with-maxRows sequences, and
+  1,600 streamed scans over 16 concurrent connections (no mismatch).
+  Head differs from base in 10 runs, every one a scan that fails
+  mid-way. Head now sends the rows before the error, as PG17 does
+  (`select id, 100 / a from t` gives 149 rows, then 22012); base sent
+  the error alone. Head differs from PG17 in 6 runs, all the same on
+  base:
+  - `SELECT FROM t` (zero columns) is a syntax error in bytdb (N-150)
+  - a suspended portal (`Execute` with maxRows) that fails mid-scan
+    sends no rows before the error (N-149)
+  - `select 1 / 0` in the extended protocol fails at Execute in bytdb,
+    at Bind in Postgres
+
+| Benchmark (pgwire, 2,000 iterations) | NP-48 time | NP-48+49 time | Allocs/op | B/op |
+|---|---:|---:|---:|---:|
+| `DLWireScan100kText` | ~ | 49.29 → 42.59 ms (−13.6%) | 799.8k → 599.8k | 36.03 → 6.11 MiB (−83%) |
+| `DLWireScan100kBinary` | ~ | 31.14 → 25.01 ms (−19.7%) | 799.8k → 599.8k | 36.03 → 6.11 MiB (−83%) |
+| `DLWirePointReadUnix` | −11.5% | −16.9% | 78 → 57 | 7.94 → 4.57 KiB |
+| `DLWirePointRead` (TCP) | ~ | ~ | 78 → 57 | 7.94 → 4.57 KiB |
+| `NP48ExtendedRaw` (one Parse/Bind/Execute/Sync) | −15.0% | ~ (p=0.065) | 70 → 48 | 7.48 → 4.14 KiB |
+| `NP48PipelinedRaw` (16 Bind/Execute, one Sync) | −25.5% | −23.4% | 1,059 → 753 | 119.4 → 66.0 KiB |
+| `NP48SimpleRaw` | ~ | ~ | 49 → 30 | 4.04 → 2.28 KiB |
+| `NP48ScanFloatText` (2,000 rows) | −6.8% | −24.3% | 6,070 → 2,039 | 381 → 19.3 KiB |
+| `NP48ScanTextArrayBinary` (2,000 rows) | −41.0% | −50.5% | 30,072 → 4,040 | 1,006 → 81.8 KiB |
+| `NP48ConnectRaw` (connect, startup, close) | ~ | ~ | 84 → 74 | **136.6 → 139.4 KiB (+2.0%)** |
+
+The pgwire geomean is −20.1% in time, −45.8% in allocations and −73.4%
+in bytes.
+
+| In-package twin | Old | New |
+|---|---:|---:|
+| root `NP48AppendFloat` (one pass vs two) | 75.6 ns | 55.7 ns (−26%) |
+| root `NP48ParseTextArray` (walk vs old) | 307 ns, 10 allocs | 290 ns, 9 allocs |
+| sql `NP49Scan2k` (materialized vs streamed) | 418 µs, 11.8k allocs, 469 KiB | 234 µs, 7.8k allocs, 80 KiB |
+| CLI `.import` of 100k rows into a new table | 0.37 s | 0.26 s (−30%) |
+| CLI `.import` of 100k rows into an existing table | 0.44 s | 0.33 s (−25%) |
+
+- **The scan's 37.8 MB is now 6.1 MiB allocated, not the plan's
+  ~64 KB.** The plan's figure is peak heap. What stays is per-row
+  garbage: each row's decoded values and the text of its cells. Nothing
+  holds the result any more, so the live heap stays at the 64 KiB write
+  buffer plus one row. NP-49's time gain is the scan and the socket
+  write overlapping. The plan's ~2× was not reached: −14% (text) and
+  −20% (binary).
+- **The connection costs 2.6 KiB more** while its allocations drop by
+  10. The handshake now uses a 4 KiB writer, swapped for the 64 KiB one
+  once the client authenticates, so a connection that fails auth never
+  allocates the large one. Connect time is unchanged.
+- **NP-48 as built:**
+  - **Frame bodies (1):** bodies up to 16 KiB are read into the
+    connection's buffer (`readBodyInto`), which grows by powers of two
+    from 256 B; anything that outlives the frame is copied. Larger
+    bodies still go through `bytes.Buffer`. A test sends every
+    parameter type in both formats and overwrites the buffer to prove
+    nothing keeps pointing into it (`TestNP48BodyNotRetained`).
+  - **Deadlines (2):** a read deadline is armed only when the next frame
+    is not already wholly buffered: `frameBuffered` peeks at the 5-byte
+    header and compares the length with `Buffered()`. The plan's
+    `Buffered() > 0` would have let a half-received frame block without
+    a deadline (`TestNP48PartialFrameAfterBufferedOne`). The 16-pair
+    pipeline arms 9 deadlines for 33 frames.
+  - **Accept path (3):** the connection is built before `s.mu` is
+    taken; the session is opened after authentication; the
+    statement-cancel context is reused until it is cancelled.
+  - **Send path (4):** messages are built in one retained send buffer
+    (`msgBegin`/`msgEnd`); command tags use `strconv.AppendInt`; `Bind`'s
+    temporary slices are reused and cleared. `encodeTextArrayBinary` is
+    now `appendTextArrayBinary`, walking the literal with the new
+    `bytdb.EachTextArrayElem` (no element strings). `AppendFloat`
+    rewrites the `e` form's digits for the positional range instead of
+    formatting twice.
+- **NP-49 as built:** `sql.RowSink` (`Header`, `Row` callbacks) and
+  `Session.ExecStmtStream`. A SELECT streams when the executor would
+  not have to sort or collect anything. That excludes WITH, set
+  operations, DISTINCT, aggregates, windows, sequence writes and views.
+  An ORDER BY that an index satisfies still streams. The rows are lent
+  from the join (`runJoinLent`). OFFSET is skipped after evaluation, so
+  a skipped row's error still surfaces, as in Postgres. The scan stops
+  at LIMIT. The simple protocol and an `Execute` without a row limit
+  stream; an `Execute` with maxRows keeps the materialized path
+  (suspension). Extended streams check the result's OIDs against what
+  Describe announced before the first row (`errResultTypeChanged`).
+  **The wire check moved `RowDescription` to go with the first row**
+  (or with CommandComplete for an empty result). Sending it with the
+  header made `select 1 / 0` answer RowDescription, then error. Base and
+  Postgres send the error alone.
+  - **Changed behavior, as in Postgres:** an error after rows were sent
+    reaches the client after them. Streamed rows are not charged to
+    `MaxResultRows`, since they are never held; a sort, group or
+    materialized result still is. A statement that has sent rows is not
+    retried on a serialization conflict.
+- **NP-50 as built:**
+  - **S3 (1):** `MaxIdleConnsPerHost: 16`. `readBody` reads a body of
+    declared length (up to 64 MiB) into one exact buffer; a short body
+    is `io.ErrUnexpectedEOF`, which Get retries.
+  - **Replication (2):** `trimFullPrefix` before each merge scan; a
+    20,000-list random test checks that the run found is the same.
+  - **stdlib (3):** a per-path lock (`lockPath`, dropped when unused)
+    serializes one path's opens and closes; `enginesMu` covers only the
+    maps and counts. `isScript` looks for `;` before `SplitScript`;
+    `rows.Next` clears the slot it has handed out.
+  - **CLI (4):**
+    - **`.import` reading:** an existing table reads 2 sample rows, not
+      10,001, and a new table's sample stops at 16 MiB.
+    - **`.import` batching:** 128 records per INSERT (fewer past 65,535
+      parameters). Each batch runs under the savepoint
+      `bytdb_import_batch`. A failed batch rolls back to it and replays
+      one record at a time, so the error names the failing record's
+      line, and the import still fails as a whole. A user's savepoint of
+      the same name is untouched.
+    - **Exports:** six exporters write through a 64 KiB `bufio.Writer`.
+      The box modes still lay out the whole result.
+    - **`.schema`/`.dump`:** `orderViews` compiles one matcher per view.
+- **Tests:**
+  - **NP-48:** root `np48_test.go` (old-code oracles for `AppendFloat`
+    and `ParseTextArray`, 200k / 100k random cases), pgwire
+    `np48_test.go`, `bench_np48_test.go`
+  - **NP-49:** sql `np49_test.go` (every streamable shape against the
+    materialized twin, blocks, errors, LIMIT stop, no retry, nested
+    selects never stream), pgwire `np49_test.go` (message sequences,
+    the shape check, and the streamed bytes equal to the materialized
+    ones for every type, in text and binary)
+  - **NP-50:** `np50_test.go` in stdlib, replicate, replicate/s3 and the
+    CLI. The CLI's checks batched imports against one record per
+    statement, a bad record's line, a user's block and savepoint, batch
+    sizing, view order, and streamed exports.
+- **API, for the release notes:**
+  - `bytdb.EachTextArrayElem` and `bytdb.TextArrayElem` (an
+    allocation-free walk of an array literal)
+  - `sql.RowSink` and `Session.ExecStmtStream`
+  - behavior: streamed SELECTs over the wire are not charged to
+    `MaxResultRows`, and rows can precede an error
+- **Found on the way, both older than NP-48:** N-149 and N-150.

@@ -666,6 +666,11 @@ type selectMode struct {
 	// are held (the outer OFFSET+LIMIT when nothing re-sorts them); -1
 	// reads every row.
 	cutoff int64
+	// sink, when set, takes the rows as the join yields them instead of
+	// a collected Result (stream.go, NP-49), provided nothing has to see
+	// them all first: no sort left after orderedScan, no set-returning
+	// select list. Otherwise it is ignored and the rows materialize.
+	sink *RowSink
 }
 
 // selectRun is one execSelectMode's mutable state. The row callbacks
@@ -706,6 +711,11 @@ type selectRun struct {
 	kb   []byte
 	out  []any
 	ext  []any
+
+	// streaming (emit): skip counts the OFFSET rows still to drop, sent
+	// the rows delivered to mode.sink.
+	skip int64
+	sent int64
 }
 
 func (d *DB) execSelectMode(s *Select, mode selectMode) (*Result, error) {
@@ -776,6 +786,25 @@ func (d *DB) execSelectMode(s *Select, mode selectMode) (*Result, error) {
 			join = runJoinLent
 		}
 		lent := (r.top != nil || r.seen != nil) && srf == nil && lendRows
+		// Streaming (NP-49): the rows already come in result order, so
+		// each goes to the sink as the join yields it, OFFSET skipped and
+		// LIMIT counted here. Nothing is kept, so rows are lent and the
+		// row budget is never charged (stream.go says why).
+		if mode.sink != nil && len(r.keys) == 0 && srf == nil && !mode.distinct {
+			if err := mode.sink.header(res.Cols, res.Types); err != nil {
+				return err
+			}
+			r.skip = max(s.Offset, 0)
+			r.out = make([]any, len(r.proj))
+			err = runJoinLent(tx, fp, &r.env, func(vals []any) bool {
+				r.rowEnv.row = vals[:sc.width]
+				return r.emit(vals)
+			})
+			if err != nil {
+				return err
+			}
+			return r.err
+		}
 		// With no ORDER BY the join order is the result order, so
 		// collection can end at OFFSET+LIMIT rows.
 		err = join(tx, fp, &r.env, func(vals []any) bool {
@@ -806,6 +835,9 @@ func (d *DB) execSelectMode(s *Select, mode selectMode) (*Result, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	if mode.sink.streaming() {
+		return res, nil // the rows went to the sink: Cols and Types only
 	}
 	rows, keys := r.rows, r.keys
 	if r.top != nil {
@@ -881,6 +913,45 @@ func (r *selectRun) project(vals []any, lent bool) bool {
 		return r.mode.cutoff < 0 || int64(len(r.rows)) < r.mode.cutoff
 	}
 	return len(r.keys) > 0 || r.s.Limit < 0 || int64(len(r.rows)) < satAdd(r.s.Offset, r.s.Limit)
+}
+
+// emit evaluates one lent combined row's expressions and hands its
+// projection to the sink; false stops the join (an error, or LIMIT
+// reached). OFFSET rows are evaluated before they are dropped, as the
+// materialized path evaluates every collected row: an error in a
+// skipped row still fails the statement, as it does in Postgres. The
+// extended row and the projected row are scratch slices reused row to
+// row (r.ext, r.out); the sink is told the projected one is lent.
+func (r *selectRun) emit(vals []any) bool {
+	if len(r.exprs) > 0 {
+		vals = append(r.ext[:0], vals...)
+		for _, ex := range r.exprs {
+			v, e := evalEx(&r.rowEnv, ex)
+			if e != nil {
+				r.err = e
+				return false
+			}
+			vals = append(vals, v)
+		}
+		r.ext = vals
+	}
+	if r.skip > 0 {
+		r.skip--
+		return true
+	}
+	out := r.out
+	for j, pe := range r.proj {
+		if pe.ord < 0 {
+			out[j] = pe.lit
+		} else {
+			out[j] = vals[pe.ord]
+		}
+	}
+	if r.err = r.mode.sink.Row(out); r.err != nil {
+		return false
+	}
+	r.sent++
+	return r.s.Limit < 0 || r.sent < r.s.Limit
 }
 
 // firstSeen reports whether the output row a combined row projects to

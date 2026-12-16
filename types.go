@@ -355,7 +355,57 @@ func AppendFloat(dst []byte, f float64) []byte {
 	if e < -4 || e >= 15 {
 		return dst // Go pads the exponent to two digits, as Postgres does
 	}
-	return strconv.AppendFloat(dst[:start], f, 'f', -1, 64)
+	return eToFixed(dst, start, e)
+}
+
+// eToFixed rewrites the scientific form AppendFloat just wrote at
+// dst[start:] ("-1.2345e+02") as positional ("-123.45"), from the same
+// digits. Formatting a second time with 'f' gave the same answer, since
+// both forms print the shortest round-tripping digits, but it ran the
+// shortest-digit search twice for every float in that range, which is
+// nearly every float a table holds (NP-48).
+//
+//	digits d1 d2 ... dn, exponent e    (value = d1.d2...dn × 10^e)
+//	e >= 0, n <= e+1:  d1...dn 0...0                (e+1-n zeros)
+//	e >= 0, n >  e+1:  d1...d(e+1) . d(e+2)...dn
+//	e <  0:            0 . 0...0 d1...dn            (-e-1 zeros)
+func eToFixed(dst []byte, start, e int) []byte {
+	// Collect the digits (at most 17 for a float64's shortest form)
+	// before overwriting the text they come from.
+	var dig [24]byte
+	n, neg := 0, false
+	for _, c := range dst[start:] {
+		if c == 'e' {
+			break
+		}
+		if c == '-' {
+			neg = true
+		} else if c != '.' {
+			dig[n] = c
+			n++
+		}
+	}
+	dst = dst[:start]
+	if neg {
+		dst = append(dst, '-')
+	}
+	if e < 0 {
+		dst = append(dst, '0', '.')
+		for range -e - 1 {
+			dst = append(dst, '0')
+		}
+		return append(dst, dig[:n]...)
+	}
+	if ip := e + 1; n <= ip {
+		dst = append(dst, dig[:n]...)
+		for range ip - n {
+			dst = append(dst, '0')
+		}
+		return dst
+	}
+	dst = append(dst, dig[:e+1]...)
+	dst = append(dst, '.')
+	return append(dst, dig[e+1:n]...)
 }
 
 // FormatTimestamp renders micros-since-epoch the way Postgres renders
@@ -588,19 +638,106 @@ func isArraySpace(c byte) bool { return strings.IndexByte(arraySpace, c) >= 0 }
 // sequences; unquoted elements trim surrounding whitespace, may not be
 // empty, and read as NULL when they spell null (any case), exactly the
 // rules Postgres's array_in applies.
+//
+// The grammar lives in EachTextArrayElem; this collects what it yields.
+// An element needing no unescaping is a substring of s, so only
+// elements with backslash escapes allocate.
 func ParseTextArray(s string) ([]any, error) {
+	elems := []any{} // an empty literal yields an empty, non-nil slice
+	err := EachTextArrayElem(s, func(e TextArrayElem) {
+		if e.Null {
+			elems = append(elems, nil)
+			return
+		}
+		elems = append(elems, e.String())
+	})
+	if err != nil {
+		return nil, err
+	}
+	return elems, nil
+}
+
+// TextArrayElem is one element of an array literal as
+// EachTextArrayElem yields it, before any copy is made.
+type TextArrayElem struct {
+	// Raw is the element's text within the literal: an unquoted
+	// element trimmed of surrounding whitespace, or a quoted element's
+	// content between its quotes with its backslash escapes still in
+	// place (see Escaped). Empty for NULL.
+	Raw string
+	// Null: the element is an unquoted null (any case), SQL NULL.
+	Null bool
+	// Escaped: Raw holds backslash escapes, so the element's value is
+	// Raw with each backslash dropped and the byte after it kept. Every
+	// backslash in Raw has a byte after it: one before the closing
+	// quote would have escaped that quote.
+	Escaped bool
+}
+
+// String is the element's value: Raw itself when nothing is escaped (no
+// allocation), else a fresh unescaped copy.
+func (e TextArrayElem) String() string {
+	if !e.Escaped {
+		return e.Raw
+	}
+	return string(e.AppendTo(make([]byte, 0, len(e.Raw))))
+}
+
+// AppendTo appends the element's value, unescaped, to dst.
+func (e TextArrayElem) AppendTo(dst []byte) []byte {
+	if !e.Escaped {
+		return append(dst, e.Raw...)
+	}
+	r := e.Raw
+	for i := 0; i < len(r); i++ {
+		if r[i] == '\\' && i+1 < len(r) {
+			i++
+		}
+		dst = append(dst, r[i])
+	}
+	return dst
+}
+
+// Len is the length of the element's value in bytes (Raw's, less one
+// per escape).
+func (e TextArrayElem) Len() int {
+	if !e.Escaped {
+		return len(e.Raw)
+	}
+	n := 0
+	for i := 0; i < len(e.Raw); i++ {
+		if e.Raw[i] == '\\' && i+1 < len(e.Raw) {
+			i++
+		}
+		n++
+	}
+	return n
+}
+
+// EachTextArrayElem walks a one-dimensional array literal, calling fn
+// for each element in order, and reports a malformed literal as
+// ParseTextArray does. Nothing is allocated on the way (fn's element
+// points into s), so an encoder can write elements straight into its
+// own buffer (pgwire's binary text[] form does, NP-48). On an error, fn
+// may already have seen the elements before the fault.
+//
+// The rules are Postgres's array_in for one dimension: whitespace
+// around elements is decoration; a quoted element runs to its closing
+// quote, a backslash escaping the next byte (covers \" and \\); an
+// unquoted element runs to the next comma, may not be empty or contain
+// a brace or quote, and is NULL when it spells null in any case.
+func EachTextArrayElem(s string, fn func(TextArrayElem)) error {
 	malformed := func() error {
 		return serr.New(`malformed array literal: "` + s + `"`)
 	}
 	t := strings.Trim(s, arraySpace)
 	if len(t) < 2 || t[0] != '{' || t[len(t)-1] != '}' {
-		return nil, malformed()
+		return malformed()
 	}
 	body := t[1 : len(t)-1]
 	if strings.Trim(body, arraySpace) == "" {
-		return []any{}, nil
+		return nil
 	}
-	var elems []any
 	i := 0
 	for {
 		// Each loop iteration consumes one element and the comma after
@@ -609,51 +746,49 @@ func ParseTextArray(s string) ([]any, error) {
 			i++
 		}
 		if i < len(body) && body[i] == '{' {
-			return nil, serr.New("multidimensional arrays are not supported", "value", s)
+			return serr.New("multidimensional arrays are not supported", "value", s)
 		}
 		if i < len(body) && body[i] == '"' {
 			// Quoted element: content runs to the closing quote, with
 			// backslash escaping the next byte (covers \" and \\).
-			var b strings.Builder
 			i++
-			closed := false
+			start, escaped, closed := i, false, false
 			for i < len(body) {
 				c := body[i]
 				if c == '\\' && i+1 < len(body) {
-					b.WriteByte(body[i+1])
+					escaped = true
 					i += 2
 					continue
 				}
 				if c == '"' {
 					closed = true
-					i++
 					break
 				}
-				b.WriteByte(c)
 				i++
 			}
 			if !closed {
-				return nil, malformed()
+				return malformed()
 			}
-			elems = append(elems, b.String())
+			fn(TextArrayElem{Raw: body[start:i], Escaped: escaped})
+			i++ // the closing quote
 		} else {
 			// Unquoted element: runs to the next comma. Braces and
 			// quotes inside are structural characters gone wrong.
 			start := i
 			for i < len(body) && body[i] != ',' {
 				if body[i] == '{' || body[i] == '}' || body[i] == '"' {
-					return nil, malformed()
+					return malformed()
 				}
 				i++
 			}
 			tok := strings.Trim(body[start:i], arraySpace)
 			if tok == "" {
-				return nil, malformed()
+				return malformed()
 			}
 			if strings.EqualFold(tok, "null") {
-				elems = append(elems, nil)
+				fn(TextArrayElem{Null: true})
 			} else {
-				elems = append(elems, tok)
+				fn(TextArrayElem{Raw: tok})
 			}
 		}
 		// After an element: optional whitespace, then a comma (another
@@ -662,10 +797,10 @@ func ParseTextArray(s string) ([]any, error) {
 			i++
 		}
 		if i >= len(body) {
-			return elems, nil
+			return nil
 		}
 		if body[i] != ',' {
-			return nil, malformed()
+			return malformed()
 		}
 		i++
 	}

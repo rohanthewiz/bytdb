@@ -127,7 +127,40 @@ func readStartup(r *bufio.Reader) ([]byte, error) {
 	return readBody(r, maxPreAuthLen)
 }
 
+// readBody reads one frame's length and body into a fresh slice: the
+// startup and pre-authentication frames, which are few. The session
+// loop reads through readBodyInto with the connection's reused buffer.
 func readBody(r *bufio.Reader, limit int) ([]byte, error) {
+	return readBodyInto(r, limit, nil)
+}
+
+// readBufRetain is the largest body read into a connection's reused
+// buffer (conn.readBuf). Nearly every frame of a session is far smaller
+// (a Bind of a few parameters, an Execute of 6 bytes, a Sync of none),
+// so a connection keeps at most this much between messages; a larger
+// body gets a buffer of its own that is dropped with it.
+const readBufRetain = 16 << 10 // 16 KiB
+
+// readBodyInto reads one frame's int32 length (self-inclusive) and its
+// body. With scratch non-nil, a body of up to readBufRetain bytes is
+// read into *scratch, growing it as needed, and the result aliases it:
+// it is valid only until the next readBodyInto on the same scratch.
+// Every message handler copies what it keeps (rbuf.cstr makes strings;
+// Bind's parameter decoders copy, bytea and uuid included; see
+// TestNP48BodyNotRetained), and the session loop finishes one message
+// before reading the next.
+//
+// Before NP-48 every frame went through a bytes.Buffer and io.CopyN:
+// the Buffer, its first grow to bytes.MinRead (512 B, however short the
+// body), the LimitReader CopyN wraps the reader in, and the buffer's
+// final growth: about 5 allocations per frame, so ~165 of a 16-query
+// pipelined batch's ~1,060. A small body now costs nothing once the
+// scratch has grown to fit it.
+//
+// Bodies over readBodyPrealloc still go through the growing
+// bytes.Buffer, so a peer that declares 64 MiB and sends 3 bytes pins
+// at most 64 KiB (see readBodyPrealloc).
+func readBodyInto(r *bufio.Reader, limit int, scratch *[]byte) ([]byte, error) {
 	var lb [4]byte
 	if _, err := io.ReadFull(r, lb[:]); err != nil {
 		return nil, err
@@ -139,12 +172,38 @@ func readBody(r *bufio.Reader, limit int) ([]byte, error) {
 	if n == 0 {
 		return nil, nil
 	}
-	// Pre-size to the smaller of the declared length and the prealloc cap;
-	// bytes.Buffer.ReadFrom then grows the remainder geometrically as the
-	// payload arrives, so a client that stalls after declaring a huge
-	// length never forces the full allocation (see readBodyPrealloc).
+	if n <= readBodyPrealloc {
+		var buf []byte
+		if scratch != nil && n <= readBufRetain {
+			if cap(*scratch) < n {
+				// Grow by powers of two from 256 B, so a connection whose
+				// Binds creep up in size reallocates a handful of times,
+				// not once per new maximum.
+				c := 256
+				for c < n {
+					c <<= 1
+				}
+				*scratch = make([]byte, c)
+			}
+			buf = (*scratch)[:n]
+		} else {
+			// The declared size is trusted up to readBodyPrealloc, as the
+			// bytes.Buffer path's initial Grow always trusted it.
+			buf = make([]byte, n)
+		}
+		// ReadFull already reports io.EOF only when nothing arrived and
+		// io.ErrUnexpectedEOF for a partial body, the contract below.
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		return buf, nil
+	}
+	// Pre-size to the prealloc cap; bytes.Buffer.ReadFrom then grows the
+	// remainder geometrically as the payload arrives, so a client that
+	// stalls after declaring a huge length never forces the full
+	// allocation (see readBodyPrealloc).
 	var buf bytes.Buffer
-	buf.Grow(min(n, readBodyPrealloc))
+	buf.Grow(readBodyPrealloc)
 	got, err := io.CopyN(&buf, r, int64(n))
 	if err != nil {
 		// CopyN reports a short stream as plain io.EOF; normalize a

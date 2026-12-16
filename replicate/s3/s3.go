@@ -60,6 +60,13 @@ func defaultHTTPClient() *http.Client {
 			ExpectContinueTimeout: 1 * time.Second,
 			IdleConnTimeout:       90 * time.Second,
 			MaxIdleConns:          100,
+			// net/http keeps 2 idle connections per host by default, but
+			// Restore fetches with restoreWorkers (6) at once from one
+			// endpoint: 4 of every 6 finished requests closed their
+			// connection, and the next fetch paid a fresh TCP and TLS
+			// handshake (NP-50). 16 covers the workers with room for a
+			// concurrent ship.
+			MaxIdleConnsPerHost: 16,
 		},
 	}
 }
@@ -200,12 +207,37 @@ func (c *Client) Get(ctx context.Context, key string) ([]byte, error) {
 		}
 		// A body cut off mid-transfer (a reset connection) is as
 		// transient as a failed request, so the read is inside the retry.
-		if data, err = io.ReadAll(resp.Body); err != nil {
+		if data, err = readBody(resp); err != nil {
 			return transient(serr.Wrap(err, "op", "get body", "key", key))
 		}
 		return nil
 	})
 	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// maxGetPrealloc caps how much of a declared Content-Length Get trusts
+// for its up-front allocation. Chunks are at most MaxChunkBytes (8 MiB
+// by default); a larger declaration falls back to growing as bytes
+// arrive.
+const maxGetPrealloc = 64 << 20
+
+// readBody reads a Get response's body into one exact-size buffer when
+// the store declared its length (NP-50). io.ReadAll starts at 512 bytes
+// and grows by doubling, so an 8 MiB chunk went through ~15
+// reallocations, ~16 MiB of garbage per chunk, and ended in a buffer up
+// to twice its size; a Restore holds six at once. net/http stops the
+// body at Content-Length and reports a short one as
+// io.ErrUnexpectedEOF, so ReadFull reads exactly the object.
+func readBody(resp *http.Response) ([]byte, error) {
+	n := resp.ContentLength
+	if n < 0 || n > maxGetPrealloc {
+		return io.ReadAll(resp.Body)
+	}
+	data := make([]byte, n)
+	if _, err := io.ReadFull(resp.Body, data); err != nil {
 		return nil, err
 	}
 	return data, nil

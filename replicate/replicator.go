@@ -227,7 +227,9 @@ type Replicator struct {
 	// order, for merging (see maybeMerge). Every generation is created
 	// by this process, so the list is complete — except for chunks an
 	// ambiguous PUT stored without the replicator knowing, which are
-	// redundant and harmless (restore trims overlap).
+	// redundant and harmless (restore trims overlap). Full chunks at the
+	// front take part in no merge and are dropped (trimFullPrefix), so
+	// "complete" means complete from the first chunk a merge could use.
 	chunks []shippedChunk
 	// pendingDeletes are merged-away chunk keys waiting out deleteGrace
 	// before deletion; deleteGrace defaults to mergeDeleteGrace (a field

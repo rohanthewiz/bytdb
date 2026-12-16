@@ -560,6 +560,40 @@ sequenceDiagram
     S-->>C: RowDescription, DataRow*, CommandComplete, ReadyForQuery(I | T | E)
 ```
 
+**Results stream when their order is the scan's (NP-49).** A `SELECT` with
+no sort the executor must do, and no `DISTINCT`, aggregate, window, set
+operation, `WITH`, view or sequence write, runs through
+`Session.ExecStmtStream` with a `sql.RowSink`. The executor sends
+each row to the sink as its join yields it, so the connection encodes the
+row straight into its 64 KiB write buffer. The whole result is never held
+as `[][]any`: a 100k-row scan allocated 37.8 MB before its first `DataRow`,
+and now allocates about 6 MB, most of it the rows' own values. Everything
+else (sorts, groups, a suspended portal's `Execute` with a row limit)
+still collects a `*Result` first. Streaming changes three things, all as
+in Postgres:
+
+- Rows can reach the client before an error that comes later in the
+  scan, so a client may see rows, then an `ErrorResponse`.
+  `RowDescription` goes out with the first row (or with
+  `CommandComplete` for an empty result), so a statement that fails
+  before its first row still answers with the error alone.
+- Streamed rows are not counted against `MaxResultRows`, because they are
+  never held.
+- A statement that has sent rows is not retried on a serialization
+  conflict.
+
+```
+ scan ─► join ─► emit (OFFSET skip, project, LIMIT stop) ─► RowSink.Row
+                                                         └► sendDataRow ─► bufio.Writer ─► TCP
+```
+
+The connection also reuses its buffers for each frame (NP-48). A frame
+body up to 16 KiB is read into one retained buffer. A frame that is
+already fully buffered sets no read deadline. Outgoing messages are built
+in one retained send buffer, and `Bind`'s temporary slices are reused. A
+pipelined batch of 16 `Bind`/`Execute` pairs went from 1,059 allocations
+to 753.
+
 What makes ORMs work is less the protocol than the **system catalog emulation**:
 `pg_class` (tables, indexes, sequences, and views), `pg_attribute`,
 `pg_attrdef`, `pg_type`, `pg_index`, `pg_constraint` (primary keys,

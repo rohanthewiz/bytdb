@@ -85,6 +85,7 @@ func (r *Replicator) maybeMerge(ctx context.Context) {
 		return
 	}
 	for {
+		r.trimFullPrefix()
 		i := r.mergeableRun(fanIn)
 		if i < 0 {
 			return
@@ -117,12 +118,30 @@ func (r *Replicator) maybeMerge(ctx context.Context) {
 	}
 }
 
+// trimFullPrefix drops the full chunks at the front of r.chunks (NP-50).
+// A full chunk is never merged again and ends any run, so the chunks
+// before the first non-full one can take part in no merge, and the list
+// exists only for merging. Without the trim a long-lived generation
+// accumulated one entry per MaxChunkBytes shipped, and mergeableRun
+// rescanned all of them on every ship: a 100 GiB log at 8 MiB per chunk
+// is 12,800 entries. Kept, the list stays a few tiers long.
+func (r *Replicator) trimFullPrefix() {
+	i := 0
+	for i < len(r.chunks) && r.chunks[i].full {
+		i++
+	}
+	if i > 0 {
+		r.chunks = slices.Delete(r.chunks, 0, i)
+	}
+}
+
 // mergeableRun returns the index of the first run of fanIn adjacent,
 // non-full chunks of one tier, or -1. Runs normally form at the tail
 // (new chunks arrive there, and a merge's output lands where its parts
 // were), but a merge that failed leaves its run behind newer chunks, so
 // the whole list is scanned; it is short — a few tiers of fewer than
-// fanIn chunks each, plus full ones.
+// fanIn chunks each, plus the full ones behind the first non-full
+// chunk (trimFullPrefix drops those in front of it).
 func (r *Replicator) mergeableRun(fanIn int) int {
 	n := 0 // length of the run ending at i
 	for i, c := range r.chunks {

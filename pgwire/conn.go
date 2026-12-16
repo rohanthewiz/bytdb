@@ -18,6 +18,7 @@ import (
 	"os"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,7 +41,26 @@ type conn struct {
 	w        *bufio.Writer // always wraps a stallWriter over nc
 	// rowBuf is the reused DataRow encoding buffer (sendDataRows).
 	rowBuf []byte
-	sess   *sql.Session
+	// readBuf holds the current frontend message's body (readBodyInto),
+	// reused from message to message; a handler copies what it keeps.
+	readBuf []byte
+	// sendBuf is the reused buffer every other backend message is
+	// framed in (msgBegin/msgEnd).
+	sendBuf []byte
+	// sink streams a plain SELECT's rows to the client (NP-49), built
+	// on first use and reused; strm is the current stream's state.
+	sink *sql.RowSink
+	strm wireStream
+	// bindVals, bindNulls and bindFmts are Bind's per-message scratch
+	// (the raw parameter values, their NULL flags, their format codes),
+	// none of which outlives the message.
+	bindVals  [][]byte
+	bindNulls []bool
+	bindFmts  []int
+	// sess is nil until the startup handshake authenticates the client
+	// (openSession): an unauthenticated connection, or one refused at
+	// MaxConns, never builds one.
+	sess *sql.Session
 
 	// inSession is set once the startup handshake completes. From then
 	// on the write deadline is the per-write stall bound (stallWriter);
@@ -68,11 +88,16 @@ type conn struct {
 	pid    int32
 	secret uint32
 
-	// queryCancel aborts the statement currently executing, nil between
-	// statements. The connection goroutine arms and disarms it; a
-	// CancelRequest arrives on a different goroutine, hence the mutex.
-	cancelMu    sync.Mutex
-	queryCancel context.CancelFunc
+	// stmtCtx is the cancellation scope statements run under, and
+	// stmtCancel cancels it. armed is set while a statement (or a
+	// simple-query batch) runs: a CancelRequest cancels the scope only
+	// then. The connection goroutine arms and disarms; a CancelRequest
+	// arrives on a different goroutine, hence the mutex. See armCancel
+	// for why one scope serves many statements.
+	cancelMu   sync.Mutex
+	stmtCtx    context.Context
+	stmtCancel context.CancelFunc
+	armed      bool
 
 	// stat is what pg_stat_activity reports about this connection.
 	// Written by the connection goroutine, read by whichever session
@@ -104,13 +129,27 @@ func newCancelSecret() uint32 {
 	return binary.BigEndian.Uint32(b[:])
 }
 
-// armCancel installs a fresh cancellation scope for one statement (or
-// one simple-query batch) and returns its context. disarmCancel must
-// follow when the work ends.
+// armCancel opens the cancellation scope for one statement (or one
+// simple-query batch) and returns its context. disarmCancel must follow
+// when the work ends.
+//
+// The scope is reused from statement to statement until a cancel uses
+// it up (NP-48). A fresh context.WithCancel per statement cost two
+// allocations per Execute, and the context does nothing between
+// statements: cancelQuery only cancels while armed is set. A canceled
+// scope stays canceled, so the next armCancel sees its error and starts
+// a fresh one. A cancel that races the end of a statement therefore
+// lands on the scope that statement used, never on the next one, as
+// before. Nothing outlives a statement holding the context:
+// statement_timeout's child context is canceled when its statement
+// returns.
 func (c *conn) armCancel() context.Context {
-	ctx, cancel := context.WithCancel(context.Background())
 	c.cancelMu.Lock()
-	c.queryCancel = cancel
+	if c.stmtCtx == nil || c.stmtCtx.Err() != nil {
+		c.stmtCtx, c.stmtCancel = context.WithCancel(context.Background())
+	}
+	c.armed = true
+	ctx := c.stmtCtx
 	c.cancelMu.Unlock()
 	return ctx
 }
@@ -120,10 +159,7 @@ func (c *conn) armCancel() context.Context {
 // protocol makes cancellation advisory and racy by design).
 func (c *conn) disarmCancel() {
 	c.cancelMu.Lock()
-	if c.queryCancel != nil {
-		c.queryCancel() // release the context's resources; the query is done
-		c.queryCancel = nil
-	}
+	c.armed = false
 	c.cancelMu.Unlock()
 }
 
@@ -131,8 +167,18 @@ func (c *conn) disarmCancel() {
 // Called from a CancelRequest connection's goroutine via the server.
 func (c *conn) cancelQuery() {
 	c.cancelMu.Lock()
-	if c.queryCancel != nil {
-		c.queryCancel()
+	if c.armed {
+		c.stmtCancel()
+	}
+	c.cancelMu.Unlock()
+}
+
+// releaseCancel releases the cancellation scope when the connection
+// ends.
+func (c *conn) releaseCancel() {
+	c.cancelMu.Lock()
+	if c.stmtCancel != nil {
+		c.stmtCancel()
 	}
 	c.cancelMu.Unlock()
 }
@@ -344,7 +390,19 @@ func (c *conn) run() (err error) {
 		return err
 	}
 	for {
-		c.armIdleDeadline()
+		// A frame already whole in the read buffer (pipelined behind the
+		// last one) is read without touching the socket, so neither read
+		// deadline below can matter to it, and both are skipped (NP-48).
+		// Each arm is a SetReadDeadline: a timer update in the runtime
+		// poller, two per frame, 33 frames for a 16-query pipelined
+		// batch. Whenever a network read may happen, both are armed
+		// exactly as before. A skipped arm leaves the previous deadline
+		// in force, which is harmless: it only governs a read from the
+		// socket, and the next frame that needs one re-arms first.
+		buffered := c.frameBuffered()
+		if !buffered {
+			c.armIdleDeadline()
+		}
 		// Checked after arming: Shutdown sets the flag before it expires
 		// the read deadline, so either this sees the flag or the read
 		// below wakes on the expired deadline (armIdleDeadline cannot
@@ -386,8 +444,10 @@ func (c *conn) run() (err error) {
 			}
 			return err
 		}
-		c.armBodyDeadline()
-		body, err := readBody(c.r, maxMsgLen)
+		if !buffered {
+			c.armBodyDeadline()
+		}
+		body, err := readBodyInto(c.r, maxMsgLen, &c.readBuf)
 		if err != nil {
 			if c.srv.shuttingDown.Load() {
 				// armBodyDeadline cut the body short for Shutdown.
@@ -448,6 +508,22 @@ func (c *conn) run() (err error) {
 			return err
 		}
 	}
+}
+
+// frameBuffered reports whether the next frontend frame (type byte,
+// length, body) is entirely in c.r's buffer, so reading it cannot touch
+// the socket. Peek within Buffered never reads either.
+func (c *conn) frameBuffered() bool {
+	n := c.r.Buffered()
+	if n < 5 {
+		return false
+	}
+	hdr, err := c.r.Peek(5)
+	if err != nil {
+		return false
+	}
+	// uint64: a hostile length near 2^32 must not wrap the comparison.
+	return 1+uint64(binary.BigEndian.Uint32(hdr[1:])) <= uint64(n)
 }
 
 // terminateForShutdown ends the connection for Server.Shutdown with
@@ -694,6 +770,7 @@ func (c *conn) startup() error {
 					return err
 				}
 			}
+			c.openSession()
 			// Startup parameters apply as SET would (application_name,
 			// DateStyle, statement_timeout, ...), as in Postgres; a bad
 			// value fails the connection, as it does there. The error
@@ -742,11 +819,29 @@ func (c *conn) startup() error {
 			if err != nil {
 				return err
 			}
-			return c.wErr()
+			if err := c.wErr(); err != nil {
+				return err
+			}
+			// The handshake wrote through a startup-sized writer, now
+			// empty; results get the full-size one (see startupBufSize).
+			c.w = bufio.NewWriterSize(stallWriter{c}, writeBufSize)
+			return nil
 		default:
 			return serr.New("unsupported protocol version", "version", fmt.Sprint(code))
 		}
 	}
+}
+
+// openSession builds the connection's SQL session once the client has
+// authenticated: pg_backend_pid() reports the BackendKeyData pid, and
+// SQL DEALLOCATE / DISCARD ALL reach the protocol-level statements this
+// connection holds (deep-look D-51). Deferred to here from accept
+// (NP-48): an unauthenticated connection, or one about to be refused at
+// MaxConns, never needed one.
+func (c *conn) openSession() {
+	c.sess = c.srv.db.NewSession()
+	c.sess.SetBackendPID(c.pid)
+	c.sess.OnDeallocate(c.deallocate)
 }
 
 // maybeStartTLS answers one SSLRequest: 'S' and a TLS upgrade when the
@@ -784,7 +879,7 @@ func (c *conn) maybeStartTLS() error {
 	// reader and writer must be rebuilt around it.
 	c.nc = tc
 	c.r = bufio.NewReader(tc)
-	c.w = bufio.NewWriterSize(stallWriter{c}, writeBufSize)
+	c.w = bufio.NewWriterSize(stallWriter{c}, startupBufSize)
 	c.tlsOn, c.tlsSt = true, st
 	return nil
 }
@@ -881,7 +976,11 @@ func (c *conn) simpleQuery(q string) {
 		if n := st.Notice(); n != "" {
 			c.sendNotice(n)
 		}
-		res, err := c.sess.ExecStmtCtx(ctx, st)
+		// A plain SELECT streams its rows as they are produced (NP-49):
+		// RowDescription goes out with the first row (or the end of an
+		// empty result), each DataRow as its row is made. Every other statement comes back whole and is
+		// sent below as before.
+		res, err := c.execStreamed(ctx, st, nil, nil, true, nil)
 		c.logQuery(p.text, start, err)
 		if err != nil {
 			c.sendError(err, q, p.off)
@@ -890,6 +989,10 @@ func (c *conn) simpleQuery(q string) {
 		}
 		if res.Notice != "" {
 			c.sendNotice(res.Notice)
+		}
+		if c.strm.started {
+			c.sendStreamedComplete(st.Command(), res)
+			continue
 		}
 		if len(res.Cols) > 0 {
 			c.sendRowDescription(res.Cols, res.Types, nil)
@@ -1049,16 +1152,25 @@ func (c *conn) bind(r *rbuf) {
 	// Every count is checked against the bytes left before its slice is
 	// made (rbuf.count): a format code is 2 bytes, a parameter at least
 	// its 4-byte length.
-	pformats := make([]int, r.count(2))
+	//
+	// pformats, vals and nulls live only as long as this message, so they
+	// are the connection's scratch, resliced (NP-48). vals alias the
+	// message body; every decoder below copies what it keeps. formats
+	// stays a fresh slice: the portal keeps it.
+	pformats := scratch(&c.bindFmts, r.count(2))
 	for i := range pformats {
 		pformats[i] = r.u16()
 	}
-	vals := make([][]byte, r.count(4))
-	nulls := make([]bool, len(vals))
+	vals := scratch(&c.bindVals, r.count(4))
+	nulls := scratch(&c.bindNulls, len(vals))
 	for i := range vals {
 		v, ok := r.bytesN()
 		vals[i], nulls[i] = v, !ok
 	}
+	// Drop the aliases into the body once bind returns, so the scratch
+	// never holds a previous message's bytes (the body buffer is reused
+	// anyway, but a body past readBufRetain is a buffer of its own).
+	defer clear(vals)
 	formats := make([]int, r.count(2))
 	for i := range formats {
 		formats[i] = r.u16()
@@ -1154,6 +1266,26 @@ func (c *conn) bind(r *rbuf) {
 	}
 	c.portals[pname] = &portal{name: pname, prep: p, args: args, formats: formats}
 	c.send(msgBindComplete, nil)
+}
+
+// maxBindScratch is the most parameters Bind's scratch slices keep
+// capacity for. A statement with more (a bulk multi-row INSERT can
+// carry thousands) gets fresh slices for that message, so one huge Bind
+// does not pin megabytes for the connection's life (65,535 parameters
+// would pin ~1.6 MiB across the three slices).
+const maxBindScratch = 256
+
+// scratch returns *p resliced to length n, growing it when its capacity
+// is short. Past maxBindScratch the slice is fresh and *p is left
+// alone. The contents are not cleared; callers overwrite every element.
+func scratch[T any](p *[]T, n int) []T {
+	if n > maxBindScratch {
+		return make([]T, n)
+	}
+	if cap(*p) < n {
+		*p = make([]T, n, max(n, 8))
+	}
+	return (*p)[:n]
 }
 
 // describe handles Describe for a statement ('S': parameter types
@@ -1259,7 +1391,23 @@ func (c *conn) execute(r *rbuf) {
 	ctx := c.armCancel()
 	c.statActive(pt.prep.query)
 	start := time.Now()
-	res, err := c.sess.ExecStmtCtx(ctx, pt.prep.stmt, pt.args...)
+	// Without a row limit a plain SELECT streams (NP-49), checked
+	// against the described shape before its first row (streamHeader).
+	// A row-limited Execute may suspend the portal part-way, which needs
+	// the rows held (see portal), so it materializes.
+	var res *sql.Result
+	var err error
+	streamed := false
+	if maxRows <= 0 {
+		var want []bytdb.ColType
+		if pt.prep.info != nil {
+			want = pt.prep.info.Types
+		}
+		res, err = c.execStreamed(ctx, pt.prep.stmt, pt.args, pt.formats, false, want)
+		streamed = c.strm.started
+	} else {
+		res, err = c.sess.ExecStmtCtx(ctx, pt.prep.stmt, pt.args...)
+	}
 	c.logQuery(pt.prep.query, start, err)
 	c.statIdle()
 	c.disarmCancel()
@@ -1269,6 +1417,12 @@ func (c *conn) execute(r *rbuf) {
 	}
 	if res.Notice != "" {
 		c.sendNotice(res.Notice)
+	}
+	if streamed {
+		// Delivered whole: the portal is done, and keeps nothing.
+		pt.ran, pt.rows = true, !c.strm.silent
+		c.sendStreamedComplete(pt.prep.info.Command, res)
+		return
 	}
 	// A DDL can still commit between revalidate and the statement's own
 	// snapshot. The rows then carry a shape the client was never
@@ -1457,17 +1611,56 @@ func (c *conn) closeTarget(r *rbuf) {
 // stall deadline (stallWriter) still covers each flush.
 const writeBufSize = 64 << 10
 
+// startupBufSize is the output buffer during the startup handshake,
+// whose replies (an 'S'/'N' byte, SCRAM challenges, ParameterStatus
+// messages, a FATAL) total well under a kilobyte. A connection gets its
+// writeBufSize buffer only once authenticated (NP-48), so a flood of
+// connections that never authenticate, or that MaxConns refuses, does
+// not cost 64 KiB each.
+const startupBufSize = 4 << 10
+
 // maxRetainedRowBuf caps the DataRow buffer a connection keeps between
 // results: one huge row (a multi-megabyte bytea) should not pin its
 // buffer for the life of the connection.
 const maxRetainedRowBuf = 64 << 10
 
+// maxRetainedSendBuf caps the framing buffer a connection keeps: one
+// huge notice or RowDescription should not pin its buffer for the life
+// of the connection.
+const maxRetainedSendBuf = 16 << 10
+
+// send frames and buffers one backend message whose body was built
+// elsewhere.
+//
+// Messages are framed in c.sendBuf and handed to the bufio.Writer in
+// one Write (NP-48). The type byte, a 4-byte length array and the body
+// used to go as three writes, and the length array escaped to the heap
+// on every message: bufio.Writer.Write may hand its argument straight
+// to the underlying io.Writer, an interface call escape analysis cannot
+// see through.
 func (c *conn) send(typ byte, body wbuf) {
-	c.w.WriteByte(typ)
-	var lb [4]byte
-	binary.BigEndian.PutUint32(lb[:], uint32(len(body)+4))
-	c.w.Write(lb[:])
-	c.w.Write(body)
+	b := c.msgBegin(typ)
+	b = append(b, body...)
+	c.msgEnd(b)
+}
+
+// msgBegin starts a backend message in the connection's reused buffer:
+// the type byte and a length placeholder. Append the body to the result
+// and pass it to msgEnd. Only one message is under construction at a
+// time: nothing between a msgBegin and its msgEnd may send another.
+func (c *conn) msgBegin(typ byte) wbuf {
+	return append(c.sendBuf[:0], typ, 0, 0, 0, 0)
+}
+
+// msgEnd patches the message's length (self-inclusive, so the type
+// byte is the only byte not counted), buffers it, and keeps the buffer
+// for the next message unless it grew past maxRetainedSendBuf.
+func (c *conn) msgEnd(b wbuf) {
+	binary.BigEndian.PutUint32(b[1:], uint32(len(b)-1))
+	c.w.Write(b)
+	if cap(b) <= maxRetainedSendBuf {
+		c.sendBuf = b[:0]
+	}
 }
 
 // ready sends ReadyForQuery with the session's transaction status —
@@ -1486,7 +1679,9 @@ func (c *conn) ready() {
 	if status == sql.TxIdle && len(c.portals) > 0 {
 		clear(c.portals)
 	}
-	c.send(msgReadyForQuery, wbuf{byte(status)})
+	b := c.msgBegin(msgReadyForQuery)
+	b.byte(byte(status))
+	c.msgEnd(b)
 	c.w.Flush()
 }
 
@@ -1522,7 +1717,7 @@ func (c *conn) protoError(msg string) {
 }
 
 func (c *conn) sendRowDescription(cols []string, types []bytdb.ColType, formats []int) {
-	var b wbuf
+	b := c.msgBegin(msgRowDescription)
 	b.int16(len(cols))
 	for i, name := range cols {
 		b.cstr(name)
@@ -1533,7 +1728,7 @@ func (c *conn) sendRowDescription(cols []string, types []bytdb.ColType, formats 
 		b.int32(-1) // type modifier
 		b.int16(formatFor(formats, i))
 	}
-	c.send(msgRowDescription, b)
+	c.msgEnd(b)
 }
 
 // sendDataRows sends one DataRow per result row; false on an encoding
@@ -1543,70 +1738,193 @@ func (c *conn) sendRowDescription(cols []string, types []bytdb.ColType, formats 
 // integer and byte kinds, so encoding must be driven by declaration,
 // not representation.
 func (c *conn) sendDataRows(rows [][]any, formats []int, types []bytdb.ColType, cols []string) bool {
-	// One buffer, reused for every row of the connection's life: the
-	// message header and each value's length are reserved, the values
-	// appended in place, and the lengths patched in afterwards. Each row
-	// used to allocate a message body plus a slice per value (deep-look
-	// D-41: 172 -> 18 ns per row in binary).
-	buf := c.rowBuf[:0]
-	defer func() {
-		if cap(buf) <= maxRetainedRowBuf {
-			c.rowBuf = buf[:0]
-		}
-	}()
 	// The session's IntervalStyle (N-069) shapes text-format interval
 	// cells; binary ones are interval_send's bytes whatever the style.
 	// Read once per result, not per cell.
 	ivStyle := c.sess.IntervalStyle()
 	for _, row := range rows {
-		buf = append(buf[:0], msgDataRow, 0, 0, 0, 0) // length patched below
-		buf = binary.BigEndian.AppendUint16(buf, uint16(len(row)))
-		for i, v := range row {
-			if v == nil {
-				buf = binary.BigEndian.AppendUint32(buf, math.MaxUint32) // -1: NULL
-				continue
-			}
-			var t bytdb.ColType
-			if i < len(types) {
-				t = types[i]
-			}
-			at := len(buf)
-			buf = append(buf, 0, 0, 0, 0)
-			var err error
-			format := formatFor(formats, i)
-			if iv, ok := v.(bytdb.Interval); ok && t == bytdb.TInterval &&
-				format == fmtText && ivStyle != interval.StylePostgres {
-				buf = iv.AppendStyle(buf, ivStyle)
-				binary.BigEndian.PutUint32(buf[at:], uint32(len(buf)-at-4))
-				continue
-			}
-			if buf, err = appendValue(buf, v, format, t); err != nil {
-				col := fmt.Sprint(i + 1)
-				if i < len(cols) {
-					col = cols[i]
-				}
-				c.sendError(serr.Wrap(err, "column", col), "", 0)
-				return false
-			}
-			binary.BigEndian.PutUint32(buf[at:], uint32(len(buf)-at-4))
+		err := c.sendDataRow(row, formats, types, cols, ivStyle)
+		if err == nil {
+			continue
 		}
-		binary.BigEndian.PutUint32(buf[1:], uint32(len(buf)-1))
-		if _, err := c.w.Write(buf); err != nil {
-			// The socket is gone: a write deadline expired or the peer
-			// reset. bufio's error is sticky, so every remaining row
-			// would be encoded only to be discarded, millions of them for
-			// a large scan (NP-30). Stop now. The open block, implicit or
-			// explicit, fails as well, so the session's end rolls it
-			// back rather than committing work whose result the client
-			// never saw (Postgres aborts it once it notices the client
-			// is gone). run's wErr check then ends the connection.
-			if c.sess != nil {
-				c.sess.Fail()
-			}
+		if !errors.Is(err, errClientGone) {
+			c.sendError(err, "", 0)
 			return false
 		}
+		// The socket is gone: a write deadline expired or the peer
+		// reset. bufio's error is sticky, so every remaining row would
+		// be encoded only to be discarded, millions of them for a large
+		// scan (NP-30). Stop now. The open block, implicit or explicit,
+		// fails as well, so the session's end rolls it back rather than
+		// committing work whose result the client never saw (Postgres
+		// aborts it once it notices the client is gone). run's wErr
+		// check then ends the connection.
+		if c.sess != nil {
+			c.sess.Fail()
+		}
+		return false
 	}
 	return true
+}
+
+// errClientGone is sendDataRow's report that the socket write failed:
+// the client is gone, and nothing more can reach it.
+var errClientGone = errors.New("client connection lost while sending rows")
+
+// sendDataRow encodes one DataRow and buffers it. An encoding failure
+// comes back wrapped with its column's name; a failed socket write as
+// errClientGone.
+//
+// One buffer, reused for every row of the connection's life: the
+// message header and each value's length are reserved, the values
+// appended in place, and the lengths patched in afterwards. Each row
+// used to allocate a message body plus a slice per value (deep-look
+// D-41: 172 -> 18 ns per row in binary).
+func (c *conn) sendDataRow(row []any, formats []int, types []bytdb.ColType, cols []string, ivStyle interval.Style) error {
+	buf := append(c.rowBuf[:0], msgDataRow, 0, 0, 0, 0) // length patched below
+	defer func() {
+		if cap(buf) <= maxRetainedRowBuf {
+			c.rowBuf = buf[:0]
+		}
+	}()
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(row)))
+	for i, v := range row {
+		if v == nil {
+			buf = binary.BigEndian.AppendUint32(buf, math.MaxUint32) // -1: NULL
+			continue
+		}
+		var t bytdb.ColType
+		if i < len(types) {
+			t = types[i]
+		}
+		at := len(buf)
+		buf = append(buf, 0, 0, 0, 0)
+		var err error
+		format := formatFor(formats, i)
+		if iv, ok := v.(bytdb.Interval); ok && t == bytdb.TInterval &&
+			format == fmtText && ivStyle != interval.StylePostgres {
+			buf = iv.AppendStyle(buf, ivStyle)
+			binary.BigEndian.PutUint32(buf[at:], uint32(len(buf)-at-4))
+			continue
+		}
+		if buf, err = appendValue(buf, v, format, t); err != nil {
+			col := fmt.Sprint(i + 1)
+			if i < len(cols) {
+				col = cols[i]
+			}
+			return serr.Wrap(err, "column", col)
+		}
+		binary.BigEndian.PutUint32(buf[at:], uint32(len(buf)-at-4))
+	}
+	binary.BigEndian.PutUint32(buf[1:], uint32(len(buf)-1))
+	if _, err := c.w.Write(buf); err != nil {
+		return errClientGone
+	}
+	return nil
+}
+
+// wireStream is the state of one streamed result (NP-49): the
+// connection's sql.RowSink calls back into it as the SELECT produces
+// rows, and each row is encoded straight into the 64 KiB output buffer,
+// which flushes to the socket as it fills. So the scan and the network
+// overlap, and the server holds one row of the result, not all of it.
+//
+//	ExecStmtStream ─► Header ─► RowDescription (simple protocol)
+//	                         └► result-shape check (extended: the client
+//	                            decodes by what Describe told it)
+//	               ─► Row ───► DataRow ─► c.w ─► socket as the buffer fills
+//
+// The sink and its two callbacks are built once per connection (method
+// values bound when the session opens), and the per-statement state is
+// reset in place, so streaming costs a statement no allocation.
+type wireStream struct {
+	formats  []int           // result format codes (Bind's), nil for text
+	describe bool            // send RowDescription (simple protocol); see pendingDesc
+	want     []bytdb.ColType // extended: the types Describe announced; nil: no check
+	cols     []string
+	types    []bytdb.ColType
+	ivStyle  interval.Style
+	// started: Header ran, so the result went out as a stream. silent:
+	// the result has no columns, so rows are counted, not sent (see
+	// streamHeader). n counts rows delivered (or counted).
+	started, silent bool
+	n               int
+	// pendingDesc: the RowDescription is owed, and goes out with the
+	// first row or with CommandComplete, whichever comes first (see
+	// streamHeader).
+	pendingDesc bool
+}
+
+// streamHeader is the sink's Header.
+func (c *conn) streamHeader(cols []string, types []bytdb.ColType) error {
+	st := &c.strm
+	st.started, st.cols, st.types = true, cols, types
+	// A result without columns (SELECT FROM t) goes out as a bare
+	// CommandComplete with its row count, as the materialized path
+	// always sent it: no RowDescription, no DataRows.
+	st.silent = len(cols) == 0
+	if st.silent {
+		return nil
+	}
+	// A DDL can still commit between revalidate and the statement's own
+	// snapshot. The rows would then carry a shape the client was never
+	// described: refused before the first row (see execute).
+	if st.want != nil && !sameResultOIDs(st.want, types) {
+		return serr.New(errResultTypeChanged)
+	}
+	// The RowDescription waits for the first row (or the end of an empty
+	// result) instead of going out now. A statement that fails before
+	// producing a row (select 1 / 0, a cast that fails on the first row)
+	// then answers with the ErrorResponse alone, as the materialized path
+	// always did and as Postgres does for errors it raises while
+	// planning. Once a row exists, the description precedes it.
+	st.pendingDesc = st.describe
+	return nil
+}
+
+// streamRow is the sink's Row.
+func (c *conn) streamRow(row []any) error {
+	st := &c.strm
+	st.n++
+	if st.silent {
+		return nil
+	}
+	if st.pendingDesc {
+		st.pendingDesc = false
+		c.sendRowDescription(st.cols, st.types, st.formats)
+	}
+	err := c.sendDataRow(row, st.formats, st.types, st.cols, st.ivStyle)
+	if errors.Is(err, errClientGone) && c.sess != nil {
+		// As in sendDataRows: the statement fails with this error, and
+		// the block it ran in must not commit.
+		c.sess.Fail()
+	}
+	return err
+}
+
+// execStreamed runs a statement with the connection's row sink: a plain
+// SELECT streams through streamHeader/streamRow, anything else returns
+// its materialized Result (c.strm.started tells which). describe sends
+// RowDescription (with the first row, or at the end); want, when non-nil, is the
+// result shape the client was told to decode.
+func (c *conn) execStreamed(ctx context.Context, st *sql.Stmt, args []any, formats []int,
+	describe bool, want []bytdb.ColType) (*sql.Result, error) {
+	if c.sink == nil {
+		c.sink = &sql.RowSink{Header: c.streamHeader, Row: c.streamRow}
+	}
+	c.strm = wireStream{formats: formats, describe: describe, want: want,
+		ivStyle: c.sess.IntervalStyle()}
+	return c.sess.ExecStmtStream(ctx, st, c.sink, args...)
+}
+
+// sendStreamedComplete ends a streamed result: the statement's tag with
+// the count of rows streamed.
+func (c *conn) sendStreamedComplete(cmd string, res *sql.Result) {
+	if c.strm.pendingDesc { // an empty result: still described
+		c.strm.pendingDesc = false
+		c.sendRowDescription(c.strm.cols, c.strm.types, c.strm.formats)
+	}
+	c.sendCommandCompleteN(cmd, res, c.strm.n)
 }
 
 // sendCommandComplete renders the command tag: rows returned for
@@ -1614,21 +1932,33 @@ func (c *conn) sendDataRows(rows [][]any, formats []int, types []bytdb.ColType, 
 // for DDL and transaction control. A result may override its
 // statement's tag (COMMIT of a failed transaction reports ROLLBACK).
 func (c *conn) sendCommandComplete(cmd string, res *sql.Result) {
+	c.sendCommandCompleteN(cmd, res, len(res.Rows))
+}
+
+// sendCommandCompleteN is sendCommandComplete with the SELECT row count
+// given: a streamed result's rows were sent, not kept (NP-49).
+func (c *conn) sendCommandCompleteN(cmd string, res *sql.Result, selected int) {
 	if res.Tag != "" {
 		cmd = res.Tag
 	}
-	var b wbuf
+	// The tag is appended in place: fmt.Sprintf cost an allocation or
+	// two per statement (NP-48).
+	b := c.msgBegin(msgCommandComplete)
 	switch cmd {
 	case "SELECT":
-		b.cstr(fmt.Sprintf("SELECT %d", len(res.Rows)))
+		b = append(b, "SELECT "...)
+		b = strconv.AppendInt(b, int64(selected), 10)
 	case "INSERT":
-		b.cstr(fmt.Sprintf("INSERT 0 %d", res.RowsAffected))
+		b = append(b, "INSERT 0 "...)
+		b = strconv.AppendInt(b, int64(res.RowsAffected), 10)
 	case "UPDATE", "DELETE":
-		b.cstr(fmt.Sprintf("%s %d", cmd, res.RowsAffected))
+		b = append(append(b, cmd...), ' ')
+		b = strconv.AppendInt(b, int64(res.RowsAffected), 10)
 	default:
-		b.cstr(cmd)
+		b = append(b, cmd...)
 	}
-	c.send(msgCommandComplete, b)
+	b.byte(0)
+	c.msgEnd(b)
 }
 
 // wErr reports the buffered writer's sticky error, so I/O failures

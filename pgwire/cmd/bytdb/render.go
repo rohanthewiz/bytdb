@@ -25,6 +25,7 @@ package main
 // collapses into a single "…" column.
 
 import (
+	"bufio"
 	"encoding/csv"
 	"fmt"
 	"html"
@@ -498,6 +499,14 @@ func pad(s string, width int, align byte) string {
 	return s + strings.Repeat(" ", gap)
 }
 
+// exportBufSize is the output buffer of the export modes (markdown,
+// list, line, json, html, insert). Each used to build its whole output
+// in one string and write it at the end, a second copy of the result in
+// memory, as large as the result, before the first byte reached a file
+// or pipe (NP-50). Now rows go out in 64 KiB writes as they render; a
+// write error surfaces at the flush that hits it.
+const exportBufSize = 64 << 10
+
 // renderMarkdown writes a GitHub-flavored Markdown table. Numeric
 // columns get a right-aligned separator (---:), and '|' in values is
 // escaped so it cannot split a cell.
@@ -516,7 +525,7 @@ func renderMarkdown(w io.Writer, rs *resultSet, o renderOpts) error {
 			widths[c] = max(widths[c], runewidth.StringWidth(cells[r][c]))
 		}
 	}
-	var b strings.Builder
+	b := bufio.NewWriterSize(w, exportBufSize) // see exportBufSize
 	writeRow := func(text func(c int) string, align func(c int) byte) {
 		b.WriteString("|")
 		for c := 0; c < n; c++ {
@@ -545,8 +554,7 @@ func renderMarkdown(w io.Writer, rs *resultSet, o renderOpts) error {
 	for r := range cells {
 		writeRow(func(c int) string { return cells[r][c] }, byType)
 	}
-	_, err := io.WriteString(w, b.String())
-	return err
+	return b.Flush()
 }
 
 // renderCSV writes RFC 4180 CSV (or TSV with sep '\t'); quoting is
@@ -590,7 +598,7 @@ func renderCSV(w io.Writer, rs *resultSet, o renderOpts, sep rune) error {
 // row separator, with no quoting at all — the sqlite list mode, handy
 // for shell pipelines (cut -d'|').
 func renderList(w io.Writer, rs *resultSet, o renderOpts) error {
-	var b strings.Builder
+	b := bufio.NewWriterSize(w, exportBufSize) // see exportBufSize
 	if o.headers {
 		b.WriteString(strings.Join(rs.cols, o.colSep))
 		b.WriteString(o.rowSep)
@@ -610,8 +618,7 @@ func renderList(w io.Writer, rs *resultSet, o renderOpts) error {
 		}
 		b.WriteString(o.rowSep)
 	}
-	_, err := io.WriteString(w, b.String())
-	return err
+	return b.Flush()
 }
 
 // renderLine writes each row as "column = value" lines, names right
@@ -622,7 +629,7 @@ func renderLine(w io.Writer, rs *resultSet, o renderOpts) error {
 	for _, c := range rs.cols {
 		nameW = max(nameW, runewidth.StringWidth(c))
 	}
-	var b strings.Builder
+	b := bufio.NewWriterSize(w, exportBufSize) // see exportBufSize
 	for r, row := range rs.rows {
 		if r > 0 {
 			b.WriteByte('\n')
@@ -640,8 +647,7 @@ func renderLine(w io.Writer, rs *resultSet, o renderOpts) error {
 			b.WriteByte('\n')
 		}
 	}
-	_, err := io.WriteString(w, b.String())
-	return err
+	return b.Flush()
 }
 
 // renderJSON writes the rows as JSON objects keyed by column name, in
@@ -649,7 +655,7 @@ func renderLine(w io.Writer, rs *resultSet, o renderOpts) error {
 // otherwise the objects form one array, one object per line, which
 // stays both valid JSON and greppable.
 func renderJSON(w io.Writer, rs *resultSet, lines bool) error {
-	var b strings.Builder
+	b := bufio.NewWriterSize(w, exportBufSize) // see exportBufSize
 	keys := make([]string, len(rs.cols))
 	for c, name := range rs.cols {
 		keys[c] = jsonValue(name, bytdb.TString)
@@ -686,13 +692,12 @@ func renderJSON(w io.Writer, rs *resultSet, lines bool) error {
 	if !lines || len(rs.rows) > 0 {
 		b.WriteByte('\n')
 	}
-	_, err := io.WriteString(w, b.String())
-	return err
+	return b.Flush()
 }
 
 // renderHTML writes an HTML table with every value escaped.
 func renderHTML(w io.Writer, rs *resultSet, o renderOpts) error {
-	var b strings.Builder
+	b := bufio.NewWriterSize(w, exportBufSize) // see exportBufSize
 	b.WriteString("<table>\n")
 	if o.headers {
 		b.WriteString("<tr>")
@@ -715,8 +720,7 @@ func renderHTML(w io.Writer, rs *resultSet, o renderOpts) error {
 		b.WriteString("</tr>\n")
 	}
 	b.WriteString("</table>\n")
-	_, err := io.WriteString(w, b.String())
-	return err
+	return b.Flush()
 }
 
 // renderInsert writes one INSERT statement per row, with an explicit
@@ -732,7 +736,7 @@ func renderInsert(w io.Writer, rs *resultSet, o renderOpts) error {
 		cols[c] = quoteIdent(name)
 	}
 	prefix := "INSERT INTO " + quoteIdent(table) + " (" + strings.Join(cols, ", ") + ") VALUES ("
-	var b strings.Builder
+	b := bufio.NewWriterSize(w, exportBufSize) // see exportBufSize
 	for _, row := range rs.rows {
 		b.WriteString(prefix)
 		for c := range rs.cols {
@@ -747,6 +751,5 @@ func renderInsert(w io.Writer, rs *resultSet, o renderOpts) error {
 		}
 		b.WriteString(");\n")
 	}
-	_, err := io.WriteString(w, b.String())
-	return err
+	return b.Flush()
 }

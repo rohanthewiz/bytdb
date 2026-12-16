@@ -178,10 +178,16 @@ func sequenceDDL(sq *bytdb.SeqDesc) []string {
 // a mention is detected lexically: the other view's name as a whole
 // word. A false positive (the name inside a string literal) only
 // reorders, never breaks, so the heuristic is safe.
+//
+// Each view's matcher is compiled once (NP-50). The pairwise test used
+// to compile it afresh for every (view, other view) pair: V² regexp
+// compilations for a .schema or .dump of V views.
 func orderViews(views []bytdb.ViewDesc) []bytdb.ViewDesc {
 	byName := map[string]bytdb.ViewDesc{}
+	matcher := map[string]*regexp.Regexp{}
 	for _, v := range views {
 		byName[v.Name] = v
+		matcher[v.Name] = mentionRE(v.Name)
 	}
 	var out []bytdb.ViewDesc
 	state := map[string]int{} // 0 unvisited, 1 visiting, 2 done
@@ -192,7 +198,7 @@ func orderViews(views []bytdb.ViewDesc) []bytdb.ViewDesc {
 		}
 		state[v.Name] = 1
 		for _, other := range views {
-			if other.Name != v.Name && mentions(v.Query, other.Name) {
+			if re := matcher[other.Name]; other.Name != v.Name && re != nil && re.MatchString(v.Query) {
 				visit(byName[other.Name])
 			}
 		}
@@ -208,11 +214,18 @@ func orderViews(views []bytdb.ViewDesc) []bytdb.ViewDesc {
 // mentions reports whether name appears in query as a whole word,
 // case-insensitively, bare or double-quoted.
 func mentions(query, name string) bool {
+	re := mentionRE(name)
+	return re != nil && re.MatchString(query)
+}
+
+// mentionRE is mentions' matcher for name; nil if it cannot compile
+// (it always can: the name is quoted).
+func mentionRE(name string) *regexp.Regexp {
 	re, err := regexp.Compile(`(?i)(^|[^A-Za-z0-9_$"])"?` + regexp.QuoteMeta(name) + `"?($|[^A-Za-z0-9_$"])`)
 	if err != nil {
-		return false
+		return nil
 	}
-	return re.MatchString(query)
+	return re
 }
 
 // likePattern compiles a SQL LIKE pattern (% and _ wildcards) into a

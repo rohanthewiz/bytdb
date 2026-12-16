@@ -371,6 +371,12 @@ func (s *Session) run(st Statement, args []any) (*Result, error) {
 // runCtx dispatches one statement against the session's state, under
 // ctx narrowed by the session's statement_timeout.
 func (s *Session) runCtx(ctx context.Context, st Statement, args []any) (*Result, error) {
+	return s.runCtxSink(ctx, st, args, nil)
+}
+
+// runCtxSink is runCtx with an optional row sink, which only a
+// streamable SELECT uses (stream.go); every other statement ignores it.
+func (s *Session) runCtxSink(ctx context.Context, st Statement, args []any, sink *RowSink) (*Result, error) {
 	if s.timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, s.timeout)
@@ -424,7 +430,7 @@ func (s *Session) runCtx(ctx context.Context, st Statement, args []any) (*Result
 		return execShow(sv, s.vars, s.timeout, s.liveParams())
 	}
 	if s.tx == nil {
-		return s.db.runCtx(ctx, st, args)
+		return s.db.runCtxSink(ctx, st, args, sink)
 	}
 	// Inside a block. DDL would deadlock behind the block's own
 	// writer lock (each engine schema change is its own transaction),
@@ -449,7 +455,7 @@ func (s *Session) runCtx(ctx context.Context, st Statement, args []any) (*Result
 	// The block is about to touch data (even a failed statement may
 	// have read), which closes the SET TRANSACTION window for good.
 	s.txStmts = true
-	res, err := s.sdb.runCtx(ctx, st, args)
+	res, err := s.sdb.runCtxSink(ctx, st, args, sink)
 	if err != nil {
 		s.aborted = true
 	}

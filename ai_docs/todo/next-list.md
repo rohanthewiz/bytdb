@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-149
+**Next ID:** N-151
 
 ## Open
 
@@ -58,238 +58,6 @@ and N-049 are closed.
   exist (an empty catalog would do, `paracl` as text[] like the other
   ACLs). Get each query with `psql -E` against a scratch bytdbd and add it
   to `sql/testdata/psql17_catalog_lists.sql`.
-
-- **N-112** · raised `2026-1213-0922-neon-phase2-dos-hardening` · value high
-  **Finish the `neon-relia-perf` plan: Phases 3–8 (NP-20 … NP-50 and the
-  verification gates).** Plan: `ai_docs/plans/neon-relia-perf.md`. Phase 1
-  (NP-01..09) landed in `de93906`; Phase 2 (NP-10..19) in this session.
-  Next is Phase 3, silent wrong results and transaction/isolation
-  correctness (NP-20..29), then wire/driver/replication hardening (4),
-  performance (5–7) and the benchstat/difftest/fuzz gates (8). Decisions
-  Q1–Q5 are taken at the plan's recommendations. Deviations already made
-  in Phase 2, worth keeping in mind: CREATE INDEX deliberately has no
-  backfill row cap (memory-ceiling polls instead, so load-then-index keeps
-  working); DELETE's collected keys now count against MaxResultRows.
-  *Phase 3 (NP-20..29) done 2026-12-13 (`2026-1213-1429-neon-phase3-correctness`)*, with two plan items declined after checking them
-  against Postgres: NP-29 (2), the ISO 8601 basic-format fraction, ports
-  Postgres's own `AdjustFractMicroseconds(fval, 1, ...)` (see N-114),
-  and NP-29 (7), because Postgres evaluates an uncorrelated subquery
-  once per statement (InitPlan), volatile functions included, so the
-  subquery memo is right to cache `random()` and the like. NP-22's root
-  cause had already been closed by NP-17's `widenBranch`.
-  *Phase 4 (NP-30..36) done 2026-12-13 (`2026-1213-2241-neon-phase4-hardening`)*,
-  with Q1 (portal suspension, implemented) and Q2/Q3 (stdlib reset,
-  ±infinity as text) at the plan's recommendations. Two NP-36 items were
-  declined after checking them against Postgres 17: `sign('NaN'::float8)`
-  is 0 there too, and an octal escape above 0377 keeps its low byte
-  (`E'\500'` is `@`), so only the NUL it can produce is refused (22021).
-  Next is Phase 5 (NP-37..41), core engine and tuple hot-path
-  performance.
-  *Phase 5 started 2026-12-13 (`2026-1213-2325-neon-phase5-np37-np38`)*:
-  NP-37 (`ed4bd2a`, index entries resolve from their raw pk bytes,
-  -14..-24% on the new BenchmarkDLIndexScan) and NP-38 (`738abe4`, hot-path
-  boxing, SIMD escaping, key masking) are on main. NP-38 was measured and
-  fuzzed 2026-12-14 (N-116, closed; numbers in the plan's Phase 8
-  "Measured" section): CountSum100k -16.5% and 300k -> 200k allocs,
-  HashJoin -14%/-22% allocs, IndexNLJoin -10%/-18% allocs, the sql suite
-  -9.7% geomean. The plan's NP-37 evidence (BenchmarkDLIndexNLJoin)
-  was wrong: that join probes a primary key and never touches an index
-  entry. The next release notes must list the new public API:
-  `ScanOptions.MaskKey` (opt-in; `Cols` still always decodes the key
-  without it), `tuple.SkipOne`, `tuple.DecodeInt`. Next is NP-39 (borrowed
-  scan rows), then NP-40 and NP-41.
-  *NP-39 done 2026-12-14 (`2026-1214-0959-neon-np39-lent-rows`)*: scans
-  lend their rows (`ScanOptions.ReuseVals`, plus `ScanOptions.Scratch` to
-  carry the reused slice across scans). The SQL layer lends to aggregates,
-  subqueries, windows, top-N, the hash build and the FK probe. It hands
-  rows over as before where a consumer keeps every row, and for point
-  gets. Measured against `aa91c35`: CountSum100k 200.1k -> 100.1k allocs
-  (-66.6% with NP-38, as the plan predicted), -20% time and -91% bytes.
-  TopN, InSubquery, HashJoin, IndexNLJoin, GroupBy and StringAgg each
-  lose 100k allocs; the sql suite is -5.8% time, -12.4% allocs and -37%
-  bytes, and nothing regressed. Numbers are in the plan's Phase 8
-  "Measured". The next release notes must also list `ReuseVals` and
-  `Scratch`. Next is NP-40, then NP-41.
-  *NP-40 done 2026-12-14 (`2026-1214-1043-neon-np40-desc-cache`)*: the
-  descriptor cache reads without a lock (`atomic.Pointer` to a
-  copy-on-write map of per-name slots, each slot swapping its entry in
-  place). A cached table resolves with no allocation, because the slot
-  keeps its key and the hit compares the stored slice by pointer.
-  `descKey` itself costs 1 allocation. Catalog walks use the bytes
-  `Ascend` yields, and the SQL layer's FK enforcement reads shared
-  descriptors (`Txn.ReferencingFKsShared`). Measured against `28251e3`:
-  EngineGet 11 -> 6 allocs and -15% (-18% parallel); every point select,
-  insert and wire point read lost 5 allocs. The new
-  BenchmarkDLUpdateFKParent200 (UPDATE of a referenced parent in a
-  203-table schema) went 1,719 -> 79 allocs, -71% time. CountSum100k and
-  GroupBy100k read +0.9% / +0.7% over 16 samples with nothing changed
-  per row (likely layout). The next release notes must also list
-  `Txn.ReferencingFKsShared` and `tuple.AppendString`. Raised N-119
-  (TableShared's RWMutex) and N-120 (0A000 under concurrent ALTER,
-  predates NP-40). Next is NP-41.
-  *NP-41 done 2026-12-14 (`2026-1214-1415-neon-np41-algo-ddl-wins`); Phase 5
-  is complete.* FormatJSONB is linear: in-place reorders get a move
-  budget, and past it out-of-order objects are recorded and rearranged in
-  one pass (the 117 KB, 9,000-level document 28.5 -> 2.3 ms). DDL over
-  10k rows: SET NOT NULL -74% (70k -> 169 allocs), ADD FOREIGN KEY -55%,
-  CREATE INDEX -20%, ADD COLUMN identity/DEFAULT -19%/-15% (one
-  allocation per row). Engine.NextVal under concurrent writes skips the
-  empty WriteTxn (-62%); ParseTimestamp picks its layout by shape
-  (-78..-95%, 0 allocs); memGuard samples single-flight into a reused
-  buffer; updateRow skips the row copy without indexes; ordByName
-  survives the 4096 column-ID cap. Two plan fixes were replaced after
-  checking them: "sort member spans first" is still O(N*D), and a stack
-  `[2]metrics.Sample` escapes anyway. Existing suites flat; numbers in the
-  plan's Phase 8 "Measured". The next release notes must list
-  `tuple.IsNull` and two behaviour notes: SET NOT NULL now judges a
-  malformed row as decodeRow reads it (non-int tag = corruption; of two
-  pairs for one column the last decides), and under concurrent writes a
-  NextVal from a reserved range can succeed after Close (as NextSeq
-  already did). Raised N-121, N-122. Next is Phase 6 (NP-42..47).
-  *NP-42 done 2026-12-14 (`2026-1214-1504-neon-np42-hash-keys`)*: hash
-  keys are built without allocating (`appendHashKey`, `appendJoinKey`
-  through the new `tuple.AppendFloat`) for hash joins, GROUP BY,
-  count(DISTINCT), DISTINCT, set operations and the IN probes; the build
-  table files rows by bucket index; GROUP BY without a GROUP BY clause
-  skips the map; one-key GROUP BYs key by the int64 or string itself and
-  one-column int joins by the int64, both falling back to the generic
-  keys on any other value; string_agg without ORDER BY streams into a
-  builder and one ORDER BY key is kept inline. Measured against
-  `6920170`: HashJoin -30% time / -66% allocs, CatalogAttributes200
-  -55% / 5,026 -> 223, GroupBy100k -24% / -55%, InSubquery -21% / -50%,
-  StringAgg100k -18% / -43%, a running window string_agg over 2k rows
-  -93%; the sql suite -24.9% time, -39.7% allocs. DLCatalogColumns200
-  reads +0.8..1.2% with nothing per row changed (layout). PG17 difftest
-  (new `9o_hash_keys.sql`) and a 41-check wire check equal. The next
-  release notes must list `tuple.AppendFloat`. Raised N-123. Next is
-  NP-43.
-  *NP-43 done 2026-12-14 (`2026-1214-2127-neon-np43-window-frames`)*:
-  window execution evaluates each per-row expression in one reused
-  environment. Partitions come from a counting sort with in-place key
-  lookups. The window ORDER BY is evaluated once and its values shared by
-  the sort, rank, the peer groups and the RANGE framer; the sort is
-  pdqsort with a row-index tiebreak, which is the old stable order.
-  Aggregate frames (new `sql/window_agg.go`) retract instead of
-  recomputing: count, int/numeric sum and avg, money, bool_and/or/every
-  and bit_xor slide in O(rows), EXCLUDE included (retract the hole, read,
-  add back). min/max use a monotonic deque. Everything else (floats,
-  string_agg, array_agg, DISTINCT) recomputes as before, with memoized
-  inputs. Any retraction that would not leave exactly the fresh state
-  (int64 overflow, a numeric NaN/infinity or the last value at the
-  total's scale, floats) rebuilds the frame. A volatile argument is
-  neither memoized nor moved. Measured against `6876098`: sliding int
-  sum and max -97% time and allocs, EXCLUDE CURRENT ROW over 2k rows
-  166.6 -> 0.81 ms, float sliding sum -82%, rank over 10k partitions
-  -60%, row_number over 100k -42%; the sql suite -49.3% time, -56.2%
-  allocs, non-window benchmarks flat. A 1,500-query random oracle
-  against the old computation, PG17 difftest (new
-  `9p_window_frames.sql`) and a 19-check wire check are all equal. No
-  new API. Raised N-124 (timestamp aggregates described as timestamptz)
-  and N-125 (Postgres never moves a calendar-month RANGE frame head back;
-  decision needed). Next is NP-44.
-  *NP-44 done 2026-12-14 (`2026-1214-2319-neon-np44-planner-joins`)*: typed literals of
-  every pushable type fold to key bounds (`id = 5::int4`, `$1::uuid`,
-  `name = 'a'::text`); bytea keys push; the tightest of several bounds on
-  a column pushes; IS NULL is an equality beside a value equality or a
-  range on the same index (alone it stays a filter: an index scan over a
-  99%-NULL group was 4.6x slower than the full scan). Numeric joins hash
-  with int and float; an index blocks the hash join only if the outer
-  values can probe it; an incompatible equality is checked per bucket
-  row instead of forcing the nested loop. A two-table inner hash join
-  builds the smaller table, from capped key counts (new
-  `Txn.CountUpTo`, no read recorded). A correlated subquery keeps an
-  uncorrelated hash step's table across outer rows, except where the
-  statement writes between runs (ON CONFLICT DO UPDATE, RETURNING).
-  Measured against `24dd014`: cast point select 11.9 ms -> 1.9 us, small-
-  first join -18% time / -45% bytes, correlated subquery over a 10k
-  build -99.4%, IS NULL + range -98.7%, stacked bounds -98.5%, bytea key
-  -99.8%, numeric and skipped-key joins -99.7%; existing benchmarks flat
-  (+16 B a statement: subMemo crossed a size class). PG17 difftest (new
-  `9q_planner_pushdown.sql`) and a 51-check wire check equal. The next
-  release notes must list `Txn.CountUpTo`. Raised N-126, N-127, N-128.
-  Next is NP-45.
-  *NP-45 done 2026-12-15 (`2026-1215-1253-neon-np45-expr-funcs`)*: per-row expression and
-  function costs. A statement's scope remembers which row position
-  each column node resolved to (the plan's `*exOrd` rewrite would have
-  written the tree the parse cache shares). Zones, LIKE matchers,
-  regexes (with each regexp function pattern's forms per flag set),
-  citext needles, `to_char` templates and decoded jsonb constants sit
-  in two-generation bounded caches, keyed by text: a struct key cost
-  42.6 ns a hit in `sync.Map` against 6.1 ns. LIKE matches the pieces
-  between `%` wildcards without a regex. The regexp functions stop at
-  the occurrence asked for and compile their offset form on first use.
-  jsonb accessors, `jsonb_typeof`, `jsonb_array_length`, `@>`, `?`,
-  `?|` and `?&` walk the stored canonical text instead of decoding it.
-  `to_char`, `translate` and the lexer's quoted literals lost their
-  per-call allocations. Measured against `08ce005` on an M5: AT TIME
-  ZONE -98.8% (named zone) and -99.2% (offset), jsonb accessors -80% to
-  -86%, `jsonb_typeof` on 10 KB documents -98.5%, `@>` -82%, `?` -88%,
-  LIKE -37% to -73% (`_` patterns -23%, `~` -25%), `to_char` -74%,
-  citext replace -49%, the lexer -43%, column arithmetic -13%; the sql
-  suite -32.3% time. No existing benchmark slower. A statement that
-  reads a column through an expression makes one more allocation
-  (160 B). Oracles against every old path, two fuzz targets and 36
-  mutants pass. **The PG17 difftest (new `9r_expr_funcs.sql`) and wire
-  check did not run: no Postgres on this machine (N-130).** No new API.
-  Declined: stack `[4]any` arguments (they escape through the function
-  value). A bytdbd wire check of base against head (139 checks, both
-  protocols) is equal. Raised N-129, N-130, N-131. Next is NP-46.
-  *NP-45's PG17 gates ran 2026-12-15 (N-130, closed;
-  `2026-1215-1407-n130-np45-pg17-checks`)*: the whole corpus passes
-  against PG17 (one older difference pinned `@todo N-132`), and a
-  three-way wire check of head, base `08ce005` and PG17 found head equal
-  to base on all 539 runs, so NP-45 changed no answer. Every difference
-  from PG17 predates NP-45 and is now N-132..N-139 or a note on N-124.
-  *NP-46 done 2026-12-15 (`2026-1215-1705-neon-np46-caches-catalog`)*: caches,
-  catalog builds and multicore scaling. A transaction block's DB is now
-  a full copy of the session's, so it keeps the catalog memo and the
-  parse cache (both were dropped); memo rows are always built from the
-  latest catalog. `pg_indexes` formats each index from its descriptor
-  (O(T*I), was O(T^2*I)); `pg_settings` computes its live values once;
-  twelve constant catalogs (`pg_proc`, `pg_type`, `pg_description`, ...)
-  are built once per process. Typed CHECKs and literal defaults are kept
-  per descriptor (`desccache.go`; `now()` and mutable values per
-  statement). View bodies parse through the parse cache, which is now
-  lock-free (NP-45's two-generation `boundedCache`, not the plan's
-  RWMutex). Measured against `e21f4cb` (M3, per-run alternation x6):
-  catalog queries in a block -85% / -76%, `pg_indexes` build -96%,
-  `pg_proc` -84%, `pg_type` -45%, view point select -34%, insert with
-  checks and defaults -15% (115 -> 58 allocs), update -9%, contended
-  parse-cache hit 83 -> 2.5 ns; the 85 existing sql benchmarks and
-  pgwire flat. **One regression: the unprepared point select from 8
-  goroutines is +4..15% on the M3 (N-144, kept by decision).** PG17 difftest (new
-  `9s_catalog_caches.sql`) passes; a three-way wire check (head, base,
-  PG17; 333 steps, 567 runs) has head equal to base everywhere, and a
-  16-connection stress found no mismatch. 27 mutants, 23 caught, 4
-  equivalent. No new API. Raised N-141..N-144; N-140 found on the way.
-  *NP-47 done 2026-12-15 (`2026-1215-1908-neon-np47-streaming-fk`)*:
-  executor streaming, foreign-key fast paths and the point select's
-  allocations. Foreign-key probes are planned once per statement and
-  rebound per row (`sql/fklookup.go`); an exact primary-key parent is
-  checked with `Txn.Exists`; DELETE skips the parent re-check. SELECT
-  DISTINCT (plain shape) dedups as rows arrive and stops at OFFSET+LIMIT
-  without ORDER BY. UNION ALL arms run only for the rows a LIMIT still
-  needs. LIMIT 0 skips the join. A grouped ORDER BY ... LIMIT uses a
-  bounded heap. Top-N charges its budget only when it grows. UPDATE
-  copies lent scan rows into a chunked arena and reuses its key slice.
-  For the point select: lazy subquery-memo maps, a one-table descriptor
-  slot on `Txn`, single-allocation one-table scope and plan, an inline
-  `binds` small-set, and conjunct lists in stack buffers. Measured
-  against `fe8c437` (M3, per-run alternation x6): the prepared point
-  select 2.00 -> 1.57 us (-21.5%, 64 -> 39 allocs), 8-goroutine point
-  select -15.6% (N-144 closed), FK inserts -30% / -34%, FK child update
-  -37%, cascade delete -17%, parent key move -45%, DISTINCT over 100k
-  -25% (28 -> 3.8 MiB), DISTINCT/UNION ALL under LIMIT -99.99%, grouped
-  top-N -27%; sql geomean -25.6% time, -29.2% allocations; pgwire point
-  read -25% allocations. Small costs: catalog-column queries +2.2%,
-  `DLEngineGetParallel` +1.8%. PG17 difftest (new
-  `9t_executor_streaming.sql`, 57 files) passes. Three-way wire check
-  (head, base, PG17; 120 steps, 209 runs): head = base on all but LIMIT 0,
-  which no longer evaluates rows (base: division by zero; head and PG17:
-  no rows); 16-connection stress clean. 36 mutants, 30 caught, 6
-  equivalent. No new public API; three unexported test switches
-  (`fkPlanOnce`, `streamDistinct`, `unionArmLimits`). Raised
-  N-145..N-148. Next is Phase 7 (NP-48).
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
   **A subquery's name errors only surface when a row is evaluated.**
@@ -806,6 +574,28 @@ and N-049 are closed.
   `docs/gotchas.md` could say so, or bytdb could order its checks by
   creation order to match.
 
+- **N-149** · raised `2026-1216-1519-neon-np48-50-wire-streaming` · value low
+  **A suspended portal that fails mid-scan sends no rows before the
+  error.** `Execute` with maxRows 2 on `select id, 100 / a from t where
+  id >= 147` (division by zero at 150): Postgres sends 2 DataRows,
+  PortalSuspended, the next row, then the ErrorResponse; bytdb sends
+  the ErrorResponse alone, because an `Execute` with a row limit still
+  materializes the whole result first (NP-49 streams only `Execute`
+  without one). Same on `18b8b33`. Found by NP-48..50's wire check.
+  Fix: let a suspended portal hold an open stream (a cursor over the
+  join) instead of `pt.rows`, which would also drop the result's memory
+  for JDBC-style fetch sizes. The open snapshot then lives as long as
+  the portal.
+
+- **N-150** · raised `2026-1216-1519-neon-np48-50-wire-streaming` · value low
+  **`SELECT FROM t` (a zero-column select) is a syntax error.** bytdb
+  reads `from` as a column (42703 `column "from" does not exist`);
+  Postgres returns one empty row per table row (`SELECT 3`). The wire
+  layer already handles a zero-column result (`wireStream.silent`), so
+  only the parser and planner need it. Rarely written by hand; some
+  `EXISTS`-style generators and `SELECT FROM ... WHERE` probes emit it.
+  Same on `18b8b33`. Found by NP-48..50's wire check.
+
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -999,6 +789,274 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-112** · raised `2026-1213-0922-neon-phase2-dos-hardening` · closed
+  2026-12-16, `2026-1216-1519-neon-np48-50-wire-streaming`. **The plan is finished: Phase 7 (NP-48..50)
+  was its last phase, and each phase ran its Phase 8 gates as it
+  landed.** Original entry, with the phases as they closed:
+  **Finish the `neon-relia-perf` plan: Phases 3–8 (NP-20 … NP-50 and the
+  verification gates).** Plan: `ai_docs/plans/neon-relia-perf.md`. Phase 1
+  (NP-01..09) landed in `de93906`; Phase 2 (NP-10..19) in this session.
+  Next is Phase 3, silent wrong results and transaction/isolation
+  correctness (NP-20..29), then wire/driver/replication hardening (4),
+  performance (5–7) and the benchstat/difftest/fuzz gates (8). Decisions
+  Q1–Q5 are taken at the plan's recommendations. Deviations already made
+  in Phase 2, worth keeping in mind: CREATE INDEX deliberately has no
+  backfill row cap (memory-ceiling polls instead, so load-then-index keeps
+  working); DELETE's collected keys now count against MaxResultRows.
+  *Phase 3 (NP-20..29) done 2026-12-13 (`2026-1213-1429-neon-phase3-correctness`)*, with two plan items declined after checking them
+  against Postgres: NP-29 (2), the ISO 8601 basic-format fraction, ports
+  Postgres's own `AdjustFractMicroseconds(fval, 1, ...)` (see N-114),
+  and NP-29 (7), because Postgres evaluates an uncorrelated subquery
+  once per statement (InitPlan), volatile functions included, so the
+  subquery memo is right to cache `random()` and the like. NP-22's root
+  cause had already been closed by NP-17's `widenBranch`.
+  *Phase 4 (NP-30..36) done 2026-12-13 (`2026-1213-2241-neon-phase4-hardening`)*,
+  with Q1 (portal suspension, implemented) and Q2/Q3 (stdlib reset,
+  ±infinity as text) at the plan's recommendations. Two NP-36 items were
+  declined after checking them against Postgres 17: `sign('NaN'::float8)`
+  is 0 there too, and an octal escape above 0377 keeps its low byte
+  (`E'\500'` is `@`), so only the NUL it can produce is refused (22021).
+  Next is Phase 5 (NP-37..41), core engine and tuple hot-path
+  performance.
+  *Phase 5 started 2026-12-13 (`2026-1213-2325-neon-phase5-np37-np38`)*:
+  NP-37 (`ed4bd2a`, index entries resolve from their raw pk bytes,
+  -14..-24% on the new BenchmarkDLIndexScan) and NP-38 (`738abe4`, hot-path
+  boxing, SIMD escaping, key masking) are on main. NP-38 was measured and
+  fuzzed 2026-12-14 (N-116, closed; numbers in the plan's Phase 8
+  "Measured" section): CountSum100k -16.5% and 300k -> 200k allocs,
+  HashJoin -14%/-22% allocs, IndexNLJoin -10%/-18% allocs, the sql suite
+  -9.7% geomean. The plan's NP-37 evidence (BenchmarkDLIndexNLJoin)
+  was wrong: that join probes a primary key and never touches an index
+  entry. The next release notes must list the new public API:
+  `ScanOptions.MaskKey` (opt-in; `Cols` still always decodes the key
+  without it), `tuple.SkipOne`, `tuple.DecodeInt`. Next is NP-39 (borrowed
+  scan rows), then NP-40 and NP-41.
+  *NP-39 done 2026-12-14 (`2026-1214-0959-neon-np39-lent-rows`)*: scans
+  lend their rows (`ScanOptions.ReuseVals`, plus `ScanOptions.Scratch` to
+  carry the reused slice across scans). The SQL layer lends to aggregates,
+  subqueries, windows, top-N, the hash build and the FK probe. It hands
+  rows over as before where a consumer keeps every row, and for point
+  gets. Measured against `aa91c35`: CountSum100k 200.1k -> 100.1k allocs
+  (-66.6% with NP-38, as the plan predicted), -20% time and -91% bytes.
+  TopN, InSubquery, HashJoin, IndexNLJoin, GroupBy and StringAgg each
+  lose 100k allocs; the sql suite is -5.8% time, -12.4% allocs and -37%
+  bytes, and nothing regressed. Numbers are in the plan's Phase 8
+  "Measured". The next release notes must also list `ReuseVals` and
+  `Scratch`. Next is NP-40, then NP-41.
+  *NP-40 done 2026-12-14 (`2026-1214-1043-neon-np40-desc-cache`)*: the
+  descriptor cache reads without a lock (`atomic.Pointer` to a
+  copy-on-write map of per-name slots, each slot swapping its entry in
+  place). A cached table resolves with no allocation, because the slot
+  keeps its key and the hit compares the stored slice by pointer.
+  `descKey` itself costs 1 allocation. Catalog walks use the bytes
+  `Ascend` yields, and the SQL layer's FK enforcement reads shared
+  descriptors (`Txn.ReferencingFKsShared`). Measured against `28251e3`:
+  EngineGet 11 -> 6 allocs and -15% (-18% parallel); every point select,
+  insert and wire point read lost 5 allocs. The new
+  BenchmarkDLUpdateFKParent200 (UPDATE of a referenced parent in a
+  203-table schema) went 1,719 -> 79 allocs, -71% time. CountSum100k and
+  GroupBy100k read +0.9% / +0.7% over 16 samples with nothing changed
+  per row (likely layout). The next release notes must also list
+  `Txn.ReferencingFKsShared` and `tuple.AppendString`. Raised N-119
+  (TableShared's RWMutex) and N-120 (0A000 under concurrent ALTER,
+  predates NP-40). Next is NP-41.
+  *NP-41 done 2026-12-14 (`2026-1214-1415-neon-np41-algo-ddl-wins`); Phase 5
+  is complete.* FormatJSONB is linear: in-place reorders get a move
+  budget, and past it out-of-order objects are recorded and rearranged in
+  one pass (the 117 KB, 9,000-level document 28.5 -> 2.3 ms). DDL over
+  10k rows: SET NOT NULL -74% (70k -> 169 allocs), ADD FOREIGN KEY -55%,
+  CREATE INDEX -20%, ADD COLUMN identity/DEFAULT -19%/-15% (one
+  allocation per row). Engine.NextVal under concurrent writes skips the
+  empty WriteTxn (-62%); ParseTimestamp picks its layout by shape
+  (-78..-95%, 0 allocs); memGuard samples single-flight into a reused
+  buffer; updateRow skips the row copy without indexes; ordByName
+  survives the 4096 column-ID cap. Two plan fixes were replaced after
+  checking them: "sort member spans first" is still O(N*D), and a stack
+  `[2]metrics.Sample` escapes anyway. Existing suites flat; numbers in the
+  plan's Phase 8 "Measured". The next release notes must list
+  `tuple.IsNull` and two behaviour notes: SET NOT NULL now judges a
+  malformed row as decodeRow reads it (non-int tag = corruption; of two
+  pairs for one column the last decides), and under concurrent writes a
+  NextVal from a reserved range can succeed after Close (as NextSeq
+  already did). Raised N-121, N-122. Next is Phase 6 (NP-42..47).
+  *NP-42 done 2026-12-14 (`2026-1214-1504-neon-np42-hash-keys`)*: hash
+  keys are built without allocating (`appendHashKey`, `appendJoinKey`
+  through the new `tuple.AppendFloat`) for hash joins, GROUP BY,
+  count(DISTINCT), DISTINCT, set operations and the IN probes; the build
+  table files rows by bucket index; GROUP BY without a GROUP BY clause
+  skips the map; one-key GROUP BYs key by the int64 or string itself and
+  one-column int joins by the int64, both falling back to the generic
+  keys on any other value; string_agg without ORDER BY streams into a
+  builder and one ORDER BY key is kept inline. Measured against
+  `6920170`: HashJoin -30% time / -66% allocs, CatalogAttributes200
+  -55% / 5,026 -> 223, GroupBy100k -24% / -55%, InSubquery -21% / -50%,
+  StringAgg100k -18% / -43%, a running window string_agg over 2k rows
+  -93%; the sql suite -24.9% time, -39.7% allocs. DLCatalogColumns200
+  reads +0.8..1.2% with nothing per row changed (layout). PG17 difftest
+  (new `9o_hash_keys.sql`) and a 41-check wire check equal. The next
+  release notes must list `tuple.AppendFloat`. Raised N-123. Next is
+  NP-43.
+  *NP-43 done 2026-12-14 (`2026-1214-2127-neon-np43-window-frames`)*:
+  window execution evaluates each per-row expression in one reused
+  environment. Partitions come from a counting sort with in-place key
+  lookups. The window ORDER BY is evaluated once and its values shared by
+  the sort, rank, the peer groups and the RANGE framer; the sort is
+  pdqsort with a row-index tiebreak, which is the old stable order.
+  Aggregate frames (new `sql/window_agg.go`) retract instead of
+  recomputing: count, int/numeric sum and avg, money, bool_and/or/every
+  and bit_xor slide in O(rows), EXCLUDE included (retract the hole, read,
+  add back). min/max use a monotonic deque. Everything else (floats,
+  string_agg, array_agg, DISTINCT) recomputes as before, with memoized
+  inputs. Any retraction that would not leave exactly the fresh state
+  (int64 overflow, a numeric NaN/infinity or the last value at the
+  total's scale, floats) rebuilds the frame. A volatile argument is
+  neither memoized nor moved. Measured against `6876098`: sliding int
+  sum and max -97% time and allocs, EXCLUDE CURRENT ROW over 2k rows
+  166.6 -> 0.81 ms, float sliding sum -82%, rank over 10k partitions
+  -60%, row_number over 100k -42%; the sql suite -49.3% time, -56.2%
+  allocs, non-window benchmarks flat. A 1,500-query random oracle
+  against the old computation, PG17 difftest (new
+  `9p_window_frames.sql`) and a 19-check wire check are all equal. No
+  new API. Raised N-124 (timestamp aggregates described as timestamptz)
+  and N-125 (Postgres never moves a calendar-month RANGE frame head back;
+  decision needed). Next is NP-44.
+  *NP-44 done 2026-12-14 (`2026-1214-2319-neon-np44-planner-joins`)*: typed literals of
+  every pushable type fold to key bounds (`id = 5::int4`, `$1::uuid`,
+  `name = 'a'::text`); bytea keys push; the tightest of several bounds on
+  a column pushes; IS NULL is an equality beside a value equality or a
+  range on the same index (alone it stays a filter: an index scan over a
+  99%-NULL group was 4.6x slower than the full scan). Numeric joins hash
+  with int and float; an index blocks the hash join only if the outer
+  values can probe it; an incompatible equality is checked per bucket
+  row instead of forcing the nested loop. A two-table inner hash join
+  builds the smaller table, from capped key counts (new
+  `Txn.CountUpTo`, no read recorded). A correlated subquery keeps an
+  uncorrelated hash step's table across outer rows, except where the
+  statement writes between runs (ON CONFLICT DO UPDATE, RETURNING).
+  Measured against `24dd014`: cast point select 11.9 ms -> 1.9 us, small-
+  first join -18% time / -45% bytes, correlated subquery over a 10k
+  build -99.4%, IS NULL + range -98.7%, stacked bounds -98.5%, bytea key
+  -99.8%, numeric and skipped-key joins -99.7%; existing benchmarks flat
+  (+16 B a statement: subMemo crossed a size class). PG17 difftest (new
+  `9q_planner_pushdown.sql`) and a 51-check wire check equal. The next
+  release notes must list `Txn.CountUpTo`. Raised N-126, N-127, N-128.
+  Next is NP-45.
+  *NP-45 done 2026-12-15 (`2026-1215-1253-neon-np45-expr-funcs`)*: per-row expression and
+  function costs. A statement's scope remembers which row position
+  each column node resolved to (the plan's `*exOrd` rewrite would have
+  written the tree the parse cache shares). Zones, LIKE matchers,
+  regexes (with each regexp function pattern's forms per flag set),
+  citext needles, `to_char` templates and decoded jsonb constants sit
+  in two-generation bounded caches, keyed by text: a struct key cost
+  42.6 ns a hit in `sync.Map` against 6.1 ns. LIKE matches the pieces
+  between `%` wildcards without a regex. The regexp functions stop at
+  the occurrence asked for and compile their offset form on first use.
+  jsonb accessors, `jsonb_typeof`, `jsonb_array_length`, `@>`, `?`,
+  `?|` and `?&` walk the stored canonical text instead of decoding it.
+  `to_char`, `translate` and the lexer's quoted literals lost their
+  per-call allocations. Measured against `08ce005` on an M5: AT TIME
+  ZONE -98.8% (named zone) and -99.2% (offset), jsonb accessors -80% to
+  -86%, `jsonb_typeof` on 10 KB documents -98.5%, `@>` -82%, `?` -88%,
+  LIKE -37% to -73% (`_` patterns -23%, `~` -25%), `to_char` -74%,
+  citext replace -49%, the lexer -43%, column arithmetic -13%; the sql
+  suite -32.3% time. No existing benchmark slower. A statement that
+  reads a column through an expression makes one more allocation
+  (160 B). Oracles against every old path, two fuzz targets and 36
+  mutants pass. **The PG17 difftest (new `9r_expr_funcs.sql`) and wire
+  check did not run: no Postgres on this machine (N-130).** No new API.
+  Declined: stack `[4]any` arguments (they escape through the function
+  value). A bytdbd wire check of base against head (139 checks, both
+  protocols) is equal. Raised N-129, N-130, N-131. Next is NP-46.
+  *NP-45's PG17 gates ran 2026-12-15 (N-130, closed;
+  `2026-1215-1407-n130-np45-pg17-checks`)*: the whole corpus passes
+  against PG17 (one older difference pinned `@todo N-132`), and a
+  three-way wire check of head, base `08ce005` and PG17 found head equal
+  to base on all 539 runs, so NP-45 changed no answer. Every difference
+  from PG17 predates NP-45 and is now N-132..N-139 or a note on N-124.
+  *NP-46 done 2026-12-15 (`2026-1215-1705-neon-np46-caches-catalog`)*: caches,
+  catalog builds and multicore scaling. A transaction block's DB is now
+  a full copy of the session's, so it keeps the catalog memo and the
+  parse cache (both were dropped); memo rows are always built from the
+  latest catalog. `pg_indexes` formats each index from its descriptor
+  (O(T*I), was O(T^2*I)); `pg_settings` computes its live values once;
+  twelve constant catalogs (`pg_proc`, `pg_type`, `pg_description`, ...)
+  are built once per process. Typed CHECKs and literal defaults are kept
+  per descriptor (`desccache.go`; `now()` and mutable values per
+  statement). View bodies parse through the parse cache, which is now
+  lock-free (NP-45's two-generation `boundedCache`, not the plan's
+  RWMutex). Measured against `e21f4cb` (M3, per-run alternation x6):
+  catalog queries in a block -85% / -76%, `pg_indexes` build -96%,
+  `pg_proc` -84%, `pg_type` -45%, view point select -34%, insert with
+  checks and defaults -15% (115 -> 58 allocs), update -9%, contended
+  parse-cache hit 83 -> 2.5 ns; the 85 existing sql benchmarks and
+  pgwire flat. **One regression: the unprepared point select from 8
+  goroutines is +4..15% on the M3 (N-144, kept by decision).** PG17 difftest (new
+  `9s_catalog_caches.sql`) passes; a three-way wire check (head, base,
+  PG17; 333 steps, 567 runs) has head equal to base everywhere, and a
+  16-connection stress found no mismatch. 27 mutants, 23 caught, 4
+  equivalent. No new API. Raised N-141..N-144; N-140 found on the way.
+  *NP-47 done 2026-12-15 (`2026-1215-1908-neon-np47-streaming-fk`)*:
+  executor streaming, foreign-key fast paths and the point select's
+  allocations. Foreign-key probes are planned once per statement and
+  rebound per row (`sql/fklookup.go`); an exact primary-key parent is
+  checked with `Txn.Exists`; DELETE skips the parent re-check. SELECT
+  DISTINCT (plain shape) dedups as rows arrive and stops at OFFSET+LIMIT
+  without ORDER BY. UNION ALL arms run only for the rows a LIMIT still
+  needs. LIMIT 0 skips the join. A grouped ORDER BY ... LIMIT uses a
+  bounded heap. Top-N charges its budget only when it grows. UPDATE
+  copies lent scan rows into a chunked arena and reuses its key slice.
+  For the point select: lazy subquery-memo maps, a one-table descriptor
+  slot on `Txn`, single-allocation one-table scope and plan, an inline
+  `binds` small-set, and conjunct lists in stack buffers. Measured
+  against `fe8c437` (M3, per-run alternation x6): the prepared point
+  select 2.00 -> 1.57 us (-21.5%, 64 -> 39 allocs), 8-goroutine point
+  select -15.6% (N-144 closed), FK inserts -30% / -34%, FK child update
+  -37%, cascade delete -17%, parent key move -45%, DISTINCT over 100k
+  -25% (28 -> 3.8 MiB), DISTINCT/UNION ALL under LIMIT -99.99%, grouped
+  top-N -27%; sql geomean -25.6% time, -29.2% allocations; pgwire point
+  read -25% allocations. Small costs: catalog-column queries +2.2%,
+  `DLEngineGetParallel` +1.8%. PG17 difftest (new
+  `9t_executor_streaming.sql`, 57 files) passes. Three-way wire check
+  (head, base, PG17; 120 steps, 209 runs): head = base on all but LIMIT 0,
+  which no longer evaluates rows (base: division by zero; head and PG17:
+  no rows); 16-connection stress clean. 36 mutants, 30 caught, 6
+  equivalent. No new public API; three unexported test switches
+  (`fkPlanOnce`, `streamDistinct`, `unionArmLimits`). Raised
+  N-145..N-148. Next is Phase 7 (NP-48).
+  *Phase 7 (NP-48..50) done 2026-12-16 (`2026-1216-1519-neon-np48-50-wire-streaming`)*:
+  wire, driver, replication and CLI performance. NP-48: frame bodies up
+  to 16 KiB are read into a per-connection buffer, no read deadline is
+  armed when the next frame is already wholly buffered, messages are
+  built in one retained send buffer, Bind's temporaries are reused, the
+  session opens after auth and the cancel context is reused; text[]
+  binary encoding walks the literal (new `bytdb.EachTextArrayElem`) and
+  `AppendFloat` formats once. NP-49: a SELECT the executor need not sort
+  or collect streams over the wire through the new `sql.RowSink` /
+  `Session.ExecStmtStream`, RowDescription going out with the first
+  row; an Execute with maxRows keeps the materialized path. NP-50: S3
+  `MaxIdleConnsPerHost: 16` and exact-size Get bodies, the replicator
+  drops leading full chunks before each merge scan, stdlib opens and
+  closes under per-path locks (`enginesMu` covers only the maps), skips
+  SplitScript without a `;` and drops handed-out rows, and the CLI's
+  `.import` samples 2 rows for an existing table (16 MiB cap otherwise)
+  and inserts 128 records per statement under a savepoint, replaying a
+  failed batch singly so the error names its line; exporters stream
+  through a 64 KiB writer and `orderViews` compiles each matcher once.
+  Measured against `18b8b33` (M1 Pro, three-way rotation): 100k-row wire
+  scans -13.6% (text) / -19.7% (binary) and 36.0 -> 6.1 MiB allocated,
+  16-query pipeline -23.4% (1,059 -> 753 allocs), prepared query 70 -> 48
+  allocs, 2k-row float and text[] scans -24% / -51%; pgwire geomean
+  -20.1% time, -45.8% allocs; `.import` of 100k rows -25..30%. One small
+  cost: +2.6 KiB per connection (the 4 KiB handshake writer). PG17
+  difftest (57 files) passes; a three-way wire check (head, base, PG17;
+  26 steps, 66 runs, 1,600 concurrent streams) has head = base except
+  scans that fail mid-way, where head now sends the rows before the
+  error as PG17 does. Mutants 17 of 17 caught; four fuzz targets 60 s
+  each. New public API for the release notes: `bytdb.EachTextArrayElem`,
+  `bytdb.TextArrayElem`, `sql.RowSink`, `Session.ExecStmtStream`;
+  streamed wire SELECTs are not charged to `MaxResultRows`. Raised
+  N-149, N-150.
 
 - **N-144** · raised `2026-1215-1705-neon-np46-caches-catalog` · closed
   2026-12-15, `2026-1215-1908-neon-np47-streaming-fk`. **Re-measured after

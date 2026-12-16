@@ -484,10 +484,53 @@ type shared struct {
 	tempDir string
 }
 
+// The registry. enginesMu guards engines and pathLocks and is held only
+// for map operations and reference counts. Opening and closing an
+// engine (replaying a WAL, flushing it, unlocking the file) happen
+// under that path's own lock instead (NP-50): with the global lock held
+// across them, an Open of one large database stalled every other
+// connector's acquire and release in the process, whatever path it
+// named. The per-path lock still serializes one path's opens and
+// closes, so a close finishes (and releases the file) before the next
+// open of the same file starts.
 var (
 	enginesMu sync.Mutex
 	engines   = map[string]*shared{}
+	pathLocks = map[string]*pathLock{}
 )
+
+// pathLock serializes the opens and closes of one path. users counts
+// the goroutines holding or waiting for it, so the entry is dropped
+// when the last one leaves.
+type pathLock struct {
+	mu    sync.Mutex
+	users int
+}
+
+// lockPath takes path's lock, creating it if needed.
+func lockPath(path string) *pathLock {
+	enginesMu.Lock()
+	pl := pathLocks[path]
+	if pl == nil {
+		pl = &pathLock{}
+		pathLocks[path] = pl
+	}
+	pl.users++
+	enginesMu.Unlock()
+	pl.mu.Lock()
+	return pl
+}
+
+// unlockPath releases path's lock, dropping it when nobody else holds
+// or waits for it.
+func unlockPath(path string, pl *pathLock) {
+	pl.mu.Unlock()
+	enginesMu.Lock()
+	if pl.users--; pl.users == 0 {
+		delete(pathLocks, path)
+	}
+	enginesMu.Unlock()
+}
 
 // acquire opens the engine cfg names, or takes another reference to the one
 // already open on that path.
@@ -503,31 +546,40 @@ func acquire(cfg *Config) (*shared, error) {
 		return nil, serr.Wrap(err, "op", "resolve bytdb path", "path", cfg.Path)
 	}
 
-	enginesMu.Lock()
-	defer enginesMu.Unlock()
+	pl := lockPath(abs)
+	defer unlockPath(abs, pl)
 
-	if sh, ok := engines[abs]; ok {
+	enginesMu.Lock()
+	sh, ok := engines[abs]
+	if ok {
 		// The engine is already open, so these options cannot be applied.
 		// Adopting it silently would mean a DSN asking for encryption, or for
 		// concurrent writes, quietly getting neither.
+		var err error
 		if sh.signature != cfg.signature {
-			return nil, serr.New("database already open in this process with different options",
+			err = serr.New("database already open in this process with different options",
 				"path", abs, "open_with", orNone(sh.signature), "requested", orNone(cfg.signature))
-		}
-		if sh.hasKey != cfg.hasKey || (sh.hasKey && subtle.ConstantTimeCompare(sh.keyHash[:], cfg.keyHash[:]) != 1) {
-			return nil, serr.New("database already open in this process with a different encryption key",
+		} else if sh.hasKey != cfg.hasKey || (sh.hasKey && subtle.ConstantTimeCompare(sh.keyHash[:], cfg.keyHash[:]) != 1) {
+			err = serr.New("database already open in this process with a different encryption key",
 				"path", abs)
+		} else {
+			sh.refs++
 		}
-		sh.refs++
+		enginesMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
 		return sh, nil
 	}
+	enginesMu.Unlock()
 
+	// Not open: open it under the path's lock alone (see enginesMu).
 	e, err := bytdb.Open(abs, cfg.Options...)
 	if err != nil {
 		return nil, serr.Wrap(err, "op", "open bytdb", "path", abs)
 	}
 	applySettings(e, cfg)
-	sh := &shared{
+	sh = &shared{
 		path:      abs,
 		signature: cfg.signature,
 		hasKey:    cfg.hasKey,
@@ -536,7 +588,9 @@ func acquire(cfg *Config) (*shared, error) {
 		db:        bsql.New(e),
 		refs:      1,
 	}
+	enginesMu.Lock()
 	engines[abs] = sh
+	enginesMu.Unlock()
 	return sh, nil
 }
 
@@ -619,13 +673,21 @@ func (s *shared) release() error {
 		return nil // caller's engine, caller's Close
 	}
 
-	enginesMu.Lock()
-	defer enginesMu.Unlock()
+	pl := lockPath(s.path)
+	defer unlockPath(s.path, pl)
 
-	if s.refs--; s.refs > 0 {
+	enginesMu.Lock()
+	s.refs--
+	last := s.refs <= 0
+	if last {
+		delete(engines, s.path)
+	}
+	enginesMu.Unlock()
+	if !last {
 		return nil
 	}
-	delete(engines, s.path)
+	// Closed under the path's lock alone: an acquire of this path waits
+	// for the file to be released; others do not wait at all.
 	if err := s.e.Close(); err != nil {
 		return serr.Wrap(err, "op", "close bytdb", "path", s.path)
 	}
@@ -706,6 +768,14 @@ func (c *conn) ResetSession(ctx context.Context) error {
 	return nil
 }
 
+// isScript reports whether query holds more than one statement. A
+// script has a ';' between its statements and most queries have none,
+// so that byte is looked for before SplitScript scans the whole text
+// (quotes, comments, dollar-quoting) to be sure (NP-50).
+func isScript(query string) bool {
+	return strings.IndexByte(query, ';') >= 0 && len(bsql.SplitScript(query)) > 1
+}
+
 // ExecContext runs one statement, or a script of several: migration
 // runners (goose, golang-migrate, sql-migrate) hand a whole .sql file
 // to Exec, which Postgres accepts through its simple protocol. A
@@ -714,7 +784,7 @@ func (c *conn) ResetSession(ctx context.Context) error {
 // rows affected, as lib/pq does. Placeholders cannot span statements,
 // so a script with arguments is Postgres's error for the same request.
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	if parts := bsql.SplitScript(query); len(parts) > 1 {
+	if isScript(query) {
 		if len(args) > 0 {
 			return nil, serr.New("cannot insert multiple commands into a prepared statement")
 		}
@@ -1037,6 +1107,10 @@ func (r *rows) Next(dest []driver.Value) error {
 		return io.EOF
 	}
 	row := r.vals[r.i]
+	// The driver's copy of the row is no longer needed once converted:
+	// dropping it lets a long scan's consumed rows be collected while the
+	// rest are read (NP-50).
+	r.vals[r.i] = nil
 	r.i++
 	for i := range dest {
 		if i >= len(row) {

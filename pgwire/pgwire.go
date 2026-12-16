@@ -483,6 +483,23 @@ func (s *Server) Serve(ln net.Listener) error {
 			return err
 		}
 		backoff = 0
+		// Everything a connection needs that does not depend on the
+		// server's shared state is built before s.mu (NP-48): every
+		// accept, on every listener, and every connection's exit
+		// serialize on that lock, so it should cover only the
+		// registration itself. The cancel secret reads the system's
+		// randomness source; the reader is 4 KiB. The session and the
+		// full-size writer wait for authentication (conn.openSession,
+		// startupBufSize).
+		c := &conn{
+			srv:     s,
+			nc:      nc,
+			r:       bufio.NewReader(nc),
+			stmts:   map[string]*prepared{},
+			portals: map[string]*portal{},
+			secret:  newCancelSecret(),
+		}
+		c.w = bufio.NewWriterSize(stallWriter{c}, startupBufSize)
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
@@ -503,21 +520,12 @@ func (s *Server) Serve(ln net.Listener) error {
 			nc.Close()
 			continue
 		}
-		c := &conn{
-			srv:      s,
-			nc:       nc,
-			idleTx:   s.idleTxTimeout(),
-			idleSess: s.idleTimeout(),
-			writeTx:  s.writeTimeout(),
-			readTx:   s.readTimeout(),
-			r:        bufio.NewReader(nc),
-			sess:     s.db.NewSession(),
-			stmts:    map[string]*prepared{},
-			portals:  map[string]*portal{},
-			pid:      s.allocPID(),
-			secret:   newCancelSecret(),
-		}
-		c.w = bufio.NewWriterSize(stallWriter{c}, writeBufSize)
+		// The timeouts are plain fields, set before Serve; they are read
+		// here, where they always were. The PID must be: s.backends
+		// decides which PIDs are free.
+		c.idleTx, c.idleSess = s.idleTxTimeout(), s.idleTimeout()
+		c.writeTx, c.readTx = s.writeTimeout(), s.readTimeout()
+		c.pid = s.allocPID()
 		c.overLimit = eff > 0 && len(s.conns) >= eff
 		s.conns[nc] = struct{}{}
 		s.backends[c.pid] = c
@@ -532,12 +540,14 @@ func (s *Server) Serve(ln net.Listener) error {
 				delete(s.backends, c.pid)
 				s.mu.Unlock()
 			}()
-			defer c.sess.Close() // a dropped connection rolls back
-			// pg_backend_pid() reports the BackendKeyData pid, and SQL
-			// DEALLOCATE / DISCARD ALL reach the protocol-level statements
-			// this connection holds (deep-look D-51).
-			c.sess.SetBackendPID(c.pid)
-			c.sess.OnDeallocate(c.deallocate)
+			defer func() {
+				// A dropped connection rolls back. No session means the
+				// client never authenticated (see conn.openSession).
+				if c.sess != nil {
+					c.sess.Close()
+				}
+				c.releaseCancel()
+			}()
 			c.run()
 		}()
 	}

@@ -532,6 +532,13 @@ type DB struct {
 	// bookkeeping takes would block exactly that recovery. Set by
 	// dispatch on a copy, per the copy-the-DB convention.
 	freeing bool
+
+	// sink, when set, receives a streamable top-level SELECT's rows as
+	// they are produced (stream.go, NP-49). Stamped by runCtxSink on the
+	// statement's copy; dispatch hands it to that statement alone and
+	// runs everything else on a copy without it, so no subquery, view
+	// or CTE ever streams.
+	sink *RowSink
 }
 
 // Activity is one backend's pg_stat_activity row, reported by the
@@ -675,8 +682,15 @@ func (d *DB) ExecScriptCtx(ctx context.Context, script string) ([]*Result, error
 // runCtx runs st with ctx as its cancellation scope, on a copy so the
 // shared DB value never carries one statement's context into another.
 func (d *DB) runCtx(ctx context.Context, st Statement, args []any) (*Result, error) {
+	return d.runCtxSink(ctx, st, args, nil)
+}
+
+// runCtxSink is runCtx with an optional row sink for a streamable
+// SELECT (stream.go).
+func (d *DB) runCtxSink(ctx context.Context, st Statement, args []any, sink *RowSink) (*Result, error) {
 	dw := *d
 	dw.ctx = ctx
+	dw.sink = sink
 	return dw.run(st, args)
 }
 
@@ -862,7 +876,10 @@ func (d *DB) run(st Statement, args []any) (*Result, error) {
 		return res, err
 	}
 	res, err := attempt()
-	for tries := 0; tries < autocommitRetries &&
+	// A statement that began streaming its rows to a sink has delivered
+	// output; re-running it would deliver them again. (A streamed SELECT
+	// reads a snapshot, which never conflicts; this keeps it so.)
+	for tries := 0; tries < autocommitRetries && !d.sink.streaming() &&
 		d.tx == nil && errors.Is(err, bytdb.ErrTxConflict); tries++ {
 		// Respect a canceled statement scope: retrying a statement the
 		// client already gave up on would just burn a validation window.
@@ -904,6 +921,15 @@ func (d *DB) withViewsInTxn(st Statement, run func(*DB) (*Result, error)) (*Resu
 
 // dispatch is one execution attempt of run: bind, coerce, execute.
 func (d *DB) dispatch(st Statement, args []any) (*Result, error) {
+	// The sink belongs to this statement's top-level SELECT only. Every
+	// other execution below (subqueries, views, CTEs, INSERT ... SELECT)
+	// runs on a copy without it; run keeps it for a retry.
+	sink := d.sink
+	if sink != nil {
+		dn := *d
+		dn.sink = nil
+		d = &dn
+	}
 	st, err := bindParams(st, args)
 	if err != nil {
 		return nil, err
@@ -1212,6 +1238,12 @@ func (d *DB) dispatch(st Statement, args []any) (*Result, error) {
 		// is nothing to do: one writer runs at a time.
 		if s.ForUpdate && d.tx != nil && d.e.ConcurrentWrites() {
 			d.tx.TrackReads()
+		}
+		// The plain shape streams to a caller's sink (NP-49): its path
+		// below is runIt(d) with nothing for withViews or execSelectWith
+		// to do, so it goes straight to execSelectMode.
+		if sink != nil && d.streamable(s) {
+			return d.execSelectMode(s, selectMode{cutoff: -1, sink: sink})
 		}
 		// runIt materializes referenced views, then the statement's
 		// CTEs, then runs the body.
