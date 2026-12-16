@@ -301,19 +301,6 @@ and N-049 are closed.
   both import, or give root its own small cache. Cache only successes, as
   `zoneLocation` does.
 
-- **N-131** · raised `2026-1215-1253-neon-np45-expr-funcs` · value medium
-  **`doc ? $1`, `?|` and `?&` describe their placeholder as jsonb.**
-  Found by NP-45's wire check: `select id from xf where doc ? $1` with
-  pgx (extended protocol, args encoded by the described OID) fails with
-  `invalid input syntax for type json` (22P02), on base `08ce005` too.
-  `inferPredParams` (`sql/describe.go:513`) gives any placeholder in a
-  leaf predicate the left item's type, whatever the operator. Postgres
-  types the right side of `?` as text, and of `?|` and `?&` as text[].
-  `@>` and `<@` are right as jsonb. Workaround: cast it, as in
-  `doc ? $1::text`. Fix: switch on `pr.Op` there, and pin it with a
-  pgwire Describe test, plus a corpus line if the harness gains
-  parameters.
-
 - **N-132** · raised `2026-1215-1407-n130-np45-pg17-checks` · value low
   **`->` and `->>` with an integer return NULL on a jsonb scalar, where
   Postgres returns the scalar for 0 and -1.** Found by N-130's PG17 run
@@ -762,6 +749,27 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-131** · raised `2026-1215-1253-neon-np45-expr-funcs` · closed
+  2026-12-16, `SESSDOC`. **Fixed: Describe types the right side of `?` as
+  text and of `?|`/`?&` as text[].** `inferPredParams` (`sql/describe.go`)
+  switches on the operator for a WHERE leaf, and the typer's `ExCmp` arm
+  (`sql/typecheck.go`, new `keyOp`) does the same for the operators inside
+  a general expression. `TestJSONBKeyOperatorParams` (pgwire, pgx) checks
+  the described OIDs (25, 1009, and 3802 still for `@>`) and that each
+  query runs with an uncast argument; it fails on the old code with 22P02.
+  No corpus line: the harness has no parameters. Original entry:
+  **`doc ? $1`, `?|` and `?&` describe their placeholder as jsonb.**
+  Found by NP-45's wire check: `select id from xf where doc ? $1` with
+  pgx (extended protocol, args encoded by the described OID) fails with
+  `invalid input syntax for type json` (22P02), on base `08ce005` too.
+  `inferPredParams` (`sql/describe.go:513`) gives any placeholder in a
+  leaf predicate the left item's type, whatever the operator. Postgres
+  types the right side of `?` as text, and of `?|` and `?&` as text[].
+  `@>` and `<@` are right as jsonb. Workaround: cast it, as in
+  `doc ? $1::text`. Fix: switch on `pr.Op` there, and pin it with a
+  pgwire Describe test, plus a corpus line if the harness gains
+  parameters.
 
 - **N-140** · raised `2026-1215-1705-neon-np46-caches-catalog` · closed
   2026-12-16, `SESSDOC`. **Fixed: a quoted DEFAULT on a uuid, bytea or

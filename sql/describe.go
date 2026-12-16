@@ -516,6 +516,20 @@ func inferPredParams(e BoolExpr, typeOf func(SelectItem) (bytdb.ColType, error),
 		if _, ok := pr.Val.(Param); !ok {
 			return nil
 		}
+		// jsonb's key-existence operators take keys, not documents:
+		// Postgres types the right side of ? as text and of ?| / ?& as
+		// text[]. Taking the left item's type here described doc ? $1's
+		// placeholder as jsonb, so a driver encoding its argument by the
+		// described OID sent 'k' as json input and got 22P02 (N-131).
+		// The types are fixed, so the left item need not be typed.
+		switch pr.Op {
+		case OpKeyExists:
+			note(pr.Val, bytdb.TString)
+			return nil
+		case OpKeyExistsAny, OpKeyExistsAll:
+			note(pr.Val, bytdb.TTextArray)
+			return nil
+		}
 		t, err := typeOf(pr.Item)
 		if err != nil {
 			return err

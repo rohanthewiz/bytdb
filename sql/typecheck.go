@@ -1311,6 +1311,16 @@ func (t *typer) foldCastPred(ex Expr, ts *tscope) *Pred {
 // off to compare a folded predicate's answers with the Cond's (NP-44).
 var foldAllCasts = true
 
+// keyOp reports jsonb's key-existence operators (?, ?|, ?&), whose
+// right operand is a key (text) or a key list (text[]), not a jsonb.
+func keyOp(op PredOp) bool {
+	switch op {
+	case OpKeyExists, OpKeyExistsAny, OpKeyExistsAll:
+		return true
+	}
+	return false
+}
+
 // patternOp reports whether op is one of the LIKE or regex operators.
 func patternOp(op PredOp) bool {
 	switch op {
@@ -1756,6 +1766,18 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 			}
 		} else if patternOp(n.Op) {
 			if l, r, err = t.patternPair(n.Op, l, lt, r, rt); err != nil {
+				return nil, "", err
+			}
+		} else if keyOp(n.Op) && (rt == tyUnknown || rt == tyNull) {
+			// jsonb ? text, ?| text[], ?& text[]: an untyped right side
+			// (a placeholder, a quoted literal) takes the key type, so
+			// Describe reports it as Postgres does (N-131; the WHERE-leaf
+			// form is inferPredParams).
+			kt := bytdb.ColType(bytdb.TString)
+			if n.Op != OpKeyExists {
+				kt = bytdb.TTextArray
+			}
+			if r, err = t.coerceTo(r, kt); err != nil {
 				return nil, "", err
 			}
 		}
