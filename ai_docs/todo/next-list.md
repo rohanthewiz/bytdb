@@ -506,20 +506,6 @@ and N-049 are closed.
   `scanPlanOne` passing `p.cols` and the step computing the mask once per
   plan. That is new public API, so it waits for a release note.
 
-- **N-147** · raised `2026-1215-1908-neon-np47-streaming-fk` · value medium
-  **`LIMIT $n` inside a derived table, a CTE or a UNION chain gets a
-  text parameter, so the extended protocol refuses the bound value.**
-  `select count(*) from (select distinct v from wp limit $1) x` with `3`
-  fails with `LIMIT requires a non-negative integer` (detail `got: 3
-  (string)`, SQLSTATE XX000); the same with `with c as (select v from wp
-  limit $1) ...` and `(select ... union all select ... limit $1 offset
-  $2)` in FROM. A top-level `LIMIT $1` works. Postgres types the
-  parameter as bigint everywhere. Found by NP-47's wire check through
-  psql's `\bind` and pgx; on `fe8c437` too. ORMs paginate subqueries
-  this way. Fix: type LIMIT/OFFSET parameters as bigint wherever the
-  query sits (the describe pass and `bindSelect` for nested selects),
-  and coerce a text value as the top level does.
-
 - **N-148** · raised `2026-1215-1908-neon-np47-streaming-fk` · value low
   **Two foreign keys from one child to one parent with different ON
   DELETE actions: Postgres's answer depends on their creation order.**
@@ -749,6 +735,31 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-147** · raised `2026-1215-1908-neon-np47-streaming-fk` · closed
+  2026-12-16, `SESSDOC`. **Fixed: every LIMIT/OFFSET placeholder is
+  described as bigint wherever its SELECT sits.** The new
+  `noteNestedLimitParams` (`sql/describe.go`) walks the statement with
+  `eachSelect` before the typing pass (derived tables, CTEs, UNION arms,
+  subqueries, INSERT queries, UPDATE/DELETE WHERE and SET subqueries) and
+  notes each count as bigint, so drivers send an int8 and binding takes
+  it. `TestNestedLimitParams` (pgwire, pgx: 5 query shapes plus UPDATE and
+  DELETE) fails on the old code with 6 unknown descriptions; psql's
+  `\bind 3` on the derived-table shape answers 3 against a scratch
+  bytdbd. A parameter the client declares as text is still refused, as
+  Postgres refuses it. Original entry:
+  **`LIMIT $n` inside a derived table, a CTE or a UNION chain gets a
+  text parameter, so the extended protocol refuses the bound value.**
+  `select count(*) from (select distinct v from wp limit $1) x` with `3`
+  fails with `LIMIT requires a non-negative integer` (detail `got: 3
+  (string)`, SQLSTATE XX000); the same with `with c as (select v from wp
+  limit $1) ...` and `(select ... union all select ... limit $1 offset
+  $2)` in FROM. A top-level `LIMIT $1` works. Postgres types the
+  parameter as bigint everywhere. Found by NP-47's wire check through
+  psql's `\bind` and pgx; on `fe8c437` too. ORMs paginate subqueries
+  this way. Fix: type LIMIT/OFFSET parameters as bigint wherever the
+  query sits (the describe pass and `bindSelect` for nested selects),
+  and coerce a text value as the top level does.
 
 - **N-131** · raised `2026-1215-1253-neon-np45-expr-funcs` · closed
   2026-12-16, `SESSDOC`. **Fixed: Describe types the right side of `?` as

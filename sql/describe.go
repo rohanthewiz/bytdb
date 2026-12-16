@@ -71,6 +71,7 @@ func (d *DB) describeInto(st Statement, note func(any, bytdb.ColType), info *Stm
 	// types — $1 in id IN ($1, $2), in i + $1, under a cast, in a
 	// subquery (deep-look D-23/D-25). The specific inferences below then
 	// fill in what the pass leaves (INSERT targets, LIMIT counts).
+	noteNestedLimitParams(st, note)
 	typed, err := d.typeStatement(st, note)
 	if err != nil {
 		return err
@@ -565,5 +566,46 @@ func itemType(sc *scope) func(SelectItem) (bytdb.ColType, error) {
 		}
 		c := sc.column(ord)
 		return sumAvgType(it.Agg, sumArgType(it.Agg, c.Type, int8Col(c, sc.storedOrd(ord)))), nil // N-094
+	}
+}
+
+// noteNestedLimitParams notes every LIMIT/OFFSET placeholder in a
+// statement as bigint, wherever its SELECT sits: a derived table (the
+// parser wraps one as a synthetic CTE), a WITH body, a UNION arm, a
+// subquery in an expression, an INSERT's query, an UPDATE or DELETE's
+// WHERE. describeCore notes the top level's; a nested one stayed
+// unknown, so a driver sent its value as text and binding refused it
+// ("LIMIT requires a non-negative integer", got "3" (string)), where
+// Postgres types the parameter bigint everywhere (N-147).
+//
+// It runs before the typing pass because note keeps a placeholder's
+// first inference, and a count is a bigint whatever else the pass might
+// guess. For UPDATE and DELETE the walk starts at a synthetic SELECT
+// carrying their WHERE (and SET expressions as items), which eachSelect
+// then descends like any other; the root itself has no LIMIT.
+func noteNestedLimitParams(st Statement, note func(any, bytdb.ColType)) {
+	visit := func(s *Select) {
+		if s.LimitParam != 0 {
+			note(s.LimitParam, bytdb.TInt)
+		}
+		if s.OffsetParam != 0 {
+			note(s.OffsetParam, bytdb.TInt)
+		}
+	}
+	switch st := st.(type) {
+	case *Select:
+		eachSelect(st, visit)
+	case *Insert:
+		eachSelect(st.Query, visit) // nil-safe: VALUES has no query
+	case *Update:
+		root := &Select{Where: st.Where}
+		for _, ex := range st.SetEx {
+			root.Items = append(root.Items, SelectItem{Ex: ex})
+		}
+		eachSelect(root, visit)
+	case *Delete:
+		eachSelect(&Select{Where: st.Where}, visit)
+	case *Explain:
+		noteNestedLimitParams(st.Stmt, note)
 	}
 }
