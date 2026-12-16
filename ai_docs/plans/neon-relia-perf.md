@@ -1479,3 +1479,207 @@ allocations, all of it from the new benchmarks.
   microseconds), N-141, N-142, N-143.
 - **API:** none. Two unexported test switches: `descDerivedOn` and
   `parseHook`.
+
+**NP-47** (measured 2026-12-15 against `fe8c437` on the **Apple M3**.
+Same method as NP-46: a `git archive` base tree with the new
+`bench_np47_test.go` copied in, prebuilt binaries, base and head
+alternating on every run, the order swapped each round, × 6, over the
+sql, pgwire and root suites; root is included because `txn.go`
+changed.) The following passed on the final code:
+- the tests (root, sql, stdlib, tuple, replicate, decimal, interval,
+  jsonb, citext, pgwire and its commands), `-race` on sql and stdlib,
+  vet, staticcheck (v0.8.2), and `FuzzExec` for 60 s (2.87M execs)
+- the new oracle tests (`np47_test.go` and root `np47_txn_test.go`,
+  below), and 36 mutants (30 caught, 6 equivalent)
+- **the PG17 difftest**, the whole corpus (57 files) with the new
+  `9t_executor_streaming.sql`
+- **a three-way wire check** of head bytdbd, base bytdbd (`fe8c437`) and
+  PG17: 120 steps and 209 runs over the simple, extended-text and
+  extended-binary protocols (the 9t corpus, then FK DML, parameterized
+  LIMIT/OFFSET and point selects through pgx's prepared statements).
+  Head equals base on every run but one statement in three modes: `select
+  10 / (a - a) from st ... limit 0` fails with 22012 on base and returns
+  no rows on head and PG17 (LIMIT 0 no longer evaluates rows). 183 runs
+  match PG17; the other 23 differ the same way on base (below). A
+  16-connection stress of 4,800 statements per server had no mismatch.
+
+| Benchmark | Time | Allocs/op | B/op |
+|---|---:|---:|---:|
+| sql `DLPointSelectPrepared` | 2.003 → 1.572 µs (−21.5%) | 64 → 39 | 4.27 → 3.70 KiB |
+| sql `DLPointSelect` (unprepared) | 2.030 → 1.590 µs (−21.7%) | 64 → 39 | 4.27 → 3.70 KiB |
+| sql `DLPointSelectParallel` (8 goroutines) | 917.8 → 774.5 ns (−15.6%) | 70 → 45 | |
+| sql uuid / bytea / cast point selects | −20.0% / −21.9% / −22.8% | 61/60/62 → 36/35/37 | |
+| sql `DLInList10PK` / `DLAnyArrayPK` | −4.9% / −4.6% | −11.5% | |
+| sql `DLInsertFKPK1k` (1,000 child rows, primary-key parent) | 1.969 → 1.387 ms (−29.6%) | 41.8k → 18.1k | 3.78 → 2.54 MiB |
+| sql `DLInsertFKUnique1k` (primary-key and unique parent) | 3.479 → 2.295 ms (−34.0%) | 83.7k → 38.2k | 5.73 → 3.26 MiB |
+| sql `DLUpdateFKChild1k` | 3.280 → 2.083 ms (−36.5%) | 81.1k → 34.7k | 4.70 → 2.24 MiB |
+| sql `DLDeleteCascade100` (1,250 cascaded rows) | 2.044 → 1.694 ms (−17.1%) | 32.3k → 20.3k | 2.21 → 1.57 MiB |
+| sql `DLUpdateParentKeys100` | 778.6 → 428.9 µs (−44.9%) | 20.3k → 7.2k | 1,125 → 382 KiB |
+| sql `DLUpdateRange1k` (with a CHECK) | −2.2% | 18.9k → 16.9k | −2.5% |
+| sql `DLDistinctLimit` (`DISTINCT status ... LIMIT 3`) | 15.75 ms → 2.15 µs | 400k → 55 | 29.0 MiB → 4.4 KiB |
+| sql `DLDistinct100k` / `DLSelectDistinct100k` | −24.9% / −25.5% | 307.8k → 127.6k | 28.0 → 3.8 MiB |
+| sql `DLUnionAllLimit` (`UNION ALL ... LIMIT 10`) | 23.67 ms → 3.43 µs | 600k → 73 | 54.8 MiB → 7.4 KiB |
+| sql `DLLimitZeroSorted` (`ORDER BY ... LIMIT 0`) | 9.61 ms → 837 ns | 200k → 19 | 1.53 MiB → 2.4 KiB |
+| sql `DLGroupTopN` (10 of 10k groups) | 18.78 → 13.80 ms (−26.5%) | −0.1% | −10.0% |
+| sql `DLGroupOrderBy` (10k groups sorted) | 18.82 → 15.61 ms (−17.1%) | 267.6k → 257.6k | −4.5% |
+| sql `DLTopN1024` | 11.86 → 10.31 ms (−13.1%) | same | same |
+| sql `DLTopNUnindexed` | −3.0% | same | same |
+| sql catalog, checks, view benchmarks | −1.5% … −8.0% (`DLPgTypeByOID`) | −3% … −25% | |
+| sql `DLCatalogColumns200` / `…InBlock200` | **+2.2% / +2.2%** | 63 → 47 / 68 → 52 | −2.4% / −2.9% |
+| sql `DLStringAgg100k` / `DLInSubquery` / `WindowRangeFrame/float` | **+0.8% / +0.9% / +0.7%** | same | same |
+| sql, the other existing benchmarks | flat to −2% | same | same |
+| pgwire `DLWirePointRead` / `…Unix` | −2.8% / −3.1% | 98 → 73 | 8.27 → 7.69 KiB |
+| pgwire scans and numeric fetches | flat | same | same |
+| root `DLWriteTxnOneInsert`, `DLUpdateNoIndex`, `DLInsertIndexed`, … | −0.8% … −2.7% | 2 fewer each | −0.3% … −2.8% |
+| root `DLEngineGetParallel` | **143.5 → 146.1 ns (+1.8%)** | same | same |
+
+The sql suite's geometric mean is −25.6% in time and −29.2% in
+allocations.
+
+- **The prepared point select's 64 allocations are now 39**, not the
+  plan's 25–35. What went: three subquery-memo maps, the transaction's
+  descriptor map (its map and first group), one of the scope's two
+  allocations twice (typing and running), the plan's binds map twice
+  (`fromPlan`, `plan`), the point get's key and pushed slices, the
+  conjunct slices, the step's condition copy, and six of `execSelect`'s
+  closure captures. What is left, profiled (37 under `Stmt.Exec`, 2 in
+  the benchmark loop):
+  - decoding the row: 6, of which 5 are for the three columns the query
+    never reads (N-146, which needs a masked `Txn.Get`)
+  - binding the parameters into an AST copy: 5
+  - the typing pass: 4 (typed trees are not cached per prepared
+    statement, by decision, N-045)
+  - the statement driver: 4
+  - projection and the collected row: 6
+  - the executor's state, scopes, plan and join callback: 9
+  - the engine's read transaction and key: 3
+- **N-144 is closed.** The parallel unprepared point select is now
+  774.5 ns, below NP-46's base (796.5 ns, before the lock-free parse
+  cache). The allocations the runtime's allocator lock was queuing on
+  are what NP-47 cut.
+- **The small costs.** A CPU profile diff of `DLCatalogColumns200`
+  shows the bytdb-owned change as the per-row `binds.get` (a linear scan
+  of one entry) against the old map lookup, roughly even. The rest is
+  runtime noise (`madvise`, `kevent`), so the +2.2% is real (p=0.002) but
+  its cause is not pinned down. `DLEngineGetParallel` is +1.8% (p=0.009)
+  with its bytes and allocations unchanged (303 B, 6), so the `Txn`
+  struct's new single-slot fields did not change its size class. Its
+  single-threaded twin `DLEngineGet` is flat (p=0.31), so this is not
+  pinned down either.
+- **Where head differs from PG17 (23 runs, all the same on base):** two
+  older bugs, raised as N-147 and N-148.
+  - N-147: `LIMIT $1` inside a derived table, a CTE or a UNION chain
+    takes a text parameter and refuses the bound value (XX000).
+  - N-148: a child with two foreign keys to one parent, NO ACTION
+    created before ON DELETE CASCADE. Postgres fires the NO ACTION check
+    first and refuses the delete; bytdb cascades first and lets it pass.
+  The other differences are rows that drift after that delete.
+- **The plan's mechanism holds, with these parts as built:**
+- **FK probes (1):** `fkLookup` (`fklookup.go`) is one table and column
+  list's probe for a statement. Its equality Preds are allocated once,
+  the plan is built on the first probe and refreshed with `plan.rebind`
+  (re-planned if a value's kind changes, as `joinStep.rowPlan` does),
+  and the env and lent row slot are reused. When the equalities are
+  exactly the parent's primary key, the probe is `Txn.Exists`: no row
+  fetched or decoded. A unique key that contains the primary key
+  (`(id, x)` beside `PRIMARY KEY (id)`) plans a get on `id` but still
+  checks `x` on the row; `TestNP47FKLookupMatchesRowExists` pins it.
+  The child-side queue, the parent re-checks of UPDATE and upsert
+  (`refCheck`, with the referenced ordinals resolved once), and cascades
+  (one prepared step per constraint for the whole statement, so a
+  300-level self-referencing tree plans once) all go through it.
+  `fkRowExists` stays as the tests' one-shot oracle; `fkVerifyRow`,
+  `fkVerifyReferenced`, `fkRefTuple` and `fkDeleteMatching` are
+  replaced.
+- **DELETE's re-check, skipped:** every image a DELETE verifies is a
+  row it removed, its referenced key was a primary or unique key, and a
+  DELETE writes no row, so the "is the old key still there" probe can
+  only answer "gone". UPDATE keeps it, since a rotation (1 → 9, then
+  3 → 1) is legal. The plan's "swap" example fails on the primary key
+  mid-statement, in Postgres too, so the tests and corpus use rotations.
+- **DISTINCT (2):** `execSelectMode` with `selectMode{distinct}` hashes
+  each projected output row as the join yields it (the key `dedupRows`
+  computes) and keeps only new ones, copying a lent row only then. With
+  no ORDER BY it stops at OFFSET+LIMIT distinct rows. Only the plain
+  shape streams; aggregate and window DISTINCT collect and dedup as
+  before. The row cap now applies to the distinct rows:
+  `TestNP47DistinctHoldsDistinctRows`.
+- **UNION ALL (2):** a chain whose arms are all UNION ALL, under a
+  LIMIT and with no ORDER BY, runs each arm with a LIMIT of the rows
+  still missing. Arms past the limit run with LIMIT 0, which now returns
+  before the join in any SELECT (types still come out, and name errors
+  in a skipped arm still surface). **Changed behavior, as in Postgres:**
+  arms past the limit evaluate nothing, so `nextval` in them draws
+  nothing (`TestNP47UnionAllStopsDrawing`), and `... limit 0` no longer
+  raises a per-row error. One difference from Postgres stays: a literal
+  in a skipped arm that would fail conversion (`select a from t union
+  all select 'x' limit 1`) used to error and now does not. Postgres
+  rejects it at parse time; bytdb converts literals per row, as `select
+  'x' where false` already showed.
+- **Grouped sort (2):** `sortGroups` evaluates each kept group's sort
+  values once into one flat slice and stable-sorts (group, values)
+  pairs. Under a LIMIT, a top-N heap of OFFSET+LIMIT groups replaces
+  the sort; its arrival tie-break is the stable sort's.
+- **Top-N budget (3):** `topN.put` reports growth, and the row budget
+  is charged only then. A full heap of 1,024 rows, or an empty one
+  under LIMIT 0, used to poll `CheckMemory` for every row.
+- **UPDATE (3):** a scan's rows are lent and the matches copied into a
+  `rowArena` (chunks doubling from one row to 1,024 values, each copy
+  capped at its length); a point get keeps its own row. One key slice
+  serves every row's write, the per-row SET-map slice exists only with
+  SET expressions, and the CHECK row is rebuilt in one scratch slice.
+- **Point select (4):** `newSubMemo` makes no maps (each is made on its
+  first write). `Txn` keeps its first descriptor in a slot and makes
+  the map for a second table. A one-table scope and `fromPlan` come
+  with their table and step in the same allocation (`newScope`,
+  `newFromPlan`). `binds` is an inline set of four with a map past
+  that (a long OR chain keeps map lookups). A one-column primary-key
+  get keeps its key and pushed slices in the plan. `appendConjuncts`
+  builds conjunct lists in stack buffers. `rowPlan` reads a
+  template-free step's conjuncts in place. `execSelect`'s state lives
+  in one `selectRun`, with `project` a method.
+- **Tests (`np47_test.go`, root `np47_txn_test.go`):**
+  - `TestNP47FKMatchesPerRow`: 4 seeds × 250 random statements (child
+    inserts, parent key rotations and shifts, cascades into a NO ACTION
+    grandchild, a self-referencing cascade, upserts that move keys,
+    citext and numeric keys) on twin databases, `fkPlanOnce` on and off.
+    Every outcome must match, including the error's detail, table and
+    constraint fields, and so must the final rows.
+  - `TestNP47FKLookupMatchesRowExists` (each probe shape against
+    `fkRowExists`, and when `Exists` is used),
+    `TestNP47FKErrorsNameTheRow`, `TestNP47FKExpectedOutcomes`
+    (rotation, a child with two foreign keys, any referenced column),
+    `TestNP47CascadeDeepTree`.
+  - `TestNP47DistinctMatchesDedup` (400 queries, `streamDistinct` on
+    and off), `TestNP47DistinctHoldsDistinctRows`,
+    `TestNP47UnionAllMatchesWholeArms` (300 chains, `unionArmLimits` on
+    and off; N-145's shapes skipped), `TestNP47UnionAllStopsDrawing`,
+    `TestNP47LimitZero`.
+  - `TestNP47GroupSortLimit` (the heap against the whole sort, sliced),
+    `TestNP47GroupSortExpected` (ties and NULLS FIRST/LAST against an
+    order computed in Go, over 60 groups).
+  - `TestNP47TopNGrowth`, `TestNP47RowArena`,
+    `TestNP47UpdateArenaMatchesHandedRows` (`lendRows` on and off),
+    `TestNP47BindsMatchMap`, `TestNP47LongOrChain`,
+    `TestNP47ConjunctsMatchRecursive`, `TestNP47SubMemoLazy`,
+    `TestNP47PointSelectAllocs` (at most 42), and
+    `TestNP47TxnDescriptorSlot`.
+  - 36 mutants, 30 caught. The 6 survivors are equivalent: the
+    `Exists` guard's redundant `pushed` check, the re-plan on a changed
+    value kind (typed columns cannot change kind), keeping a cascaded
+    row whose delete reported nothing (cannot happen), never skipping
+    DELETE's re-check, probing a key tuple with a NULL (matches
+    nothing), and dropping an arm's own OFFSET (the parser always wraps
+    such an arm).
+- **Corpus `9t_executor_streaming.sql`:** DISTINCT with ORDER BY,
+  OFFSET and LIMIT (unordered limits compared by count), UNION ALL
+  chains with arm limits and offsets, LIMIT 0 forms that would fail per
+  row, grouped top-N with ties broken by the full key, top-N, FK inserts,
+  updates and deletes over every probe shape (refused ones as `@error
+  23503`), a rotation and a swap (`@error 23505`), and many-row UPDATEs
+  with a CHECK and RETURNING.
+- **Found on the way, all older than NP-47:** N-145 (a set operation
+  nested in a UNION chain sometimes can't find its derived arm), N-146
+  (a point get decodes every column), N-147, N-148.
+- **API:** none public. Three unexported test switches: `fkPlanOnce`,
+  `streamDistinct` and `unionArmLimits`.

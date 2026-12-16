@@ -63,7 +63,7 @@ type scopeTable struct {
 }
 
 func buildScope(lookup tableLookup, items []FromItem) (*scope, error) {
-	sc := &scope{}
+	sc := newScope(len(items))
 	seen := map[string]bool{}
 	for _, it := range items {
 		name := it.Alias
@@ -113,6 +113,31 @@ func buildScope(lookup tableLookup, items []FromItem) (*scope, error) {
 		sc.width += len(desc.Columns)
 	}
 	return sc, nil
+}
+
+// scopeOfOne is a one-table scope and its table in one allocation.
+type scopeOfOne struct {
+	sc scope
+	t  [1]scopeTable
+}
+
+// newScope returns an empty scope with room for n tables. A one-table
+// scope — every single-table statement builds at least two, one to type
+// it and one to run it — comes with its table slot in the same
+// allocation (scopeOfOne), and a larger one sizes its tables once
+// rather than growing them (NP-47). The scope itself keeps its size, and
+// so its size class, for the scopes made elsewhere (prefix, the typing
+// pass).
+func newScope(n int) *scope {
+	switch {
+	case n == 1:
+		one := &scopeOfOne{}
+		one.sc.tables = one.t[:0]
+		return &one.sc
+	case n > 1:
+		return &scope{tables: make([]scopeTable, 0, n)}
+	}
+	return &scope{}
 }
 
 // prefix is the scope an ON condition sees: the first n tables.
@@ -286,11 +311,68 @@ func (sc *scope) tableOf(ord int) int {
 // combined row; r is -1 when the right side is a literal.
 type binding struct{ l, r int }
 
-type binds map[*Pred]binding
+// binds maps a condition's predicate leaves to their bindings. The
+// zero value is empty and ready to use.
+//
+// The first bindsInline leaves sit in an inline array, searched by
+// pointer; any beyond go to a map (NP-47). Almost every condition a plan
+// or a join binds has one to four leaves, and a map cost each plan two
+// allocations (the map and its first group) and a hash per lookup,
+// which evalPreds does for every leaf of every row it filters. A long
+// OR chain still gets constant-time lookups for all but its first
+// leaves from the map.
+//
+// A binds is written only while its plan is built (set, bind) and only
+// read after. Copying one (chooseOrderedPlan's candidates) copies the
+// inline entries and shares the map, which is safe because neither
+// copy is written again.
+type binds struct {
+	n   int
+	inl [bindsInline]bindEntry
+	m   map[*Pred]binding
+}
+
+const bindsInline = 4
+
+type bindEntry struct {
+	pr *Pred
+	b  binding
+}
+
+// set records pr's binding, replacing any earlier one for the same node
+// (a tree that reaches one Pred twice binds it twice, as the map did).
+func (b *binds) set(pr *Pred, bd binding) {
+	for i := 0; i < b.n; i++ {
+		if b.inl[i].pr == pr {
+			b.inl[i].b = bd
+			return
+		}
+	}
+	if b.n < bindsInline {
+		b.inl[b.n] = bindEntry{pr, bd}
+		b.n++
+		return
+	}
+	if b.m == nil {
+		b.m = map[*Pred]binding{}
+	}
+	b.m[pr] = bd
+}
+
+// get returns pr's binding, or the zero binding for a node never bound,
+// as a map read did.
+func (b *binds) get(pr *Pred) binding {
+	for i := 0; i < b.n; i++ {
+		if b.inl[i].pr == pr {
+			return b.inl[i].b
+		}
+	}
+	return b.m[pr]
+}
 
 // bind resolves every column reference in a condition against sc,
 // recording each leaf's ordinals.
-func (b binds) bind(e BoolExpr, sc *scope) error {
+func (b *binds) bind(e BoolExpr, sc *scope) error {
 	return walkPreds(e, func(pr *Pred) error {
 		l, err := sc.resolve(pr.Item.Col)
 		if err != nil {
@@ -302,7 +384,7 @@ func (b binds) bind(e BoolExpr, sc *scope) error {
 				return err
 			}
 		}
-		b[pr] = binding{l, r}
+		b.set(pr, binding{l, r})
 		return nil
 	})
 }
@@ -310,11 +392,11 @@ func (b binds) bind(e BoolExpr, sc *scope) error {
 // evalPreds evaluates a bound condition over one combined row. base
 // supplies the evaluation environment for Cond leaves (nil when the
 // tree is known to hold none).
-func evalPreds(e BoolExpr, b binds, base *exEnv, vals []any) (tri, error) {
+func evalPreds(e BoolExpr, b *binds, base *exEnv, vals []any) (tri, error) {
 	return evalBool(e, func(leaf BoolExpr) (tri, error) {
 		switch n := leaf.(type) {
 		case *Pred:
-			bd := b[n]
+			bd := b.get(n)
 			rhs := n.Val
 			if bd.r >= 0 {
 				rhs = vals[bd.r]
@@ -459,7 +541,8 @@ func prepareFrom(lk tableLookup, items []FromItem, where BoolExpr) (*fromPlan, e
 	if items, err = foldUsing(sc, items); err != nil {
 		return nil, err
 	}
-	fp := &fromPlan{sc: sc, where: where, b: binds{}}
+	fp := newFromPlan(len(items))
+	fp.sc, fp.where = sc, where
 	for k, it := range items {
 		if it.On != nil {
 			if err := fp.b.bind(it.On, sc.prefix(k+1)); err != nil {
@@ -471,13 +554,22 @@ func prepareFrom(lk tableLookup, items []FromItem, where BoolExpr) (*fromPlan, e
 		return nil, err
 	}
 
-	whereConj := conjuncts(where)
+	// The conjunct lists are built in stack buffers (appendConjuncts)
+	// and only read here: a step keeps the Preds, never the list. A step
+	// with no ON conjuncts reads the WHERE's list as is, where it used to
+	// copy it (NP-47).
+	var wbuf, abuf [8]*Pred
+	whereConj := appendConjuncts(wbuf[:0], where)
 	for k, it := range items {
 		st := sc.tables[k]
 		step := joinStep{it: it, st: st}
-		avail := conjuncts(it.On)
+		avail := appendConjuncts(abuf[:0], it.On)
 		if it.Join != JoinLeft {
-			avail = append(avail, whereConj...)
+			if len(avail) == 0 {
+				avail = whereConj
+			} else {
+				avail = append(avail, whereConj...)
+			}
 		}
 		end := st.off + len(st.desc.Columns)
 		// IN-list conjuncts whose column is this table's. The column is
@@ -496,7 +588,7 @@ func prepareFrom(lk tableLookup, items []FromItem, where BoolExpr) (*fromPlan, e
 			eachPart(where, addProbe)
 		}
 		for _, pr := range avail {
-			bd := fp.b[pr]
+			bd := fp.b.get(pr)
 			lIn := bd.l >= st.off && bd.l < end
 			rIn := bd.r >= st.off && bd.r < end
 			switch {
@@ -517,6 +609,25 @@ func prepareFrom(lk tableLookup, items []FromItem, where BoolExpr) (*fromPlan, e
 		fp.steps = append(fp.steps, step)
 	}
 	return fp, nil
+}
+
+// fromPlanOfOne is a one-table fromPlan and its step in one allocation.
+type fromPlanOfOne struct {
+	fp fromPlan
+	s  [1]joinStep
+}
+
+// newFromPlan returns an empty fromPlan with room for n steps: for one
+// table, in the plan's own allocation (fromPlanOfOne), and otherwise
+// sized once (NP-47). Steps are only ever appended by prepareFrom, up to
+// n, so the slot never reallocates and &fp.steps[k] stays valid.
+func newFromPlan(n int) *fromPlan {
+	if n == 1 {
+		one := &fromPlanOfOne{}
+		one.fp.steps = one.s[:0]
+		return &one.fp
+	}
+	return &fromPlan{steps: make([]joinStep, 0, n)}
 }
 
 // chooseHashJoin decides whether a join step should build and probe a
@@ -1034,7 +1145,7 @@ func (j *joinRun) scratchFor(k int) *[]any {
 // (runJoinLent).
 func (j *joinRun) rec(k int, partial []any, lent bool) {
 	if k == len(j.fp.steps) {
-		t, err := evalPreds(j.fp.where, j.fp.b, j.env, partial)
+		t, err := evalPreds(j.fp.where, &j.fp.b, j.env, partial)
 		if err != nil {
 			j.err = err
 			return
@@ -1214,7 +1325,7 @@ func (j *joinRun) virtualRows(k int) ([][]any, bool) {
 	var kept [][]any
 	for i, rv := range rows {
 		copy(scratch[step.st.off:], rv)
-		t, err := evalPreds(expr, j.fp.b, j.env, scratch)
+		t, err := evalPreds(expr, &j.fp.b, j.env, scratch)
 		if err != nil {
 			j.err = err
 			return nil, false
@@ -1249,6 +1360,28 @@ func (step *joinStep) rowPlan(partial []any) (*plan, error) {
 				break
 			}
 		}
+	}
+	if step.tmplPlan == nil && len(step.tmpls) == 0 {
+		// No templates: the condition is the static conjuncts alone, read
+		// in place rather than copied (NP-47). The plan is still kept
+		// for the next outer row, which binds nothing new.
+		var expr BoolExpr
+		switch len(step.static) {
+		case 0:
+		case 1:
+			expr = step.static[0]
+		default:
+			expr = &And{Exprs: step.static}
+		}
+		pl, err := planScan(step.st.desc, step.st.name, expr, step.probes...)
+		if err != nil {
+			return nil, err
+		}
+		if pl.get == nil { // a point get decodes one row; the mask is not worth computing
+			pl.cols = step.needCols()
+		}
+		step.tmplPlan = pl
+		return pl, nil
 	}
 	if step.tmplPlan == nil {
 		exprs := make([]BoolExpr, 0, len(step.static)+len(step.tmpls))
@@ -1333,7 +1466,7 @@ func (j *joinRun) stepNext(k int, partial, rowVals []any, rowLent bool, matched 
 		copy(vals[len(partial):], rowVals)
 	}
 	if step.it.On != nil {
-		t, err := evalPreds(step.it.On, j.fp.b, j.env, vals)
+		t, err := evalPreds(step.it.On, &j.fp.b, j.env, vals)
 		if err != nil {
 			j.err = err
 			return false

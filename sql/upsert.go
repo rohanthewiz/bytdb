@@ -261,7 +261,7 @@ func (u *upsert) resolve(tx *bytdb.Txn, existing bytdb.Row, proposed []any) (byt
 	combined = append(combined, existing.Vals...)
 	combined = append(combined, proposed...)
 	if u.oc.Where != nil {
-		t, err := evalPreds(u.oc.Where, u.b, u.env, combined)
+		t, err := evalPreds(u.oc.Where, &u.b, u.env, combined)
 		if err != nil {
 			return bytdb.Row{}, false, err
 		}

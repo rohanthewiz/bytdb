@@ -2068,6 +2068,79 @@ func (env *exEnv) groupColVal(ord int) (any, error) {
 	return nil, serr.New("column is not yet available here", "column", env.sc.qualName(ord))
 }
 
+// sortGroups orders the kept groups by ORDER BY (q.sorts), as a stable
+// sort: ties keep group order. Each group's sort values are evaluated
+// once, into one flat slice (NP-47); they used to be a slice per group
+// in a map keyed by the group, read back through two map lookups per
+// comparison.
+//
+// Under a LIMIT only the best OFFSET+LIMIT groups can be returned, so a
+// bounded heap keeps those (topN, which breaks ties by arrival as the
+// stable sort does) instead of sorting every group: ORDER BY count(*)
+// DESC LIMIT 10 over 10k groups keeps ten. Each group is offered as a
+// row of its sort values followed by its position in kept, which the
+// heap ignores. The groups past the limit are dropped here; the caller's
+// OFFSET/LIMIT then trims what is left as before.
+func sortGroups(env *exEnv, q *aggQuery, kept []*group, offset, limit int64) ([]*group, error) {
+	ns := len(q.sorts)
+	keys := make([]sortKey, ns)
+	for i, sk := range q.sorts {
+		keys[i] = sortKey{ord: i, desc: sk.desc, nulls: sk.nulls}
+	}
+	eval := func(g *group, vs []any) error {
+		env.grp = g
+		for i, sk := range q.sorts {
+			var err error
+			if vs[i], err = evalEx(env, sk.ex); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if limit >= 0 {
+		top := newTopN(keys, satAdd(offset, limit))
+		row := make([]any, ns+1) // lent to the heap, which copies the rows it keeps
+		for i, g := range kept {
+			if err := eval(g, row[:ns]); err != nil {
+				return nil, err
+			}
+			row[ns] = int64(i)
+			top.offer(row)
+		}
+		best := top.sorted()
+		out := make([]*group, len(best))
+		for i, r := range best {
+			out[i] = kept[r[ns].(int64)]
+		}
+		return out, nil
+	}
+	type sorted struct {
+		g  *group
+		vs []any
+	}
+	flat := make([]any, len(kept)*ns)
+	order := make([]sorted, len(kept))
+	for i, g := range kept {
+		vs := flat[i*ns : (i+1)*ns : (i+1)*ns]
+		if err := eval(g, vs); err != nil {
+			return nil, err
+		}
+		order[i] = sorted{g, vs}
+	}
+	slices.SortStableFunc(order, func(a, b sorted) int {
+		for i, k := range keys {
+			if c := keyCmp(a.vs[i], b.vs[i], k.desc, k.nulls); c != 0 {
+				return c
+			}
+		}
+		return 0
+	})
+	for i := range order {
+		kept[i] = order[i].g
+	}
+	return kept, nil
+}
+
 func (d *DB) execSelectAgg(s *Select) (*Result, error) {
 	res := &Result{}
 	err := d.read(func(tx *bytdb.Txn) error {
@@ -2125,27 +2198,10 @@ func (d *DB) execSelectAgg(s *Select) (*Result, error) {
 			return nil
 		}
 		if len(q.sorts) > 0 {
-			sortVals := make(map[*group][]any, len(kept))
-			for _, g := range kept {
-				env.grp = g
-				vs := make([]any, len(q.sorts))
-				for i, sk := range q.sorts {
-					var err error
-					if vs[i], err = evalEx(env, sk.ex); err != nil {
-						return err
-					}
-				}
-				sortVals[g] = vs
+			var err error
+			if kept, err = sortGroups(env, q, kept, s.Offset, s.Limit); err != nil {
+				return err
 			}
-			slices.SortStableFunc(kept, func(a, b *group) int {
-				for i, sk := range q.sorts {
-					c := keyCmp(sortVals[a][i], sortVals[b][i], sk.desc, sk.nulls)
-					if c != 0 {
-						return c
-					}
-				}
-				return 0
-			})
 		}
 		if s.Offset > 0 {
 			if s.Offset >= int64(len(kept)) {

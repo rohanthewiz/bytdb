@@ -528,7 +528,7 @@ func kindOf(v any) bytdb.ColType {
 // matches reports whether a row definitely satisfies the plan's
 // residual filter.
 func (p *plan) matches(env *exEnv, row bytdb.Row) (bool, error) {
-	t, err := evalPreds(p.filter, p.binds, env, row.Vals)
+	t, err := evalPreds(p.filter, &p.binds, env, row.Vals)
 	return t == triTrue, err
 }
 
@@ -649,11 +649,68 @@ func btoi(b bool) int {
 // --- statement executors ---
 
 func (d *DB) execSelect(s *Select) (*Result, error) {
+	return d.execSelectMode(s, selectMode{cutoff: -1})
+}
+
+// selectMode changes how execSelectMode collects. execSelect's mode
+// collects every row the join yields, up to OFFSET+LIMIT when no sort
+// has to see them all.
+type selectMode struct {
+	// distinct drops an output row equal to one already collected, as
+	// the join yields it: SELECT DISTINCT's plain shape (no aggregate,
+	// no window), from execSelectDistinct, which has stripped ORDER BY,
+	// OFFSET and LIMIT from the statement. Only distinct rows are held,
+	// in first-arrival order, which is the order dedupRows keeps (NP-47).
+	distinct bool
+	// cutoff, with distinct, stops the join once that many distinct rows
+	// are held (the outer OFFSET+LIMIT when nothing re-sorts them); -1
+	// reads every row.
+	cutoff int64
+}
+
+// selectRun is one execSelectMode's mutable state. The row callbacks
+// are closures handed to the join, which keeps them (joinRun.yield), so
+// each variable they captured and assigned used to move to the heap on
+// its own: the collected rows, the sort keys, the top-N collector, the
+// evaluation env and its per-row copy, the error slot, and the project
+// closure itself, seven allocations every SELECT paid, a point select
+// included. Gathered here and reached through one pointer, they are
+// one (NP-47).
+type selectRun struct {
+	s    *Select
+	mode selectMode
+
+	rows  [][]any     // full combined rows; projected after sort/limit
+	proj  []projEntry // projected column ordinals and literals
+	keys  []sortKey
+	exprs []Expr // evaluated per row, appended after the combined columns
+	top   *topN  // set when ORDER BY ... LIMIT collects through a bounded heap
+
+	env exEnv // the join's
+	// rowEnv is the expression items' env, its .row swapped per row. A
+	// fresh copy per expression per row escaped to the heap (evalEx
+	// takes a pointer): millions of allocations on large scans for no
+	// benefit, since evaluation never retains the env past the call
+	// (subqueries build their own, linking outer only for the call's
+	// duration). runJoin mutates env.row for join predicates, so the
+	// items get their own env rather than sharing.
+	rowEnv exEnv
+	budget rowBudget
+	err    error
+
+	// distinct mode: seen holds the hash key of every output row
+	// collected; kb and out are the scratch one key is built in. ext
+	// extends a lent row with the expression values before it is judged
+	// (a top-N collector keeps its own, topN.ext).
+	seen map[string]bool
+	kb   []byte
+	out  []any
+	ext  []any
+}
+
+func (d *DB) execSelectMode(s *Select, mode selectMode) (*Result, error) {
 	res := &Result{}
-	var rows [][]any     // full combined rows; projected after sort/limit
-	var proj []projEntry // projected column ordinals and literals
-	var keys []sortKey
-	var top *topN // set when ORDER BY ... LIMIT collects through a bounded heap
+	r := &selectRun{s: s, mode: mode}
 	err := d.read(func(tx *bytdb.Txn) error {
 		fp, err := prepareFrom(d.lookup(tx.TableShared), s.From, s.Where)
 		if err != nil {
@@ -662,12 +719,21 @@ func (d *DB) execSelect(s *Select) (*Result, error) {
 		fp.flip = true      // rows are unordered until sorted: either hash build will do (NP-44)
 		fp.readColumnsOf(s) // scans decode only what s can read (D-39)
 		sc := fp.sc
-		var exprs []Expr // evaluated per row, appended after the combined columns
-		if proj, exprs, err = projectSelect(sc, s, res); err != nil {
+		var exprs []Expr
+		if r.proj, exprs, err = projectSelect(sc, s, res); err != nil {
 			return err
 		}
-		if keys, exprs, err = buildSortKeys(sc, s, res.Cols, proj, exprs); err != nil {
+		if r.keys, exprs, err = buildSortKeys(sc, s, res.Cols, r.proj, exprs); err != nil {
 			return err
+		}
+		r.exprs = exprs
+		// LIMIT 0 returns no row whatever the join would yield, so the
+		// join does not run (NP-47); the statement still resolves and
+		// types everything above. Postgres's Limit node does not pull
+		// from its input either. A UNION ALL ... LIMIT runs the arms
+		// past its limit this way (execUnion), for their column types.
+		if s.Limit == 0 {
+			return nil
 		}
 		// Set-returning calls in the select list or ORDER BY become
 		// placeholders, and each joined row expands into one row per
@@ -677,100 +743,58 @@ func (d *DB) execSelect(s *Select) (*Result, error) {
 		// When the sole table's scan can yield rows already in ORDER BY
 		// order, plan it that way and drop the sort keys: collection then
 		// stops at OFFSET+LIMIT and sortOffsetProject skips the sort.
-		if p, elim, err := orderedScan(fp, s, keys); err != nil {
+		if p, elim, err := orderedScan(fp, s, r.keys); err != nil {
 			return err
 		} else if elim {
 			fp.steps[0].plan = p
-			keys = nil
+			r.keys = nil
 		}
-		env := &exEnv{d: d, tx: tx, sc: sc, subs: newSubMemo(), outer: d.outer}
-		var evalErr error
-		// One reusable evaluation env for the expression items, its .row
-		// swapped per row. A fresh copy per expression per row escapes to
-		// the heap (evalEx takes a pointer) — millions of allocations on
-		// large scans for no benefit: evaluation never retains the env
-		// past the call (subqueries build their own, linking outer only
-		// for the call's duration). runJoin mutates env.row for join
-		// predicates, so the items get their own env rather than sharing.
-		rowEnv := *env
+		r.env = exEnv{d: d, tx: tx, sc: sc, subs: newSubMemo(), outer: d.outer}
+		r.rowEnv = r.env
 		// The collected rows are this SELECT's whole materialization
 		// (ORDER BY sorts them in place), so they are what the result
 		// row cap and the memory ceiling police. See rowbudget.go.
-		budget := d.budget()
+		r.budget = d.budget()
 		// A sort under a LIMIT needs only the best OFFSET+LIMIT rows: a
 		// bounded heap keeps those and the budget sees only them (topn.go,
 		// deep-look D-43).
-		if len(keys) > 0 && s.Limit >= 0 {
-			top = newTopN(keys, satAdd(s.Offset, s.Limit))
+		if len(r.keys) > 0 && s.Limit >= 0 {
+			r.top = newTopN(r.keys, satAdd(s.Offset, s.Limit))
 		}
-		// project appends the evaluated expressions to one combined row
-		// and collects it; false stops the join (an error, or LIMIT
-		// reached with no sort to wait for). lent says vals is not this
-		// SELECT's to keep (runJoinLent below): it is then never appended
-		// to — a lent row may be a shared slice with spare capacity,
-		// which append would write into — and only top-N collects it,
-		// copying the rows it keeps (topN.offer). The extended row is
-		// built in top.ext, reused row to row.
-		project := func(vals []any, lent bool) bool {
-			if lent && len(exprs) > 0 {
-				vals = append(top.ext[:0], vals...)
-			}
-			for _, ex := range exprs {
-				v, e := evalEx(&rowEnv, ex)
-				if e != nil {
-					evalErr = e
-					return false
-				}
-				vals = append(vals, v)
-			}
-			if lent && len(exprs) > 0 {
-				top.ext = vals // keep any capacity the appends grew
-			}
-			if top != nil {
-				if lent {
-					top.offer(vals)
-				} else {
-					top.add(vals)
-				}
-				evalErr = budget.check(top.held())
-				return evalErr == nil
-			}
-			rows = append(rows, vals)
-			if evalErr = budget.check(len(rows)); evalErr != nil {
-				return false
-			}
-			return len(keys) > 0 || s.Limit < 0 || int64(len(rows)) < satAdd(s.Offset, s.Limit)
+		if mode.distinct {
+			r.seen = map[string]bool{}
 		}
 		// The joined rows are lent (NP-39) whenever nothing keeps them
 		// as they come: top-N copies only the rows that make its heap
-		// (for ORDER BY x LIMIT 10 over 100k rows, a few dozen), and a
-		// set-returning select list copies every row it expands. Every
-		// other row is kept as is in rows, so it is handed over (runJoin),
-		// which copies a lent scan row once the WHERE has passed it.
+		// (for ORDER BY x LIMIT 10 over 100k rows, a few dozen), DISTINCT
+		// only the rows it has not seen, and a set-returning select list
+		// copies every row it expands. Every other row is kept as is in
+		// rows, so it is handed over (runJoin), which copies a lent scan
+		// row once the WHERE has passed it.
 		join := runJoin
-		if top != nil || srf != nil {
+		if r.top != nil || r.seen != nil || srf != nil {
 			join = runJoinLent
 		}
-		lent := top != nil && srf == nil && lendRows
+		lent := (r.top != nil || r.seen != nil) && srf == nil && lendRows
 		// With no ORDER BY the join order is the result order, so
 		// collection can end at OFFSET+LIMIT rows.
-		err = join(tx, fp, env, func(vals []any) bool {
-			rowEnv.row = vals[:sc.width]
+		err = join(tx, fp, &r.env, func(vals []any) bool {
+			r.rowEnv.row = vals[:sc.width]
 			if srf == nil {
-				return project(vals, lent)
+				return r.project(vals, lent)
 			}
 			// Each step of the set functions is its own output row: a
 			// fresh copy of the joined columns, since the steps' rows are
 			// all kept. An input row whose sets are all empty yields
 			// nothing, as in Postgres.
 			more := true
-			if e := srf.run(&rowEnv, func() bool {
-				row := make([]any, sc.width, sc.width+len(exprs))
+			if e := srf.run(&r.rowEnv, func() bool {
+				row := make([]any, sc.width, sc.width+len(r.exprs))
 				copy(row, vals[:sc.width])
-				more = project(row, false)
+				more = r.project(row, false)
 				return more
 			}); e != nil {
-				evalErr = e
+				r.err = e
 				return false
 			}
 			return more
@@ -778,16 +802,111 @@ func (d *DB) execSelect(s *Select) (*Result, error) {
 		if err != nil {
 			return err
 		}
-		return evalErr
+		return r.err
 	})
 	if err != nil {
 		return nil, err
 	}
-	if top != nil {
-		rows, keys = top.sorted(), nil // already in order
+	rows, keys := r.rows, r.keys
+	if r.top != nil {
+		rows, keys = r.top.sorted(), nil // already in order
 	}
-	sortOffsetProject(res, rows, keys, proj, s.Offset, s.Limit)
+	sortOffsetProject(res, rows, keys, r.proj, s.Offset, s.Limit)
 	return res, nil
+}
+
+// project appends the evaluated expressions to one combined row and
+// collects it; false stops the join (an error, or the collection's end
+// reached with no sort to wait for). lent says vals is not this
+// SELECT's to keep (runJoinLent): it is then never appended to — a lent
+// row may be a shared slice with spare capacity, which append would
+// write into — and is copied only if it is kept. The extended row is
+// built in a scratch slice reused row to row (topN.ext, or r.ext).
+func (r *selectRun) project(vals []any, lent bool) bool {
+	extend := lent && len(r.exprs) > 0
+	if extend {
+		if r.top != nil {
+			vals = append(r.top.ext[:0], vals...)
+		} else {
+			vals = append(r.ext[:0], vals...)
+		}
+	}
+	for _, ex := range r.exprs {
+		v, e := evalEx(&r.rowEnv, ex)
+		if e != nil {
+			r.err = e
+			return false
+		}
+		vals = append(vals, v)
+	}
+	if extend { // keep any capacity the appends grew
+		if r.top != nil {
+			r.top.ext = vals
+		} else {
+			r.ext = vals
+		}
+	}
+	if r.top != nil {
+		var grew bool
+		if lent {
+			grew = r.top.offer(vals)
+		} else {
+			grew = r.top.add(vals)
+		}
+		// Charged only when the heap grew: its size is otherwise the
+		// one already charged (topN.put, NP-47).
+		if grew {
+			r.err = r.budget.check(r.top.held())
+		}
+		return r.err == nil
+	}
+	if r.seen != nil {
+		fresh, err := r.firstSeen(vals)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		if !fresh {
+			return true // a repeat: dropped, and the join goes on
+		}
+		if lent {
+			vals = slices.Clone(vals)
+		}
+	}
+	r.rows = append(r.rows, vals)
+	if r.err = r.budget.check(len(r.rows)); r.err != nil {
+		return false
+	}
+	if r.seen != nil {
+		return r.mode.cutoff < 0 || int64(len(r.rows)) < r.mode.cutoff
+	}
+	return len(r.keys) > 0 || r.s.Limit < 0 || int64(len(r.rows)) < satAdd(r.s.Offset, r.s.Limit)
+}
+
+// firstSeen reports whether the output row a combined row projects to
+// is new, recording it if so. The key is the projected row's hash key,
+// the one dedupRows computes over the finished result's rows, so the
+// rows kept and their order are dedupRows' exactly.
+func (r *selectRun) firstSeen(vals []any) (bool, error) {
+	out := r.out[:0]
+	for _, pe := range r.proj {
+		if pe.ord < 0 {
+			out = append(out, pe.lit)
+		} else {
+			out = append(out, vals[pe.ord])
+		}
+	}
+	r.out = out
+	kb, err := appendHashKey(r.kb[:0], out)
+	r.kb = kb
+	if err != nil {
+		return false, serr.Wrap(err, "op", "encode row for dedup")
+	}
+	if r.seen[string(kb)] {
+		return false, nil
+	}
+	r.seen[string(kb)] = true
+	return true, nil
 }
 
 // sortOffsetProject finishes a non-grouped result: a stable multi-key
@@ -1719,8 +1838,23 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 			if err != nil {
 				return err
 			}
-			err = scanPlan(d.ctx, tx, s.Table, pl, env, nil, func(r bytdb.Row) bool {
-				rows = append(rows, r.Vals)
+			// A scan lends its rows and the matches are copied into
+			// shared chunks (rowArena, NP-47): one allocation per chunk
+			// instead of one per row, and a row the WHERE rejects costs
+			// none. A point get hands its one row over already, so it is
+			// kept as is.
+			var scratch []any
+			var slot *[]any
+			var arena rowArena
+			if pl.get == nil && lendRows {
+				slot = &scratch
+			}
+			err = scanPlan(d.ctx, tx, s.Table, pl, env, slot, func(r bytdb.Row) bool {
+				vals := r.Vals
+				if slot != nil {
+					vals = arena.copy(vals)
+				}
+				rows = append(rows, vals)
 				capErr = charge(len(rows))
 				return capErr == nil
 			})
@@ -1750,7 +1884,14 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 		// rows this statement had already updated: SET x = (SELECT
 		// max(x) ...) + 1 produced 31, 32, 33 where Postgres gives 31,
 		// 31, 31.
-		sets := make([]map[string]any, len(rows))
+		//
+		// Without SET expressions every row's SET map is the one literal
+		// map, so no per-row slice of them is kept (NP-47).
+		var sets []map[string]any
+		if len(setEx) > 0 {
+			sets = make([]map[string]any, len(rows))
+		}
+		var nv []any // the check row, rebuilt in place row to row
 		// Both passes run from memory, so each polls for cancellation;
 		// pass 1 also charges its per-row SET maps to a budget, whose
 		// periodic memory-ceiling poll is the only check on them: the
@@ -1794,7 +1935,7 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 				}
 			}
 			if len(checks) > 0 {
-				nv := slices.Clone(rv)
+				nv = append(nv[:0], rv...)
 				for col, v := range setVals {
 					nv[setOrds[col]] = v
 				}
@@ -1806,30 +1947,39 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 				}
 				// Judge the row as stored (typmod rounding, length trim),
 				// not as assigned — see the insert path (NP-23).
-				nv, err := bytdb.CoerceValues(desc, nv)
+				// CoerceValues returns a new slice, so nv stays the
+				// scratch it was.
+				cv, err := bytdb.CoerceValues(desc, nv)
 				if err != nil {
 					return err
 				}
-				if err := checkRow(env, desc, checks, nv); err != nil {
+				if err := checkRow(env, desc, checks, cv); err != nil {
 					return err
 				}
 			}
-			sets[i] = set
+			if sets != nil {
+				sets[i] = set
+			}
 		}
-		// Pass 2 writes.
+		// Pass 2 writes. The key is built in one slice for every row:
+		// the engine encodes it and keeps nothing of it (NP-47).
+		pk := make([]any, len(desc.PKCols))
 		for i, rv := range rows {
 			if err := pollCancel(d.ctx, &polls); err != nil {
 				return err
 			}
-			pk := make([]any, len(desc.PKCols))
 			for j, ord := range desc.PKCols {
 				pk[j] = rv[ord]
+			}
+			rowSet := set
+			if sets != nil {
+				rowSet = sets[i]
 			}
 			// RETURNING reports the engine's post-update row rather than a
 			// SQL-layer reconstruction: the engine applies its own coercion
 			// (e.g. an int assigned to a float column stores as float), and
 			// only its output is guaranteed to match what a later read sees.
-			stored, ok, err := tx.UpdateReturning(s.Table, pk, sets[i])
+			stored, ok, err := tx.UpdateReturning(s.Table, pk, rowSet)
 			if err != nil {
 				return err
 			}
@@ -2034,6 +2184,35 @@ func collectPKs(ctx context.Context, tx *bytdb.Txn, table string, desc *bytdb.Ta
 	return pks, err
 }
 
+// rowArena copies rows into shared backing chunks, for a statement that
+// keeps the rows a lent scan yields (NP-47): one allocation per chunk
+// instead of one per row. Chunks double from one row's worth up to
+// arenaChunkVals values (16 KiB), so a one-row statement allocates
+// exactly the row, as it did when it kept the scan's own slice.
+//
+// Each copy is capped at its own length (a full slice expression), so an
+// append to one row reallocates instead of writing into the next. A
+// chunk lives as long as any row in it; the rows are kept for the whole
+// statement anyway.
+type rowArena struct {
+	buf  []any
+	next int // the next chunk's size in values; 0 before the first
+}
+
+const arenaChunkVals = 1024
+
+func (a *rowArena) copy(row []any) []any {
+	n := len(row)
+	if len(a.buf)+n > cap(a.buf) {
+		size := max(a.next, n)
+		a.next = min(size*2, max(arenaChunkVals, n))
+		a.buf = make([]any, 0, size)
+	}
+	start := len(a.buf)
+	a.buf = append(a.buf, row...)
+	return a.buf[start : start+n : start+n]
+}
+
 // runSelectCore executes one UNION arm (or a whole plain SELECT).
 func (d *DB) runSelectCore(s *Select) (*Result, error) {
 	if s.Distinct {
@@ -2067,22 +2246,48 @@ func (d *DB) runSelectCore(s *Select) (*Result, error) {
 //
 // Peak memory is unchanged in kind: the arms' rows were all held by
 // the accumulation before too, only deduped as they arrived.
+//
+// A chain of UNION ALL arms under a LIMIT, with no ORDER BY, needs only
+// its first OFFSET+LIMIT rows, in arm order (NP-47). Each arm then runs
+// with a LIMIT of what is still missing (its own LIMIT if smaller), and
+// an arm past the limit runs with LIMIT 0, which skips its join
+// (execSelectMode) but still gives its column types. Postgres's Append
+// under a Limit likewise stops pulling once the limit is met, so a
+// volatile select list (nextval) is evaluated only for the rows
+// returned there too.
 func (d *DB) execUnion(s *Select) (*Result, error) {
+	need := int64(-1) // rows the chain can return; -1: every arm runs whole
+	if unionArmLimits && s.Limit >= 0 && len(s.OrderBy) == 0 && allUnionAll(s.Union) {
+		need = satAdd(s.Offset, s.Limit)
+	}
 	head := *s
 	head.Union, head.OrderBy = nil, nil
-	head.Limit, head.Offset = -1, 0
+	head.Limit, head.Offset = need, 0
 	res, err := d.runSelectCore(&head)
 	if err != nil {
 		return nil, err
 	}
+	have := int64(len(res.Rows))
 	armRes := make([]*Result, len(s.Union))
 	armTypes := make([][]bytdb.ColType, 1, len(s.Union)+1)
 	armTypes[0] = res.Types
 	for i, arm := range s.Union {
-		r, err := d.runSelectCore(arm.Sel)
+		sel := arm.Sel
+		if need >= 0 {
+			// The arm's own OFFSET still applies first; only its LIMIT
+			// shrinks. The tree may be the parse cache's, so the change
+			// goes on a copy.
+			if left := max(need-have, 0); sel.Limit < 0 || sel.Limit > left {
+				c := *sel
+				c.Limit = left
+				sel = &c
+			}
+		}
+		r, err := d.runSelectCore(sel)
 		if err != nil {
 			return nil, err
 		}
+		have += int64(len(r.Rows))
 		if len(r.Cols) != len(res.Cols) {
 			return nil, serr.New("each " + arm.Op.String() + " query must have the same number of columns")
 		}
@@ -2139,6 +2344,27 @@ func (d *DB) execUnion(s *Select) (*Result, error) {
 	return res, nil
 }
 
+// streamDistinct and unionArmLimits switch NP-47's early exits on:
+// SELECT DISTINCT deduping as rows arrive (execSelectDistinct) and
+// UNION ALL arms run under the chain's LIMIT (execUnion). Tests turn
+// them off to compare with the paths they replaced (np47_test.go).
+var (
+	streamDistinct = true
+	unionArmLimits = true
+)
+
+// allUnionAll reports whether every arm of a chain is UNION ALL: arms
+// that only concatenate, so the chain's first n rows are the arms' first
+// rows in order.
+func allUnionAll(arms []UnionArm) bool {
+	for _, a := range arms {
+		if a.Op != SetUnion || !a.All {
+			return false
+		}
+	}
+	return true
+}
+
 // execSelectDistinct runs a SELECT DISTINCT of any shape (plain,
 // aggregate, windowed): the core executes with ORDER BY / OFFSET /
 // LIMIT stripped, the projected rows dedup, and the trimmings apply to
@@ -2154,17 +2380,36 @@ func (d *DB) execUnion(s *Select) (*Result, error) {
 // denotes a selected column — Postgres resolves it to the same
 // column reference — so those rewrite to positions up front rather
 // than being rejected for carrying a qualifier.
+//
+// The plain shape (no aggregate, no window) dedups as the join yields
+// rows instead (selectMode.distinct, NP-47): only distinct rows are
+// held, so the row cap and the memory a DISTINCT over many repeats
+// needs follow the distinct count, not the input's. With no ORDER BY
+// the first OFFSET+LIMIT distinct rows are the answer, so the join
+// stops there. The rows and their order are what dedupRows would keep.
 func (d *DB) execSelectDistinct(s *Select) (*Result, error) {
 	core := *s
 	core.Distinct = false
 	core.OrderBy, core.Limit, core.Offset = nil, -1, 0
-	res, err := d.runSelectCore(&core)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := dedupRows(d.ctx, res.Rows)
-	if err != nil {
-		return nil, err
+	var res *Result
+	var rows [][]any
+	var err error
+	if streamDistinct && !core.isAggregate() && !hasWindow(&core) {
+		mode := selectMode{distinct: true, cutoff: -1}
+		if len(s.OrderBy) == 0 && s.Limit >= 0 {
+			mode.cutoff = satAdd(s.Offset, s.Limit)
+		}
+		if res, err = d.execSelectMode(&core, mode); err != nil {
+			return nil, err
+		}
+		rows = res.Rows
+	} else {
+		if res, err = d.runSelectCore(&core); err != nil {
+			return nil, err
+		}
+		if rows, err = dedupRows(d.ctx, res.Rows); err != nil {
+			return nil, err
+		}
 	}
 	notInList := "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
 	keys, err := outputSortKeys(resolveQualifiedOrder(s, res.Cols), res.Cols, notInList, notInList,

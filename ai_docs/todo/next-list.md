@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-145
+**Next ID:** N-149
 
 ## Open
 
@@ -262,6 +262,34 @@ and N-049 are closed.
   PG17; 333 steps, 567 runs) has head equal to base everywhere, and a
   16-connection stress found no mismatch. 27 mutants, 23 caught, 4
   equivalent. No new API. Raised N-141..N-144; N-140 found on the way.
+  *NP-47 done 2026-12-15 (`2026-1215-1908-neon-np47-streaming-fk`)*:
+  executor streaming, foreign-key fast paths and the point select's
+  allocations. Foreign-key probes are planned once per statement and
+  rebound per row (`sql/fklookup.go`); an exact primary-key parent is
+  checked with `Txn.Exists`; DELETE skips the parent re-check. SELECT
+  DISTINCT (plain shape) dedups as rows arrive and stops at OFFSET+LIMIT
+  without ORDER BY. UNION ALL arms run only for the rows a LIMIT still
+  needs. LIMIT 0 skips the join. A grouped ORDER BY ... LIMIT uses a
+  bounded heap. Top-N charges its budget only when it grows. UPDATE
+  copies lent scan rows into a chunked arena and reuses its key slice.
+  For the point select: lazy subquery-memo maps, a one-table descriptor
+  slot on `Txn`, single-allocation one-table scope and plan, an inline
+  `binds` small-set, and conjunct lists in stack buffers. Measured
+  against `fe8c437` (M3, per-run alternation x6): the prepared point
+  select 2.00 -> 1.57 us (-21.5%, 64 -> 39 allocs), 8-goroutine point
+  select -15.6% (N-144 closed), FK inserts -30% / -34%, FK child update
+  -37%, cascade delete -17%, parent key move -45%, DISTINCT over 100k
+  -25% (28 -> 3.8 MiB), DISTINCT/UNION ALL under LIMIT -99.99%, grouped
+  top-N -27%; sql geomean -25.6% time, -29.2% allocations; pgwire point
+  read -25% allocations. Small costs: catalog-column queries +2.2%,
+  `DLEngineGetParallel` +1.8%. PG17 difftest (new
+  `9t_executor_streaming.sql`, 57 files) passes. Three-way wire check
+  (head, base, PG17; 120 steps, 209 runs): head = base on all but LIMIT 0,
+  which no longer evaluates rows (base: division by zero; head and PG17:
+  no rows); 16-connection stress clean. 36 mutants, 30 caught, 6
+  equivalent. No new public API; three unexported test switches
+  (`fkPlanOnce`, `streamDistinct`, `unionArmLimits`). Raised
+  N-145..N-148. Next is Phase 7 (NP-48).
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
   **A subquery's name errors only surface when a row is evaluated.**
@@ -723,22 +751,60 @@ and N-049 are closed.
   for the listing (in `showDefaults` or a name map), lower case only for
   lookup.
 
-- **N-144** · raised `2026-1215-1705-neon-np46-caches-catalog` · value medium
-  **The unprepared point select from 8 goroutines is 4-15% slower with
-  NP-46's lock-free parse cache, on the M3.** `DLPointSelectParallel`:
-  797 -> 914 ns in the per-run alternated A/B, 957 -> 997 ns in a later
-  run; flat to 1% faster at GOMAXPROCS 1, 2 and 4. The cache hit itself
-  went from 83 to 2.5 ns under contention. Mutex and block profiles show
-  no Go-level waiting on either build: the time goes to runtime-internal
-  locks (allocator, sweep, scheduler: `_LostContendedRuntimeLock` 2.27 s
-  on base, 3.80 s on head), and only about 2.8 cores are busy. The old
-  mutex parked some goroutines, which kept fewer queued on the runtime's
-  locks; macOS runtime locks are pthread-based and degrade as waiters
-  grow. A Linux run in docker (8 vCPUs) was too noisy to decide (spread
-  of 100% and more). **The user decided 2026-12-15 to keep the lock-free
-  cache:** the bottleneck is the statement's 64-70 allocations, which
-  NP-47 cuts. Open to re-measure after NP-47, and on quiet Linux
-  hardware.
+- **N-145** · raised `2026-1215-1908-neon-np47-streaming-fk` · value low
+  **A set operation nested in a UNION chain sometimes can't find its
+  derived arm.** `select a from se union all select a from sd where id < 0
+  intersect all select count(*) from sd` fails with `relation
+  "*derived*1" does not exist` (on `fe8c437` too, so older than NP-47).
+  Other shapes: `select a from sd union all select null::int intersect all
+  (select 2 limit 1)`, and the same INTERSECT chain as a derived table in
+  FROM. Postgres runs all of them. Some neighbours work: `select 1 union
+  all select 2 intersect all select 2`, and the chain without the arm's
+  WHERE. The parser wraps such a chain as a synthetic CTE (`asArm`,
+  `wrapDerived`); `subDepth` is restored correctly, so the CTE is probably
+  lost or registered under the wrong scope somewhere else. Since NP-47 a
+  UNION ALL under a LIMIT that is met before such an arm returns rows
+  without running it. `TestNP47UnionAllMatchesWholeArms` skips the shape
+  for now.
+
+- **N-146** · raised `2026-1215-1908-neon-np47-streaming-fk` · value medium
+  **A point get decodes every column, even ones the query never reads.**
+  `SELECT amount FROM orders WHERE id = $1` decodes `cust`, `status` and
+  `note` too: 5 of the prepared point select's 39 allocations after
+  NP-47. Scans take a column mask (`ScanOptions.Cols`, NP-38), but
+  `Txn.Get` has none, and `joinStep.rowPlan` skips the mask for a get
+  ("not worth computing"). Fix: an engine API for a masked get (for
+  example `Txn.GetWith(table, GetOptions{Cols}, pk...)`), with
+  `scanPlanOne` passing `p.cols` and the step computing the mask once per
+  plan. That is new public API, so it waits for a release note.
+
+- **N-147** · raised `2026-1215-1908-neon-np47-streaming-fk` · value medium
+  **`LIMIT $n` inside a derived table, a CTE or a UNION chain gets a
+  text parameter, so the extended protocol refuses the bound value.**
+  `select count(*) from (select distinct v from wp limit $1) x` with `3`
+  fails with `LIMIT requires a non-negative integer` (detail `got: 3
+  (string)`, SQLSTATE XX000); the same with `with c as (select v from wp
+  limit $1) ...` and `(select ... union all select ... limit $1 offset
+  $2)` in FROM. A top-level `LIMIT $1` works. Postgres types the
+  parameter as bigint everywhere. Found by NP-47's wire check through
+  psql's `\bind` and pgx; on `fe8c437` too. ORMs paginate subqueries
+  this way. Fix: type LIMIT/OFFSET parameters as bigint wherever the
+  query sits (the describe pass and `bindSelect` for nested selects),
+  and coerce a text value as the top level does.
+
+- **N-148** · raised `2026-1215-1908-neon-np47-streaming-fk` · value low
+  **Two foreign keys from one child to one parent with different ON
+  DELETE actions: Postgres's answer depends on their creation order.**
+  `wc (pid references wp(id), pcode references wp(code) on delete
+  cascade)`: deleting a referenced `wp` row succeeds in bytdb (the
+  cascade removes the child, then the NO ACTION check at end of
+  statement finds nothing) but fails in Postgres with 23503. Postgres
+  fires its RI triggers by name, so by creation order, and the NO ACTION
+  trigger here was created before the cascade's, so it fires while the
+  child still exists. Created the other way round, Postgres succeeds as
+  bytdb does. Found by NP-47's wire check; on `fe8c437` too.
+  `docs/gotchas.md` could say so, or bytdb could order its checks by
+  creation order to match.
 
 ## Validate
 
@@ -933,6 +999,19 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-144** · raised `2026-1215-1705-neon-np46-caches-catalog` · closed
+  2026-12-15, `2026-1215-1908-neon-np47-streaming-fk`. **Re-measured after
+  NP-47: the regression is gone.** `DLPointSelectParallel` (unprepared,
+  8 goroutines, M3) went from 917.8 to 774.5 ns (-15.6%, p=0.002, per-run
+  alternated A/B against `fe8c437`, x6). That is below NP-46's base
+  (796.5 ns, before the lock-free parse cache). NP-47 cut the statement
+  from 70 to 45 allocations, which is what the runtime's allocator locks
+  were queuing on. Not re-run on Linux hardware. Original entry:
+  NP-46's lock-free parse cache made this benchmark 4-15% slower on the
+  M3 (797 -> 914 ns), with the time in runtime-internal locks; the user
+  kept the cache on 2026-12-15 because the statement's allocations were
+  the bottleneck NP-47 would cut.
 
 - **N-130** · raised `2026-1215-1253-neon-np45-expr-funcs` · closed
   2026-12-15, `2026-1215-1407-n130-np45-pg17-checks`. **NP-45's Postgres

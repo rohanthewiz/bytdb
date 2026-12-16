@@ -44,7 +44,16 @@ type Txn struct {
 	// descs memoizes descriptor resolutions for the transaction's
 	// lifetime (including nil for absent tables — the snapshot cannot
 	// change underneath, so a miss is a miss for good).
-	descs map[string]*TableDesc
+	//
+	// The first resolution goes in a single slot (oneName, oneDesc)
+	// instead, and the map is made only for a second table (NP-47).
+	// Most transactions are one statement over one table — every
+	// autocommit point read is — and the map cost them two allocations
+	// (the map and its first group) for one entry.
+	descs   map[string]*TableDesc
+	oneName string
+	oneDesc *TableDesc
+	oneSet  bool
 	// fkRefs memoizes referencingFKs per referenced table, for the same
 	// reason: the catalog a transaction sees cannot change under it
 	// (DDL commits as its own transaction), and the scan walks every
@@ -548,12 +557,19 @@ func (t *Txn) TableShared(name string) *TableDesc {
 // table resolves and memoizes one descriptor from the transaction's
 // snapshot; nil means the table does not exist there.
 func (t *Txn) table(name string) (*TableDesc, error) {
+	if t.oneSet && t.oneName == name {
+		return t.oneDesc, nil
+	}
 	if d, ok := t.descs[name]; ok {
 		return d, nil
 	}
 	d, err := t.e.tableFromView(t.tx, name)
 	if err != nil {
 		return nil, err
+	}
+	if !t.oneSet {
+		t.oneName, t.oneDesc, t.oneSet = name, d, true
+		return d, nil
 	}
 	if t.descs == nil {
 		t.descs = map[string]*TableDesc{}

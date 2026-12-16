@@ -69,8 +69,29 @@ type subMemo struct {
 	hashes map[*joinStep]*joinTable
 }
 
+// newSubMemo starts a statement's memo with every map nil: each is made
+// by its first write (setVal, setCorr, setPlan and the lazily made
+// ones), and a read of a nil map misses. Most statements run no
+// subquery, and every one paid three maps here, a point select's or a
+// foreign-key probe's included (NP-47).
 func newSubMemo() *subMemo {
-	return &subMemo{vals: map[*Select]any{}, corr: map[*Select]bool{}, plans: map[*Select]*subPrep{}}
+	return &subMemo{}
+}
+
+// setVal records a finished uncorrelated result (see vals).
+func (m *subMemo) setVal(sel *Select, v any) {
+	if m.vals == nil {
+		m.vals = map[*Select]any{}
+	}
+	m.vals[sel] = v
+}
+
+// setPlan records a correlated subquery's prepared FROM (see plans).
+func (m *subMemo) setPlan(sel *Select, sp *subPrep) {
+	if m.plans == nil {
+		m.plans = map[*Select]*subPrep{}
+	}
+	m.plans[sel] = sp
 }
 
 // The four subquery evaluators: memoize when a memo is present and the
@@ -96,7 +117,7 @@ func evalSubquery(env *exEnv, sel *Select) (any, error) {
 	}
 	v, err := runScalarSub(env, sel)
 	if err == nil {
-		m.vals[sel] = v
+		m.setVal(sel, v)
 	}
 	return v, err
 }
@@ -115,7 +136,7 @@ func evalArraySub(env *exEnv, sub *ExSub) (any, error) {
 	}
 	v, err := runArraySub(env, sel, sub.Typ)
 	if err == nil {
-		m.vals[sel] = v
+		m.setVal(sel, v)
 	}
 	return v, err
 }
@@ -130,7 +151,7 @@ func evalExistsSub(env *exEnv, sel *Select) (any, error) {
 	}
 	v, err := runExistsSub(env, sel)
 	if err == nil {
-		m.vals[sel] = v
+		m.setVal(sel, v)
 	}
 	return v, err
 }
@@ -145,7 +166,7 @@ func collectSubColumn(env *exEnv, sel *Select) ([]any, error) {
 	}
 	v, err := runSubColumn(env, sel)
 	if err == nil {
-		m.vals[sel] = v
+		m.setVal(sel, v)
 	}
 	return v, err
 }
@@ -167,6 +188,9 @@ func (m *subMemo) uncorrelated(env *exEnv, sel *Select) bool {
 		return !c
 	}
 	u := subqueryLocalOnly(env, sel)
+	if m.corr == nil {
+		m.corr = map[*Select]bool{}
+	}
 	m.corr[sel] = !u
 	return u
 }

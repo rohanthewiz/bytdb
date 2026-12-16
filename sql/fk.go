@@ -20,50 +20,29 @@ package sql
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/rohanthewiz/bytdb"
 	"github.com/rohanthewiz/serr"
 )
 
-// fkVerifyRow checks a stored child row's foreign keys: each fully
-// non-NULL FK tuple must exist in its parent. Runs after the write —
-// the transaction rolls the row back if this errors — which is what
-// lets a self-referencing row (a node that is its own parent) insert.
-func (d *DB) fkVerifyRow(tx *bytdb.Txn, desc *bytdb.TableDesc, vals []any) error {
-	for i := range desc.ForeignKeys {
-		fk := &desc.ForeignKeys[i]
-		refVals := make([]any, len(fk.Cols))
-		null := false
-		for j, ord := range fk.Cols {
-			if refVals[j] = vals[ord]; refVals[j] == nil {
-				null = true // MATCH SIMPLE
-				break
-			}
-		}
-		if null {
-			continue
-		}
-		found, err := d.fkRowExists(tx, fk.RefTable, fk.RefCols, refVals)
-		if err != nil {
-			return err
-		}
-		if !found {
-			// The key is named by the child's own FK columns, as
-			// ri_ReportViolation names it on the referencing side: Key
-			// (pid)=(99), not the parent's (id). table and constraint
-			// become the ErrorResponse's t and n fields (N-062); the
-			// table is the referencing one, as Postgres reports it.
-			childCols := make([]string, len(fk.Cols))
-			for j, ord := range fk.Cols {
-				childCols[j] = desc.Columns[ord].Name
-			}
-			return bytdb.KindErr(0, `insert or update on table "`+desc.Name+
-				`" violates foreign key constraint "`+fk.Name+`"`, []error{bytdb.ErrForeignKey},
-				"detail", bytdb.KeyDetail(desc, childCols, refVals)+` is not present in table "`+fk.RefTable+`".`,
-				"table", desc.Name, "constraint", fk.Name)
-		}
+// fkChildViolation is the child-side error: a stored child row's key
+// tuple refVals has no parent row under fk.
+//
+// The key is named by the child's own FK columns, as
+// ri_ReportViolation names it on the referencing side: Key (pid)=(99),
+// not the parent's (id). table and constraint become the
+// ErrorResponse's t and n fields (N-062); the table is the referencing
+// one, as Postgres reports it.
+func fkChildViolation(desc *bytdb.TableDesc, fk *bytdb.FKDesc, refVals []any) error {
+	childCols := make([]string, len(fk.Cols))
+	for j, ord := range fk.Cols {
+		childCols[j] = desc.Columns[ord].Name
 	}
-	return nil
+	return bytdb.KindErr(0, `insert or update on table "`+desc.Name+
+		`" violates foreign key constraint "`+fk.Name+`"`, []error{bytdb.ErrForeignKey},
+		"detail", bytdb.KeyDetail(desc, childCols, refVals)+` is not present in table "`+fk.RefTable+`".`,
+		"table", desc.Name, "constraint", fk.Name)
 }
 
 // childFKQueue defers a statement's child-side foreign-key checks to
@@ -101,42 +80,117 @@ func (q *childFKQueue) add(vals []any) error {
 }
 
 // verify runs the queued checks; call it after the statement's last
-// write.
+// write. Each stored row's fully non-NULL FK tuples must exist in their
+// parents. Running after the writes — the transaction rolls them back
+// if this errors — is what lets a self-referencing row (a node that is
+// its own parent) insert.
+//
+// Rows are checked in the order they were stored, and each row's
+// foreign keys in declaration order, so the first violation reported
+// is the one a row-at-a-time check finds. Each foreign key's parent
+// probe is planned on its first non-NULL tuple and reused for every
+// later row (fkLookup, NP-47); the key tuple is built in one reused
+// slice.
 func (q *childFKQueue) verify(d *DB, tx *bytdb.Txn) error {
-	if q == nil {
+	if q == nil || len(q.rows) == 0 {
 		return nil
 	}
+	fks := q.desc.ForeignKeys
+	lookups := make([]*fkLookup, len(fks))
+	widest := 0
+	for i := range fks {
+		widest = max(widest, len(fks[i].Cols))
+	}
+	keyBuf := make([]any, widest)
+	polls := 0
 	for _, vals := range q.rows {
-		if err := d.fkVerifyRow(tx, q.desc, vals); err != nil {
+		// The queue is in memory, and a probe that is a key lookup
+		// (Txn.Exists) never reaches scanPlan's poll (NP-19).
+		if err := pollCancel(d.ctx, &polls); err != nil {
 			return err
+		}
+		for i := range fks {
+			fk := &fks[i]
+			key := keyBuf[:len(fk.Cols)]
+			null := false
+			for j, ord := range fk.Cols {
+				if key[j] = vals[ord]; key[j] == nil {
+					null = true // MATCH SIMPLE
+					break
+				}
+			}
+			if null {
+				continue
+			}
+			l := lookups[i]
+			if l == nil {
+				parent := tx.TableShared(fk.RefTable)
+				if parent == nil {
+					return noSuchTable(fk.RefTable)
+				}
+				l = d.newFKLookup(tx, fk.RefTable, parent, fk.RefCols)
+				lookups[i] = l
+			}
+			found, err := l.has(tx, key)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return fkChildViolation(q.desc, fk, key)
+			}
 		}
 	}
 	return nil
 }
 
-// fkVerifyReferenced checks, for one former parent-row image, that no
+// verifyReferenced checks, for one former parent-row image, that no
 // child row still references it — the DELETE/UPDATE-side of every
-// inbound constraint. refs comes from Txn.ReferencingFKsShared; oldVals is
-// the parent row as it was before the statement's write.
+// inbound constraint. checks comes from newRefChecks over
+// Txn.ReferencingFKsShared; oldVals is the parent row as it was before
+// the statement's write. The checks' lookups are planned on first use
+// and kept, so a statement verifying many rows plans each probe once
+// (NP-47).
 //
-// Run at end of statement, it first asks whether the old key still
-// exists in the parent: a statement that moves keys around (UPDATE p
-// SET id = CASE WHEN id = 1 THEN 2 ELSE 1 END) leaves every key it
-// started with, so nothing can have been orphaned, though each row's
-// own key changed (deep-look D-31).
-func (d *DB) fkVerifyReferenced(tx *bytdb.Txn, desc *bytdb.TableDesc, refs []bytdb.FKRef, oldVals []any) error {
-	for _, r := range refs {
-		refVals, ok := fkRefTuple(desc, r.FK.RefCols, oldVals)
-		if !ok {
+// After an UPDATE, run at end of statement, it first asks whether the
+// old key still exists in the parent: a statement that moves keys
+// around (UPDATE p SET id = CASE WHEN id = 1 THEN 2 ELSE 1 END) leaves
+// every key it started with, so nothing can have been orphaned, though
+// each row's own key changed (deep-look D-31).
+//
+// afterDelete skips that probe. Every image a DELETE verifies is a row
+// the statement removed, and its referenced columns are the parent's
+// primary key or a unique key (the engine refuses any other foreign
+// key), so no other row carried the same non-NULL key when the statement
+// began, and a DELETE — cascades included — writes no row that could
+// carry it now. The probe could only answer "gone".
+func (d *DB) verifyReferenced(tx *bytdb.Txn, desc *bytdb.TableDesc, checks []refCheck, oldVals []any, afterDelete bool) error {
+	for i := range checks {
+		rc := &checks[i]
+		if !rc.tuple(oldVals) {
 			continue // a NULL key tuple can never be referenced
 		}
-		if still, err := d.fkRowExists(tx, desc.Name, r.FK.RefCols, refVals); err != nil {
-			return err
-		} else if still {
-			continue
+		r := &rc.ref
+		if !afterDelete || !fkPlanOnce {
+			if rc.parent == nil {
+				rc.parent = d.newFKLookup(tx, desc.Name, desc, r.FK.RefCols)
+			}
+			if still, err := rc.parent.has(tx, rc.key); err != nil {
+				return err
+			} else if still {
+				continue
+			}
 		}
-		childCols := fkChildCols(&r)
-		found, err := d.fkRowExists(tx, r.Child.Name, childCols, refVals)
+		if rc.child == nil {
+			// Resolved through the transaction as fkRowExists resolves
+			// it, not taken from the reference, whose descriptor is the
+			// transaction's memo of the catalog walk.
+			child := tx.TableShared(r.Child.Name)
+			if child == nil {
+				return noSuchTable(r.Child.Name)
+			}
+			rc.child = d.newFKLookup(tx, r.Child.Name, child, rc.childCols)
+		}
+		found, err := rc.child.has(tx, rc.key)
 		if err != nil {
 			return err
 		}
@@ -146,27 +200,11 @@ func (d *DB) fkVerifyReferenced(tx *bytdb.Txn, desc *bytdb.TableDesc, refs []byt
 			// referencing child's, the constraint's owner.
 			return bytdb.KindErr(0, `update or delete on table "`+desc.Name+
 				`" violates foreign key constraint "`+r.FK.Name+`" on table "`+r.Child.Name+`"`, []error{bytdb.ErrForeignKey},
-				"detail", bytdb.KeyDetail(desc, r.FK.RefCols, refVals)+` is still referenced from table "`+r.Child.Name+`".`,
+				"detail", bytdb.KeyDetail(desc, r.FK.RefCols, rc.key)+` is still referenced from table "`+r.Child.Name+`".`,
 				"table", r.Child.Name, "constraint", r.FK.Name)
 		}
 	}
 	return nil
-}
-
-// fkRefTuple extracts a parent row's referenced-key tuple by column
-// name. ok is false when any component is NULL (or the column is
-// somehow gone): a NULL key tuple can never be referenced, so callers
-// skip the row.
-func fkRefTuple(desc *bytdb.TableDesc, refCols []string, vals []any) (refVals []any, ok bool) {
-	refVals = make([]any, len(refCols))
-	for i, name := range refCols {
-		ord := desc.ColIndex(name)
-		if ord < 0 || vals[ord] == nil {
-			return nil, false
-		}
-		refVals[i] = vals[ord]
-	}
-	return refVals, true
 }
 
 // fkChildCols names the referencing columns of one inbound FK (they
@@ -224,6 +262,15 @@ func (d *DB) fkAfterDelete(tx *bytdb.Txn, desc *bytdb.TableDesc, refs []bytdb.FK
 	budget := d.budget()
 	held := len(rows) // rows in pending and done together
 	polls := 0
+	// cascadeStep is one ON DELETE CASCADE constraint's prepared work:
+	// the parent's key tuple (check.tuple) and the child rows' delete
+	// (del), keyed by the constraint, whose FKDesc pointer the
+	// transaction's reference memo keeps stable.
+	type cascadeStep struct {
+		check refCheck
+		del   *fkLookup
+	}
+	cascades := map[*bytdb.FKDesc]*cascadeStep{}
 	pending := []deleted{{desc: desc, refs: refs, restrict: restrictOf(refs), rows: rows}}
 	var done []deleted
 	for len(pending) > 0 {
@@ -233,17 +280,24 @@ func (d *DB) fkAfterDelete(tx *bytdb.Txn, desc *bytdb.TableDesc, refs []bytdb.FK
 			if r.FK.OnDelete != bytdb.FKCascade {
 				continue
 			}
-			childCols := fkChildCols(&r)
+			// One prepared cascade per constraint for the whole statement
+			// (NP-47): a self-referencing tree revisits its constraint at
+			// every level, and each level used to plan its probe per row.
+			cc := cascades[r.FK]
+			if cc == nil {
+				cc = &cascadeStep{check: newRefChecks(cur.desc, []bytdb.FKRef{r})[0]}
+				cc.del = d.newFKLookup(tx, r.Child.Name, r.Child, cc.check.childCols)
+				cascades[r.FK] = cc
+			}
 			var childRows [][]any
 			for _, old := range cur.rows {
 				if err := pollCancel(d.ctx, &polls); err != nil {
 					return err
 				}
-				refVals, ok := fkRefTuple(cur.desc, r.FK.RefCols, old)
-				if !ok {
+				if !cc.check.tuple(old) {
 					continue
 				}
-				got, err := d.fkDeleteMatching(tx, r.Child, childCols, refVals)
+				got, err := cc.del.deleteMatching(tx, cc.check.key)
 				if err != nil {
 					return err
 				}
@@ -274,12 +328,23 @@ func (d *DB) fkAfterDelete(tx *bytdb.Txn, desc *bytdb.TableDesc, refs []bytdb.FK
 	// End-of-statement verification of the non-cascade constraints.
 	// Cascade constraints need none: their referencing rows were just
 	// deleted, which is the enforcement.
+	//
+	// Each table's checks are prepared once, however many levels it
+	// appears at (a self-referencing tree is one table at every level).
+	// The parent re-check is skipped: these are deleted rows
+	// (verifyReferenced, afterDelete).
+	checksOf := map[*bytdb.TableDesc][]refCheck{}
 	for _, ds := range done {
+		checks, ok := checksOf[ds.desc]
+		if !ok {
+			checks = newRefChecks(ds.desc, ds.restrict)
+			checksOf[ds.desc] = checks
+		}
 		for _, old := range ds.rows {
 			if err := pollCancel(d.ctx, &polls); err != nil {
 				return err
 			}
-			if err := d.fkVerifyReferenced(tx, ds.desc, ds.restrict, old); err != nil {
+			if err := d.verifyReferenced(tx, ds.desc, checks, old, true); err != nil {
 				return err
 			}
 		}
@@ -287,45 +352,14 @@ func (d *DB) fkAfterDelete(tx *bytdb.Txn, desc *bytdb.TableDesc, refs []bytdb.FK
 	return nil
 }
 
-// fkDeleteMatching deletes every row of desc whose cols equal vals and
-// returns the old images of the rows actually removed. The lookup goes
-// through the ordinary planner, so an index on the child FK columns
-// makes each cascade probe a point get or bounded scan; without one it
-// is a full scan per deleted parent key, the same cost the verify path
-// already pays.
-func (d *DB) fkDeleteMatching(tx *bytdb.Txn, desc *bytdb.TableDesc, cols []string, vals []any) ([][]any, error) {
-	preds := make([]BoolExpr, len(cols))
-	for i, name := range cols {
-		preds[i] = &Pred{Item: SelectItem{Col: ColRef{Name: name}}, Op: OpEQ, Val: vals[i]}
-	}
-	pl, err := planScan(desc, desc.Name, &And{Exprs: preds})
-	if err != nil {
-		return nil, err
-	}
-	var rows [][]any
-	pks, err := collectPKs(d.ctx, tx, desc.Name, desc, pl, d.tableEnv(tx, desc.Name, desc), d.budget(), func(rowVals []any) {
-		rows = append(rows, rowVals)
-	})
-	if err != nil {
-		return nil, err
-	}
-	removed := make([][]any, 0, len(rows))
-	for i, pk := range pks {
-		ok, err := tx.Delete(desc.Name, pk...)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			removed = append(removed, rows[i])
-		}
-	}
-	return removed, nil
-}
-
 // fkRowExists reports whether table holds a row with cols = vals,
 // through the ordinary planner: an equality conjunct per column, so a
 // primary key or index on the columns makes this a point get or
 // bounded scan rather than a full scan.
+//
+// Enforcement now probes through fkLookup, which plans once per
+// statement (NP-47); this one-shot form stays as the independent oracle
+// the tests hold fkLookup to (np47_test.go).
 func (d *DB) fkRowExists(tx *bytdb.Txn, table string, cols []string, vals []any) (bool, error) {
 	desc := tx.TableShared(table)
 	if desc == nil {
@@ -372,7 +406,11 @@ type parentKeyRecheck struct {
 	table  string
 	loaded bool
 	refs   []bytdb.FKRef
-	old    [][]any
+	// refOrds are the distinct parent ordinals any inbound constraint
+	// references, resolved once when refs load: note compares them for
+	// every changed row, and used to look each up by name (NP-47).
+	refOrds []int
+	old     [][]any
 }
 
 func newParentKeyRecheck(table string, desc *bytdb.TableDesc) *parentKeyRecheck {
@@ -388,41 +426,58 @@ func (p *parentKeyRecheck) note(tx *bytdb.Txn, oldVals, newVals []any) error {
 		if err != nil {
 			return err
 		}
-		p.refs, p.loaded = refs, true
+		p.refs, p.refOrds, p.loaded = refs, fkRefOrds(p.desc, refs), true
 	}
-	if len(p.refs) > 0 && fkRefColsChanged(p.desc, p.refs, oldVals, newVals) {
+	if len(p.refs) > 0 && fkRefColsChanged(p.refOrds, oldVals, newVals) {
 		p.old = append(p.old, oldVals)
 	}
 	return nil
 }
 
 // verify runs the deferred checks; call it after the statement's last
-// write.
+// write. The checks are prepared once for all the noted rows.
 func (p *parentKeyRecheck) verify(d *DB, tx *bytdb.Txn) error {
+	if len(p.old) == 0 {
+		return nil
+	}
+	checks := newRefChecks(p.desc, p.refs)
+	polls := 0
 	for _, old := range p.old {
-		if err := d.fkVerifyReferenced(tx, p.desc, p.refs, old); err != nil {
+		if err := pollCancel(d.ctx, &polls); err != nil {
+			return err
+		}
+		if err := d.verifyReferenced(tx, p.desc, checks, old, false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// fkRefColsChanged reports whether any column some inbound FK
-// references differs between a parent row's old and new images —
-// the trigger for re-checking references on UPDATE.
-func fkRefColsChanged(desc *bytdb.TableDesc, refs []bytdb.FKRef, oldVals, newVals []any) bool {
+// fkRefOrds lists, once each, the parent ordinals some inbound
+// constraint references. A name the descriptor no longer has is left
+// out, as fkRefColsChanged always skipped it.
+func fkRefOrds(desc *bytdb.TableDesc, refs []bytdb.FKRef) []int {
+	var ords []int
 	for _, r := range refs {
 		for _, name := range r.FK.RefCols {
-			ord := desc.ColIndex(name)
-			if ord < 0 {
-				continue
+			if ord := desc.ColIndex(name); ord >= 0 && !slices.Contains(ords, ord) {
+				ords = append(ords, ord)
 			}
-			if c, ok := compareVals(oldVals[ord], newVals[ord]); !ok || c != 0 {
-				// Incomparable covers NULL transitions: NULL -> value and
-				// value -> NULL both change the key tuple.
-				if !(oldVals[ord] == nil && newVals[ord] == nil) {
-					return true
-				}
+		}
+	}
+	return ords
+}
+
+// fkRefColsChanged reports whether any referenced column (ords, from
+// fkRefOrds) differs between a parent row's old and new images — the
+// trigger for re-checking references on UPDATE.
+func fkRefColsChanged(ords []int, oldVals, newVals []any) bool {
+	for _, ord := range ords {
+		if c, ok := compareVals(oldVals[ord], newVals[ord]); !ok || c != 0 {
+			// Incomparable covers NULL transitions: NULL -> value and
+			// value -> NULL both change the key tuple.
+			if !(oldVals[ord] == nil && newVals[ord] == nil) {
+				return true
 			}
 		}
 	}

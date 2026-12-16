@@ -271,6 +271,15 @@ means a child-table scan per parent-key check** — index your FK columns, as in
 Postgres. Schema guards refuse to drop or rename anything a foreign key
 depends on.
 
+Each probe is planned once per statement, not once per row (NP-47,
+`sql/fklookup.go`). A statement's lookup for one table and column list keeps
+its equality predicates and plan, and each row only rebinds the values, as a
+nested-loop join's inner scan does. When the equalities are exactly the
+parent's primary key, the probe asks whether the key is present
+(`Txn.Exists`) and decodes no row. A DELETE skips the "is the old key still
+there" re-check that an UPDATE needs for key rotations: its rows are gone,
+and their keys were unique.
+
 ## The SQL layer
 
 `bytdb/sql` is a hand-rolled pipeline with zero dependencies: lexer →
@@ -381,6 +390,16 @@ pinned. `EXPLAIN` shows the probe as `Index Cond: (col = ANY (ARRAY[…]))`.
 Only one such conjunct drives probes; others, and `NOT IN`, stay filters,
 and a constant list in a filter is checked through a hash set built once per
 statement rather than walked per row.
+
+Collection stops as soon as the answer is known (NP-47). `SELECT DISTINCT`
+over a plain select list drops repeats as rows arrive, so it holds only the
+distinct rows (the row cap applies to those), and with a LIMIT and no ORDER
+BY it stops at the limit. A chain of `UNION ALL` arms under a LIMIT runs each
+arm only for the rows still missing; arms past the limit run under `LIMIT 0`,
+which skips the scan but still gives their column types. A grouped
+`ORDER BY ... LIMIT` keeps the best groups in a bounded heap. Postgres's Limit
+stops pulling from its input in the same way, so a volatile select list
+(`nextval`) is evaluated only for the rows returned.
 
 Join steps choose between index nested loop and hash join per step (decision
 diagram on the [Features](features.md#joins) page). A two-table inner hash

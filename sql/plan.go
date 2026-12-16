@@ -31,6 +31,12 @@ type plan struct {
 	// (inlist.go, deep-look D-38): its synthetic equality is in pushed,
 	// and scanPlan rebinds it to each key in turn.
 	in *inProbe
+	// get1 and pushed1 back get and pushed for a point get on a
+	// one-column primary key, the commonest plan, which then needs no
+	// allocation beyond the plan itself (NP-47). Each is capped at one
+	// element, so a later append reallocates rather than overrunning.
+	get1    [1]any
+	pushed1 [1]*Pred
 }
 
 type stopKind int
@@ -81,7 +87,7 @@ func planScan(desc *bytdb.TableDesc, alias string, where BoolExpr, probes ...Boo
 // outranks selectivity: a strictly better-scoring path still wins
 // even when it forces a sort.
 func planScanOrdered(desc *bytdb.TableDesc, alias string, where BoolExpr, keys []sortKey, probes []BoolExpr) (*plan, error) {
-	p := &plan{desc: desc, filter: where, binds: binds{}}
+	p := &plan{desc: desc, filter: where}
 
 	// Every column referenced anywhere in the tree must exist in this
 	// table; record each leaf's operand ordinals for the row filter.
@@ -106,7 +112,7 @@ func planScanOrdered(desc *bytdb.TableDesc, alias string, where BoolExpr, keys [
 				return err
 			}
 		}
-		p.binds[pr] = binding{l, r}
+		p.binds.set(pr, binding{l, r})
 		return nil
 	}); err != nil {
 		return nil, err
@@ -131,8 +137,10 @@ func planScanOrdered(desc *bytdb.TableDesc, alias string, where BoolExpr, keys [
 	eq := map[int]*Pred{}
 	lo := map[int]*Pred{}
 	hi := map[int]*Pred{}
-	for _, pr := range conjuncts(where) {
-		ord := p.binds[pr].l
+	var cbuf [8]*Pred // the conjunct list, read twice below and never kept
+	conj := appendConjuncts(cbuf[:0], where)
+	for _, pr := range conj {
+		ord := p.binds.get(pr).l
 		if pr.Op == OpIsNull && pr.RItem == nil && nullableKeyCol(desc, ord) {
 			if _, ok := eq[ord]; !ok {
 				eq[ord] = pr
@@ -162,11 +170,11 @@ func planScanOrdered(desc *bytdb.TableDesc, alias string, where BoolExpr, keys [
 	// prefix: [prefix, successor(prefix)). The LIKE itself stays in the
 	// residual filter, which decides each row in range (deep-look D-44).
 	// Its bounds compete with the column's other bounds like any other.
-	for _, pr := range conjuncts(where) {
+	for _, pr := range conj {
 		if pr.Op != OpLike || pr.RItem != nil {
 			continue
 		}
-		ord := p.binds[pr].l
+		ord := p.binds.get(pr).l
 		pat, ok := pr.Val.(string)
 		if !ok || desc.Columns[ord].Type != bytdb.TString {
 			continue
@@ -199,7 +207,11 @@ func planScanOrdered(desc *bytdb.TableDesc, alias string, where BoolExpr, keys [
 
 	// A full-PK equality is a point lookup.
 	if k := eqPrefix(desc.PKCols, eq); k == len(desc.PKCols) {
-		p.get = make([]any, k)
+		if k == 1 {
+			p.get, p.pushed = p.get1[:1:1], p.pushed1[:0:1]
+		} else {
+			p.get = make([]any, k)
+		}
 		for i, ord := range desc.PKCols {
 			p.get[i] = eq[ord].Val
 			p.pushed = append(p.pushed, eq[ord])
@@ -332,17 +344,23 @@ func (p *plan) rebind() {
 // row: leaves of top-level AND chains. OR and NOT subtrees contribute
 // nothing (their predicates are not individually required).
 func conjuncts(e BoolExpr) []*Pred {
+	return appendConjuncts(nil, e)
+}
+
+// appendConjuncts is conjuncts appending to dst, so a caller that only
+// reads the list can build it in a stack buffer (NP-47): a lone Pred
+// used to cost a one-element slice, and each nested And a slice per
+// level, at every planning of every statement.
+func appendConjuncts(dst []*Pred, e BoolExpr) []*Pred {
 	switch n := e.(type) {
 	case *Pred:
-		return []*Pred{n}
+		return append(dst, n)
 	case *And:
-		var out []*Pred
 		for _, sub := range n.Exprs {
-			out = append(out, conjuncts(sub)...)
+			dst = appendConjuncts(dst, sub)
 		}
-		return out
 	}
-	return nil
+	return dst
 }
 
 // eqPrefix is the number of leading key columns with an equality

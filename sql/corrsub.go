@@ -115,7 +115,7 @@ func prepareSubFrom(env *exEnv, sel *Select) (fp *fromPlan, empty bool, err erro
 		// invocation pushdown from the fresh templates; they just
 		// re-prepare per invocation, the pre-existing cost.
 		if m != nil {
-			m.plans[sel] = sp
+			m.setPlan(sel, sp)
 		}
 	}
 	empty, ok := sp.bind(env)
