@@ -737,7 +737,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-147** · raised `2026-1215-1908-neon-np47-streaming-fk` · closed
-  2026-12-16, `SESSDOC`. **Fixed: every LIMIT/OFFSET placeholder is
+  2026-12-16, `2026-1216-1749-n140-n131-n147-defaults-describe-params`. **Fixed: every LIMIT/OFFSET placeholder is
   described as bigint wherever its SELECT sits.** The new
   `noteNestedLimitParams` (`sql/describe.go`) walks the statement with
   `eachSelect` before the typing pass (derived tables, CTEs, UNION arms,
@@ -762,7 +762,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   and coerce a text value as the top level does.
 
 - **N-131** · raised `2026-1215-1253-neon-np45-expr-funcs` · closed
-  2026-12-16, `SESSDOC`. **Fixed: Describe types the right side of `?` as
+  2026-12-16, `2026-1216-1749-n140-n131-n147-defaults-describe-params`. **Fixed: Describe types the right side of `?` as
   text and of `?|`/`?&` as text[].** `inferPredParams` (`sql/describe.go`)
   switches on the operator for a WHERE leaf, and the typer's `ExCmp` arm
   (`sql/typecheck.go`, new `keyOp`) does the same for the operators inside
@@ -783,7 +783,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   parameters.
 
 - **N-140** · raised `2026-1215-1705-neon-np46-caches-catalog` · closed
-  2026-12-16, `SESSDOC`. **Fixed: a quoted DEFAULT on a uuid, bytea or
+  2026-12-16, `2026-1216-1749-n140-n131-n147-defaults-describe-params`. **Fixed: a quoted DEFAULT on a uuid, bytea or
   citext column is stored as its quoted output text and applied; timestamp
   and date defaults are stored as text too.** `renderDefault`
   (`sql/sql.go`) renders the coerced value through the new
