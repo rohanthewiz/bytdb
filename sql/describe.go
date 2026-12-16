@@ -246,13 +246,19 @@ func (d *DB) describeInto(st Statement, note func(any, bytdb.ColType), info *Stm
 
 // dmlScopes builds an UPDATE or DELETE's two scopes: the one SET and
 // WHERE resolve against (the target under its alias, then the FROM /
-// USING tables, as typer.targetScope builds it) and the RETURNING one
-// (the target alone, under the same name).
+// USING tables, as typer.targetScope builds it) and the RETURNING one.
+// RETURNING sees the same joined scope when there are FROM / USING
+// tables (N-138: RETURNING b.w, and * listing every item's columns, as
+// execution's prepareReturningJoined resolves it), and the target alone,
+// under the same name, otherwise.
 func dmlScopes(lk tableLookup, table, alias string, more []FromItem) (*scope, *scope, error) {
 	items := append([]FromItem{{Table: table, Alias: alias}}, more...)
 	sc, err := buildScope(lk, items)
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(more) > 0 {
+		return sc, sc, nil
 	}
 	return sc, tableScope(targetName(table, alias), sc.tables[0].desc), nil
 }

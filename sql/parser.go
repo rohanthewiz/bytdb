@@ -2796,11 +2796,20 @@ func (p *parser) returningClause(ret *Returning) error {
 	if !p.acceptKw("returning") {
 		return nil
 	}
-	if p.acceptOp("*") {
-		ret.RetStar = true
-		return nil
-	}
+	// A bare * may sit anywhere in the list, as in a SELECT list (N-108)
+	// and in Postgres: RETURNING *, b.tag. Beside other items it is a
+	// star item with no table, which expands over the target and, under
+	// UPDATE ... FROM / DELETE ... USING, every FROM item (N-138). Alone
+	// it stays RetStar. It was accepted only as the whole list.
 	for {
+		if t := p.cur(); t.kind == tOp && t.text == "*" {
+			p.advance()
+			ret.RetItems = append(ret.RetItems, SelectItem{Star: true})
+			if !p.acceptOp(",") {
+				break
+			}
+			continue
+		}
 		item, err := p.selectListItem()
 		if err != nil {
 			return err
@@ -2815,9 +2824,13 @@ func (p *parser) returningClause(ret *Returning) error {
 		}
 		ret.RetItems = append(ret.RetItems, item)
 		if !p.acceptOp(",") {
-			return nil
+			break
 		}
 	}
+	if len(ret.RetItems) == 1 && ret.RetItems[0].Star && ret.RetItems[0].Col.Table == "" {
+		ret.RetStar, ret.RetItems = true, nil
+	}
+	return nil
 }
 
 func (p *parser) selectStmt() (Statement, error) {
@@ -3184,7 +3197,7 @@ func (p *parser) selectCore() (*Select, error) {
 	// over every FROM table where t.* expands over one (scope.starTables).
 	// Alone it stays Select.Star, the form every consumer has always
 	// read. It is parsed here, not in selectListItem, which RETURNING
-	// shares: RETURNING takes * only as its whole list.
+	// shares; returningClause takes a bare * the same way (N-138).
 	for {
 		var item SelectItem
 		if t := p.cur(); t.kind == tOp && t.text == "*" {

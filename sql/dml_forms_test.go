@@ -66,9 +66,10 @@ func TestUpdateFromDeleteUsing(t *testing.T) {
 	if got := fmt.Sprint(exec(t, d, `select count(distinct k) from acct`).Rows); got != "[[3]]" {
 		t.Fatalf("distinct uuids after SET k = DEFAULT: %s", got)
 	}
-	// RETURNING reads the target only.
-	if _, err := d.Exec(`update acct set bal = 1 from adj where adj.acct = acct.id returning adj.amt`); err == nil {
-		t.Error("RETURNING of a FROM table's column accepted")
+	// RETURNING reads the FROM tables too, as in Postgres (N-138; it
+	// read the target only before).
+	if _, err := d.Exec(`update acct set bal = 1 from adj where adj.acct = acct.id returning adj.amt`); err != nil {
+		t.Errorf("RETURNING of a FROM table's column: %v", err)
 	}
 	r = exec(t, d, `delete from acct x using adj j where j.acct = x.id and j.amt > 8 returning x.id`)
 	if got := fmt.Sprint(r.Rows); got != "[[2]]" {

@@ -1384,6 +1384,34 @@ func (d *DB) prepareReturning(tx *bytdb.Txn, table string, desc *bytdb.TableDesc
 	return &retProj{env: env, proj: proj, exprs: exprs}, nil
 }
 
+// prepareReturningJoined resolves RETURNING for UPDATE ... FROM and
+// DELETE ... USING against the joined scope the statement matched rows
+// in (joinEnv.sc: the target under its alias, then the FROM / USING
+// items), as Postgres scopes it: RETURNING p.id, b.w reads the joined
+// table's column, and RETURNING * lists the target's columns and then
+// every FROM item's. It used to resolve against the target alone, so
+// any reference to a FROM table failed with 42P01 (N-138).
+//
+// Each output row is then the target's row (post-update for UPDATE,
+// pre-delete for DELETE) followed by the FROM items' values of the
+// combination that matched it, the same layout as joinEnv's rows. The
+// env is a copy with its own subquery memo, flagged as RETURNING's
+// (writesBetween), so it shares no row or memo with the join's env.
+func (d *DB) prepareReturningJoined(joinEnv *exEnv, r *Returning, res *Result) (*retProj, error) {
+	if !r.hasReturning() {
+		return nil, nil
+	}
+	env := *joinEnv
+	env.row = nil
+	env.subs = newSubMemo()
+	env.subs.writesBetween = true
+	proj, exprs, err := projectSelect(env.sc, r.retSelect(), res)
+	if err != nil {
+		return nil, err
+	}
+	return &retProj{env: &env, proj: proj, exprs: exprs}, nil
+}
+
 // row projects one affected row (full values in declared column order)
 // to a RETURNING output row, evaluating expression items against it —
 // the same combined-row convention as execSelect: expression results
@@ -1822,9 +1850,15 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 			return noSuchTable(s.Table)
 		}
 		name := targetName(s.Table, s.Alias)
-		ret, err := d.prepareReturning(tx, name, desc, &s.Returning, res)
-		if err != nil {
-			return err
+		// UPDATE ... FROM resolves RETURNING once the join's scope
+		// exists (prepareReturningJoined, below); before any write, so
+		// a bad RETURNING still fails with nothing staged.
+		var ret *retProj
+		var err error
+		if len(s.From) == 0 {
+			if ret, err = d.prepareReturning(tx, name, desc, &s.Returning, res); err != nil {
+				return err
+			}
 		}
 		// RETURNING accumulates one output row per affected row; it is
 		// a result set like any SELECT's and held to the same budget.
@@ -1902,6 +1936,9 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 		if len(s.From) > 0 {
 			rows, combined, setEnv, err = d.targetJoinRows(tx, s.Table, s.Alias, desc, s.From, s.Where, charge)
 			if err != nil {
+				return err
+			}
+			if ret, err = d.prepareReturningJoined(setEnv, &s.Returning, res); err != nil {
 				return err
 			}
 		} else {
@@ -2035,6 +2072,7 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 		// Pass 2 writes. The key is built in one slice for every row:
 		// the engine encodes it and keeps nothing of it (NP-47).
 		pk := make([]any, len(desc.PKCols))
+		var joined []any // RETURNING's row under UPDATE ... FROM, reused
 		for i, rv := range rows {
 			if err := pollCancel(d.ctx, &polls); err != nil {
 				return err
@@ -2063,7 +2101,16 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 				}
 				affected++
 				if ret != nil {
-					out, err := ret.row(stored.Vals)
+					retVals := stored.Vals
+					if combined != nil {
+						// The updated target row, then the FROM items'
+						// values of its match (prepareReturningJoined's
+						// layout). ret.row copies what it keeps, so one
+						// scratch slice serves every row.
+						joined = append(append(joined[:0], stored.Vals...), combined[i][len(desc.Columns):]...)
+						retVals = joined
+					}
+					out, err := ret.row(retVals)
 					if err != nil {
 						return err
 					}
@@ -2110,9 +2157,14 @@ func (d *DB) execDelete(s *Delete) (*Result, error) {
 			return noSuchTable(s.Table)
 		}
 		name := targetName(s.Table, s.Alias)
-		ret, err := d.prepareReturning(tx, name, desc, &s.Returning, res)
-		if err != nil {
-			return err
+		// DELETE ... USING resolves RETURNING against the joined scope
+		// once the join has run (prepareReturningJoined, below).
+		var ret *retProj
+		var err error
+		if len(s.Using) == 0 {
+			if ret, err = d.prepareReturning(tx, name, desc, &s.Returning, res); err != nil {
+				return err
+			}
 		}
 		// RETURNING's rows are held to the row cap; the memory ceiling
 		// is skipped for the whole DELETE (DB.freeing, set by dispatch).
@@ -2132,17 +2184,24 @@ func (d *DB) execDelete(s *Delete) (*Result, error) {
 		// referenced check both run after all deletes (fkAfterDelete),
 		// so deleting a parent together with its children (or a
 		// self-referencing row) in one statement is legal.
-		keepRows := ret != nil || len(refs) > 0
+		keepRows := s.Returning.hasReturning() || len(refs) > 0
 		var rows [][]any
 		var pks [][]any
+		// retRows are the rows RETURNING projects: the target's rows,
+		// or under USING the joined combinations that matched them.
+		var retRows [][]any
 		if len(s.Using) > 0 {
 			// DELETE ... USING: a target row goes if any combination with
 			// the USING tables matches WHERE (deep-look D-52).
-			matched, _, _, err := d.targetJoinRows(tx, s.Table, s.Alias, desc, s.Using, s.Where,
+			matched, combined, joinEnv, err := d.targetJoinRows(tx, s.Table, s.Alias, desc, s.Using, s.Where,
 				d.budget().check)
 			if err != nil {
 				return err
 			}
+			if ret, err = d.prepareReturningJoined(joinEnv, &s.Returning, res); err != nil {
+				return err
+			}
+			retRows = combined
 			for _, vals := range matched {
 				pk := make([]any, len(desc.PKCols))
 				for i, ord := range desc.PKCols {
@@ -2166,6 +2225,7 @@ func (d *DB) execDelete(s *Delete) (*Result, error) {
 			if err != nil {
 				return err
 			}
+			retRows = rows
 		}
 		// RETURNING is computed for every row before the first delete, so
 		// a subquery in it sees the statement's starting state: DELETE ...
@@ -2182,7 +2242,7 @@ func (d *DB) execDelete(s *Delete) (*Result, error) {
 				if err := pollCancel(d.ctx, &polls); err != nil {
 					return err
 				}
-				if outs[i], err = ret.row(rows[i]); err != nil {
+				if outs[i], err = ret.row(retRows[i]); err != nil {
 					return err
 				}
 			}

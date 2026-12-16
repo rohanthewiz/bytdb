@@ -815,9 +815,9 @@ func (t *typer) update(s *Update) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	// RETURNING reads the target alone; SET and WHERE also see the FROM
-	// tables of UPDATE ... FROM.
-	retTS := &tscope{sc: tableScope(targetName(s.Table, s.Alias), desc)}
+	// SET, WHERE and RETURNING see the target under its alias and the
+	// FROM tables of UPDATE ... FROM, as in Postgres (RETURNING read the
+	// target alone before N-138).
 	ts, err := t.targetScope(s.Table, s.Alias, desc, from)
 	if err != nil {
 		return nil, err
@@ -841,7 +841,7 @@ func (t *typer) update(s *Update) (Statement, error) {
 	if where != s.Where {
 		c.Where, changed = where, true
 	}
-	ret, retChanged, err := t.returning(s.Returning, retTS)
+	ret, retChanged, err := t.returning(s.Returning, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -878,7 +878,7 @@ func (t *typer) delete(s *Delete) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	retTS := &tscope{sc: tableScope(targetName(s.Table, s.Alias), desc)}
+	// WHERE and RETURNING both see the USING tables (N-138).
 	ts, err := t.targetScope(s.Table, s.Alias, desc, using)
 	if err != nil {
 		return nil, err
@@ -892,7 +892,7 @@ func (t *typer) delete(s *Delete) (Statement, error) {
 	if where != s.Where {
 		c.Where, changed = where, true
 	}
-	ret, retChanged, err := t.returning(s.Returning, retTS)
+	ret, retChanged, err := t.returning(s.Returning, ts)
 	if err != nil {
 		return nil, err
 	}

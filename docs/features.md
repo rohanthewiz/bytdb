@@ -1087,7 +1087,9 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
 - `UPDATE t [AS x] SET ... FROM other ... WHERE ...` and `DELETE FROM t [AS
   x] USING other ... WHERE ...`: the target joined with the other tables
   under WHERE; a target row matching several rows is updated once, from the
-  first match. `RETURNING` reads the target's columns. `SET col = DEFAULT`
+  first match. `RETURNING` reads the target's columns and the other
+  tables' (`RETURNING *` lists the target's, then each other table's), as
+  in Postgres. `SET col = DEFAULT`
   (also in `ON CONFLICT DO UPDATE`) assigns the column's default
 - Expression values in `INSERT ... VALUES` — evaluated per row, so
   `VALUES (nextval('s'), 'by'||'tdb', (SELECT max(id) FROM t))` all work;

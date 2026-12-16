@@ -417,22 +417,6 @@ and N-049 are closed.
   rare in application SQL, but some SQL generators emit them for
   non-ASCII text. Found by N-130.
 
-- **N-138** · raised `2026-1215-1407-n130-np45-pg17-checks` · value medium
-  **RETURNING cannot read the tables of `UPDATE ... FROM` or `DELETE ...
-  USING`.** Both of these fail with `no such table in FROM` (42P01),
-  where Postgres returns the joined columns:
-  - `update p set v = v + b.w from b where b.id = p.id returning p.id,
-    b.w`;
-  - `delete from a using b where b.id = a.id returning a.id, b.w`.
-
-  `prepareReturning` (`sql/exec.go:1184`) builds its scope from the
-  target table alone (`d.tableEnv`), so the FROM/USING rows the write
-  joined to are out of reach. The executor has them when it writes each
-  row. RETURNING needs the combined row and a scope with the FROM items,
-  in both statements and in Describe (`describeReturning`,
-  `sql/describe.go:290`). Found by N-130's DML checks; base `08ce005`
-  behaves the same.
-
 - **N-139** · raised `2026-1215-1407-n130-np45-pg17-checks` · value low
   **text[] values compare as their text form.** `array['a b'] <
   array['a']` is true here and false in Postgres, which compares element
@@ -735,6 +719,35 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-138** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
+  2026-12-16, `SESSDOC`. **Fixed: RETURNING resolves against the joined
+  scope under UPDATE ... FROM and DELETE ... USING.** The new
+  `prepareReturningJoined` (`sql/exec.go`) projects over `targetJoinRows`'
+  scope. Each output row is the target row (post-update, or pre-delete)
+  followed by the FROM items' values of its match. The typer
+  (`targetScope` for RETURNING) and Describe (`dmlScopes`) use the same
+  scope, so `RETURNING *` lists the target's columns and then every FROM
+  item's, as in PG17. Also, a bare `*` may now sit anywhere in a RETURNING
+  list (`RETURNING *, b.tag`), as in SELECT; before, it was accepted only
+  as the whole list. Checked by `TestN138ReturningJoined` (exec and
+  Describe), `TestUpdateFromDeleteUsing` (now expects the FROM column to
+  resolve), and a `74_dml_forms.sql` block that passes against PG17.
+  `docs/features.md` is updated. Original entry:
+  **RETURNING cannot read the tables of `UPDATE ... FROM` or `DELETE ...
+  USING`.** Both of these fail with `no such table in FROM` (42P01),
+  where Postgres returns the joined columns:
+  - `update p set v = v + b.w from b where b.id = p.id returning p.id,
+    b.w`;
+  - `delete from a using b where b.id = a.id returning a.id, b.w`.
+
+  `prepareReturning` (`sql/exec.go:1184`) builds its scope from the
+  target table alone (`d.tableEnv`), so the FROM/USING rows the write
+  joined to are out of reach. The executor has them when it writes each
+  row. RETURNING needs the combined row and a scope with the FROM items,
+  in both statements and in Describe (`describeReturning`,
+  `sql/describe.go:290`). Found by N-130's DML checks; base `08ce005`
+  behaves the same.
 
 - **N-147** · raised `2026-1215-1908-neon-np47-streaming-fk` · closed
   2026-12-16, `2026-1216-1749-n140-n131-n147-defaults-describe-params`. **Fixed: every LIMIT/OFFSET placeholder is
