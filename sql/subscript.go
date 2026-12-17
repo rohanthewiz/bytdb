@@ -81,7 +81,7 @@ func subscriptKind(e Expr, et bytdb.ColType, ts *tscope) (idxKind, bytdb.ColType
 var subElemTypes = map[bytdb.ColType]string{
 	bytdb.TString: "text", bytdb.TInt: "bigint", bytdb.TNumeric: "numeric",
 	bytdb.TFloat: "float8", bytdb.TBool: "boolean", bytdb.TDate: "date",
-	bytdb.TTimestamp: "timestamptz", bytdb.TUUID: "uuid",
+	bytdb.TTimestamp: "timestamptz", bytdb.TTimestampNTZ: "timestamp", bytdb.TUUID: "uuid",
 	bytdb.TInterval: "interval", bytdb.TMoney: "money",
 }
 

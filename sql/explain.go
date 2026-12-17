@@ -697,12 +697,12 @@ func inProbeText(in *inProbe, desc *bytdb.TableDesc) string {
 func typedLitText(v any, t bytdb.ColType) (string, bool) {
 	var txt string
 	switch t {
-	case bytdb.TTimestamp:
+	case bytdb.TTimestamp, bytdb.TTimestampNTZ:
 		n, ok := v.(int64)
 		if !ok {
 			return "", false
 		}
-		txt = bytdb.FormatTimestamp(n)
+		txt = bytdb.FormatTimestampKind(n, t)
 	case bytdb.TDate:
 		n, ok := v.(int64)
 		if !ok {
@@ -757,7 +757,7 @@ func typedLitText(v any, t bytdb.ColType) (string, bool) {
 // uuids 16 bytes at runtime (litFits pushes exactly those).
 func placeholderVal(t bytdb.ColType) any {
 	switch t {
-	case bytdb.TInt, bytdb.TTimestamp, bytdb.TDate, bytdb.TMoney:
+	case bytdb.TInt, bytdb.TTimestamp, bytdb.TTimestampNTZ, bytdb.TDate, bytdb.TMoney:
 		return int64(0)
 	case bytdb.TFloat:
 		return 0.0

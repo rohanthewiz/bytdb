@@ -283,7 +283,7 @@ func (t *typer) arraySearchCall(n *ExFunc, args []Expr, types []bytdb.ColType) (
 // citext compares without regard to case. The rest have one canonical
 // text per value, but parse back all the same, so a single rule holds.
 var arraySearchElemTypes = []bytdb.ColType{
-	bytdb.TBool, bytdb.TInt, bytdb.TFloat, bytdb.TBytes, bytdb.TTimestamp,
+	bytdb.TBool, bytdb.TInt, bytdb.TFloat, bytdb.TBytes, bytdb.TTimestamp, bytdb.TTimestampNTZ,
 	bytdb.TDate, bytdb.TUUID, bytdb.TJSONB, bytdb.TNumeric, bytdb.TInterval,
 	bytdb.TMoney, bytdb.TCIText, bytdb.TBit, bytdb.TVarBit,
 }

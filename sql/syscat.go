@@ -255,6 +255,8 @@ func typeOID(t bytdb.ColType) int64 {
 		return 701
 	case bytdb.TTimestamp:
 		return 1184 // timestamptz: stored instants are UTC
+	case bytdb.TTimestampNTZ:
+		return 1114 // timestamp without time zone (N-124)
 	case bytdb.TDate:
 		return 1082
 	case bytdb.TUUID:
@@ -287,7 +289,7 @@ func typeLen(t bytdb.ColType) int64 {
 	switch t {
 	case bytdb.TBool:
 		return 1
-	case bytdb.TInt, bytdb.TFloat, bytdb.TTimestamp, bytdb.TMoney:
+	case bytdb.TInt, bytdb.TFloat, bytdb.TTimestamp, bytdb.TTimestampNTZ, bytdb.TMoney:
 		return 8
 	case bytdb.TDate:
 		return 4
@@ -310,6 +312,8 @@ func sqlTypeName(t bytdb.ColType) string {
 		return "double precision"
 	case bytdb.TTimestamp:
 		return "timestamp with time zone"
+	case bytdb.TTimestampNTZ:
+		return "timestamp without time zone"
 	case bytdb.TDate:
 		return "date"
 	case bytdb.TUUID:
@@ -348,6 +352,8 @@ func udtName(t bytdb.ColType) string {
 		return "float8"
 	case bytdb.TTimestamp:
 		return "timestamptz"
+	case bytdb.TTimestampNTZ:
+		return "timestamp"
 	case bytdb.TDate:
 		return "date"
 	case bytdb.TUUID:

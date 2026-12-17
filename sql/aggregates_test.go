@@ -85,11 +85,12 @@ func TestAggregateAccumulatorIdentity(t *testing.T) {
 }
 
 // array_agg renders elements by their static type: a timestamp column
-// holds int64 microseconds at runtime, and a uuid holds 16 bytes.
+// holds int64 microseconds at runtime, and a uuid holds 16 bytes. ts is
+// a timestamp without time zone, so its elements carry no zone (N-124).
 func TestArrayAggElementText(t *testing.T) {
 	d := openDB(t)
 	seedAggs(t, d)
-	want := `{"2024-01-01 00:00:00+00","2024-01-02 12:30:00+00",NULL,"2024-01-03 00:00:00+00"}`
+	want := `{"2024-01-01 00:00:00","2024-01-02 12:30:00",NULL,"2024-01-03 00:00:00"}`
 	for _, q := range []string{
 		`select array_agg(ts order by id) from a`,
 		`select (select array_agg(ts) from a)`, // the scalar-subquery fast path

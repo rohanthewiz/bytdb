@@ -1,8 +1,8 @@
 -- BC dates and timestamps (N-115): input with a BC or AD era word, text
 -- output with the year counted back from 1 BC and " BC" after
--- everything else, and the functions that read a BC year. timestamptz
--- and date only: a timestamp prints its +00 here (the one timestamp
--- type, N-124).
+-- everything else, and the functions that read a BC year. Mostly
+-- timestamptz and date; a timestamp without time zone (N-124) prints
+-- the same text without the zone.
 
 -- @setup
 create table bc (id int primary key, d date, ts timestamptz);
@@ -17,6 +17,7 @@ select ('0001-01-01'::date - 1)::text, ('0001-01-01'::date - 366)::text;
 select ('0001-01-01 00:00:00+00'::timestamptz - interval '50 years')::text;
 select '0050-01-01 bc'::date::text, '0050-01-01BC'::date::text, '00500101 BC'::date::text, '2024-01-02 AD'::date::text;
 select '0050-01-01T12:00:00 BC'::timestamptz::text, '0050-01-01 12:00:00+00 BC'::timestamptz::text;
+select '0050-01-01 12:00:00.25 BC'::timestamp::text, '0050-01-01 12:00 BC America/New_York'::timestamp::text, timestamp '0001-12-31 23:59:59 BC' + interval '1 second';
 select '0050-01-01 12:00 BC America/New_York'::timestamptz::text, '0050-01-01 12:00 America/New_York BC'::timestamptz::text;
 select '0001-01-01 00:30:00+01'::timestamptz::text, '0001-01-01 00:30:00+01'::date::text;
 select '0001-02-29 BC'::date::text, '0005-02-29 BC'::date::text;

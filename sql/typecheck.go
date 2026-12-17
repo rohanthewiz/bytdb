@@ -77,7 +77,22 @@ func numericType(t bytdb.ColType) bool {
 	return t == bytdb.TInt || t == bytdb.TFloat || t == bytdb.TNumeric
 }
 
-func temporalType(t bytdb.ColType) bool { return t == bytdb.TDate || t == bytdb.TTimestamp }
+// temporalType reports the date/time types: date and both timestamp
+// kinds. They compare with one another, as Postgres's implicit casts
+// between them let them.
+func temporalType(t bytdb.ColType) bool { return t == bytdb.TDate || bytdb.IsTimestamp(t) }
+
+// tsKindOf is the timestamp kind two date/time operands meet as, as
+// Postgres's select_common_type picks it: timestamptz (the category's
+// preferred type) if either side is one, otherwise timestamp without
+// time zone, which a date widens to (N-124). Their runtime values agree
+// (the session time zone is UTC), so only the static type depends on it.
+func tsKindOf(a, b bytdb.ColType) bytdb.ColType {
+	if a == bytdb.TTimestamp || b == bytdb.TTimestamp {
+		return bytdb.TTimestamp
+	}
+	return bytdb.TTimestampNTZ
+}
 
 // pgTypeName spells a column type the way Postgres's error messages do.
 func pgTypeName(t bytdb.ColType) string {
@@ -94,6 +109,8 @@ func pgTypeName(t bytdb.ColType) string {
 		return "bytea"
 	case bytdb.TTimestamp:
 		return "timestamp with time zone"
+	case bytdb.TTimestampNTZ:
+		return "timestamp without time zone"
 	case bytdb.TDate:
 		return "date"
 	case bytdb.TUUID:
@@ -1467,10 +1484,14 @@ func (t *typer) foldCastPred(ex Expr, ts *tscope) *Pred {
 		return nil
 	}
 	to := castColType(cast.Type)
-	if !foldAllCasts && to != bytdb.TTimestamp && to != bytdb.TDate && to != bytdb.TUUID {
+	if !foldAllCasts && !bytdb.IsTimestamp(to) && to != bytdb.TDate && to != bytdb.TUUID {
 		return nil // the D-37 set only: the reference NP-44's tests compare against
 	}
-	if _, ct, err := t.expr(c, ts); err != nil || ct != to {
+	// The column must be of the cast's type, or of the other timestamp
+	// kind: ts < '...'::timestamptz over a timestamp column compares
+	// the same microseconds (N-124), as Postgres's cross-type datetime
+	// operators let an index serve it.
+	if _, ct, err := t.expr(c, ts); err != nil || (ct != to && !(bytdb.IsTimestamp(ct) && bytdb.IsTimestamp(to))) {
 		return nil
 	}
 	v, err := castValFrom(&exEnv{d: t.d}, l.Val, cast.From, cast.Type)
@@ -1640,8 +1661,8 @@ func (t *typer) cmpPair(op PredOp, l Expr, lt bytdb.ColType, r Expr, rt bytdb.Co
 		nr, err := t.coerceTo(r, lt)
 		return l, nr, err
 	}
-	if lt == bytdb.TDate && rt == bytdb.TTimestamp {
-		return dateToTimestamp(l), r, nil
+	if lt == bytdb.TDate && bytdb.IsTimestamp(rt) {
+		return dateToTimestamp(l, rt), r, nil
 	}
 	// citext against text resolves to text = text in Postgres (the
 	// citext -> text cast is implicit; there is no citext = text), so the
@@ -1652,8 +1673,8 @@ func (t *typer) cmpPair(op PredOp, l Expr, lt bytdb.ColType, r Expr, rt bytdb.Co
 	if lt == bytdb.TString && rt == bytdb.TCIText {
 		return l, &ExCast{E: r, Type: "text", From: rt}, nil
 	}
-	if lt == bytdb.TTimestamp && rt == bytdb.TDate {
-		return l, dateToTimestamp(r), nil
+	if bytdb.IsTimestamp(lt) && rt == bytdb.TDate {
+		return l, dateToTimestamp(r, lt), nil
 	}
 	if err := compatible(opText(op), lt, rt, boundLit(l) || boundLit(r)); err != nil {
 		return nil, nil, err
@@ -1692,8 +1713,13 @@ func (t *typer) sharedOperand(x Expr, xt bytdb.ColType, ets []bytdb.ColType) (Ex
 		}
 		return nx, ct, nil
 	case bytdb.TDate:
+		// The kind follows the comparands: timestamptz if any is one,
+		// else timestamp (N-124). Both are the same microseconds.
 		if slices.Contains(ets, bytdb.TTimestamp) {
-			return dateToTimestamp(x), bytdb.TTimestamp, nil
+			return dateToTimestamp(x, bytdb.TTimestamp), bytdb.TTimestamp, nil
+		}
+		if slices.Contains(ets, bytdb.TTimestampNTZ) {
+			return dateToTimestamp(x, bytdb.TTimestampNTZ), bytdb.TTimestampNTZ, nil
 		}
 	case bytdb.TCIText:
 		if slices.Contains(ets, bytdb.TString) {
@@ -1795,15 +1821,21 @@ func betweenDesugared(eLo, eHi, lo, hi Expr, not, sym bool) Expr {
 	return out
 }
 
-// dateToTimestamp casts a date-typed expression to a timestamp, so it
-// compares in microseconds, not days. A literal converts here, once.
-func dateToTimestamp(e Expr) Expr {
+// dateToTimestamp casts a date-typed expression to timestamp kind kind
+// (TTimestamp or TTimestampNTZ), so it compares in microseconds, not
+// days. The value is the date's midnight either way; the kind is the
+// static type the result carries (N-124). A literal converts here, once.
+func dateToTimestamp(e Expr, kind bytdb.ColType) Expr {
+	name := "timestamptz"
+	if kind == bytdb.TTimestampNTZ {
+		name = "timestamp"
+	}
 	if lit, ok := e.(*ExLit); ok {
 		if days, ok := lit.Val.(int64); ok {
-			return &ExLit{Val: bytdb.DateToTimestamp(days), Name: lit.Name, Typ: bytdb.TTimestamp}
+			return &ExLit{Val: bytdb.DateToTimestamp(days), Name: lit.Name, Typ: castColType(name)}
 		}
 	}
-	return &ExCast{E: e, Type: "timestamp", From: bytdb.TDate}
+	return &ExCast{E: e, Type: name, From: bytdb.TDate}
 }
 
 // coerceTo converts an untyped expression to type ct: a string or
@@ -2190,6 +2222,23 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 					return nil, "", err
 				}
 			}
+			// LAG/LEAD's default meets the value as Postgres's
+			// anycompatible pair: an untyped literal takes the value's
+			// type (lead(ts, 1, '2000-01-01') is a timestamp), and a date
+			// beside a timestamp becomes one. The default used to reach
+			// the result as a string or a day count, which the wire
+			// refused as not matching the column's type (XX000, found
+			// with N-124). c.Arg is typed first, so argT is known here.
+			if p == &c.Default && concrete(argT) {
+				switch {
+				case ot == tyUnknown:
+					if ne, err = t.coerceTo(ne, argT); err != nil {
+						return nil, "", err
+					}
+				case ot == bytdb.TDate && bytdb.IsTimestamp(argT):
+					ne = dateToTimestamp(ne, argT)
+				}
+			}
 			if ne != *p {
 				*p, changed = ne, true
 			}
@@ -2254,7 +2303,7 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 					target := bytdb.TInt
 					if f.Mode == FrameRange && concrete(keyType) {
 						target = keyType
-						if keyType == bytdb.TTimestamp || keyType == bytdb.TDate {
+						if bytdb.IsTimestamp(keyType) || keyType == bytdb.TDate {
 							target = bytdb.TInterval
 						}
 					}
@@ -2401,8 +2450,8 @@ func (t *typer) anyAll(n *ExAny, ts *tscope) (Expr, bytdb.ColType, error) {
 				if ne, err = t.coerceTo(ne, xt); err != nil {
 					return nil, "", err
 				}
-			} else if orderingOp(n.Op) && xt == bytdb.TTimestamp && et == bytdb.TDate {
-				ne = dateToTimestamp(ne)
+			} else if orderingOp(n.Op) && bytdb.IsTimestamp(xt) && et == bytdb.TDate {
+				ne = dateToTimestamp(ne, xt)
 			}
 			if ne != el {
 				if !changed {
@@ -2424,8 +2473,8 @@ func (t *typer) anyAll(n *ExAny, ts *tscope) (Expr, bytdb.ColType, error) {
 			if x, err = t.coerceTo(x, et); err != nil {
 				return nil, "", err
 			}
-		} else if xt == bytdb.TDate && et == bytdb.TTimestamp {
-			x = dateToTimestamp(x)
+		} else if xt == bytdb.TDate && bytdb.IsTimestamp(et) {
+			x = dateToTimestamp(x, et)
 		}
 	default:
 		// A '{...}' literal (or a bound string standing for one), with or
@@ -2510,8 +2559,8 @@ func (t *typer) caseExpr(n *ExCase, ts *tscope) (Expr, bytdb.ColType, error) {
 					return nil, "", err
 				}
 			} else if concrete(ot) && concrete(wt) {
-				if ot == bytdb.TTimestamp && wt == bytdb.TDate {
-					wh = dateToTimestamp(wh)
+				if bytdb.IsTimestamp(ot) && wt == bytdb.TDate {
+					wh = dateToTimestamp(wh, ot)
 				} else if err := compatible("=", ot, wt, boundLit(wh)); err != nil {
 					return nil, "", err
 				}
@@ -2612,8 +2661,9 @@ func unifyTypes(construct string, ts []bytdb.ColType) (bytdb.ColType, error) {
 
 // commonType is the type two branch types resolve to, Postgres's
 // select_common_type over the implicit casts bytdb models: numerics
-// widen (int < numeric < float), date widens to timestamp, citext meets
-// text as text, and bit meets bit varying as bit varying. Two pairs are
+// widen (int < numeric < float), date widens to timestamp, a timestamp
+// without time zone to timestamptz (tsKindOf, N-124), citext meets text
+// as text, and bit meets bit varying as bit varying. Two pairs are
 // kept as compatible() keeps them for comparisons, since bytdb's
 // runtime values cannot tell them apart anyway: uuid with bytea, and
 // the text-backed types (text, jsonb, text[]) with each other, which
@@ -2629,7 +2679,7 @@ func commonType(a, b bytdb.ColType) (bytdb.ColType, bool) {
 	case numericType(a) && numericType(b):
 		return widerNumeric(a, b), true
 	case temporalType(a) && temporalType(b):
-		return bytdb.TTimestamp, true
+		return tsKindOf(a, b), true
 	case (a == bytdb.TCIText && b == bytdb.TString) || (a == bytdb.TString && b == bytdb.TCIText):
 		return bytdb.TString, true
 	case bitType(a) && bitType(b):
@@ -2647,13 +2697,20 @@ func commonType(a, b bytdb.ColType) (bytdb.ColType, bool) {
 // a date to a timestamp, citext to text. Anything else (untyped
 // branches, which coerceTo handles, and the pairs whose runtime values
 // already agree) is returned unchanged.
+//
+// A timestamp without time zone widening to timestamptz keeps its value
+// (the session time zone is UTC) but is still cast, so that the
+// branch's static type, which exprType reads back off the tree to
+// describe the result, is the unified one (N-124).
 func widenBranch(e Expr, from, to bytdb.ColType) Expr {
 	if !concrete(from) || from == to {
 		return e
 	}
 	switch {
-	case from == bytdb.TDate && to == bytdb.TTimestamp:
-		return dateToTimestamp(e)
+	case from == bytdb.TDate && bytdb.IsTimestamp(to):
+		return dateToTimestamp(e, to)
+	case from == bytdb.TTimestampNTZ && to == bytdb.TTimestamp:
+		return &ExCast{E: e, Type: "timestamptz", From: from}
 	case numericType(from) && numericType(to):
 		name := "numeric"
 		if to == bytdb.TFloat {
@@ -3213,6 +3270,16 @@ func (t *typer) arith(n *ExArith, ts *tscope) (Expr, bytdb.ColType, error) {
 		kind = k
 		return rebuilt(typ)
 	}
+	// timestamp - date and date - timestamp: Postgres casts the date to
+	// the timestamp's kind (its midnight) and subtracts as timestamp_mi,
+	// an interval. bytdb refused the pairing (found with N-124).
+	if n.Op == "-" {
+		if bytdb.IsTimestamp(lt) && rt == bytdb.TDate {
+			r, rt = dateToTimestamp(r, lt), lt
+		} else if lt == bytdb.TDate && bytdb.IsTimestamp(rt) {
+			l, lt = dateToTimestamp(l, rt), rt
+		}
+	}
 	switch {
 	case !concrete(lt) || !concrete(rt):
 		return rebuilt("")
@@ -3222,10 +3289,11 @@ func (t *typer) arith(n *ExArith, ts *tscope) (Expr, bytdb.ColType, error) {
 		return rebuilt(bytdb.TDate)
 	case lt == bytdb.TDate && rt == bytdb.TDate && n.Op == "-":
 		return rebuilt(bytdb.TInt)
-	case lt == bytdb.TTimestamp && rt == bytdb.TTimestamp && n.Op == "-":
+	case bytdb.IsTimestamp(lt) && bytdb.IsTimestamp(rt) && n.Op == "-":
 		// An interval of days and clock time, as Postgres's timestamp_mi
 		// (N-053, plan Q8). Before bytdb had intervals this was the
-		// difference in microseconds, a bigint.
+		// difference in microseconds, a bigint. Mixed kinds subtract as
+		// timestamptz, the same microseconds (N-124).
 		return rebuiltKind(arithTsMinusTs, bytdb.TInterval)
 	case lt == bytdb.TInterval || rt == bytdb.TInterval:
 		return t.intervalArith(n, l, lt, r, rt, rebuilt, rebuiltKind)
@@ -3336,7 +3404,7 @@ func unknownArithTarget(sib bytdb.ColType, op string) bytdb.ColType {
 	switch sib {
 	case bytdb.TDate:
 		return bytdb.TInt
-	case bytdb.TTimestamp:
+	case bytdb.TTimestamp, bytdb.TTimestampNTZ:
 		if op == "+" {
 			return bytdb.TInterval
 		}
@@ -3414,19 +3482,23 @@ func (t *typer) intervalArith(n *ExArith, l Expr, lt bytdb.ColType, r Expr, rt b
 		}
 	}
 	// A date meets an interval as its midnight timestamp, as Postgres's
-	// date + interval does (the cast is implicit there).
+	// date + interval does (the cast is implicit there). That is a
+	// timestamp without time zone: date_pl_interval returns one (N-124).
 	if lt == bytdb.TDate && rt == bytdb.TInterval && (op == "+" || op == "-") {
-		l, lt = dateToTimestamp(l), bytdb.TTimestamp
+		l, lt = dateToTimestamp(l, bytdb.TTimestampNTZ), bytdb.TTimestampNTZ
 		n = &ExArith{Op: op, L: l, R: r, Kind: n.Kind}
 	}
 	if lt == bytdb.TInterval && rt == bytdb.TDate && op == "+" {
-		r, rt = dateToTimestamp(r), bytdb.TTimestamp
+		r, rt = dateToTimestamp(r, bytdb.TTimestampNTZ), bytdb.TTimestampNTZ
 		n = &ExArith{Op: op, L: l, R: r, Kind: n.Kind}
 	}
 	switch {
-	case lt == bytdb.TTimestamp && rt == bytdb.TInterval && (op == "+" || op == "-"),
-		lt == bytdb.TInterval && rt == bytdb.TTimestamp && op == "+":
-		return (&ExArith{Op: op, L: l, R: r, Kind: arithTsInterval}), bytdb.TTimestamp, nil
+	case bytdb.IsTimestamp(lt) && rt == bytdb.TInterval && (op == "+" || op == "-"):
+		// The calendar arithmetic is the same for both kinds (a UTC
+		// clock either way); the result keeps the timestamp's kind.
+		return (&ExArith{Op: op, L: l, R: r, Kind: arithTsInterval}), lt, nil
+	case lt == bytdb.TInterval && bytdb.IsTimestamp(rt) && op == "+":
+		return (&ExArith{Op: op, L: l, R: r, Kind: arithTsInterval}), rt, nil
 	case lt == bytdb.TInterval && rt == bytdb.TInterval && (op == "+" || op == "-"):
 		return rebuiltKind(arithPlain, bytdb.TInterval)
 	case lt == bytdb.TInterval && numericType(rt) && (op == "*" || op == "/"),

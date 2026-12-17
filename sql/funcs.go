@@ -531,19 +531,41 @@ func intervalFunc(f *funcCall) (bytdb.ColType, error) {
 	return bytdb.TInterval, nil
 }
 
-// temporalArg makes argument i a timestamp for evaluation: a date
-// becomes its midnight, an untyped literal is read as a timestamp.
+// temporalArg makes argument i a timestamp for evaluation: either
+// timestamp kind stays as it is, a date becomes its midnight and an
+// untyped literal is read as a timestamp, both as timestamptz. That is
+// the overload Postgres picks for them where a function has both kinds
+// (date_trunc, date_part, to_char, timezone): timestamptz is the
+// preferred type of the date/time category (N-124).
 func temporalArg(f *funcCall, i int) error {
 	switch f.types[i] {
-	case bytdb.TTimestamp:
+	case bytdb.TTimestamp, bytdb.TTimestampNTZ:
 	case bytdb.TDate, tyUnknown:
-		f.castArg(i, "timestamp")
+		f.castArg(i, "timestamptz")
 	case tyNull:
 	default:
 		return noFunc(f.name, f.types)
 	}
 	return nil
 }
+
+// temporalKind is the timestamp kind argument i has once temporalArg
+// has run: TTimestampNTZ for a timestamp without time zone, TTimestamp
+// for everything else it accepts (timestamptz, a date, a literal, NULL).
+// date_trunc returns it, as Postgres's two date_trunc overloads do.
+func temporalKind(f *funcCall, i int) bytdb.ColType {
+	if f.types[i] == bytdb.TTimestampNTZ {
+		return bytdb.TTimestampNTZ
+	}
+	return bytdb.TTimestamp
+}
+
+// ntzVariantSuffix marks the overloads of a timestamp without time zone
+// (funcCall.variant, N-124) whose evaluation differs from timestamptz's
+// although the runtime value is the same int64: date_part and extract
+// refuse the zone units, to_char prints no zone name, and AT TIME ZONE
+// runs the other way.
+const ntzVariantSuffix = "~ntz"
 
 // textArg makes argument i renderable by textOf: the types whose
 // runtime value is not their text — a timestamp or date (a count), a
@@ -554,7 +576,7 @@ func temporalArg(f *funcCall, i int) error {
 // functions do (true is 't', not the 'true' a ::text cast gives).
 func textArg(f *funcCall, i int) {
 	switch f.types[i] {
-	case bytdb.TTimestamp, bytdb.TDate, bytdb.TUUID, bytdb.TMoney, bytdb.TJSONB:
+	case bytdb.TTimestamp, bytdb.TTimestampNTZ, bytdb.TDate, bytdb.TUUID, bytdb.TMoney, bytdb.TJSONB:
 		f.castArg(i, "text")
 	}
 }
@@ -1363,6 +1385,9 @@ func init() {
 			if f.types[1] == bytdb.TInterval {
 				return bytdb.TFloat, nil
 			}
+			if f.types[1] == bytdb.TTimestampNTZ {
+				f.variant = "date_part" + ntzVariantSuffix
+			}
 			return bytdb.TFloat, temporalArg(f, 1)
 		}, eval: func(a []any) (any, error) {
 			// date_part is float8 in Postgres, before and after 14, and
@@ -1375,7 +1400,7 @@ func init() {
 			if !ok {
 				return nil, serr.New("timestamp argument expected")
 			}
-			return timestampPart(str(a[0]), micros, false)
+			return timestampPart(str(a[0]), micros, false, false)
 		}},
 		// EXTRACT(field FROM x), which the parser lowers to
 		// extract('field', x): Postgres 14+'s numeric result (OID 1700,
@@ -1400,14 +1425,16 @@ func init() {
 			}
 			switch f.types[1] {
 			case bytdb.TTimestamp, bytdb.TInterval, tyNull:
+			case bytdb.TTimestampNTZ:
+				f.variant = "extract" + ntzVariantSuffix // zone units refused (N-124)
 			case bytdb.TDate:
 				f.variant = "extract" + dateVariantSuffix
 			case tyUnknown:
 				// Postgres calls extract(year from '2024-01-01') ambiguous
 				// (42725); bytdb reads the literal, or a parameter, as a
-				// timestamp, as date_part does, so Describe reports
-				// extract(year from $1)'s $1 as a timestamp.
-				f.castArg(1, "timestamp")
+				// timestamptz, as date_part does, so Describe reports
+				// extract(year from $1)'s $1 as a timestamptz.
+				f.castArg(1, "timestamptz")
 			default:
 				return "", noFunc("pg_catalog.extract", f.types)
 			}
@@ -1420,7 +1447,7 @@ func init() {
 			if !ok {
 				return nil, serr.New("timestamp argument expected")
 			}
-			return timestampPart(str(a[0]), micros, true)
+			return timestampPart(str(a[0]), micros, true, false)
 		}},
 		// extract~date is extract of a date (see extract): reached only
 		// through the typing pass's variant switch, which is what makes
@@ -1444,7 +1471,11 @@ func init() {
 			if f.types[1] == bytdb.TInterval {
 				return bytdb.TInterval, nil
 			}
-			return bytdb.TTimestamp, temporalArg(f, 1)
+			// The argument's kind is the result's, as in Postgres's
+			// date_trunc(text, timestamp) and (text, timestamptz). The
+			// truncation is the same: both are UTC clocks here (N-124).
+			err := temporalArg(f, 1)
+			return temporalKind(f, 1), err
 		}, eval: func(a []any) (any, error) {
 			if iv, ok := a[1].(bytdb.Interval); ok {
 				return iv.Trunc(str(a[0]))
@@ -1461,6 +1492,9 @@ func init() {
 			}
 			if f.types[0] == bytdb.TInterval {
 				return bytdb.TString, nil // to_char(interval, text) (N-069)
+			}
+			if f.types[0] == bytdb.TTimestampNTZ {
+				f.variant = "to_char" + ntzVariantSuffix // no zone name (N-124)
 			}
 			return bytdb.TString, temporalArg(f, 0)
 		}, eval: func(a []any) (any, error) {
@@ -1482,7 +1516,7 @@ func init() {
 			if micros == bytdb.TimestampInfinity || micros == bytdb.TimestampNegInfinity {
 				return nil, nil
 			}
-			return toChar(micros, str(a[1])), nil
+			return toChar(micros, str(a[1]), false), nil
 		}},
 		// to_timestamp(seconds since the epoch).
 		// --- bit strings (N-053): the values are '0'/'1' text ---
@@ -1699,14 +1733,27 @@ func init() {
 			}
 			return t.Unix() / 86400, nil
 		}},
-		// timezone(zone, ts) is x AT TIME ZONE zone: the wall-clock time
-		// of the instant in that zone, as a timestamp (bytdb's one
-		// timestamp type renders it with +00).
+		// timezone(zone, ts) is x AT TIME ZONE zone. Postgres has one
+		// overload per kind, and they run in opposite directions (N-124):
+		//
+		//	timestamptz AT TIME ZONE z  ->  timestamp: the instant's wall
+		//	                                clock in z (this entry)
+		//	timestamp   AT TIME ZONE z  ->  timestamptz: the instant at
+		//	                                which z's clock reads it
+		//	                                (timezone~ntz)
+		//
+		// So t AT TIME ZONE 'UTC' AT TIME ZONE 'X' over a timestamp
+		// column reads t as UTC and gives X's clock, the common idiom.
+		// A date or a literal is a timestamptz here, Postgres's pick.
 		"timezone": {min: 2, max: 2, typ: func(f *funcCall) (bytdb.ColType, error) {
 			if !textOrUnknown(f.types[0]) {
 				return "", noFunc(f.name, f.types)
 			}
-			return bytdb.TTimestamp, temporalArg(f, 1)
+			if f.types[1] == bytdb.TTimestampNTZ {
+				f.variant = "timezone" + ntzVariantSuffix
+				return bytdb.TTimestamp, nil
+			}
+			return bytdb.TTimestampNTZ, temporalArg(f, 1)
 		}, eval: func(a []any) (any, error) {
 			micros, ok := a[1].(int64)
 			if !ok {
@@ -1832,6 +1879,100 @@ func init() {
 	registerSessionFuncs()
 	registerCatalogFuncs(scalarFuncs)
 	registerFormatFuncs(scalarFuncs)
+	registerNTZVariants(scalarFuncs)
+}
+
+// registerNTZVariants adds the timestamp-without-time-zone overloads the
+// base entries resolve to (ntzVariantSuffix, N-124). Each is reached only
+// through the typing pass's variant switch, so its typing rule only has
+// to accept the arguments that led there, and its evaluation knows its
+// int64 argument is a wall clock, not an instant.
+func registerNTZVariants(m map[string]*scalarFunc) {
+	ntzArg := func(name string, i int, ret bytdb.ColType) func(f *funcCall) (bytdb.ColType, error) {
+		return func(f *funcCall) (bytdb.ColType, error) {
+			if j := 1 - i; !textOrUnknown(f.types[j]) || f.types[i] != bytdb.TTimestampNTZ {
+				return "", noFunc(name, f.types)
+			}
+			return ret, nil
+		}
+	}
+	str := func(v any) string { // as init's: a unit, template or zone name
+		if s, ok := v.(string); ok {
+			return s
+		}
+		return fmt.Sprint(v)
+	}
+	micros := func(a []any, i int) (int64, error) {
+		n, ok := a[i].(int64)
+		if !ok {
+			return 0, serr.New("timestamp argument expected")
+		}
+		return n, nil
+	}
+	m["date_part"+ntzVariantSuffix] = &scalarFunc{min: 2, max: 2, typ: ntzArg("date_part", 1, bytdb.TFloat),
+		eval: func(a []any) (any, error) {
+			n, err := micros(a, 1)
+			if err != nil {
+				return nil, err
+			}
+			return timestampPart(str(a[0]), n, false, true)
+		}}
+	m["extract"+ntzVariantSuffix] = &scalarFunc{min: 2, max: 2, typ: ntzArg("pg_catalog.extract", 1, bytdb.TNumeric),
+		eval: func(a []any) (any, error) {
+			n, err := micros(a, 1)
+			if err != nil {
+				return nil, err
+			}
+			return timestampPart(str(a[0]), n, true, true)
+		}}
+	m["to_char"+ntzVariantSuffix] = &scalarFunc{min: 2, max: 2, typ: ntzArg("to_char", 0, bytdb.TString),
+		eval: func(a []any) (any, error) {
+			n, err := micros(a, 0)
+			if err != nil {
+				return nil, err
+			}
+			if n == bytdb.TimestampInfinity || n == bytdb.TimestampNegInfinity {
+				return nil, nil // NULL, as for timestamptz
+			}
+			return toChar(n, str(a[1]), true), nil
+		}}
+	// timestamp AT TIME ZONE z: the instant at which z's clock reads the
+	// value, a DST gap or overlap resolved as Postgres's timestamp_zone
+	// resolves it (tz.Zone.Instant, which timestamp input with a zone
+	// name uses too). The result is a timestamptz.
+	m["timezone"+ntzVariantSuffix] = &scalarFunc{min: 2, max: 2, typ: ntzArg("timezone", 1, bytdb.TTimestamp),
+		eval: func(a []any) (any, error) {
+			wall, err := micros(a, 1)
+			if err != nil {
+				return nil, err
+			}
+			loc, err := zoneLocation(str(a[0]))
+			if err != nil {
+				return nil, err
+			}
+			if wall == bytdb.TimestampInfinity || wall == bytdb.TimestampNegInfinity {
+				return wall, nil // the same in every zone
+			}
+			// Whole seconds go through the zone; the fraction rides
+			// along, since no zone offset has one.
+			sec := wall / 1_000_000
+			if wall%1_000_000 < 0 {
+				sec-- // floor, so the fraction is non-negative
+			}
+			frac := wall - sec*1_000_000
+			inst := loc.Instant(sec)
+			// The offset is at most a day, so only a value at the very
+			// edge of int64 microseconds can leave the range.
+			const maxSec = math.MaxInt64/1_000_000 - 1
+			if inst > maxSec || inst < -maxSec {
+				return nil, serr.New("timestamp out of range")
+			}
+			out := inst*1_000_000 + frac
+			if out == bytdb.TimestampInfinity || out == bytdb.TimestampNegInfinity {
+				return nil, serr.New("timestamp out of range")
+			}
+			return out, nil
+		}}
 }
 
 // resultType is the call's result type for a result description: the
@@ -1919,9 +2060,9 @@ func loadZone(name string) (*tz.Zone, error) { return tz.Load(name) }
 const dateVariantSuffix = "~date"
 
 // Type names in the unit errors, as Postgres's format_type spells them.
-// bytdb's one timestamp type is timestamptz on the wire (OID 1184).
 const (
 	tsTypeName   = "timestamp with time zone"
+	ntzTypeName  = "timestamp without time zone" // N-124
 	dateTypeName = "date"
 )
 
@@ -2067,11 +2208,21 @@ func calendarField(u string, t time.Time) (n int64, ok bool) {
 // Every bytdb timestamp is UTC and so is the session, so the fields are
 // the UTC ones and timezone (with its _hour and _minute forms) is 0.
 //
+// naive marks a timestamp without time zone (N-124): the same fields of
+// its clock, but it has no zone to report, so the timezone units are
+// refused as not supported (0A000), as Postgres's timestamp_part_common
+// refuses them, and errors name that type. Of an infinite value they
+// are NULL, as every cyclic unit is: Postgres decides infinities first.
+//
 // Of ±infinity, the units that grow with time (monotonicUnit) are
 // ±Infinity and the rest NULL; an unknown unit is refused first, as in
 // Postgres.
-func timestampPart(unitText string, micros int64, numeric bool) (any, error) {
-	u, low, err := resolveDateUnit(unitText, tsTypeName)
+func timestampPart(unitText string, micros int64, numeric, naive bool) (any, error) {
+	typeName := tsTypeName
+	if naive {
+		typeName = ntzTypeName
+	}
+	u, low, err := resolveDateUnit(unitText, typeName)
 	if err != nil {
 		return nil, err
 	}
@@ -2087,6 +2238,9 @@ func timestampPart(unitText string, micros int64, numeric bool) (any, error) {
 			return decimal.Inf(sign), nil
 		}
 		return math.Inf(sign), nil
+	}
+	if naive && u == "timezone" {
+		return nil, unitError(low, typeName, true)
 	}
 	t := time.UnixMicro(micros).UTC()
 	// sec·10⁶ + fsec: Postgres's microseconds-within-the-minute, the
@@ -2150,7 +2304,7 @@ func timestampPart(unitText string, micros int64, numeric bool) (any, error) {
 	}
 	// Every unit interval.ExtractUnit returns is handled above; this is
 	// a guard should it learn a new one.
-	return nil, unitError(low, tsTypeName, true)
+	return nil, unitError(low, typeName, true)
 }
 
 // dateExtract is EXTRACT(unit FROM date): Postgres's extract_date, a

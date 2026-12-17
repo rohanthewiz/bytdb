@@ -866,17 +866,24 @@ func coerce(v any, t ColType) (any, error) {
 		if _, ok := v.([]byte); ok {
 			return v, nil
 		}
-	case TTimestamp:
+	case TTimestamp, TTimestampNTZ:
 		// int64 is the canonical form (micros since the Unix epoch);
 		// time.Time is accepted so embedded Go callers and wire drivers
 		// can bind naturally, and text parses for the SQL literal path.
+		//
+		// A time.Time is an instant, so a timestamp without time zone
+		// takes its UTC clock (N-124): the timestamptz -> timestamp
+		// assignment cast under a UTC session, the same rule a date
+		// column follows (its UTC day). Row.Time hands the value back in
+		// UTC, so it round-trips. Text keeps its written clock there
+		// (ParseTimestampNTZ ignores a zone, as Postgres does).
 		switch x := v.(type) {
 		case int64:
 			return v, nil
 		case time.Time:
 			return x.UnixMicro(), nil
 		case string:
-			return ParseTimestamp(x)
+			return ParseTimestampKind(x, t)
 		}
 	case TDate:
 		switch x := v.(type) {

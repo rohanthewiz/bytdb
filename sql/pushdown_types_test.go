@@ -35,8 +35,11 @@ func TestPushdownTemporalAndUUIDKeys(t *testing.T) {
 			"Point Get on ev", "[8]"},
 		{`select n from ev where '` + uuidN(9) + `'::uuid = id`,
 			"Point Get on ev", "[9]"},
+		// at is a timestamp without time zone (N-124): its key prints
+		// as one, and a timestamptz bound still pushes, being the same
+		// microseconds.
 		{`select n from ev where at >= '2024-01-28' order by n`,
-			"Index Cond: (at >= '2024-01-28 00:00:00+00'::timestamp with time zone)",
+			"Index Cond: (at >= '2024-01-28 00:00:00'::timestamp without time zone)",
 			"[28 29 30]"},
 		{`select n from ev where at < '2024-01-03 00:00:00'::timestamptz order by n`,
 			"Index Scan using ev_at on ev", "[1 2]"},

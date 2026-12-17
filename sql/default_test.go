@@ -389,7 +389,7 @@ func TestN140TypedLiteralDefaults(t *testing.T) {
 	exec(t, d, `insert into t (id) values (2)`)
 	res := exec(t, d, `select u::text, b, c::text, ts::text, dd::text, b2, c2::text from t order by id`)
 	row := []any{"00000000-0000-4000-8000-000000000001", []byte{1, 2}, "Q's",
-		"2024-01-01 00:00:00+00", "2024-02-03", []byte{0xff}, "k"}
+		"2024-01-01 00:00:00", "2024-02-03", []byte{0xff}, "k"} // ts: no zone (N-124)
 	if want := [][]any{row, row}; !reflect.DeepEqual(res.Rows, want) {
 		t.Fatalf("defaults: got %v, want %v", res.Rows, want)
 	}
@@ -400,7 +400,7 @@ func TestN140TypedLiteralDefaults(t *testing.T) {
 		{"u", "'00000000-0000-4000-8000-000000000001'"},
 		{"b", `'\x0102'`},
 		{"c", "'Q''s'"},
-		{"ts", "'2024-01-01 00:00:00+00'"},
+		{"ts", "'2024-01-01 00:00:00'"}, // a timestamp without time zone (N-124)
 		{"dd", "'2024-02-03'"},
 	}
 	if !reflect.DeepEqual(res.Rows, want) {

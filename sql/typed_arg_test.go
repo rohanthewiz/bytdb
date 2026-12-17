@@ -157,9 +157,9 @@ func TestTypedArgRawPositions(t *testing.T) {
 	execArgs(t, d, `insert into c values (3, null, $1) on conflict (id) do nothing`, tsArg(bytdb.TimestampInfinity))
 	execArgs(t, d, `update c set d = $1 where id = 2`, tsArg(n078Micros+86_400_000_000))
 	res := exec(t, d, `select id, d::text, ts::text from c order by id`)
-	want := [][]string{
-		{"1", "2024-03-05", "2024-03-05 00:00:00+00"},
-		{"2", "2024-03-06", "2024-03-05 10:30:00+00"},
+	want := [][]string{ // ts is a timestamp without time zone (N-124)
+		{"1", "2024-03-05", "2024-03-05 00:00:00"},
+		{"2", "2024-03-06", "2024-03-05 10:30:00"},
 		{"3", "NULL", "infinity"},
 	}
 	for i, row := range res.Rows {

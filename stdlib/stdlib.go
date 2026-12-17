@@ -1127,7 +1127,9 @@ func (r *rows) Next(dest []driver.Value) error {
 }
 
 // ColumnTypeDatabaseTypeName reports bytdb's own type name for a column
-// ("INT", "TIMESTAMP", "JSONB", ...).
+// ("INT", "TIMESTAMP", "JSONB", ...). The timestamp kinds keep their
+// engine names: "TIMESTAMP" is timestamptz, "TIMESTAMP_NTZ" a timestamp
+// without time zone (N-124).
 func (r *rows) ColumnTypeDatabaseTypeName(i int) string {
 	return strings.ToUpper(string(r.colType(i)))
 }
@@ -1146,7 +1148,7 @@ func (r *rows) ColumnTypeScanType(i int) reflect.Type {
 		return reflect.TypeFor[float64]()
 	case bytdb.TBytes:
 		return reflect.TypeFor[[]byte]()
-	case bytdb.TTimestamp, bytdb.TDate:
+	case bytdb.TTimestamp, bytdb.TTimestampNTZ, bytdb.TDate:
 		return reflect.TypeFor[time.Time]()
 	case bytdb.TString, bytdb.TUUID, bytdb.TTextArray, bytdb.TJSONB, bytdb.TNumeric, bytdb.TInterval, bytdb.TMoney,
 		bytdb.TCIText, bytdb.TBit, bytdb.TVarBit:
@@ -1181,7 +1183,10 @@ func (r *rows) colName(i int) string {
 // served by a clear failure here than by a surprise string.
 func convert(v any, t bytdb.ColType) (driver.Value, error) {
 	switch t {
-	case bytdb.TTimestamp:
+	case bytdb.TTimestamp, bytdb.TTimestampNTZ:
+		// A timestamp without time zone (N-124) arrives as its clock in
+		// UTC, the time.Time pgx gives for one; Insert reads a time.Time
+		// back by its UTC clock, so the value round-trips.
 		if n, ok := v.(int64); ok {
 			// ±infinity arrive as Postgres's text (NP-33, plan decision
 			// Q3), as lib/pq and pgx's text fallback deliver them: a string

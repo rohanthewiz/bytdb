@@ -44,7 +44,6 @@ select to_timestamp(0), to_timestamp(1709214330), make_date(2024, 2, 29);
 -- @error
 select make_date(2023, 2, 29);
 -- @ordered
--- @bytdb: TIMESTAMP and TIMESTAMPTZ are one type, so AT TIME ZONE's wall time comes back as timestamptz rendered with +00
 select id, ts at time zone 'UTC', ts at time zone 'America/New_York' from f order by id;
 -- @ordered
 select id, jsonb_typeof(j), jsonb_typeof(j -> 'a'), jsonb_array_length(j -> 'a') from f where id <> 2 order by id;

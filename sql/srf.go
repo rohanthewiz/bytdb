@@ -1171,13 +1171,16 @@ func unnestTyp(f *funcCall) (bytdb.ColType, error) {
 // generateSeriesTyp picks generate_series's overload, as Postgres's
 // resolution lands for the argument types bytdb has:
 //
-//	(timestamp, timestamp, interval) → timestamp  a date or timestamp bound,
-//	                                              or an interval step
-//	(numeric, numeric [, numeric])   → numeric    any numeric argument
-//	(bigint, bigint [, bigint])      → bigint     integers
+//	(timestamptz, timestamptz, interval) → timestamptz  a date or timestamp
+//	                                                    bound, or an interval
+//	                                                    step (see below)
+//	(timestamp, timestamp, interval)     → timestamp    a timestamp bound and
+//	                                                    no timestamptz one
+//	(numeric, numeric [, numeric])       → numeric      any numeric argument
+//	(bigint, bigint [, bigint])          → bigint       integers
 //
-// A date bound becomes a timestamp (Postgres reads it as timestamptz,
-// bytdb's one timestamp type). Untyped literals take the chosen
+// A date bound becomes a timestamptz unless a timestamp bound picks
+// the timestamp overload (N-124). Untyped literals take the chosen
 // overload's type; with no typed argument at all the integer and
 // numeric overloads tie, which Postgres reports as not unique. A float
 // has no overload (Postgres has no float generate_series).
@@ -1194,11 +1197,26 @@ func generateSeriesTyp(f *funcCall) (bytdb.ColType, error) {
 		if len(f.types) != 3 {
 			return "", noFunc(f.name, f.types)
 		}
+		// Postgres has a timestamp and a timestamptz overload (N-124).
+		// A timestamptz bound picks the latter; otherwise a timestamp
+		// bound picks the former, being an exact match; with neither
+		// (dates, literals) timestamptz, the category's preferred type.
+		// The other bound is cast to the kind picked: the same
+		// microseconds for a timestamp, a date's midnight, a literal's
+		// reading with or without its zone.
+		kind := bytdb.TTimestamp
+		if !slices.Contains(f.types[:2], bytdb.TTimestamp) && slices.Contains(f.types[:2], bytdb.TTimestampNTZ) {
+			kind = bytdb.TTimestampNTZ
+		}
+		name := "timestamptz"
+		if kind == bytdb.TTimestampNTZ {
+			name = "timestamp"
+		}
 		for i := range 2 {
 			switch t := f.types[i]; {
-			case t == bytdb.TTimestamp:
-			case t == bytdb.TDate || loose(t):
-				f.castArg(i, "timestamp")
+			case t == kind:
+			case bytdb.IsTimestamp(t) || t == bytdb.TDate || loose(t):
+				f.castArg(i, name)
 			default:
 				return "", noFunc(f.name, f.types)
 			}
@@ -1210,7 +1228,7 @@ func generateSeriesTyp(f *funcCall) (bytdb.ColType, error) {
 		default:
 			return "", noFunc(f.name, f.types)
 		}
-		return bytdb.TTimestamp, nil
+		return kind, nil
 	}
 	numeric, integer := false, false
 	for _, t := range f.types {

@@ -115,8 +115,11 @@ func TestNP17BranchTypes(t *testing.T) {
 		}
 	}
 	// A date branch beside a timestamp one is a timestamp, not a raw
-	// day count.
+	// day count: of the timestamp's kind, here without time zone, and
+	// timestamptz beside a timestamptz (N-124).
 	wantRows(t, d, `select (case when true then '2024-01-02'::date else '2024-01-01 10:00'::timestamp end)::text`,
+		[][]any{{"2024-01-02 00:00:00"}})
+	wantRows(t, d, `select (case when true then '2024-01-02'::date else '2024-01-01 10:00'::timestamptz end)::text`,
 		[][]any{{"2024-01-02 00:00:00+00"}})
 	// citext meets text as text (case-sensitive comparisons from there).
 	wantRows(t, d, `select coalesce(null::citext, 'B'::text) = 'b'`, [][]any{{false}})

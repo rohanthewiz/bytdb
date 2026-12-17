@@ -139,7 +139,7 @@ func colNumericPrecision(c bytdb.Column) (prec, radix, scale any) {
 // microseconds for timestamps, 0 for dates.
 func datetimePrecision(t bytdb.ColType) any {
 	switch t {
-	case bytdb.TTimestamp:
+	case bytdb.TTimestamp, bytdb.TTimestampNTZ:
 		return int64(6)
 	case bytdb.TDate:
 		return int64(0)

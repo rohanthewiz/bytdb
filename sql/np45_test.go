@@ -889,7 +889,7 @@ func TestNP45ToCharMatchesOld(t *testing.T) {
 			continue
 		}
 		for _, m := range instants {
-			if got, want := toChar(m, layout), toCharOld(m, layout); got != want {
+			if got, want := toChar(m, layout, false), toCharOld(m, layout); got != want {
 				t.Fatalf("to_char(%d, %q) = %q, want %q", m, layout, got, want)
 			}
 		}
@@ -1001,8 +1001,10 @@ func TestNP45ExprFuncsSQL(t *testing.T) {
 		{`select translate('héllo', 'é', 'e')`, "hello"},
 		{`select to_char('2024-03-05 14:07:09+00'::timestamptz, 'YYYY-MM-DD HH24:MI:SS')`, "2024-03-05 14:07:09"},
 		{`select to_char('2024-03-05 14:07:09+00'::timestamptz, 'Day DD Mon, HH12 PM')`, "Tuesday   05 Mar, 02 PM"},
-		{`select timezone('America/New_York', '2024-07-01 12:00:00+00'::timestamptz)::text`, "2024-07-01 08:00:00+00"},
-		{`select ('2024-07-01 12:00:00+00'::timestamptz at time zone '+05:30')::text`, "2024-07-01 06:30:00+00"},
+		// timestamptz AT TIME ZONE is a timestamp without time zone,
+		// printed without one (N-124).
+		{`select timezone('America/New_York', '2024-07-01 12:00:00+00'::timestamptz)::text`, "2024-07-01 08:00:00"},
+		{`select ('2024-07-01 12:00:00+00'::timestamptz at time zone '+05:30')::text`, "2024-07-01 06:30:00"},
 	} {
 		res := exec(t, d, c.q)
 		if got := valText(res.Rows[0][0]); got != c.want {

@@ -83,7 +83,7 @@ func TestCatalogColumnsAndTypmods(t *testing.T) {
 	want := "id integer int4 <nil> 32 0 <nil> NO nextval('t_id_seq'::regclass) | " +
 		"name character varying varchar 20 <nil> <nil> <nil> NO <nil> | " +
 		"x double precision float8 <nil> 53 <nil> <nil> NO <nil> | " +
-		"ts timestamp with time zone timestamptz <nil> <nil> <nil> 6 NO <nil>"
+		"ts timestamp without time zone timestamp <nil> <nil> <nil> 6 NO <nil>" // N-124
 	if got := rowsText(exec(t, d, q)); got != want {
 		t.Errorf("columns\n got %s\nwant %s", got, want)
 	}

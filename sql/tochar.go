@@ -34,11 +34,12 @@ package sql
 // date2iso* functions, ported so an interval's odd fields (a negative
 // month) give Postgres's answers too.
 //
-// Time zones: bytdb's timestamps are instants in UTC (one timestamp
-// type, docs/gotchas.md), so TZ prints UTC, OF +00, TZH +00 and TZM 00,
-// as Postgres does for a timestamptz under TimeZone UTC. For a
-// timestamp without time zone Postgres prints an empty TZ; bytdb cannot
-// tell the two apart yet (N-124).
+// Time zones: bytdb's timestamptz values are instants in UTC, and its
+// session is always UTC, so TZ prints UTC, OF +00, TZH +00 and TZM 00,
+// as Postgres does for a timestamptz under TimeZone UTC. A timestamp
+// without time zone (N-124) has no zone name, so TZ prints nothing
+// there, while OF, TZH and TZM still print a zero offset: Postgres's
+// timestamp_to_char leaves the zone name unset and the offset zero.
 
 import (
 	"strconv"
@@ -219,8 +220,9 @@ type dchFields struct {
 	tzName          string
 }
 
-// toChar renders a timestamp with a to_char template.
-func toChar(micros int64, layout string) string {
+// toChar renders a timestamp with a to_char template. naive marks a
+// timestamp without time zone, whose TZ is empty (N-124).
+func toChar(micros int64, layout string, naive bool) string {
 	t := time.UnixMicro(micros).UTC()
 	year, month, day := t.Date()
 	hour, minute, sec := t.Clock()
@@ -230,6 +232,9 @@ func toChar(micros int64, layout string) string {
 		fsec: int64(t.Nanosecond() / 1000),
 		yday: int64(t.YearDay()), wday: int64(t.Weekday()),
 		tzName: "UTC",
+	}
+	if naive {
+		f.tzName = ""
 	}
 	s, _ := dchRender(toCharTokens(layout), &f) // a timestamp refuses no pattern
 	return s

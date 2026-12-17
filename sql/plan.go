@@ -492,7 +492,7 @@ func litFits(v any, t bytdb.ColType) bool {
 	case bytdb.TBool:
 		_, ok := v.(bool)
 		return ok
-	case bytdb.TTimestamp, bytdb.TDate:
+	case bytdb.TTimestamp, bytdb.TTimestampNTZ, bytdb.TDate:
 		// Microseconds or days since the epoch. A time.Time (a bound Go
 		// parameter the pass has not converted) stays residual: it
 		// would not compare as a stop.

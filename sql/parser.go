@@ -1894,17 +1894,28 @@ func (p *parser) typeNameBase() (typ bytdb.ColType, maxLen int, err error) {
 				return "", 0, err
 			}
 		}
-		// TIMESTAMP [WITH | WITHOUT TIME ZONE]: both store UTC instants
-		// here, so the distinction parses and folds away.
-		if p.acceptKw("with") || p.acceptKw("without") {
+		// TIMESTAMP [WITH | WITHOUT TIME ZONE] (N-124): timestamptz and
+		// timestamp with time zone are TTimestamp, an instant; timestamp
+		// and timestamp without time zone are TTimestampNTZ, a wall
+		// clock, as in Postgres. Until N-124 both folded to TTimestamp,
+		// so a column created then is timestamptz whatever it said.
+		withTZ := t.text == "timestamptz"
+		with := p.acceptKw("with")
+		if with || p.acceptKw("without") {
 			if err := p.expectKw("time"); err != nil {
 				return "", 0, err
 			}
 			if err := p.expectKw("zone"); err != nil {
 				return "", 0, err
 			}
+			// The suffix decides for timestamp. timestamptz takes it as
+			// before, without effect (Postgres refuses the spelling).
+			withTZ = withTZ || with
 		}
-		return bytdb.TTimestamp, 0, nil
+		if withTZ {
+			return bytdb.TTimestamp, 0, nil
+		}
+		return bytdb.TTimestampNTZ, 0, nil
 	case "date":
 		return bytdb.TDate, 0, nil
 	case "uuid":
@@ -5235,8 +5246,9 @@ func (p *parser) castType() (string, error) {
 			return "", err
 		}
 	}
-	// timestamp/time WITH|WITHOUT TIME ZONE. bytdb has one timestamp
-	// type, so both spellings name it.
+	// timestamp/time WITH|WITHOUT TIME ZONE: with time zone names
+	// timestamptz, without (or neither) timestamp, the kind without a
+	// zone (N-124).
 	if name == "timestamp" || name == "time" {
 		with := p.acceptKw("with")
 		if with || p.acceptKw("without") {
@@ -5247,8 +5259,8 @@ func (p *parser) castType() (string, error) {
 				return "", err
 			}
 		}
-		// timestamp with time zone is timestamptz: the same type here,
-		// but the name its column takes, as in Postgres (N-087).
+		// timestamp with time zone is timestamptz, the name its column
+		// takes too, as in Postgres (N-087).
 		if with && name == "timestamp" {
 			name = "timestamptz"
 		}
@@ -5372,9 +5384,15 @@ func (p *parser) primary() (Expr, error) {
 	// fallback would misread them as column names.
 	if t.kind == tIdent && !p.peekOp("(") {
 		switch t.text {
-		case "current_timestamp", "localtimestamp":
+		case "current_timestamp":
 			p.advance()
 			return &ExFunc{Name: "now"}, nil
+		case "localtimestamp":
+			// The session's wall clock, a timestamp without time zone:
+			// now()::timestamp, UTC's clock here (N-124). Named after the
+			// keyword, as Postgres names the column.
+			p.advance()
+			return &ExCast{E: &ExFunc{Name: "now"}, Type: "timestamp", From: bytdb.TTimestamp, Func: "localtimestamp"}, nil
 		case "current_date":
 			p.advance()
 			return &ExFunc{Name: "current_date"}, nil

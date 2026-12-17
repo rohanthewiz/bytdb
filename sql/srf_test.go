@@ -197,8 +197,13 @@ func TestGenerateSeries(t *testing.T) {
 			"2024-01-01 00:00:00+00 | 2024-01-02 00:00:00+00"},
 		{`select generate_series(timestamptz '2024-01-01 00:00+00', '2024-01-01 01:00+00', '30 min')`, bytdb.TTimestamp,
 			"2024-01-01 00:00:00+00 | 2024-01-01 00:30:00+00 | 2024-01-01 01:00:00+00"},
-		{`select generate_series('2024-01-01'::timestamp, 'infinity', '1 day') limit 2`, bytdb.TTimestamp,
-			"2024-01-01 00:00:00+00 | 2024-01-02 00:00:00+00"},
+		// A timestamp bound picks the timestamp overload, which returns
+		// timestamps without time zone (N-124).
+		{`select generate_series('2024-01-01'::timestamp, 'infinity', '1 day') limit 2`, bytdb.TTimestampNTZ,
+			"2024-01-01 00:00:00 | 2024-01-02 00:00:00"},
+		// A timestamptz on either side picks timestamptz.
+		{`select generate_series('2024-01-01'::timestamp, '2024-01-01 01:00+00'::timestamptz, '1 hour')`, bytdb.TTimestamp,
+			"2024-01-01 00:00:00+00 | 2024-01-01 01:00:00+00"},
 	} {
 		res := exec(t, d, c.q)
 		if res.Types[0] != c.typ {

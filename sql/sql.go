@@ -175,11 +175,12 @@
 // varchar[(n)], character varying[(n)], string; bool, boolean; bytea,
 // bytes; timestamp[tz] [with|without time zone], date, uuid; text[];
 // jsonb, with json an alias for it). The
-// date/time types store UTC instants — timestamps as int64
-// microseconds and dates as days since the Unix epoch (that is what
-// embedded queries return) — parse the ISO text forms as literals,
-// order chronologically in keys and indexes, and present as
-// timestamptz/date over the wire; now(), CURRENT_TIMESTAMP,
+// date/time types store UTC values — timestamps as int64
+// microseconds (a timestamptz's instant, a timestamp without time
+// zone's clock read as UTC, N-124) and dates as days since the Unix
+// epoch (that is what embedded queries return) — parse the ISO text
+// forms as literals, order chronologically in keys and indexes, and
+// present as timestamptz, timestamp or date over the wire; now(), CURRENT_TIMESTAMP,
 // current_date, and gen_random_uuid() evaluate per call (now() is
 // not transaction-frozen as in Postgres). UUIDs are 16-byte values
 // written as the usual dashed hex. A varchar(n) limit is enforced on
@@ -809,7 +810,7 @@ func renderDefault(v any, typ bytdb.ColType, colName string) (string, error) {
 			}
 			return string(ed), nil
 		}
-		if typ != bytdb.TTimestamp && typ != bytdb.TDate {
+		if !bytdb.IsTimestamp(typ) && typ != bytdb.TDate {
 			return "", serr.New(
 				"DEFAULT "+string(ed)+" requires a timestamp or date column",
 				"column", colName)
@@ -871,8 +872,8 @@ func typedDefaultText(v any, typ bytdb.ColType) (string, bool) {
 		return string(x), true
 	case int64:
 		switch typ {
-		case bytdb.TTimestamp:
-			return bytdb.FormatTimestamp(x), true
+		case bytdb.TTimestamp, bytdb.TTimestampNTZ:
+			return bytdb.FormatTimestampKind(x, typ), true
 		case bytdb.TDate:
 			return bytdb.FormatDate(x), true
 		}

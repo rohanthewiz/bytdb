@@ -165,8 +165,13 @@ func arrayElemType(types []bytdb.ColType) (bytdb.ColType, error) {
 // SELECT 1 UNION SELECT 2.5 does.
 func widenArrayElem(e Expr, from, to bytdb.ColType) Expr {
 	switch to {
-	case bytdb.TTimestamp:
-		return dateToTimestamp(e) // midnight UTC, infinities kept
+	case bytdb.TTimestamp, bytdb.TTimestampNTZ:
+		if from == bytdb.TDate {
+			return dateToTimestamp(e, to) // midnight UTC, infinities kept
+		}
+		// timestamp -> timestamptz: the same microseconds, cast so the
+		// element carries the wider kind (N-124).
+		return &ExCast{E: e, Type: "timestamptz", From: from}
 	case bytdb.TNumeric:
 		return &ExCast{E: e, Type: "numeric", From: from}
 	case bytdb.TFloat:

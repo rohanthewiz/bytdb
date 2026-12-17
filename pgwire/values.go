@@ -71,6 +71,8 @@ func oidForType(t bytdb.ColType) uint32 {
 		return oidBytea
 	case bytdb.TTimestamp:
 		return oidTimestamptz // stored instants are UTC
+	case bytdb.TTimestampNTZ:
+		return oidTimestamp // timestamp without time zone (N-124)
 	case bytdb.TDate:
 		return oidDate
 	case bytdb.TUUID:
@@ -114,7 +116,9 @@ func typeForOID(oid uint32) bytdb.ColType {
 		return bytdb.TBytes
 	case oidText:
 		return bytdb.TString
-	case oidTimestamp, oidTimestamptz:
+	case oidTimestamp:
+		return bytdb.TTimestampNTZ // N-124: a timestamp parameter is one
+	case oidTimestamptz:
 		return bytdb.TTimestamp
 	case oidDate:
 		return bytdb.TDate
@@ -146,7 +150,7 @@ func typeSize(t bytdb.ColType) int {
 	switch t {
 	case bytdb.TBool:
 		return 1
-	case bytdb.TInt, bytdb.TFloat, bytdb.TTimestamp, bytdb.TMoney:
+	case bytdb.TInt, bytdb.TFloat, bytdb.TTimestamp, bytdb.TTimestampNTZ, bytdb.TMoney:
 		return 8
 	case bytdb.TDate:
 		return 4
@@ -220,9 +224,15 @@ func appendValue(dst []byte, v any, format int, t bytdb.ColType) ([]byte, error)
 			"type", string(t), "value_type", fmt.Sprintf("%T", v))
 	}
 	switch t {
-	case bytdb.TTimestamp:
+	case bytdb.TTimestamp, bytdb.TTimestampNTZ:
+		// The binary forms of timestamp and timestamptz are the same
+		// int64 count from 2000-01-01; only the text differs, by the
+		// zone timestamptz prints (N-124).
 		if x, ok := v.(int64); ok {
 			if format == fmtText {
+				if t == bytdb.TTimestampNTZ {
+					return bytdb.AppendTimestampNTZ(dst, x), nil
+				}
 				return bytdb.AppendTimestamp(dst, x), nil
 			}
 			w, err := timestampToWire(x)
@@ -406,7 +416,7 @@ func kindFits(v any, t bytdb.ColType) bool {
 	case bytdb.TBool:
 		_, ok := v.(bool)
 		return ok
-	case bytdb.TInt, bytdb.TTimestamp, bytdb.TDate, bytdb.TMoney:
+	case bytdb.TInt, bytdb.TTimestamp, bytdb.TTimestampNTZ, bytdb.TDate, bytdb.TMoney:
 		_, ok := v.(int64)
 		return ok
 	case bytdb.TFloat:
@@ -569,7 +579,12 @@ func decodeParamStyle(raw []byte, format int, oid uint32, st interval.Style) (an
 				return v, nil
 			}
 			return bytes.Clone(raw), nil // a copy: see the binary oidBytea case
-		case oidTimestamp, oidTimestamptz:
+		case oidTimestamp:
+			// A timestamp without time zone keeps the clock written and
+			// ignores any zone in the text, as Postgres's timestamp_in
+			// does (N-124).
+			return bytdb.ParseTimestampNTZ(s)
+		case oidTimestamptz:
 			return bytdb.ParseTimestamp(s)
 		case oidDate:
 			return bytdb.ParseDate(s)

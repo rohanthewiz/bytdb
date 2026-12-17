@@ -401,7 +401,7 @@ func describeCore(lk tableLookup, st *Select, note func(any, bytdb.ColType), res
 						// A timestamp key's distance is an interval
 						// (N-053), as is an interval key's and (N-064)
 						// a date key's.
-						if ft == bytdb.TTimestamp || ft == bytdb.TDate {
+						if bytdb.IsTimestamp(ft) || ft == bytdb.TDate {
 							ft = bytdb.TInterval
 						}
 					}

@@ -50,6 +50,8 @@ func ValueOutText(v any, t ColType) string {
 		switch t {
 		case TTimestamp:
 			return FormatTimestamp(x)
+		case TTimestampNTZ:
+			return FormatTimestampNTZ(x) // no zone (N-124)
 		case TDate:
 			return FormatDate(x)
 		case TMoney:

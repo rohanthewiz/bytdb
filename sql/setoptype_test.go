@@ -91,7 +91,13 @@ func TestSetOpCommonTypeExec(t *testing.T) {
 		{`select 'NaN'::numeric union all select 1::float8`, bytdb.TFloat, []any{math.NaN(), 1.0}},
 		{`select null union all select 1`, bytdb.TInt, []any{nil, int64(1)}},
 		{`select '5' union all select 1`, bytdb.TInt, []any{int64(5), int64(1)}},
-		{`select date '2024-01-02' union all select timestamp '2024-01-01 10:00'`, bytdb.TTimestamp,
+		// date widens to the timestamp kind it meets: here without time
+		// zone, and a timestamp to timestamptz (N-124).
+		{`select date '2024-01-02' union all select timestamp '2024-01-01 10:00'`, bytdb.TTimestampNTZ,
+			[]any{bytdb.DateToTimestamp(19724), int64(1704103200000000)}},
+		{`select date '2024-01-02' union all select timestamptz '2024-01-01 10:00+00'`, bytdb.TTimestamp,
+			[]any{bytdb.DateToTimestamp(19724), int64(1704103200000000)}},
+		{`select timestamp '2024-01-02 00:00' union all select timestamptz '2024-01-01 10:00+00'`, bytdb.TTimestamp,
 			[]any{bytdb.DateToTimestamp(19724), int64(1704103200000000)}},
 		{`select '1'::bit union all select '101'::varbit`, bytdb.TVarBit, []any{"1", "101"}},
 		// Dedup compares the converted values: 1 and 1.0 are one row

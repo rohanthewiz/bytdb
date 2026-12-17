@@ -1722,9 +1722,9 @@ func valText(v any) string {
 // rendered the count (deep-look D-24).
 func typedText(v any, t bytdb.ColType) string {
 	switch t {
-	case bytdb.TTimestamp:
+	case bytdb.TTimestamp, bytdb.TTimestampNTZ:
 		if x, ok := v.(int64); ok {
-			return bytdb.FormatTimestamp(x)
+			return bytdb.FormatTimestampKind(x, t)
 		}
 	case bytdb.TDate:
 		if x, ok := v.(int64); ok {
@@ -1787,11 +1787,11 @@ func castValFrom(env *exEnv, v any, from bytdb.ColType, typ string) (any, error)
 	}
 	to := castColType(typ)
 	switch {
-	case to == bytdb.TDate && from == bytdb.TTimestamp:
+	case to == bytdb.TDate && bytdb.IsTimestamp(from):
 		if micros, ok := v.(int64); ok {
 			return bytdb.TimestampToDate(micros), nil // floored; infinities kept
 		}
-	case to == bytdb.TTimestamp && from == bytdb.TDate:
+	case bytdb.IsTimestamp(to) && from == bytdb.TDate:
 		if days, ok := v.(int64); ok {
 			return bytdb.DateToTimestamp(days), nil
 		}
@@ -2012,15 +2012,20 @@ func castVal(env *exEnv, v any, typ string) (any, error) {
 			return coerceLit(x, bytdb.TFloat)
 		}
 	case "timestamp", "timestamptz":
+		// timestamp text keeps its written clock and drops any zone,
+		// timestamptz text is placed in its zone (N-124). An int64 is
+		// already microseconds: the kinds share them, the session time
+		// zone being UTC.
+		kind := castColType(typ)
 		switch x := v.(type) {
 		case nil:
 			return nil, nil
 		case int64: // already micros-since-epoch
 			return x, nil
 		case string:
-			return bytdb.ParseTimestamp(x)
+			return bytdb.ParseTimestampKind(x, kind)
 		case time.Time: // a bound Go time under an explicit cast ($1::timestamptz)
-			return coerceLit(x, bytdb.TTimestamp)
+			return coerceLit(x, kind)
 		}
 	case "date":
 		switch x := v.(type) {
@@ -3176,13 +3181,16 @@ func exprType(sc *scope, e Expr) bytdb.ColType {
 		case n.Kind == arithIntervalNeg || n.Kind == arithTsMinusTs:
 			return bytdb.TInterval
 		case n.Kind == arithTsInterval:
-			return bytdb.TTimestamp
+			// The timestamp operand's kind; a date operand (cast by the
+			// typing pass, or not yet typed) is date + interval, a
+			// timestamp without time zone in Postgres (N-124).
+			return tsKindOf(lt, rt)
 		case lt == bytdb.TInterval || rt == bytdb.TInterval:
 			if temporalType(lt) || temporalType(rt) {
-				return bytdb.TTimestamp
+				return tsKindOf(lt, rt)
 			}
 			return bytdb.TInterval
-		case lt == bytdb.TTimestamp && rt == bytdb.TTimestamp && n.Op == "-":
+		case bytdb.IsTimestamp(lt) && bytdb.IsTimestamp(rt) && n.Op == "-":
 			return bytdb.TInterval
 		}
 		if lt == bytdb.TFloat || rt == bytdb.TFloat {
@@ -3327,8 +3335,10 @@ func castColType(typ string) bytdb.ColType {
 		return bytdb.TFloat
 	case "numeric", "decimal":
 		return bytdb.TNumeric
-	case "timestamp", "timestamptz":
+	case "timestamptz":
 		return bytdb.TTimestamp
+	case "timestamp":
+		return bytdb.TTimestampNTZ // timestamp without time zone (N-124)
 	case "date":
 		return bytdb.TDate
 	case "uuid":

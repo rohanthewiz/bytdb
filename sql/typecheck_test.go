@@ -81,7 +81,7 @@ func TestTypedRefusals(t *testing.T) {
 		`select 1 = true`:                  "operator does not exist: bigint = boolean",
 		`select id from ev where n = true`: "operator does not exist",
 		`select 1 < 2 < 3`:                 "operator does not exist",
-		`select at + 1 from ev`:            "operator does not exist: timestamp with time zone + bigint",
+		`select at + 1 from ev`:            "operator does not exist: timestamp without time zone + bigint",
 		`select 2 || 3`:                    "operator does not exist: bigint || bigint",
 		`select current_date::int`:         "cannot cast type date to bigint",
 	} {

@@ -691,7 +691,7 @@ func chooseHashJoin(sc *scope, step *joinStep) []hashEqKey {
 func srcCanPush(inner, src bytdb.ColType) bool {
 	var v any
 	switch src {
-	case bytdb.TInt, bytdb.TDate, bytdb.TTimestamp, bytdb.TMoney:
+	case bytdb.TInt, bytdb.TDate, bytdb.TTimestamp, bytdb.TTimestampNTZ, bytdb.TMoney:
 		v = int64(0)
 	case bytdb.TFloat:
 		v = float64(0)
@@ -776,6 +776,9 @@ func hashCompatible(a, b bytdb.ColType) bool {
 	num := func(t bytdb.ColType) bool { return t == bytdb.TInt || t == bytdb.TFloat || t == bytdb.TNumeric }
 	if num(a) && num(b) {
 		return true
+	}
+	if bytdb.IsTimestamp(a) && bytdb.IsTimestamp(b) {
+		return true // timestamp = timestamptz: the same microseconds (N-124)
 	}
 	return (a == bytdb.TInt && temporalType(b)) || (b == bytdb.TInt && temporalType(a))
 }
@@ -976,7 +979,7 @@ func intHashKeys(sc *scope, step *joinStep) bool {
 // int64Type reports whether a column type's runtime value is an int64.
 func int64Type(t bytdb.ColType) bool {
 	switch t {
-	case bytdb.TInt, bytdb.TDate, bytdb.TTimestamp, bytdb.TMoney:
+	case bytdb.TInt, bytdb.TDate, bytdb.TTimestamp, bytdb.TTimestampNTZ, bytdb.TMoney:
 		return true
 	}
 	return false

@@ -199,8 +199,9 @@ func (r Row) Bytes(name string) ([]byte, bool) {
 }
 
 // Time returns a timestamp or date column's value as a UTC time.Time
-// (a date at midnight); ok is false for NULL, a missing column, or a
-// column of another type.
+// (a date at midnight; a timestamp without time zone as its clock read
+// in UTC); ok is false for NULL, a missing column, or a column of
+// another type.
 func (r Row) Time(name string) (time.Time, bool) {
 	if r.Desc == nil {
 		return time.Time{}, false
@@ -214,7 +215,7 @@ func (r Row) Time(name string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	switch r.Desc.Columns[i].Type {
-	case TTimestamp:
+	case TTimestamp, TTimestampNTZ:
 		return time.UnixMicro(n).UTC(), true
 	case TDate:
 		return time.Unix(n*86400, 0).UTC(), true

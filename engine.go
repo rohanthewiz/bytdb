@@ -70,8 +70,31 @@ const (
 	// representations (see types.go), so keys and index entries order
 	// chronologically / bytewise with no new tuple encoding.
 	TTimestamp ColType = "timestamp" // int64: microseconds since the Unix epoch, UTC
-	TDate      ColType = "date"      // int64: days since the Unix epoch
-	TUUID      ColType = "uuid"      // []byte: 16 bytes, RFC 4122 order
+	// TTimestampNTZ is Postgres's timestamp without time zone (N-124):
+	// a wall-clock reading with no zone attached. It rides on the same
+	// int64 microseconds as TTimestamp, holding the wall clock as if it
+	// were UTC (Postgres stores its timestamp the same way, as a count
+	// from its epoch read as UTC), so keys, comparison, hashing and
+	// interval arithmetic need nothing new. What differs is meaning, not
+	// representation:
+	//
+	//	                    TTimestamp (timestamptz)   TTimestampNTZ (timestamp)
+	//	text output         2024-02-29 12:00:00+00     2024-02-29 12:00:00
+	//	text input zone     applied                    ignored, as Postgres does
+	//	wire OID            1184                       1114
+	//	x AT TIME ZONE z    wall time in z (NTZ)       the instant of wall time x in z
+	//
+	// bytdb computes in UTC whatever TimeZone is set to (SET time zone
+	// is remembered for SHOW, not applied), and Postgres converts between
+	// the kinds in the session time zone, so the casts between them are
+	// the identity on the microseconds.
+	//
+	// The persisted name is not "timestamp": that string was TTimestamp's
+	// before the two kinds were told apart, and descriptors written then
+	// still say it, so an existing column keeps reading as timestamptz.
+	TTimestampNTZ ColType = "timestamp_ntz"
+	TDate         ColType = "date" // int64: days since the Unix epoch
+	TUUID         ColType = "uuid" // []byte: 16 bytes, RFC 4122 order
 	// TTextArray rides on a string runtime representation: the
 	// canonical Postgres array literal ('{a,"b c"}', see types.go).
 	// One dimension, text elements only — enough for the tag/category
@@ -124,6 +147,15 @@ const (
 	TBit    ColType = "bit"
 	TVarBit ColType = "varbit"
 )
+
+// IsTimestamp reports whether t is either timestamp kind, timestamptz
+// (TTimestamp) or timestamp without time zone (TTimestampNTZ). Both are
+// int64 microseconds at run time and share every path that only cares
+// about the representation: keys, comparison, hashing, interval
+// arithmetic, binary wire encoding. Code that has to tell the kinds
+// apart (text I/O, OIDs, AT TIME ZONE, type names) switches on the
+// constant itself.
+func IsTimestamp(t ColType) bool { return t == TTimestamp || t == TTimestampNTZ }
 
 // CIText is the runtime value of a TCIText column (see package citext):
 // a string that compares case-insensitively. Insert accepts it, a string

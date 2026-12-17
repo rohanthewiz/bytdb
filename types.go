@@ -6,9 +6,10 @@ package bytdb
 // orders correctly — and defining the text syntax here, once, for the
 // SQL layer and wire server to share:
 //
-//	TTimestamp  int64  microseconds since the Unix epoch, always UTC
-//	TDate       int64  days since the Unix epoch
-//	TUUID       []byte 16 bytes, ordered bytewise (RFC 4122 order)
+//	TTimestamp     int64  microseconds since the Unix epoch, always UTC
+//	TTimestampNTZ  int64  the same count for a wall-clock reading taken as UTC
+//	TDate          int64  days since the Unix epoch
+//	TUUID          []byte 16 bytes, ordered bytewise (RFC 4122 order)
 //
 // Microseconds match Postgres's own timestamp resolution, and int64
 // micros cover the years 290,000 BCE..CE — no range gymnastics needed.
@@ -202,17 +203,42 @@ func inZone(t time.Time, layout string, zone *tz.Zone) int64 {
 	return zone.Instant(t.Unix())*1_000_000 + int64(t.Nanosecond()/1000)
 }
 
+// wallClock is t's clock fields read as UTC, whatever offset the text
+// gave: a timestamp without time zone's reading of it (N-124). Postgres's
+// timestamp_in parses a zone or offset and then drops it, so
+// '2024-01-01 12:00+05'::timestamp is 12:00, not 07:00. time.Parse put
+// the offset in t's location, so adding it back recovers the written
+// clock; a text without one parsed as UTC already.
+func wallClock(t time.Time) int64 {
+	_, off := t.Zone()
+	return t.UnixMicro() + int64(off)*1_000_000
+}
+
 // ParseTimestamp reads Postgres-style timestamp text ('2024-01-02
 // 03:04:05.123456+00', T-separated ISO 8601, or a bare date) to
-// microseconds since the Unix epoch. Text without a zone is read as
-// UTC — bytdb stores instants, not local wall clocks.
+// microseconds since the Unix epoch: timestamptz input. Text without a
+// zone is read as UTC, the session time zone.
 //
 // Beyond those (deep-look D-55): the time without seconds, unpadded
 // dates, a trailing zone name (a Postgres abbreviation such as UTC, Z,
 // PST or CET, or an IANA name such as America/New_York, which places a
 // zone-less time in that zone), and the special words epoch, infinity,
 // -infinity, now, today, tomorrow and yesterday.
-func ParseTimestamp(s string) (int64, error) {
+func ParseTimestamp(s string) (int64, error) { return parseTimestamp(s, false) }
+
+// ParseTimestampNTZ reads the same text as ParseTimestamp for a
+// timestamp without time zone (TTimestampNTZ, N-124): the clock as
+// written, any zone offset or zone name in the text checked for syntax
+// and then ignored, as Postgres's timestamp_in ignores it
+// ('2024-01-01 12:00 America/New_York'::timestamp is 12:00). The
+// special words read as they do for timestamptz under a UTC session:
+// now is the current UTC clock, today its midnight.
+func ParseTimestampNTZ(s string) (int64, error) { return parseTimestamp(s, true) }
+
+// parseTimestamp is ParseTimestamp (naive false) and ParseTimestampNTZ
+// (naive true). The two share every step but the last, which either
+// places the parsed clock in its zone (an instant) or keeps the clock.
+func parseTimestamp(s string, naive bool) (int64, error) {
 	s = strings.TrimSpace(s)
 	if v, ok := specialTime(s, time.Now()); ok {
 		return v, nil
@@ -241,7 +267,7 @@ func ParseTimestamp(s string) (int64, error) {
 		// instant: '0001-01-01 00:30:00+01' is a valid time in 1 BC.
 		return 0, errFieldRange(orig)
 	}
-	v, err := parseTimestampText(s, zone)
+	v, err := parseTimestampText(s, zone, naive)
 	if err != nil || !bc {
 		return v, err
 	}
@@ -259,22 +285,29 @@ func writtenYearZero(s string) bool {
 }
 
 // parseTimestampText is ParseTimestamp's layout search over text whose
-// special words, era and zone name are already handled.
-func parseTimestampText(s string, zone *tz.Zone) (int64, error) {
+// special words, era and zone name are already handled. naive keeps the
+// written clock (wallClock) instead of placing it in a zone.
+func parseTimestampText(s string, zone *tz.Zone, naive bool) (int64, error) {
 	// The shape picks the layout for the common forms (tsLayoutFor);
 	// only text it cannot place, or that fails the pick, tries every
 	// layout in order. The text is parsed as UTC and a zone name applied
 	// after (inZone).
+	place := func(t time.Time, layout string) int64 {
+		if naive {
+			return wallClock(t)
+		}
+		return inZone(t, layout, zone)
+	}
 	if layout := tsLayoutFor(s); layout != "" {
 		if t, err := time.Parse(layout, s); err == nil {
-			return inZone(t, layout, zone), nil
+			return place(t, layout), nil
 		}
 	}
 	var rangeErr bool
 	for _, layout := range tsLayouts {
 		t, err := time.Parse(layout, s)
 		if err == nil {
-			return inZone(t, layout, zone), nil
+			return place(t, layout), nil
 		}
 		rangeErr = rangeErr || isFieldRangeErr(err)
 	}
@@ -541,6 +574,42 @@ func FormatTimestamp(micros int64) string {
 
 // AppendTimestamp appends FormatTimestamp's rendering to dst.
 func AppendTimestamp(dst []byte, micros int64) []byte {
+	return appendTimestamp(dst, micros, true)
+}
+
+// FormatTimestampNTZ renders a timestamp without time zone (N-124) the
+// way Postgres's timestamp_out does: FormatTimestamp's text without the
+// zone, '2024-01-02 03:04:05.123456', a BC year still ending in ' BC'.
+func FormatTimestampNTZ(micros int64) string {
+	return string(AppendTimestampNTZ(nil, micros))
+}
+
+// AppendTimestampNTZ appends FormatTimestampNTZ's rendering to dst.
+func AppendTimestampNTZ(dst []byte, micros int64) []byte {
+	return appendTimestamp(dst, micros, false)
+}
+
+// FormatTimestampKind renders micros as text of timestamp kind t:
+// FormatTimestampNTZ for TTimestampNTZ, FormatTimestamp otherwise.
+func FormatTimestampKind(micros int64, t ColType) string {
+	if t == TTimestampNTZ {
+		return FormatTimestampNTZ(micros)
+	}
+	return FormatTimestamp(micros)
+}
+
+// ParseTimestampKind reads text as timestamp kind t: ParseTimestampNTZ
+// for TTimestampNTZ, ParseTimestamp otherwise.
+func ParseTimestampKind(s string, t ColType) (int64, error) {
+	if t == TTimestampNTZ {
+		return ParseTimestampNTZ(s)
+	}
+	return ParseTimestamp(s)
+}
+
+// appendTimestamp is AppendTimestamp (zone true, the timestamptz form
+// with '+00') and AppendTimestampNTZ (zone false).
+func appendTimestamp(dst []byte, micros int64, zone bool) []byte {
 	switch micros {
 	case TimestampInfinity:
 		return append(dst, "infinity"...)
@@ -569,7 +638,9 @@ func AppendTimestamp(dst []byte, micros int64) []byte {
 		}
 		dst = append(dst, digits[:n]...)
 	}
-	dst = append(dst, "+00"...)
+	if zone {
+		dst = append(dst, "+00"...)
+	}
 	if bc {
 		dst = append(dst, " BC"...) // after the zone, as Postgres prints it
 	}

@@ -14,9 +14,11 @@ import (
 
 func TestTimestampDateColumns(t *testing.T) {
 	d := openDB(t)
+	// at is a timestamptz: the zoned inserts below normalize to UTC,
+	// which a timestamp without time zone would not do (N-124).
 	exec(t, d, `create table ev (
 		id int primary key,
-		at timestamp not null,
+		at timestamptz not null,
 		day date,
 		tagged timestamptz
 	)`)

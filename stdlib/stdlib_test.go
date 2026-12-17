@@ -228,7 +228,9 @@ func TestColumnTypes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("column types: %v", err)
 	}
-	wantName := []string{"INT", "TIMESTAMP", "STRING", "BOOL", "FLOAT", "BYTES",
+	// at is a timestamp without time zone, TIMESTAMP_NTZ in the engine's
+	// names (N-124); a timestamptz column is TIMESTAMP.
+	wantName := []string{"INT", "TIMESTAMP_NTZ", "STRING", "BOOL", "FLOAT", "BYTES",
 		"DATE", "UUID", "TEXT_ARRAY", "JSONB"}
 	// the types that ride on another representation scan as what the driver
 	// decodes them into, not as what they are stored as

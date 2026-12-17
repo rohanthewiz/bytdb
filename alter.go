@@ -481,7 +481,9 @@ func sqlTypeName(t ColType) string {
 	case TBytes:
 		return "bytea"
 	case TTimestamp:
-		return "timestamp"
+		return "timestamp with time zone"
+	case TTimestampNTZ:
+		return "timestamp without time zone"
 	case TDate:
 		return "date"
 	case TUUID:
@@ -569,7 +571,13 @@ func assignmentCast(from, to ColType) func(any) (any, error) {
 		return func(v any) (any, error) { return MoneyFromDecimal(v.(Decimal)) }
 	case from == TInt && to == TMoney:
 		return func(v any) (any, error) { return MoneyFromInt(v.(int64)) }
-	case from == TDate && to == TTimestamp:
+	// The two timestamp kinds convert both ways without USING
+	// (timestamp -> timestamptz is implicit, the reverse an assignment
+	// cast), through the session time zone, which bytdb keeps at UTC: the
+	// microseconds stay as they are (N-124).
+	case IsTimestamp(from) && IsTimestamp(to):
+		return func(v any) (any, error) { return v, nil }
+	case from == TDate && IsTimestamp(to):
 		return func(v any) (any, error) {
 			days := v.(int64)
 			const microsPerDay = 86400 * 1_000_000
@@ -579,7 +587,7 @@ func assignmentCast(from, to ColType) func(any) (any, error) {
 			}
 			return DateToTimestamp(days), nil
 		}
-	case from == TTimestamp && to == TDate:
+	case IsTimestamp(from) && to == TDate:
 		return func(v any) (any, error) {
 			return TimestampToDate(v.(int64)), nil // floored; infinities kept
 		}
@@ -611,6 +619,8 @@ func castToText(v any, t ColType) (string, error) {
 		return `\x` + hex.EncodeToString(v.([]byte)), nil
 	case TTimestamp:
 		return FormatTimestamp(v.(int64)), nil
+	case TTimestampNTZ:
+		return FormatTimestampNTZ(v.(int64)), nil
 	case TDate:
 		return FormatDate(v.(int64)), nil
 	case TUUID:
@@ -661,7 +671,7 @@ func castDefault(oldCol, newCol *Column) (string, error) {
 	}
 	text := strings.TrimSpace(oldCol.Default)
 	if text == defaultNowText || text == defaultCurrentDateText {
-		if newCol.Type != TTimestamp && newCol.Type != TDate {
+		if !IsTimestamp(newCol.Type) && newCol.Type != TDate {
 			return "", fail(nil)
 		}
 		return oldCol.Default, nil
@@ -704,8 +714,8 @@ func castDefault(oldCol, newCol *Column) (string, error) {
 		switch newCol.Type {
 		case TDate:
 			out = "'" + FormatDate(x) + "'"
-		case TTimestamp:
-			out = "'" + FormatTimestamp(x) + "'"
+		case TTimestamp, TTimestampNTZ:
+			out = "'" + FormatTimestampKind(x, newCol.Type) + "'"
 		default:
 			out = strconv.FormatInt(x, 10)
 		}

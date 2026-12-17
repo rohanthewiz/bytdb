@@ -131,8 +131,8 @@ select id, qty, price, status, extra from dk order by id;
 -- (N-140): uuid and bytea were stored as null, so inserts got NULL;
 -- timestamp and date showed raw microseconds and days in the catalogs.
 -- ADD COLUMN backfills existing rows from the same stored text. ts is
--- timestamptz because a timestamp column's RETURNING is described as
--- timestamptz (N-124).
+-- timestamptz; a timestamp column is its own type since N-124, and
+-- 9y_timestamp_kinds covers it.
 create table dl (id int primary key,
   u uuid default '00000000-0000-4000-8000-000000000001',
   b bytea default '\x0102',

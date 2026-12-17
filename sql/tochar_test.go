@@ -30,10 +30,10 @@ func TestN133ToCharTemplates(t *testing.T) {
 		{"Q q MMSP", "1 1 02", "1 1 03"},
 	}
 	for _, c := range cases {
-		if got := toChar(leap, c.tpl); got != c.leap {
+		if got := toChar(leap, c.tpl, false); got != c.leap {
 			t.Errorf("to_char(2024-02-29, %q) = %q, want %q", c.tpl, got, c.leap)
 		}
-		if got := toChar(bc, c.tpl); got != c.bc {
+		if got := toChar(bc, c.tpl, false); got != c.bc {
 			t.Errorf("to_char(50 BC, %q) = %q, want %q", c.tpl, got, c.bc)
 		}
 	}
@@ -45,7 +45,7 @@ func TestN133ToCharTemplates(t *testing.T) {
 		`"unclosed MM`:    "unclosed MM",
 		`FM`:              "",
 	} {
-		if got := toChar(leap, tpl); got != want {
+		if got := toChar(leap, tpl, false); got != want {
 			t.Errorf("to_char(%q) = %q, want %q", tpl, got, want)
 		}
 	}

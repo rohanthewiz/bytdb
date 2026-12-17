@@ -192,6 +192,7 @@ func noteExprVals(e Expr, note func(any)) {
 //	TBytes                 []byte
 //	TUUID                  []byte, 16 bytes
 //	TTimestamp             int64 microseconds since the Unix epoch, or a time.Time
+//	TTimestampNTZ          the same (a time.Time gives its UTC clock)
 //	TDate                  int64 days since the Unix epoch, or a time.Time (its UTC day)
 //	TInterval              bytdb.Interval
 //	TCIText                bytdb.CIText
@@ -218,7 +219,7 @@ type TypedArg struct {
 func fixesType(t bytdb.ColType) bool {
 	switch t {
 	case bytdb.TInt, bytdb.TFloat, bytdb.TNumeric, bytdb.TBool, bytdb.TBytes,
-		bytdb.TUUID, bytdb.TTimestamp, bytdb.TDate, bytdb.TInterval,
+		bytdb.TUUID, bytdb.TTimestamp, bytdb.TTimestampNTZ, bytdb.TDate, bytdb.TInterval,
 		bytdb.TCIText, bytdb.TBit, bytdb.TVarBit:
 		return true
 	}
@@ -252,7 +253,7 @@ func declaredValue(v any, t bytdb.ColType) (any, bytdb.ColType, error) {
 	case bytdb.TUUID:
 		b, ok := v.([]byte)
 		fits = ok && len(b) == 16
-	case bytdb.TTimestamp, bytdb.TDate:
+	case bytdb.TTimestamp, bytdb.TTimestampNTZ, bytdb.TDate:
 		switch x := v.(type) {
 		case int64:
 			fits = true
@@ -506,7 +507,9 @@ func (b *binder) sub(v any) any {
 	}
 	val := b.vals[p-1]
 	switch b.typ(p) {
-	case bytdb.TTimestamp:
+	case bytdb.TTimestamp, bytdb.TTimestampNTZ:
+		// A timestamp without time zone's clock read as UTC is the
+		// time.Time whose UTC clock coerceLit takes back (N-124).
 		if us, ok := val.(int64); ok && us != bytdb.TimestampInfinity && us != bytdb.TimestampNegInfinity {
 			return time.UnixMicro(us).UTC()
 		}

@@ -138,8 +138,12 @@ func widerSetOpType(a, b bytdb.ColType) (bytdb.ColType, bool) {
 	}
 	pair := func(x, y bytdb.ColType) bool { return (a == x && b == y) || (a == y && b == x) }
 	switch {
-	case pair(bytdb.TDate, bytdb.TTimestamp):
+	// date widens to either timestamp kind, and a timestamp without
+	// time zone to timestamptz, the category's preferred type (N-124).
+	case pair(bytdb.TDate, bytdb.TTimestamp), pair(bytdb.TTimestampNTZ, bytdb.TTimestamp):
 		return bytdb.TTimestamp, true
+	case pair(bytdb.TDate, bytdb.TTimestampNTZ):
+		return bytdb.TTimestampNTZ, true
 	case pair(bytdb.TBit, bytdb.TVarBit):
 		return bytdb.TVarBit, true
 	}
@@ -155,7 +159,8 @@ func widerSetOpType(a, b bytdb.ColType) (bytdb.ColType, bool) {
 //	int       → numeric    exact
 //	int       → float8     float64(n)
 //	numeric   → float8     nearest float, NaN and ±Infinity kept
-//	date      → timestamp  midnight UTC, infinities kept
+//	date      → timestamp  midnight UTC, infinities kept (either kind)
+//	timestamp → timestamptz the same microseconds (N-124)
 //	bit       → varbit     the same '0'/'1' text; only the type changes
 //
 // The casts go through castValFrom, so a union arm converts exactly as
@@ -190,6 +195,8 @@ func convertSetOpArm(types []bytdb.ColType, arm *Result) error {
 				cv.cast = "float8"
 			case bytdb.TTimestamp:
 				cv.cast = "timestamptz"
+			case bytdb.TTimestampNTZ:
+				cv.cast = "timestamp" // from a date: its midnight
 			}
 		}
 		convs = append(convs, cv)

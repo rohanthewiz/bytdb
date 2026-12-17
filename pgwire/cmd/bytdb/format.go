@@ -42,8 +42,14 @@ func typeName(t bytdb.ColType) string {
 		return "boolean"
 	case bytdb.TBytes:
 		return "bytea"
+	// The two timestamp kinds by their long names (N-124), as format_type
+	// spells them. A bare "timestamp" now reads back as the kind without
+	// a zone, so a timestamptz column has to say so for .dump to restore
+	// the same type.
 	case bytdb.TTimestamp:
-		return "timestamp"
+		return "timestamp with time zone"
+	case bytdb.TTimestampNTZ:
+		return "timestamp without time zone"
 	case bytdb.TDate:
 		return "date"
 	case bytdb.TUUID:
@@ -112,9 +118,9 @@ func displayValue(v any, t bytdb.ColType) (s string, ok bool) {
 	// Declared-type arms first: they are the only way to tell an
 	// instant from a count, or a uuid from opaque bytes.
 	switch t {
-	case bytdb.TTimestamp:
+	case bytdb.TTimestamp, bytdb.TTimestampNTZ:
 		if x, ok := v.(int64); ok {
-			return bytdb.FormatTimestamp(x), true
+			return bytdb.FormatTimestampKind(x, t), true
 		}
 	case bytdb.TDate:
 		if x, ok := v.(int64); ok {
@@ -203,7 +209,7 @@ func sqlLiteral(v any, t bytdb.ColType) string {
 		}
 		return "false"
 	case int64:
-		if t == bytdb.TTimestamp || t == bytdb.TDate || t == bytdb.TMoney {
+		if bytdb.IsTimestamp(t) || t == bytdb.TDate || t == bytdb.TMoney {
 			break // an instant or an amount of cents is spelled as its text
 		}
 		return strconv.FormatInt(x, 10)
@@ -272,7 +278,7 @@ func jsonValue(v any, t bytdb.ColType) string {
 		}
 		return "false"
 	case int64:
-		if t != bytdb.TTimestamp && t != bytdb.TDate && t != bytdb.TMoney {
+		if !bytdb.IsTimestamp(t) && t != bytdb.TDate && t != bytdb.TMoney {
 			return strconv.FormatInt(x, 10)
 		}
 	case float64:

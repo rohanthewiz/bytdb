@@ -22,7 +22,6 @@ select id from ev where coalesce(at, now()) < '2025-01-01';
 select id from ev where (select max(at) from ev) > '2020-01-01';
 select at > '2024-01-01' from ev;
 select id from ev where due > at;
--- @bytdb: TIMESTAMP and TIMESTAMPTZ are one type (docs/gotchas.md), so ::text carries the +00 offset
 select at::text from ev;
 select u::text from ev;
 select 'x' || due from ev;

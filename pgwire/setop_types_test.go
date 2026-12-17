@@ -28,6 +28,7 @@ func TestSetOpCommonTypeOverWire(t *testing.T) {
 		oidFloat8  = 701
 		oidNumeric = 1700
 		oidTS      = 1184
+		oidTSNTZ   = 1114 // timestamp without time zone (N-124)
 	)
 	cases := []struct {
 		q    string
@@ -42,7 +43,11 @@ func TestSetOpCommonTypeOverWire(t *testing.T) {
 		{`values (1.5::numeric), (2.5::float8)`, oidFloat8, []string{"1.5", "2.5"}},
 		{`select null union all select 1`, oidInt8, []string{"", "1"}},
 		{`select '5' union all select 1`, oidInt8, []string{"5", "1"}},
-		{`select date '2024-01-01' union all select timestamp '2024-01-01 10:00'`, oidTS,
+		// date widens to the timestamp kind beside it (N-124). pgx hands
+		// both kinds back as a time.Time, which textOf prints in UTC.
+		{`select date '2024-01-01' union all select timestamp '2024-01-01 10:00'`, oidTSNTZ,
+			[]string{"2024-01-01 00:00:00+00", "2024-01-01 10:00:00+00"}},
+		{`select date '2024-01-01' union all select timestamptz '2024-01-01 10:00+00'`, oidTS,
 			[]string{"2024-01-01 00:00:00+00", "2024-01-01 10:00:00+00"}},
 		// Resolution to float8 folds 1, 1.0 and 1.00 into one value and
 		// the two NaNs into another: 3 rows, not the 4 the first arm's

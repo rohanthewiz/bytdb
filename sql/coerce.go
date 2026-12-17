@@ -83,7 +83,9 @@ func coerceLitStyle(v any, t bytdb.ColType, st interval.Style) (any, error) {
 func coerceLit(v any, t bytdb.ColType) (any, error) {
 	if tv, ok := v.(time.Time); ok {
 		switch t {
-		case bytdb.TTimestamp:
+		case bytdb.TTimestamp, bytdb.TTimestampNTZ:
+			// A time.Time is an instant; a timestamp without time zone
+			// takes its UTC clock, as the engine's coerce does (N-124).
 			return tv.UnixMicro(), nil
 		case bytdb.TDate:
 			u := tv.UTC()
@@ -127,6 +129,8 @@ func coerceLit(v any, t bytdb.ColType) (any, error) {
 		return []byte(s), nil
 	case bytdb.TTimestamp:
 		return bytdb.ParseTimestamp(s)
+	case bytdb.TTimestampNTZ:
+		return bytdb.ParseTimestampNTZ(s) // the clock as written (N-124)
 	case bytdb.TDate:
 		return bytdb.ParseDate(s)
 	case bytdb.TUUID:

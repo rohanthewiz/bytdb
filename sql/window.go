@@ -1066,7 +1066,7 @@ func resolveFrame(env *exEnv, w *ExWindow) (frameSpec, error) {
 		// RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT ROW.
 		t := exprType(env.sc, w.OrderBy[0].Ex)
 		switch t {
-		case bytdb.TInt, bytdb.TFloat, bytdb.TNumeric, bytdb.TTimestamp, bytdb.TDate, bytdb.TInterval:
+		case bytdb.TInt, bytdb.TFloat, bytdb.TNumeric, bytdb.TTimestamp, bytdb.TTimestampNTZ, bytdb.TDate, bytdb.TInterval:
 		default:
 			return fs, serr.New("RANGE with offset PRECEDING/FOLLOWING is not supported for column type " + string(t))
 		}
@@ -1138,7 +1138,7 @@ func rangeOffset(env *exEnv, e Expr, which string, keyType bytdb.ColType) (any, 
 	}
 	badSize := func() error { return serr.New("invalid preceding or following size in window function") }
 	switch keyType {
-	case bytdb.TTimestamp, bytdb.TDate, bytdb.TInterval:
+	case bytdb.TTimestamp, bytdb.TTimestampNTZ, bytdb.TDate, bytdb.TInterval:
 		// An interval distance; an untyped '1 day' reads as one, as
 		// Postgres resolves the offset to the in_range function's type.
 		// The text reads under the session's IntervalStyle (N-069 (2)).
