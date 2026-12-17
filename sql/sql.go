@@ -563,6 +563,9 @@ func (d *DB) SetActivityProvider(f func() []Activity) { d.activity = f }
 // its rows, exactly the shape the system catalog serves its tables in.
 type vtab struct {
 	desc *bytdb.TableDesc
+	// rows is never nil for a materialized table: a scope table with nil
+	// rows is a stored one, which the planner reads through the engine.
+	// Use materialized to build one from a result.
 	rows [][]any
 	// deferred holds a subquery's CTE that could not materialize with
 	// the statement's others because it reads an enclosing query's row
@@ -571,6 +574,19 @@ type vtab struct {
 	// (DB.withDeferred); until then lookup finds no table, so any path
 	// that skips the materialization reports "no such table".
 	deferred *CTE
+}
+
+// materialized is the vtab of a query result: its rows, or an empty,
+// non-nil slice when there are none. A set operation that keeps nothing
+// (an empty INTERSECT or EXCEPT) returns nil rows, and a vtab holding
+// nil read as a stored table, so the scan went to the engine and failed
+// with relation "x" does not exist (N-145): a CTE, a view or a derived
+// arm of a UNION chain whose body came out empty.
+func materialized(desc *bytdb.TableDesc, rows [][]any) vtab {
+	if rows == nil {
+		rows = [][]any{}
+	}
+	return vtab{desc: desc, rows: rows}
 }
 
 // New wraps an Engine for SQL execution.

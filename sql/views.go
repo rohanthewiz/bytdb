@@ -68,7 +68,7 @@ func (d *DB) execSelectWith(s *Select) (*Result, error) {
 			if err != nil {
 				return nil, err
 			}
-			dw.vtabs[cte.Name] = vtab{desc: desc, rows: res.Rows}
+			dw.vtabs[cte.Name] = materialized(desc, res.Rows)
 		}
 		d = &dw
 	}
@@ -198,7 +198,7 @@ func (dw *DB) materializeView(name string, depth int) error {
 	if err != nil {
 		return err
 	}
-	dw.vtabs[name] = vtab{desc: desc, rows: res.Rows}
+	dw.vtabs[name] = materialized(desc, res.Rows)
 	return nil
 }
 

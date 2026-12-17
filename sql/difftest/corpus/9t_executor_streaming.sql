@@ -167,3 +167,13 @@ update ut set v = v + 900 where id > 50;
 update ut set v = (select max(v) from ut) - v where id <= 10 returning id, v;
 -- @ordered
 select id, v, s from ut where id <= 15 or id > 295 order by id;
+-- A set operation that keeps nothing, as a CTE, a derived table or a
+-- derived arm of a UNION chain, is an empty table (N-145): it used to
+-- fail with relation "*derived*1" does not exist.
+-- @ordered
+select a from su union all select a from st where id < 0 intersect all select count(*) from st order by 1;
+-- @ordered
+select k from su union all select null::int intersect all (select 2 limit 1) order by 1;
+select * from (select a from su union all select a from st where id < 0 intersect all select count(*) from st) x;
+with x as (select a from st except select a from st) select count(*) from x;
+select k from su where exists (select from st where id < 0 intersect select from st);

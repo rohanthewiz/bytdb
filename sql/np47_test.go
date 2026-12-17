@@ -395,12 +395,9 @@ func np47Compare(t *testing.T, d *DB, sw *bool, qs []string) {
 		*sw = false
 		off, errOff := d.Exec(q)
 		*sw = true
-		if errOff != nil && strings.Contains(errOff.Error(), `"*derived*`) {
-			// N-145: a set operation nested in a UNION chain fails to
-			// find its derived arm on the old path. The new one skips the
-			// arm when the LIMIT is met before it, so it may answer.
-			continue
-		}
+		// Every query compares: a set operation nested in a UNION chain
+		// whose result came out empty no longer fails to find its
+		// derived arm on the old path (N-145), so nothing is skipped.
 		compared++
 		if (errOn == nil) != (errOff == nil) || (errOn != nil && errOn.Error() != errOff.Error()) {
 			t.Errorf("%s\n on:  %v\n off: %v", q, errOn, errOff)

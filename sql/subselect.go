@@ -163,7 +163,7 @@ func (d *DB) materializeDeferred(env *exEnv, name string) error {
 	if err != nil {
 		return err
 	}
-	d.vtabs[name] = vtab{desc: desc, rows: res.Rows}
+	d.vtabs[name] = materialized(desc, res.Rows)
 	return nil
 }
 

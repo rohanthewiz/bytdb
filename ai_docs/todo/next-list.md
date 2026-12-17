@@ -302,22 +302,6 @@ and N-049 are closed.
   serializable mode, and fetching rows in key order (sorted pk batches)
   for long index ranges.
 
-- **N-145** · raised `2026-1215-1908-neon-np47-streaming-fk` · value low
-  **A set operation nested in a UNION chain sometimes can't find its
-  derived arm.** `select a from se union all select a from sd where id < 0
-  intersect all select count(*) from sd` fails with `relation
-  "*derived*1" does not exist` (on `fe8c437` too, so older than NP-47).
-  Other shapes: `select a from sd union all select null::int intersect all
-  (select 2 limit 1)`, and the same INTERSECT chain as a derived table in
-  FROM. Postgres runs all of them. Some neighbours work: `select 1 union
-  all select 2 intersect all select 2`, and the chain without the arm's
-  WHERE. The parser wraps such a chain as a synthetic CTE (`asArm`,
-  `wrapDerived`); `subDepth` is restored correctly, so the CTE is probably
-  lost or registered under the wrong scope somewhere else. Since NP-47 a
-  UNION ALL under a LIMIT that is met before such an arm returns rows
-  without running it. `TestNP47UnionAllMatchesWholeArms` skips the shape
-  for now.
-
 - **N-148** · raised `2026-1215-1908-neon-np47-streaming-fk` · value low
   **Two foreign keys from one child to one parent with different ON
   DELETE actions: Postgres's answer depends on their creation order.**
@@ -541,6 +525,33 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-145** · raised `2026-1215-1908-neon-np47-streaming-fk` · closed
+  2026-12-16, `SESSDOC`. **Fixed.** The cause was not scoping. A set
+  operation that keeps nothing (an empty INTERSECT or EXCEPT) returns nil
+  rows, and a vtab holding nil rows reads as a stored table, so the scan
+  planned a point get against the engine, which has no such relation. The
+  arm's WHERE only mattered because it emptied the result. The same
+  failure hit user CTEs and views over an empty set operation. Now
+  `materialized` (`sql/sql.go`) builds every CTE, view and
+  deferred-subquery vtab with a non-nil row slice.
+  `TestNP47UnionAllMatchesWholeArms` no longer skips the shape. Checked
+  with `TestN145EmptySetOpTables` and lines in `9t_executor_streaming.sql`
+  against PG17. Original entry:
+  **A set operation nested in a UNION chain sometimes can't find its
+  derived arm.** `select a from se union all select a from sd where id < 0
+  intersect all select count(*) from sd` fails with `relation
+  "*derived*1" does not exist` (on `fe8c437` too, so older than NP-47).
+  Other shapes: `select a from sd union all select null::int intersect all
+  (select 2 limit 1)`, and the same INTERSECT chain as a derived table in
+  FROM. Postgres runs all of them. Some neighbours work: `select 1 union
+  all select 2 intersect all select 2`, and the chain without the arm's
+  WHERE. The parser wraps such a chain as a synthetic CTE (`asArm`,
+  `wrapDerived`); `subDepth` is restored correctly, so the CTE is probably
+  lost or registered under the wrong scope somewhere else. Since NP-47 a
+  UNION ALL under a LIMIT that is met before such an arm returns rows
+  without running it. `TestNP47UnionAllMatchesWholeArms` skips the shape
+  for now.
 
 - **N-150** · raised `2026-1216-1519-neon-np48-50-wire-streaming` · closed
   2026-12-16, `2026-1216-1937-n139-n137-n150-array-order-uescape-zero-col`. **Fixed.** The parser accepts an empty select
