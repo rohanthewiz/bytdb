@@ -441,15 +441,6 @@ and N-049 are closed.
   mid-query, `.shell` (`cmd /C`), `.edit` (notepad by default), and that
   the console is sane after exit.
 
-- **N-114** · raised `2026-1213-1429-neon-phase3-correctness` · value low
-  **Check `'PT010203.5'::interval` against psql.** bytdb gives
-  `01:02:03` (the fraction lost) because `interval/parse.go`'s basic
-  hhmmss branch calls `adjustFractMicros(fval, 1, itm)`, ported from
-  Postgres's `DecodeISO8601Interval`, where `AdjustFractMicroseconds(fval,
-  1, itm_in)` appears to drop it the same way. The neon plan (NP-29 (2))
-  called it a bug; kept for parity until a Postgres 17 run settles it.
-  If Postgres prints `01:02:03.5`, use `MicrosPerSecond`.
-
 ## Roadmap
 
 Wanted, but not soon. Promote an item to Open when the thing it waits for
@@ -612,6 +603,21 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-114** · raised `2026-1213-1429-neon-phase3-correctness` · closed
+  2026-12-16, `SESSDOC`. **Checked: parity confirmed.** PG17 17.11 prints
+  `'PT010203.5'::interval` as `01:02:03` too, and the same for `.25` and
+  the basic date-time form `P00010203T040506.5`. Postgres's
+  `AdjustFractMicroseconds(fval, 1, ...)` drops the fraction just as the
+  port does. No code change. A line in `81_interval.sql` pins it against
+  Postgres. Original entry:
+  **Check `'PT010203.5'::interval` against psql.** bytdb gives
+  `01:02:03` (the fraction lost) because `interval/parse.go`'s basic
+  hhmmss branch calls `adjustFractMicros(fval, 1, itm)`, ported from
+  Postgres's `DecodeISO8601Interval`, where `AdjustFractMicroseconds(fval,
+  1, itm_in)` appears to drop it the same way. The neon plan (NP-29 (2))
+  called it a bug; kept for parity until a Postgres 17 run settles it.
+  If Postgres prints `01:02:03.5`, use `MicrosPerSecond`.
 
 - **N-132** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
   2026-12-16, `2026-1216-1902-n136-n126-n132-like-escape-encode-jsonb`. **Fixed.** With an integer key, `jsonbStep` (the

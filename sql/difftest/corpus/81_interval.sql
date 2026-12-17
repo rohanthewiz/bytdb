@@ -169,3 +169,6 @@ insert into iv (id, v) values (90, '-1 2:03:04');
 select id, v from iv where v = '-1 2:03:04';
 set intervalstyle = postgres;
 select v from iv where id = 90;
+-- ISO 8601 basic format: Postgres drops a fraction on hhmmss (its
+-- AdjustFractMicroseconds scale 1), and so does bytdb, for parity (N-114).
+select 'PT010203.5'::interval, 'PT010203.25'::interval, 'P00010203T040506.5'::interval, 'PT01:02:03.5'::interval;
