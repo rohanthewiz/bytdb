@@ -28,8 +28,9 @@
 //	                   Postgres resolves it (resolveWall).
 //
 // Postgres looks tzdata names up case-insensitively; Go's
-// time.LoadLocation is case-sensitive wherever the file system is, so
-// 'america/new_york' is refused on Linux and loads on macOS.
+// time.LoadLocation is case-sensitive wherever the file system is, so a
+// miss falls back to a case-insensitive search of Go's tzdata sources
+// (fold.go): 'america/new_york' loads on Linux as on macOS.
 package tz
 
 import (
@@ -122,6 +123,13 @@ func Load(name string) (*Zone, error) {
 	if file != "" && file != "Local" {
 		if loc, err := time.LoadLocation(file); err == nil {
 			return &Zone{loc: loc, named: true}, nil
+		}
+		// Postgres finds a tzdata name in any case ('america/new_york');
+		// Go only where the file system ignores case (fold.go, N-151).
+		if canon, data, ok := foldZone(file); ok {
+			if loc, err := time.LoadLocationFromTZData(canon, data); err == nil {
+				return &Zone{loc: loc, named: true}, nil
+			}
 		}
 	}
 	if posixOK {

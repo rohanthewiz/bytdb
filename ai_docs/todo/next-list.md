@@ -329,18 +329,6 @@ and N-049 are closed.
   for JDBC-style fetch sizes. The open snapshot then lives as long as
   the portal.
 
-- **N-151** · raised `2026-1216-1844-n134-n135-n129-regex-classes-zones` · value low
-  **tzdata zone names are case-sensitive on Linux.** Postgres's
-  `pg_tzset` finds a tzdata file case-insensitively, so `AT TIME ZONE
-  'america/new_york'` works there. bytdb resolves names through Go's
-  `time.LoadLocation` (`internal/tz` `Load`), which matches case as the
-  file system does. That means refused on Linux and accepted on macOS's
-  case-insensitive APFS. `docs/gotchas.md` documents it. A fix would build a
-  lower-case index of zone names once, on the first miss, from the same
-  sources Go reads (`$ZONEINFO`, `/usr/share/zoneinfo`, Go's
-  `zoneinfo.zip`), and retry with the canonical spelling. Found by
-  N-135's PG17 probe.
-
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -525,6 +513,31 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-151** · raised `2026-1216-1844-n134-n135-n129-regex-classes-zones` · closed
+  2026-12-16, `SESSDOC`. **Fixed.** When `time.LoadLocation` misses,
+  `tz.Load` now falls back to `foldZone` (`internal/tz/fold.go`). It
+  searches Go's own tzdata sources in Go's order (`$ZONEINFO`, the
+  platform directories, GOROOT's zoneinfo.zip) ignoring case: directories
+  one path component at a time with an exact match first, as Postgres's
+  `scan_directory_ci` does, and the zip by its member names. It then loads
+  the file found under its canonical spelling. It refuses absolute, `..`
+  and backslash names, and caches directory listings and zip names.
+  Checked with `TestN151FoldedZoneNames` (test-owned directory and zip
+  sources, so the case-sensitive path runs on every OS), in a Linux
+  container (Go refuses `america/new_york` there and `Load` resolves it,
+  offset -4h in July), and a corpus line against PG17. The gotchas row now
+  covers backward names only. Original entry:
+  **tzdata zone names are case-sensitive on Linux.** Postgres's
+  `pg_tzset` finds a tzdata file case-insensitively, so `AT TIME ZONE
+  'america/new_york'` works there. bytdb resolves names through Go's
+  `time.LoadLocation` (`internal/tz` `Load`), which matches case as the
+  file system does. That means refused on Linux and accepted on macOS's
+  case-insensitive APFS. `docs/gotchas.md` documents it. A fix would build a
+  lower-case index of zone names once, on the first miss, from the same
+  sources Go reads (`$ZONEINFO`, `/usr/share/zoneinfo`, Go's
+  `zoneinfo.zip`), and retry with the canonical spelling. Found by
+  N-135's PG17 probe.
 
 - **N-145** · raised `2026-1215-1908-neon-np47-streaming-fk` · closed
   2026-12-16, `SESSDOC`. **Fixed.** The cause was not scoping. A set

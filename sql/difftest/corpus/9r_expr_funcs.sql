@@ -134,6 +134,10 @@ select '2024-01-02 03:04 PST'::timestamptz, '2024-07-02 03:04 cet'::timestamptz,
   '2024-10-27 02:30 Europe/Berlin'::timestamptz, '2024-03-31 02:30 Europe/Berlin'::timestamptz,
   '2024-04-07 02:30 Australia/Sydney'::timestamptz, '2014-10-26 01:30 Europe/Moscow'::timestamptz,
   '2050-03-13 02:30 America/New_York'::timestamptz, '2024-11-03 01:30:00 EDT'::timestamptz;
+-- tzdata names match in any case (N-151), on Linux too.
+select to_char('2024-07-01 12:00+00'::timestamptz at time zone 'america/new_york', 'YYYY-MM-DD HH24:MI'),
+  to_char('2024-07-01 12:00+00'::timestamptz at time zone 'EUROPE/BERLIN', 'YYYY-MM-DD HH24:MI'),
+  '2024-07-01 12:00 asia/TOKYO'::timestamptz;
 
 -- jsonb accessors, alone and chained.
 -- @ordered
