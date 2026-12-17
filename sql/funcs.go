@@ -1741,6 +1741,22 @@ func init() {
 			}
 			return "null", nil
 		}},
+		// jsonb_array_element(jsonb, int) and its _text form are the
+		// functions behind -> and ->> with an integer (N-132).
+		"jsonb_array_element": {min: 2, max: 2, ret: bytdb.TJSONB, eval: func(a []any) (any, error) {
+			i, err := intArg(a[1])
+			if err != nil {
+				return nil, err
+			}
+			return jsonbAccess("->", a[0], i, true)
+		}},
+		"jsonb_array_element_text": {min: 2, max: 2, ret: bytdb.TString, eval: func(a []any) (any, error) {
+			i, err := intArg(a[1])
+			if err != nil {
+				return nil, err
+			}
+			return jsonbAccess("->>", a[0], i, true)
+		}},
 		"jsonb_array_length": {min: 1, max: 1, ret: bytdb.TInt, eval: func(a []any) (any, error) {
 			// A JSONB array's elements are counted on its canonical text
 			// (NP-45); a document that is not an array errors below.

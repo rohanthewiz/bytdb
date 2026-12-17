@@ -162,6 +162,13 @@ func jsonbArith(op string, l, r any) (any, error) {
 // integer index against an array (negative counts from the end). Any
 // other pairing — including a text key against an array, mirroring
 // Postgres's operator resolution — misses rather than errors.
+//
+// An integer key reads a jsonb scalar as a one-element array, so index
+// 0 and -1 return the scalar ('"s"'::jsonb -> 0 is "s", 'null'::jsonb
+// -> 0 is jsonb null), as in Postgres (N-132): it stores a scalar as a
+// raw-scalar array, and jsonb_array_element checks only that the root
+// is an array. The path operators #> and #>> treat a scalar as a scalar
+// (get_jsonb_path_all), so jsonbGetPath and jsonbPathStep do not.
 func jsonbGet(doc any, key any) (any, bool) {
 	switch k := key.(type) {
 	case string:
@@ -170,13 +177,19 @@ func jsonbGet(doc any, key any) (any, bool) {
 			return v, ok
 		}
 	case int64:
-		if a, ok := doc.([]any); ok {
+		switch a := doc.(type) {
+		case []any:
 			i := k
 			if i < 0 {
 				i += int64(len(a))
 			}
 			if i >= 0 && i < int64(len(a)) {
 				return a[i], true
+			}
+		case map[string]any:
+		default:
+			if k == 0 || k == -1 {
+				return doc, true // a scalar is its own one element
 			}
 		}
 	}

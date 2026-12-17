@@ -270,6 +270,9 @@ func jsonbStep(doc string, key any) (val string, found, ok bool) {
 		if doc[0] == '[' {
 			return jsonbElem(doc, k)
 		}
+		if doc[0] != '{' && (k == 0 || k == -1) {
+			return doc, true, true // a scalar is its own one element (see jsonbGet)
+		}
 	}
 	return "", false, true
 }

@@ -302,23 +302,6 @@ and N-049 are closed.
   serializable mode, and fetching rows in key order (sorted pk batches)
   for long index ranges.
 
-- **N-132** · raised `2026-1215-1407-n130-np45-pg17-checks` · value low
-  **`->` and `->>` with an integer return NULL on a jsonb scalar, where
-  Postgres returns the scalar for 0 and -1.** Found by N-130's PG17 run
-  and pinned `@todo N-132` in `9r_expr_funcs.sql`. Postgres stores a
-  scalar as a one-element raw-scalar array, and `jsonb_array_element`
-  only checks `JB_ROOT_IS_ARRAY`. So `'"s"'::jsonb -> 0` and `-> -1` are
-  `"s"`, `->> 0` is `s`, `-> 1` is NULL, `'null'::jsonb -> 0` is jsonb
-  `null`, and a chained `'{"a":"s"}'::jsonb -> 'a' -> 0` is `"s"` too.
-  The path forms don't do this: `#> '{0}'` on a scalar is NULL, because
-  `get_jsonb_path_all` treats a raw scalar as a scalar. bytdb returns
-  NULL on both the NP-45 walk (`jsonbAccess`, `sql/jsonb_walk.go:305`)
-  and the decode path (`jsonbArith`, `sql/jsonb_ops.go:105`), and did
-  before NP-45. Fix both paths, leave `#>`/`#>>` as they are, and delete
-  the corpus `@todo` line. Also missing: `jsonb_array_element(jsonb,
-  int)` and `jsonb_array_element_text`, the functions behind the
-  operators (42883 here).
-
 - **N-137** · raised `2026-1215-1407-n130-np45-pg17-checks` · value low
   **`U&'...'` Unicode-escape string literals don't lex.** `select
   U&'d\0061t\+000061'` is 42703 here, read as a column `U`; PG17 gives
@@ -630,11 +613,37 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-132** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
+  2026-12-16, `SESSDOC`. **Fixed.** With an integer key, `jsonbStep` (the
+  walk) and `jsonbGet` (the decode path) now read a jsonb scalar as a
+  one-element array: index 0 and -1 return the scalar, and others miss.
+  `#>`/`#>>` are unchanged. `jsonb_array_element` and
+  `jsonb_array_element_text` are added, and pg_proc is regenerated with
+  their two rows. Checked against PG17 with `TestN132ScalarElement` on
+  both paths (`jsonbWalk` on and off). The corpus `@todo N-132` line is
+  now checked, and a second line covers null, chains, `#>` and the
+  functions. Original entry:
+  **`->` and `->>` with an integer return NULL on a jsonb scalar, where
+  Postgres returns the scalar for 0 and -1.** Found by N-130's PG17 run
+  and pinned `@todo N-132` in `9r_expr_funcs.sql`. Postgres stores a
+  scalar as a one-element raw-scalar array, and `jsonb_array_element`
+  only checks `JB_ROOT_IS_ARRAY`. So `'"s"'::jsonb -> 0` and `-> -1` are
+  `"s"`, `->> 0` is `s`, `-> 1` is NULL, `'null'::jsonb -> 0` is jsonb
+  `null`, and a chained `'{"a":"s"}'::jsonb -> 'a' -> 0` is `"s"` too.
+  The path forms don't do this: `#> '{0}'` on a scalar is NULL, because
+  `get_jsonb_path_all` treats a raw scalar as a scalar. bytdb returns
+  NULL on both the NP-45 walk (`jsonbAccess`, `sql/jsonb_walk.go:305`)
+  and the decode path (`jsonbArith`, `sql/jsonb_ops.go:105`), and did
+  before NP-45. Fix both paths, leave `#>`/`#>>` as they are, and delete
+  the corpus `@todo` line. Also missing: `jsonb_array_element(jsonb,
+  int)` and `jsonb_array_element_text`, the functions behind the
+  operators (42883 here).
+
 - **N-126** · raised `2026-1214-2319-neon-np44-planner-joins` · closed
   2026-12-16, `SESSDOC`. **Fixed.** `sql/encode.go` ports encode.c: hex
   (lowercase, whitespace skipped between pairs), base64 (wrapped at 76
   characters with Postgres's newline placement, padding read as
-  `pg_base64_decode` reads it) and escape (`\\ooo` for NUL and high-bit
+  `pg_base64_decode` reads it) and escape (`\ooo` for NUL and high-bit
   bytes). Errors carry Postgres's text, with 22023 and 22P02 mapped in
   pgwire. `to_hex` is 32-bit when the argument is visibly an integer (a
   literal in range, an int/smallint cast or column; `int4Shaped`) and

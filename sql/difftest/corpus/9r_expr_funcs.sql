@@ -144,8 +144,10 @@ select id, doc->0, doc->-1, doc->>1, doc->2->>'three', doc->'q"t', doc->>'q"t', 
   where id <> 5 order by id;
 -- An integer subscript of a scalar: Postgres stores a scalar as a one-element
 -- array, so 0 and -1 return the scalar itself ('"s"'::jsonb -> 0 is "s").
--- @todo N-132: -> and ->> with an integer treat a scalar as a one-element array in Postgres
 select doc->0, doc->-1, doc->>0, doc->>-1, doc->1 from xf where id = 5;
+select '"s"'::jsonb -> 0, 'null'::jsonb -> 0, ('null'::jsonb ->> 0) is null, '{"a":"s"}'::jsonb -> 'a' -> 0,
+  '5'::jsonb -> -2, '{"a":1}'::jsonb -> 0, '"s"'::jsonb #> '{0}', jsonb_array_element('[1,2]', 1),
+  jsonb_array_element_text('["x",2]', 0), jsonb_array_element('"s"', -1), jsonb_array_element_text('{}', 0);
 -- @ordered
 select id, jsonb_typeof(doc), jsonb_typeof(doc->'a'), jsonb_typeof(doc->'n'), jsonb_array_length(doc->'tags')
   from xf where id <> 3 and id <> 5 order by id;
