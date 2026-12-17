@@ -363,6 +363,13 @@ type TableDesc struct {
 	// mutated descriptor is re-parsed (table rebuilt) the next time it
 	// is resolved from storage.
 	ordByID []int32
+	// ordBySparseID is ordByID for a wide table whose IDs passed the
+	// direct-index cap (N-122): a map, so a table that reached ID 4096
+	// through thousands of ADD/DROP COLUMN cycles still resolves each
+	// stored value in O(1) instead of scanning its columns. nil when
+	// ordByID is set, and for a narrow table (nameIndexMin columns or
+	// fewer), where the scan beats hashing the ID. Same lifecycle.
+	ordBySparseID map[uint32]int32
 
 	// ordByName maps column names to ordinals for wide descriptors
 	// (more than nameIndexMin columns) whose names are unique; nil
@@ -509,6 +516,7 @@ func (d *TableDesc) clone() *TableDesc {
 	// carried-over lookup table; drop it and let colOrdinalByID fall
 	// back to the linear scan until the descriptor is re-parsed.
 	c.ordByID = nil
+	c.ordBySparseID = nil
 	c.ordByName = nil
 	return &c
 }
@@ -598,6 +606,12 @@ func (d *TableDesc) colOrdinalByID(id uint32) int {
 		}
 		return -1
 	}
+	if d.ordBySparseID != nil {
+		if ord, ok := d.ordBySparseID[id]; ok {
+			return int(ord)
+		}
+		return -1
+	}
 	for i := range d.Columns {
 		if d.Columns[i].ID == id {
 			return i
@@ -609,12 +623,17 @@ func (d *TableDesc) colOrdinalByID(id uint32) int {
 // buildOrdByID populates the ID→ordinal lookup, and the name index
 // (ordByName) for a wide table. Column IDs are dense — NextColID grows
 // by one per column ever added — so direct indexing is compact; the cap
-// only guards a corrupt descriptor with an absurd ID, which keeps the
-// (correct) linear fallback instead. A table can pass the cap
-// legitimately too, after thousands of ADD/DROP COLUMN cycles, and the
-// name index does not depend on IDs, so it is built either way (NP-41):
-// the cap used to return before it, leaving such a table's every
-// by-name column resolution a scan.
+// guards a corrupt descriptor with an absurd ID, whose table would be
+// huge. A table can pass the cap legitimately too, after thousands of
+// ADD/DROP COLUMN cycles. The name index does not depend on IDs, so it
+// is built either way (NP-41), and past the cap a wide table's IDs go in
+// a map (ordBySparseID, N-122), sized by its column count whatever the
+// IDs are. Only a narrow table keeps the scan, which is the fastest
+// lookup at that size.
+//
+//	max ID <= 4096           -> ordByID       (direct index)
+//	> 4096, > 8 columns      -> ordBySparseID (map)
+//	> 4096, <= 8 columns     -> linear scan in colOrdinalByID
 func (d *TableDesc) buildOrdByID() {
 	var maxID uint32
 	for i := range d.Columns {
@@ -629,6 +648,12 @@ func (d *TableDesc) buildOrdByID() {
 			t[d.Columns[i].ID] = int32(i)
 		}
 		d.ordByID = t
+	} else if len(d.Columns) > nameIndexMin {
+		m := make(map[uint32]int32, len(d.Columns))
+		for i := range d.Columns {
+			m[d.Columns[i].ID] = int32(i)
+		}
+		d.ordBySparseID = m
 	}
 
 	if len(d.Columns) > nameIndexMin {

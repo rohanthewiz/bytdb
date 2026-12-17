@@ -67,17 +67,6 @@ and N-049 are closed.
   older version. Low value, because it takes a DDL storm under load to
   show, but an online migration under traffic is exactly that.
 
-- **N-122** · raised `2026-1214-1415-neon-np41-algo-ddl-wins` · value low
-  **Past column ID 4096 a table decodes rows with a linear column
-  scan.** `buildOrdByID` caps its direct ID -> ordinal table at ID 4096
-  to guard against a corrupt descriptor. NP-41 kept the name index
-  (`ordByName`) past the cap, but `colOrdinalByID`, which `decodeRowInto`
-  calls for every stored value, falls back to scanning the columns. IDs
-  only grow (`NextColID`), so a table reaches the cap legitimately after
-  about 4,000 ADD/DROP COLUMN cycles, and row decoding then costs
-  O(columns) per value. A sparse fallback (a map, or a cap relative to
-  the column count) would fix it. Nobody has hit it.
-
 - **N-123** · raised `2026-1214-1504-neon-np42-hash-keys` · value low
   **Every matching join combination is a fresh slice, even for a
   consumer that only reads it.** `stepNext` copies the outer row and
@@ -451,6 +440,30 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-122** · raised `2026-1214-1415-neon-np41-algo-ddl-wins` · closed
+  2026-12-16, `@@STEM@@`. **Fixed: past the 4096 ID cap, a wide table's
+  column IDs go in a map** (`TableDesc.ordBySparseID`, sized by the column
+  count, built by `buildOrdByID`, dropped by `clone`). `colOrdinalByID`
+  tries the direct table, then the map, then the scan. A narrow table
+  (8 columns or fewer, `nameIndexMin`) keeps the scan, the fastest lookup
+  at that size. The cap still keeps a corrupt descriptor's absurd ID from
+  sizing a direct table. `BenchmarkN122DecodeHighIDs` (M3), decoding one
+  row past the cap:
+  - 40 columns: 480 ns by scan, 352 ns by map (-27%);
+  - 200 columns: 7.5 us by scan, 1.9 us by map (-75%);
+  - direct table, for reference: 246 ns and 1.2 us.
+  `TestN122SparseColumnIDs` covers the three tiers, dropped IDs, clone,
+  and a row decoded through the map. Original entry:
+  **Past column ID 4096 a table decodes rows with a linear column
+  scan.** `buildOrdByID` caps its direct ID -> ordinal table at ID 4096
+  to guard against a corrupt descriptor. NP-41 kept the name index
+  (`ordByName`) past the cap, but `colOrdinalByID`, which `decodeRowInto`
+  calls for every stored value, falls back to scanning the columns. IDs
+  only grow (`NextColID`), so a table reaches the cap legitimately after
+  about 4,000 ADD/DROP COLUMN cycles, and row decoding then costs
+  O(columns) per value. A sparse fallback (a map, or a cap relative to
+  the column count) would fix it. Nobody has hit it.
 
 - **N-121** · raised `2026-1214-1415-neon-np41-algo-ddl-wins` · closed
   2026-12-16, `2026-1216-2324-n117-n119-n121-level-masks-tableshared-seqkeys`. **Fixed: `sqlSeqKey` (and `viewKey`, which had
