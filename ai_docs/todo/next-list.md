@@ -323,15 +323,6 @@ and N-049 are closed.
   last, as `array_cmp` does. Found by N-130, through `regexp_matches`
   ordered by its text[] result.
 
-- **N-143** · raised `2026-1215-1705-neon-np46-caches-catalog` · value low
-  **`pg_settings` lists every name in lower case.** Postgres lists
-  `DateStyle`, `IntervalStyle` and `TimeZone` in mixed case, so
-  `select setting from pg_settings where name = 'DateStyle'` finds a row
-  there and none here (`SHOW` and `current_setting` fold case and
-  work). Found by NP-46's wire check. Fix: keep the canonical spelling
-  for the listing (in `showDefaults` or a name map), lower case only for
-  lookup.
-
 - **N-145** · raised `2026-1215-1908-neon-np47-streaming-fk` · value low
   **A set operation nested in a UNION chain sometimes can't find its
   derived arm.** `select a from se union all select a from sd where id < 0
@@ -581,6 +572,23 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-143** · raised `2026-1215-1705-neon-np46-caches-catalog` · closed
+  2026-12-16, `SESSDOC`. **Fixed.** `settingName` (`sql/vars.go`) gives
+  Postgres's spelling of the three mixed-case parameters (`DateStyle`,
+  `IntervalStyle`, `TimeZone`, the full list from PG17's pg_settings). It
+  is used for pg_settings' name column, SHOW ALL's rows, and SHOW's column
+  label (`show datestyle` is headed `DateStyle` in PG). Lookups stay
+  lower-case and fold case, and sorting the lower-case keys gives
+  Postgres's case-insensitive order. Checked with `TestN143SettingNames`
+  and a `9s_catalog_caches.sql` line against PG17. Original entry:
+  **`pg_settings` lists every name in lower case.** Postgres lists
+  `DateStyle`, `IntervalStyle` and `TimeZone` in mixed case, so
+  `select setting from pg_settings where name = 'DateStyle'` finds a row
+  there and none here (`SHOW` and `current_setting` fold case and
+  work). Found by NP-46's wire check. Fix: keep the canonical spelling
+  for the listing (in `showDefaults` or a name map), lower case only for
+  lookup.
+
 - **N-142** · raised `2026-1215-1705-neon-np46-caches-catalog` · closed
   2026-12-16, `SESSDOC`. **Fixed.** `funcTypes` now types every catalog
   function that `evalFunc`'s legacy switch serves as text. That covers
@@ -609,8 +617,8 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   returns `quoteIdent` of the key column, as `pg_get_indexdef_worker`
   prints a column key. `TestNP46PgIndexesMatchesIndexdef` now expects
   `"Odd Col"`. The corpus `@todo N-141` line is removed, so the line is
-  checked against PG17. Over the wire, psql's `\\d "Ia Odd"` shows
-  Definition `"Odd Col"` as Postgres does, and `\\d ia`'s Indexes listing
+  checked against PG17. Over the wire, psql's `\d "Ia Odd"` shows
+  Definition `"Odd Col"` as Postgres does, and `\d ia`'s Indexes listing
   is unchanged. Original entry:
   **`pg_get_indexdef(oid, n, true)` returns a key column's name
   unquoted.** For an index on `("Odd Col" desc, id)`, column 1 is `Odd

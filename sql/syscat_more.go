@@ -467,7 +467,7 @@ func moreSysTables() map[string]*sysTableDef {
 					case v != "" && strings.Trim(v, "0123456789") == "":
 						vartype = "integer"
 					}
-					rows = append(rows, []any{n, v, nil, "Ungrouped", "", nil, "user",
+					rows = append(rows, []any{settingName(n), v, nil, "Ungrouped", "", nil, "user",
 						vartype, source, nil, nil, nil, showDefaults[n], showDefaults[n],
 						nil, nil, false})
 				}

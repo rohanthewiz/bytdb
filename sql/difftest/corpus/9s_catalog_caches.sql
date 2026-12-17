@@ -71,6 +71,11 @@ select setting from pg_settings where name = 'transaction_read_only';
 commit;
 select setting from pg_settings where name = 'transaction_read_only';
 select setting from pg_settings where name = 'default_transaction_read_only';
+-- Three parameters are listed in mixed case (N-143); lookups by SHOW and
+-- current_setting fold case.
+select name::text, setting from pg_settings where name in ('DateStyle', 'IntervalStyle', 'TimeZone', 'datestyle')
+order by lower(name);
+select current_setting('DATESTYLE'), current_setting('timezone');
 
 -- A writable block reads the catalog too.
 begin;

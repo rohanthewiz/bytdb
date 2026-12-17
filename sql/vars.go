@@ -8,6 +8,7 @@ package sql
 import (
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/rohanthewiz/bytdb"
@@ -30,6 +31,23 @@ import (
 // read 17's renamed pg_database.datlocale and pg_collation.colllocale.
 // syscat.go keeps the 16 names too, so psql 15 and 16 still work.
 const ServerVersion = "17.0 (bytdb)"
+
+// settingName is a parameter's name as Postgres spells it in SHOW
+// ALL, pg_settings and SHOW's column label: three of its parameters are
+// mixed case (N-143). bytdb keeps every name in lower case for lookup,
+// as Postgres compares them case-insensitively; sorting the lower-case
+// names gives Postgres's case-insensitive listing order.
+func settingName(lower string) string {
+	switch strings.ToLower(lower) {
+	case "datestyle":
+		return "DateStyle"
+	case "intervalstyle":
+		return "IntervalStyle"
+	case "timezone":
+		return "TimeZone"
+	}
+	return lower
+}
 
 // showDefaults are the parameters SHOW can always answer, with the
 // values the wire server also reports at startup. A Session's SET
@@ -118,6 +136,9 @@ func showValue(name string, vars map[string]string, timeout time.Duration,
 // overlays the parameters with live values (see showValue) — SET never
 // lands them in vars, so they must be supplied. An unknown, never-SET
 // parameter is the Postgres error, wording and all.
+//
+// Names are looked up in lower case and shown in Postgres's spelling
+// (settingName): SHOW datestyle's column is DateStyle there.
 func execShow(sv *ShowVar, vars map[string]string, timeout time.Duration,
 	live map[string]string) (*Result, error) {
 	get := func(name string) (string, bool) { return showValue(name, vars, timeout, live) }
@@ -141,7 +162,7 @@ func execShow(sv *ShowVar, vars map[string]string, timeout time.Duration,
 		}
 		for _, n := range sorted {
 			v, _ := get(n)
-			res.Rows = append(res.Rows, []any{n, v, ""})
+			res.Rows = append(res.Rows, []any{settingName(n), v, ""})
 		}
 		return res, nil
 	}
@@ -150,7 +171,7 @@ func execShow(sv *ShowVar, vars map[string]string, timeout time.Duration,
 		return nil, serr.New(`unrecognized configuration parameter "` + sv.Name + `"`)
 	}
 	return &Result{
-		Cols:  []string{sv.Name},
+		Cols:  []string{settingName(sv.Name)},
 		Types: []bytdb.ColType{bytdb.TString},
 		Rows:  [][]any{{v}},
 		Tag:   "SHOW",
