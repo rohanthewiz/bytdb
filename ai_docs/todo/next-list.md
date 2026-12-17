@@ -543,7 +543,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-150** · raised `2026-1216-1519-neon-np48-50-wire-streaming` · closed
-  2026-12-16, `SESSDOC`. **Fixed.** The parser accepts an empty select
+  2026-12-16, `2026-1216-1937-n139-n137-n150-array-order-uescape-zero-col`. **Fixed.** The parser accepts an empty select
   list after SELECT [ALL] (`emptyTargetList`), but not after DISTINCT or a
   trailing comma, which are 42601 as in PG. One token of lookahead keeps
   bytdb's unquoted keyword columns working (`select order from t`, `select
@@ -564,7 +564,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   Same on `18b8b33`. Found by NP-48..50's wire check.
 
 - **N-137** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
-  2026-12-16, `SESSDOC`. **Fixed.** The lexer now reads `U&'…'` strings
+  2026-12-16, `2026-1216-1937-n139-n137-n150-array-order-uescape-zero-col`. **Fixed.** The lexer now reads `U&'…'` strings
   and `U&"…"` identifiers (`sql/lex_unicode.go`), only at a token's start
   as in Postgres. It handles `\XXXX` and `\+XXXXXX` escapes, surrogate
   pairs, a doubled escape character, and an optional `UESCAPE` clause
@@ -583,7 +583,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   non-ASCII text. Found by N-130.
 
 - **N-139** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
-  2026-12-16, `SESSDOC`. **Fixed.** text[] values still ride as their
+  2026-12-16, `2026-1216-1937-n139-n137-n150-array-order-uescape-zero-col`. **Fixed.** text[] values still ride as their
   literal text, so ordering is chosen from the static type, with one
   comparator: `textArrayKey` (`sql/array_order.go`), an order-preserving
   key that encodes array_cmp. It covers:
