@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-154
+**Next ID:** N-156
 
 ## Open
 
@@ -43,61 +43,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
-
-- **N-124** · raised `2026-1214-2127-neon-np43-window-frames` · value medium
-  **An aggregate or window value over a `timestamp` column is described,
-  and rendered, as timestamptz.** Against PG17 (found writing the NP-43
-  corpus): `select max(ts) from t`, `max(ts) over ()`, `first_value(ts)
-  over ()` and `lag(ts) over ()`, grouped or not, all describe OID 1184
-  where Postgres says 1114. The text form carries the zone too
-  (`2024-02-29 12:00:00+00`, Postgres `2024-02-29 12:00:00`), so a driver
-  hands back an aware datetime where the column is naive. A bare `ts`
-  column reads right. `pgwire/values.go` `oidForType` maps every
-  `TTimestamp` to timestamptz ("stored instants are UTC"). Only a column
-  read carries the "without time zone" refinement, and a derived
-  expression loses it, the way `int` columns' width survives a column
-  read but not `max(id)` (int8 there, a type-class match difftest
-  accepts). Carry the column's timestamp kind through min/max, the value
-  functions, CASE/COALESCE and casts, as typecheck does for `TInt`
-  widths, and add the lines the 9p corpus left out (it has no timestamp
-  aggregate for this reason).
-  *N-130 (2026-12-15) found the same root under AT TIME ZONE.* On a
-  `timestamp` (without time zone) column or literal, `t at time zone
-  'America/New_York'` should read t as New York wall time and give an
-  instant (`2024-01-01 00:00` gives `05:00+00` in PG17). bytdb converts it
-  as if it were already an instant (`2023-12-31 19:00+00`), and so does
-  `timezone(z, t)`. `(ts at time zone z)::text` also renders `+00`, with
-  `pg_typeof` timestamptz, where Postgres gives a timestamp. The gotchas
-  document one timestamp type, so this is the documented divergence, but
-  carrying the column's kind as this item proposes would let AT TIME ZONE
-  take Postgres's direction for a `timestamp` column. The common idiom
-  `t at time zone 'UTC' at time zone 'X'` gives the right wall time with
-  the wrong type. base `08ce005` behaves the same.
-  **Needs the user (2026-12-16, `2026-1216-1902-n136-n126-n132-like-escape-encode-jsonb`).** The premise that "a bare
-  `ts` column reads right" does not hold. bytdb has no
-  without-time-zone kind anywhere. `bytdb.Column` has no flag for it,
-  and the parser folds `WITHOUT TIME ZONE` away. A plain
-  `ts timestamp` column is described as timestamptz (1184) and renders
-  `2024-02-29 12:00:00+00`, where PG17 gives 1114 and
-  `2024-02-29 12:00:00` (checked over the wire). So this item asks for
-  a second timestamp type, not for carrying an existing refinement.
-  That means:
-  - a persisted column flag, like `IntBytes` (old descriptors read as
-    timestamptz)
-  - 1114 on the wire, and rendering without the zone
-  - casts between the two kinds
-  - AT TIME ZONE reading a naive value as wall time
-  - carrying the kind through aggregates, CASE and the value functions
-
-  This changes what drivers return for existing `timestamp` columns
-  (naive datetimes instead of aware ones). It contradicts the
-  documented one-type design (`docs/features.md`, `docs/gotchas.md`).
-  **Question:** add a real `timestamp without time zone` kind along
-  those lines? Or keep one timestamp type and move N-124 to Non-goals
-  with the gotchas row as its record? The recommendation is the flag,
-  because it makes the common `t at time zone 'UTC' at time zone 'X'`
-  idiom and naive-datetime drivers behave as on Postgres. But it is a
-  visible change for current users.
 
 - **N-125** · raised `2026-1214-2127-neon-np43-window-frames` · value medium
   **Under a calendar-month RANGE offset, Postgres's frame head never
@@ -135,6 +80,23 @@ and N-049 are closed.
   batch-get API (another release), shaped by that consumer. Measure
   against a full scan first: NP-44 measured an index scan at 4.6x a
   full scan per row, and N-128 took about a sixth off that.
+
+- **N-154** · raised `2026-1217-1736-n124-timestamp-without-time-zone` · value low
+  **A typed literal with a type modifier doesn't parse.** `timestamp(3)
+  '2024-01-01 12:00:00.1234'` and `timestamp(3) without time zone '…'`
+  are syntax errors in bytdb; Postgres reads them, as it reads
+  `varchar(2) 'abc'`. The cast spelling (`'…'::timestamp(3)`) and column
+  DDL work. The modifier itself would still be ignored, as for every
+  cast but numeric's (docs/gotchas.md, "Type modifiers on casts").
+  Found writing N-124's corpus.
+
+- **N-155** · raised `2026-1217-1736-n124-timestamp-without-time-zone` · value low
+  **`pg_typeof` over a set-returning function returns one row.**
+  `select pg_typeof(generate_series(1, 3))` gives one row (`bigint`),
+  where PG17 gives three (`integer`). It is N-094's shape: the typing pass
+  folds the call to a literal and the SRF vanishes. `pg_typeof~static`
+  keeps an aggregate or window call; an SRF needs the same. (bigint vs
+  integer is the documented int-width gap.) Found writing N-124's corpus.
 
 ## Validate
 
@@ -349,6 +311,108 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-124** · raised `2026-1214-2127-neon-np43-window-frames` · closed
+  2026-12-17, `2026-1217-1736-n124-timestamp-without-time-zone`. **Fixed: `timestamp without time zone` is its
+  own type, as in Postgres.** The user chose the recommended answer:
+  add a real type (not opt-in, and not a Non-goal). The new ColType is
+  `bytdb.TTimestampNTZ` (persisted as `timestamp_ntz`, because an old
+  descriptor's `timestamp` names `TTimestamp`, which stays timestamptz).
+  It is the same int64 microseconds, the wall clock read as UTC, so
+  storage, keys, binary wire form and comparison are shared. What
+  differs:
+  - **Wire and text**: OID 1114 and no `+00` (`AppendTimestampNTZ`);
+    text input keeps the written clock and drops a zone or offset
+    (`ParseTimestampNTZ`, Postgres's `timestamp_in`). Parameters declared
+    1114 parse the same way; the catalog, `pg_typeof`, `format_type`,
+    `information_schema`, `.dump` and the database/sql driver name it.
+  - **Casts**: bytdb computes in UTC whatever `TimeZone` is set to
+    (`SET time zone` only feeds SHOW), so timestamp ↔ timestamptz keeps
+    the microseconds; date ↔ either is the midnight, as before.
+  - **AT TIME ZONE**: a `timestamp` is read as wall time in the zone and
+    gives the instant (new `timezone~ntz`, `tz.Zone.Instant`, Postgres's
+    DST-gap and overlap rule); a timestamptz gives the wall clock, now
+    typed `timestamp`. This is N-130's note.
+  - **Typing**: both inference paths (`typecheck.go`, `exprType`) carry
+    the kind through min/max, the window value functions, CASE,
+    COALESCE, GREATEST, UNION, arrays, `IN` and subqueries. Postgres's
+    resolution: timestamptz wins beside a timestamp, a date widens to
+    the other side's kind, `date ± interval` is a timestamp,
+    `date_trunc` keeps the kind, `generate_series` takes the timestamp
+    overload only when a timestamp bound is given and no timestamptz.
+    `localtimestamp` is a timestamp.
+  - **Zone fields**: `to_char`'s TZ/tz are empty for a timestamp (N-133's
+    note); `extract(timezone…)` of one is refused, 0A000, as in PG17.
+  - **Go values**: a `time.Time` is an instant, so a timestamp column
+    takes its UTC clock, as a date takes its UTC day; `Row.Time` and the
+    driver return the clock in UTC.
+
+  Columns created before this keep reading as timestamptz; `ALTER COLUMN
+  … TYPE timestamp` converts one, keeping the microseconds (docs/gotchas.md).
+  Found on the way and fixed: an untyped LAG/LEAD default
+  (`lead(x, 1, '7')`) reached the result as a string, refused on the wire
+  as XX000 for any type (base `bab6b4a` too); and `timestamp - date`,
+  which Postgres allows, was refused. Tests: `n124_test.go`,
+  `sql/n124_test.go`, `pgwire/n124_test.go`; corpus
+  `9y_timestamp_kinds.sql` (new) and a BC line in
+  `9w_bc_dates.sql`. The `@bytdb` lines in `20_typing.sql` and
+  `75_functions.sql` now match and lost their annotation. Difftest against
+  PG17 17.11 passes; root and pgwire suites, vet, gofmt and staticcheck
+  v0.8.2 are clean. Raised N-154 and N-155.
+  Original entry:
+  **An aggregate or window value over a `timestamp` column is described,
+  and rendered, as timestamptz.** Against PG17 (found writing the NP-43
+  corpus): `select max(ts) from t`, `max(ts) over ()`, `first_value(ts)
+  over ()` and `lag(ts) over ()`, grouped or not, all describe OID 1184
+  where Postgres says 1114. The text form carries the zone too
+  (`2024-02-29 12:00:00+00`, Postgres `2024-02-29 12:00:00`), so a driver
+  hands back an aware datetime where the column is naive. A bare `ts`
+  column reads right. `pgwire/values.go` `oidForType` maps every
+  `TTimestamp` to timestamptz ("stored instants are UTC"). Only a column
+  read carries the "without time zone" refinement, and a derived
+  expression loses it, the way `int` columns' width survives a column
+  read but not `max(id)` (int8 there, a type-class match difftest
+  accepts). Carry the column's timestamp kind through min/max, the value
+  functions, CASE/COALESCE and casts, as typecheck does for `TInt`
+  widths, and add the lines the 9p corpus left out (it has no timestamp
+  aggregate for this reason).
+  *N-130 (2026-12-15) found the same root under AT TIME ZONE.* On a
+  `timestamp` (without time zone) column or literal, `t at time zone
+  'America/New_York'` should read t as New York wall time and give an
+  instant (`2024-01-01 00:00` gives `05:00+00` in PG17). bytdb converts it
+  as if it were already an instant (`2023-12-31 19:00+00`), and so does
+  `timezone(z, t)`. `(ts at time zone z)::text` also renders `+00`, with
+  `pg_typeof` timestamptz, where Postgres gives a timestamp. The gotchas
+  document one timestamp type, so this is the documented divergence, but
+  carrying the column's kind as this item proposes would let AT TIME ZONE
+  take Postgres's direction for a `timestamp` column. The common idiom
+  `t at time zone 'UTC' at time zone 'X'` gives the right wall time with
+  the wrong type. base `08ce005` behaves the same.
+  **Needs the user (2026-12-16, `2026-1216-1902-n136-n126-n132-like-escape-encode-jsonb`).** The premise that "a bare
+  `ts` column reads right" does not hold. bytdb has no
+  without-time-zone kind anywhere. `bytdb.Column` has no flag for it,
+  and the parser folds `WITHOUT TIME ZONE` away. A plain
+  `ts timestamp` column is described as timestamptz (1184) and renders
+  `2024-02-29 12:00:00+00`, where PG17 gives 1114 and
+  `2024-02-29 12:00:00` (checked over the wire). So this item asks for
+  a second timestamp type, not for carrying an existing refinement.
+  That means:
+  - a persisted column flag, like `IntBytes` (old descriptors read as
+    timestamptz)
+  - 1114 on the wire, and rendering without the zone
+  - casts between the two kinds
+  - AT TIME ZONE reading a naive value as wall time
+  - carrying the kind through aggregates, CASE and the value functions
+
+  This changes what drivers return for existing `timestamp` columns
+  (naive datetimes instead of aware ones). It contradicts the
+  documented one-type design (`docs/features.md`, `docs/gotchas.md`).
+  **Question:** add a real `timestamp without time zone` kind along
+  those lines? Or keep one timestamp type and move N-124 to Non-goals
+  with the gotchas row as its record? The recommendation is the flag,
+  because it makes the common `t at time zone 'UTC' at time zone 'X'`
+  idiom and naive-datetime drivers behave as on Postgres. But it is a
+  visible change for current users.
 
 - **N-120** · raised `2026-1214-1043-neon-np40-desc-cache` · closed
   2026-12-17, `2026-1217-1628-n120-owed-describe-ddl-race`. **Fixed: a one-round-trip Parse/Bind/Describe/Execute no
@@ -1305,6 +1369,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   interval, and a negative interval day prints `-3` for DD, not `-03`. TZ
   prints `UTC` for every value, since bytdb can't yet tell a timestamp
   without time zone, which prints an empty TZ in Postgres (N-124).
+  *Since N-124 (2026-12-17) a timestamp prints an empty TZ, as there.*
   Original entry:
   **`to_char` prints unsupported template patterns as literal text, and
   doesn't recognize lowercase patterns.** `to_char(ts, 'yyyy-mm-dd
@@ -1804,7 +1869,8 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
   **Head equals base on all 539 runs: no NP-45 regression.** 421 runs
   match PG17. The other 118 predate NP-45 and became N-132..N-139, plus
-  a note on N-124 (AT TIME ZONE on a `timestamp`). The three lines this
+  a note on N-124 (AT TIME ZONE on a `timestamp`; fixed with N-124,
+  2026-12-17). The three lines this
   item expected to differ all match PG17: the POSIX offset sign, `?` on
   a scalar string, and citext `split_part` past the end. The client was
   `/private/tmp/claude-501/s/146282618568/scratchpad/n130/client/main.go`
