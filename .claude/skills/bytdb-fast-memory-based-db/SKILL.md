@@ -136,7 +136,9 @@ WHERE/ON/HAVING, INSERT/UPDATE values, `BETWEEN` bounds, and
 
 Types: `int`, `float`, `numeric`/`decimal(p,s)` (exact, typmod
 enforced), `text`/`varchar(n)` (length enforced), `bool`,
-`bytea`, `timestamp[tz]`, `date`, `interval` (with field qualifiers
+`bytea`, `timestamptz` and `timestamp` (without time zone: its own
+type since N-124, OID 1114, no zone in its text; Go:
+`bytdb.TTimestamp`/`bytdb.TTimestampNTZ`), `date`, `interval` (with field qualifiers
 and `(p)`), `money`, `citext`, `bit(n)`/`varbit(n)`, `uuid`, `text[]`, `jsonb` — jsonb with `-> ->> #>
 #>> @> <@ ? ?| ?& || -` and document equality that compares numbers by value (`'1.0'::jsonb = '1'::jsonb`).
 
@@ -288,7 +290,8 @@ bytes, 64 hex chars, or base64 of 32).
 - **`ALTER COLUMN TYPE` and the primary-key replacement rewrite the
   whole table** (rows, keys, every index) in one transaction, under the
   same 1M-row `DefaultBackfillLimit`. Without `USING` only Postgres's
-  automatic casts apply (int↔float, date↔timestamp, anything→text,
+  automatic casts apply (int↔float, date↔timestamp,
+  timestamp↔timestamptz, anything→text,
   varchar length); text→int and friends need `USING c::int`. A column
   in a foreign key (either side) is refused — drop the constraint
   first. A lone `ADD PRIMARY KEY` errors: every table already has one.
@@ -338,6 +341,12 @@ bytes, 64 hex chars, or base64 of 32).
   group and key with numbers by value, so `{"a":1.0}` and `{"a":1}` are
   one primary-key value, while each reads back as written. Since N-099;
   before, they were plain strings compared by spelling.
+- `timestamp` and `timestamptz` are two types since N-124 (the Go API
+  has `TTimestampNTZ` beside `TTimestamp`). A `time.Time` written to a
+  `timestamp` column stores its UTC clock, and reads back as a UTC
+  `time.Time`. Timestamps are computed in UTC whatever `SET time zone`
+  says. A `ts timestamp` column created before N-124 is still
+  timestamptz; `ALTER TABLE … ALTER COLUMN ts TYPE timestamp` converts it.
 - Not implemented: RIGHT/FULL joins, triggers, arrays
   beyond `text[]`, jsonb indexing, COPY, live HA/failover (replication
   is async recovery, see above). Datasets must fit in RAM.

@@ -178,14 +178,25 @@ BackendKeyData secrets, honors `CancelRequest` (SQLSTATE 57014), and
 `SET statement_timeout` bounds every statement — a runaway query no
 longer wedges the global writer lock. `SET`/`RESET` parse; parameters
 other than `statement_timeout`, `search_path`, and `time zone` are accepted
-and ignored, and `SET LOCAL` degrades to session scope.
+and ignored (`time zone` is remembered for `SHOW`, but timestamps are still
+computed in UTC: see below), and `SET LOCAL` degrades to session scope.
 
 Deliberate Postgres *divergences* to know about:
 
-- **`TIMESTAMP` and `TIMESTAMPTZ` are the same type.** Both store UTC
-  instants (int64 microseconds) and present as `timestamptz` on the wire;
-  the `WITH/WITHOUT TIME ZONE` distinction parses and folds away. Zone-less
-  input text reads as UTC.
+- **Timestamps are computed in UTC whatever `TimeZone` says.** `SET time
+  zone` is accepted and `SHOW` reports it, but a `timestamptz` prints with
+  `+00`, zone-less `timestamptz` input reads as UTC, and the casts between
+  `timestamp` and `timestamptz`, which Postgres makes through the session
+  time zone, keep the microseconds as a UTC session does.
+- **Columns created before N-124 are `timestamptz` whatever their DDL
+  said.** `timestamp` and `timestamptz` are two types as in Postgres since
+  then (a `timestamp` is OID 1114, prints no zone and drops one from its
+  input), but earlier versions folded `WITHOUT TIME ZONE` away and stored
+  one type, so an existing `ts timestamp` column keeps describing itself as
+  `timestamptz` and printing `+00`. `ALTER TABLE t ALTER COLUMN ts TYPE
+  timestamp` converts it, keeping the stored clock. The same schema run
+  fresh creates a `timestamp` column, which drivers read as a naive
+  datetime (psycopg) or, in node-postgres, as the client's local time.
 - **`JSON` is an alias for `JSONB`.** Documents canonicalize on write
   (compact, keys sorted) — Postgres's verbatim-text `json` behavior (key
   order, duplicate keys, whitespace) is not preserved. A `json` value also
