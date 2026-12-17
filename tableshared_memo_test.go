@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/rohanthewiz/btypedb"
 )
 
 func TestTableSharedMemoFollowsDDL(t *testing.T) {
@@ -81,4 +83,47 @@ func TestTableSharedMemoRace(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+// TestN120TableSharedDuringDDL: between a DDL's commit and its version
+// bump, TableShared must serve the committed descriptor, not the memo's
+// (N-120). The commit is made with runDDL, which commits without the
+// bump, inside the in-flight mark updateDDL sets: exactly the window a
+// real DDL holds while its WAL sync runs.
+func TestN120TableSharedDuringDDL(t *testing.T) {
+	e := openEngine(t, filepath.Join(t.TempDir(), "db"))
+	defer e.Close()
+	if _, err := e.CreateTable("m", []Column{{Name: "id", Type: TInt}}, "id"); err != nil {
+		t.Fatal(err)
+	}
+	old := e.TableShared("m")
+	if e.TableShared("m") != old {
+		t.Fatal("not memoized")
+	}
+	e.ddlInFlight.Add(1)
+	if err := e.runDDL(func(tx *btypedb.Tx[string, []byte]) error {
+		d := old.clone()
+		d.Columns = append(d.Columns, Column{Name: "x", Type: TString, ID: d.NextColID})
+		d.NextColID++
+		return writeDescIn(tx, "m", d)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Committed, not bumped: the memo still holds the old descriptor
+	// under the current version, and must not be served.
+	if d := e.TableShared("m"); d == nil || len(d.Columns) != 2 {
+		t.Fatalf("during the DDL: %d columns, want the committed 2", len(d.Columns))
+	}
+	if got := e.TableShared("m"); len(got.Columns) != 2 {
+		t.Fatal("a second lookup during the DDL went back to the memo")
+	}
+	e.catalogVer.Add(1)
+	e.ddlInFlight.Add(-1)
+	d := e.TableShared("m")
+	if d == nil || len(d.Columns) != 2 {
+		t.Fatalf("after the bump: %+v", d)
+	}
+	if e.TableShared("m") != d {
+		t.Fatal("not memoized again after the DDL")
+	}
 }

@@ -66,6 +66,37 @@ and N-049 are closed.
   has been sent yet, or have DDL wait for statements described under an
   older version. Low value, because it takes a DDL storm under load to
   show, but an online migration under traffic is exactly that.
+  **Investigated, and the gap fixed (2026-12-16, `@@STEM@@`).** A
+  scratch bytdbd tagged each refusal site, and a pgx stress ran: 4 readers
+  doing `SELECT * FROM hot WHERE id = $1` in `QueryExecModeExec`, a writer
+  doing 30 rounds of 4 DDLs (one an ADD COLUMN on `hot`), M3. Results:
+  - About 20% of reads failed (2,300-2,600 of ~11,700). All but a handful
+    failed at the stream header check, after `revalidate` had passed, and
+    none failed once the DDL stopped.
+  - The suspected window is real and long: a DDL took ~2.7 ms in
+    `updateDDL`, and its commit is visible to new snapshots before the
+    version bump (the WAL sync sits between). Describe and typing got the
+    old descriptor from `TableShared`'s memo, while Execute's snapshot
+    read the new one.
+  - Skipping the memo while a DDL is in flight cut failures to 13.
+  The fix: `updateDDL` counts itself in flight (`Engine.ddlInFlight`)
+  from start until after its bump. `TableShared` skips the memo then
+  (reads a snapshot, memoizes nothing) and re-checks the version after a
+  memo hit. The real tree's stress then fails 8 of ~11,700 (0.07%).
+  `TestN120TableSharedDuringDDL` commits through `runDDL` without the bump
+  and fails on the old code. Single-goroutine point selects are +0.9%
+  (two atomic loads per lookup), parallel ones flat.
+  **Still open, and the user's call:** the 0.07% left is a DDL committing
+  between a statement's Describe and its Execute snapshot. Postgres has no
+  such window, because parse analysis holds `AccessShareLock` until Sync.
+  The two fixes the item names are a design choice:
+  - re-describe and retry inside Execute when the RowDescription is
+    still unflushed in the send buffer;
+  - make DDL wait for statements described under an older version, which
+    is Postgres's lock behaviour, with its DDL-behind-long-transactions
+    queueing.
+  **Question:** take one of them, or close this at the gap fix (moving
+  the residual to Non-goals)?
 
 - **N-124** · raised `2026-1214-2127-neon-np43-window-frames` · value medium
   **An aggregate or window value over a `timestamp` column is described,

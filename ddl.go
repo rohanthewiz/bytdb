@@ -962,21 +962,33 @@ const maxLatestNames = 4096
 // never writes to (deep-look D-19).
 //
 // Lookups are memoized per catalog version (Engine.latest): until the
-// next DDL commits, a name resolves without opening a snapshot. A
-// lookup racing a DDL — committed, version not yet bumped — may return
-// the descriptor from just before it, as a lookup a moment earlier
-// would have; the DDL's own caller sees the new one, since updateDDL
-// bumps the version before returning.
+// next DDL commits, a name resolves without opening a snapshot. While a
+// DDL is in flight (ddlInFlight) the memo is skipped and every lookup
+// reads a snapshot, so it sees the DDL's commit as soon as the commit is
+// visible rather than once the version is bumped, which comes after the
+// commit's WAL sync (N-120). A memo hit is also checked against the
+// version once more, which catches a DDL that started, committed and
+// bumped between the two loads at the top. What remains is a DDL
+// committing within a lookup's own nanoseconds, which returns the
+// descriptor from just before it, as a lookup a moment earlier would
+// have. The DDL's own caller sees the new one, since updateDDL bumps
+// the version before returning.
 func (e *Engine) TableShared(name string) *TableDesc {
 	ver := e.catalogVer.Load()
-	e.latestMu.RLock()
-	if e.latest != nil && e.latestVer == ver {
-		if desc, ok := e.latest[name]; ok {
-			e.latestMu.RUnlock()
-			return desc
+	inFlight := e.ddlInFlight.Load() > 0
+	if !inFlight {
+		e.latestMu.RLock()
+		if e.latest != nil && e.latestVer == ver {
+			if desc, ok := e.latest[name]; ok {
+				e.latestMu.RUnlock()
+				if e.catalogVer.Load() == ver {
+					return desc
+				}
+				return e.tableSnapshot(name) // a DDL finished meanwhile
+			}
 		}
+		e.latestMu.RUnlock()
 	}
-	e.latestMu.RUnlock()
 
 	var desc *TableDesc
 	err := e.kv.View(func(tx *btypedb.Tx[string, []byte]) error {
@@ -984,8 +996,11 @@ func (e *Engine) TableShared(name string) *TableDesc {
 		desc, err = e.tableFromView(tx, name)
 		return err
 	})
-	if err != nil {
-		return desc // not memoized: a failed read is not an answer
+	if err != nil || inFlight {
+		// Not memoized: a failed read is not an answer, and during a DDL
+		// the version this read would be filed under may be the old one
+		// while the read already holds the new descriptor.
+		return desc
 	}
 	e.latestMu.Lock()
 	switch {
@@ -1002,5 +1017,16 @@ func (e *Engine) TableShared(name string) *TableDesc {
 		e.latest[name] = desc
 	} // ver < latestVer: a newer catalog is already cached; keep it
 	e.latestMu.Unlock()
+	return desc
+}
+
+// tableSnapshot resolves name from a fresh snapshot, unmemoized.
+func (e *Engine) tableSnapshot(name string) *TableDesc {
+	var desc *TableDesc
+	_ = e.kv.View(func(tx *btypedb.Tx[string, []byte]) error {
+		var err error
+		desc, err = e.tableFromView(tx, name)
+		return err
+	})
 	return desc
 }

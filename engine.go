@@ -807,6 +807,19 @@ type Engine struct {
 	// schema and never look again.
 	catalogVer atomic.Uint64
 
+	// ddlInFlight counts DDL calls between their start and their
+	// version bump (updateDDL). While it is above zero, TableShared
+	// skips its memo and reads a fresh snapshot (N-120). The bump comes
+	// after the commit is visible, and the commit's WAL sync sits in
+	// between: a DDL took ~2.7 ms on an M3, all of it a window in which
+	// new snapshots already held the new descriptor while the memo, still
+	// at the old version, served the old one. An extended-protocol
+	// statement described from the memo and executed on a snapshot then
+	// failed with 0A000 "cached plan must not change result type": 20% of
+	// the reads in N-120's stress (4 readers, 4 DDLs a round), 0.1% with
+	// the memo skipped while a DDL runs.
+	ddlInFlight atomic.Int64
+
 	// writeSlot is the engine's write admission in the default
 	// single-writer mode: a one-slot semaphore every writer takes before
 	// btypedb's writer lock and gives back after it (nil under
@@ -911,11 +924,17 @@ const ddlOptimisticTries = 2
 // freezes the head and cannot lose. DDL under sustained write load
 // costs those writers one stall (plus a retry for the transactions the
 // wildcard aborts), never the DDL its progress.
+//
+// The call counts as in flight (ddlInFlight) from before its commit
+// until after its bump, in that order, so a lookup never finds the
+// memo usable while the commit is visible and the version unbumped.
 func (e *Engine) updateDDL(fn func(tx *btypedb.Tx[string, []byte]) error) error {
+	e.ddlInFlight.Add(1)
 	err := e.runDDL(fn)
 	if err == nil {
 		e.catalogVer.Add(1)
 	}
+	e.ddlInFlight.Add(-1) // after the bump: see ddlInFlight
 	return err
 }
 
