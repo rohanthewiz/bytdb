@@ -218,17 +218,6 @@ and N-049 are closed.
   works. **Question:** is this item taken with N-127 (the btypedb release
   for `Tx.ReadView`), or moved to Roadmap until then?
 
-- **N-152** · raised `2026-1216-2256-n110-n113-n115-lateral-subquery-names-bc-dates` · value low
-  **A subquery in FROM needs an alias here; Postgres 16 and later don't.**
-  `select * from (select 1 a)` and `select * from t, lateral (select 1
-  b)` are refused with `subquery in FROM must have an alias` (the wording
-  Postgres used before 16); PG17 runs both. Its unaliased subquery can't
-  be named by a qualifier (`unnamed_subquery.a` fails there too), so it
-  only needs a name no identifier can take. `parser.tableRef` and
-  `parser.lateralRef` raise the refusal. Give the item a synthetic
-  name instead. `docs/features.md` ("the alias is mandatory, as in
-  Postgres") then needs rewording. Found by N-110's PG17 comparison.
-
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -442,6 +431,28 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-152** · raised `2026-1216-2256-n110-n113-n115-lateral-subquery-names-bc-dates` · closed
+  2026-12-16, `@@STEM@@`. **Fixed: a subquery in FROM may go without an
+  alias, as since Postgres 16.** `tableRef` and `lateralRef` no longer
+  refuse it. The item keeps its synthetic name (`*derived*N`, and now
+  `*lateral*N` for every LATERAL item, so two unnamed ones do not
+  collide), which no qualifier can spell, so it is read through
+  unqualified names only. Postgres's `unnamed_subquery` cannot be named
+  either. EXPLAIN shows `Subquery Scan on unnamed_subquery` for an unnamed
+  lateral item. Checked against PG17 (13 shapes side by side; only the
+  qualifier-error wording differs, bytdb's existing message), by the
+  updated `TestDerivedTables` and `TestN110*`, and by three lines added to
+  `9u_lateral_subqueries.sql`. `docs/features.md` updated. Original entry:
+  **A subquery in FROM needs an alias here; Postgres 16 and later don't.**
+  `select * from (select 1 a)` and `select * from t, lateral (select 1
+  b)` are refused with `subquery in FROM must have an alias` (the wording
+  Postgres used before 16); PG17 runs both. Its unaliased subquery can't
+  be named by a qualifier (`unnamed_subquery.a` fails there too), so it
+  only needs a name no identifier can take. `parser.tableRef` and
+  `parser.lateralRef` raise the refusal. Give the item a synthetic
+  name instead. `docs/features.md` ("the alias is mandatory, as in
+  Postgres") then needs rewording. Found by N-110's PG17 comparison.
 
 - **N-123** · raised `2026-1214-1504-neon-np42-hash-keys` · closed
   2026-12-16, `2026-1216-2341-n122-n123-n149-sparse-ids-lent-combos-portal-question`. **Fixed: a step's combined rows are built in

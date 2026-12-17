@@ -545,7 +545,7 @@ SELECT u.name, o.id FROM users u
   operations and `VALUES` all work inside it, and so do further lateral
   items (a second one may read the first). Such a step is always a nested
   loop: it is never hashed and never probes an index on its own side.
-- The alias is required, as for any derived table here, and may rename a
+- The alias is optional, as for any derived table (N-152), and may rename a
   prefix of the columns (`AS s(a, b)`). A first `FROM` item has nothing to
   its left and runs once.
 - `UPDATE … FROM` and `DELETE … USING` take them too; the body sees the
@@ -553,8 +553,9 @@ SELECT u.name, o.id FROM users u
 - `LATERAL` before a function call (`LATERAL generate_series(1, t.n)`) is the
   same as without it: a function's arguments already read the items to its
   left (see Set-returning functions).
-- `EXPLAIN` shows `Subquery Scan on <alias>`. Postgres often flattens a
-  lateral body into a join, so its plan differs; the rows do not.
+- `EXPLAIN` shows `Subquery Scan on <alias>` (`unnamed_subquery` without
+  one). Postgres often flattens a lateral body into a join, so its plan
+  differs; the rows do not.
 
 *(verified in `sql/lateral_test.go` and
 `sql/difftest/corpus/9u_lateral_subqueries.sql` against Postgres 17)*
@@ -570,7 +571,7 @@ WITH pairs(who, years) AS (SELECT name, age FROM users)  -- output renames
 SELECT who FROM pairs WHERE years = 45;
 
 SELECT x.name FROM (SELECT name, age FROM users WHERE age > 38) x
-WHERE x.age < 42;                                        -- derived table (alias required)
+WHERE x.age < 42;                                        -- derived table
 
 CREATE VIEW londoners AS SELECT id, name FROM users WHERE city = 'london';
 CREATE OR REPLACE VIEW londoners AS SELECT name FROM users WHERE city = 'nyc';
@@ -583,8 +584,10 @@ All three ride one virtual-table mechanism:
 - **CTEs** are non-recursive, materialized once per statement in declaration
   order (each sees the ones before it), and shadow a real table of the same
   name. `WITH x(a, b)` renames output columns.
-- **Derived tables** desugar into synthetic CTEs at parse time; the alias is
-  mandatory, as in Postgres.
+- **Derived tables** desugar into synthetic CTEs at parse time. The alias is
+  optional, as since Postgres 16 (N-152): `SELECT * FROM (SELECT 1 a)` works,
+  and an unnamed one is read through unqualified names only, as Postgres's
+  `unnamed_subquery` cannot be named either.
 - **Views** persist the SELECT's *text* in the catalog (relkind `'v'` in
   `pg_class`); any statement naming one materializes it at that moment, so a
   view always reflects current base-table data. Views nest (depth-capped to

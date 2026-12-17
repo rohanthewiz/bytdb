@@ -34,10 +34,11 @@ func TestDerivedTables(t *testing.T) {
 		t.Fatalf("derived join: %v", res.Rows)
 	}
 
-	// The alias is mandatory, as in Postgres.
-	if _, err := d.Exec(`select * from (select 1)`); err == nil ||
-		!strings.Contains(err.Error(), "must have an alias") {
-		t.Fatalf("missing alias: %v", err)
+	// The alias is optional, as since Postgres 16 (N-152): an unnamed
+	// derived table is read through unqualified names only.
+	res = exec(t, d, `select count(*), max(n) from (select 1 n union all select 2), (select 3 m) where m = 3`)
+	if len(res.Rows) != 1 || res.Rows[0][0].(int64) != 2 || res.Rows[0][1].(int64) != 2 {
+		t.Fatalf("unnamed derived tables: %v", res.Rows)
 	}
 	// Derived tables outside SELECT are rejected clearly.
 	if _, err := d.Exec(`delete from users where id in (select id from (select 1 as id) q)`); err == nil ||

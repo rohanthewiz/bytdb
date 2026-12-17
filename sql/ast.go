@@ -1345,7 +1345,8 @@ type FromItem struct {
 	ColAliases []string
 	Ordinality bool
 	// Lateral marks a LATERAL (subquery) item (N-110): FuncArgs holds
-	// exactly one *ExSub, the subquery, and Table is lateralTable. It
+	// exactly one *ExSub, the subquery, and Table is lateralTable and a
+	// number. It
 	// rides as a function item because that is what it is at run time:
 	// a virtual table whose rows are produced per combined row of the
 	// FROM items to its left, which the lateral function path (N-083)

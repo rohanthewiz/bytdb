@@ -57,3 +57,10 @@ update lw set n = s.c from la, lateral (select count(*) c from lb where lb.k = l
 -- @ordered
 select * from lw order by 1;
 delete from lw using la, lateral (select lb.id from lb where lb.k = la.k and lb.v = 'z') s where lw.id = la.k returning lw.id, s.id;
+-- No alias, since Postgres 16 (N-152): unnamed items are read through
+-- unqualified names only.
+select * from (select 1 a), (select 2 b);
+-- @ordered
+select * from (values (1), (2)) order by 1;
+-- @ordered
+select la.k, x, y from la, lateral (select la.k * 10 x), lateral (select x + 1 y) order by 1;

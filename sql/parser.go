@@ -4089,11 +4089,10 @@ func (p *parser) tableRef() (FromItem, error) {
 		} else if t := p.cur(); t.kind == tQIdent || (t.kind == tIdent && !noAlias[t.text]) {
 			it.Alias, _ = p.ident("an alias")
 		}
-		if it.Alias == "" {
-			// Postgres's rule and wording: without a name there is no way
-			// to reference the derived columns.
-			return FromItem{}, serr.New("subquery in FROM must have an alias")
-		}
+		// No alias is fine since Postgres 16 (N-152): the item then has
+		// only its synthetic name below, which no qualifier can spell,
+		// so its columns are read unqualified, as Postgres's
+		// unnamed_subquery cannot be named either.
 		// AS v(a, b) renames the derived columns — how a VALUES list in
 		// FROM gets names other than column1, column2.
 		var cols []string
@@ -4157,9 +4156,11 @@ func (p *parser) tableRef() (FromItem, error) {
 	return it, nil
 }
 
-// lateralTable is the Table of every LATERAL subquery item (N-110). It
-// has a '*', which no identifier can, so it never meets a catalog
-// name; the item is always referenced by its alias, which is required.
+// lateralTable starts the Table of every LATERAL subquery item (N-110),
+// followed by a number unique in the statement. It has a '*', which no
+// identifier can, so it never meets a catalog name and no qualifier
+// can spell it: an item with no alias (allowed, N-152) is read through
+// unqualified names only, and two such items do not collide.
 const lateralTable = "*lateral*"
 
 // lateralRef parses a FROM item that starts with LATERAL (N-110), and
@@ -4215,17 +4216,14 @@ func (p *parser) lateralRef() (*FromItem, error) {
 	if err := p.expectOp(")"); err != nil {
 		return nil, err
 	}
-	it := &FromItem{Table: lateralTable, Lateral: true, FuncArgs: []Expr{&ExSub{Sel: st}}}
+	p.nDerived++
+	it := &FromItem{Table: lateralTable + strconv.Itoa(p.nDerived), Lateral: true, FuncArgs: []Expr{&ExSub{Sel: st}}}
 	if p.acceptKw("as") {
 		if it.Alias, err = p.ident("an alias"); err != nil {
 			return nil, err
 		}
 	} else if t := p.cur(); t.kind == tQIdent || (t.kind == tIdent && !noAlias[t.text]) {
 		it.Alias, _ = p.ident("an alias")
-	}
-	if it.Alias == "" {
-		// The same rule, and wording, as a plain derived table.
-		return nil, serr.New("subquery in FROM must have an alias")
 	}
 	if p.cur().kind == tOp && p.cur().text == "(" {
 		if it.ColAliases, err = p.identList("a column alias"); err != nil {

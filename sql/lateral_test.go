@@ -96,6 +96,10 @@ func TestN110LateralSubqueries(t *testing.T) {
 			`1|1;2|1;2|2`},
 		{`select lt.k, g from lt, lateral pg_catalog.generate_series(1, 1) g order by 1`,
 			`1|1;2|1;3|1`},
+		// Without an alias (N-152): two unnamed lateral items, read by
+		// unqualified names.
+		{`select lt.k, x, y from lt, lateral (select lt.a + 1 x), lateral (select x * 2 y) order by 1`,
+			`1|11|22;2|21|42;3|31|62`},
 		// A nested lateral, inside another lateral's body.
 		{`select lt.k, s.x from lt, lateral (select r.x from lu, lateral (select lu.v || lt.a::text x) r where lu.k = lt.k order by 1 limit 1) s order by 1`,
 			`1|w10;2|z20`},
@@ -114,7 +118,6 @@ func TestN110LateralErrors(t *testing.T) {
 	seedLateral(t, d)
 	cases := []struct{ q, want string }{
 		{`select * from lt, lateral (select 1 a) s(b, c)`, `table "s" has 1 columns available but 2 columns specified`},
-		{`select * from lt, lateral (select 1)`, `subquery in FROM must have an alias`},
 		// Items to the right are not in scope.
 		{`select * from lateral (select lt.k) s, lt`, `no such table in FROM`},
 		{`select * from lt, lateral (select nosuch) s`, `nosuch`},
@@ -196,6 +199,10 @@ func TestN110LateralViewAndExplain(t *testing.T) {
 	plan := latRows(exec(t, d, `explain select * from lt, lateral (select v from lu where lu.k = lt.k) s`))
 	if !strings.Contains(plan, "Subquery Scan on s") || strings.Contains(plan, "*lateral*") {
 		t.Errorf("plan %s; want a Subquery Scan on s", plan)
+	}
+	plan = latRows(exec(t, d, `explain select * from lt, lateral (select lt.k)`))
+	if !strings.Contains(plan, "Subquery Scan on unnamed_subquery") {
+		t.Errorf("plan %s; want a Subquery Scan on unnamed_subquery", plan)
 	}
 }
 
