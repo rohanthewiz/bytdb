@@ -972,6 +972,19 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
   beside its own: in `SELECT k, (SELECT sum(u.y * t.k) FROM u) FROM t` the
   sum is the subquery's and `t.k` a constant for each run of it.
 
+  A name inside a subquery that no enclosing scope has, or that is
+  ambiguous where it resolves, fails when the statement starts (42703,
+  42702), whatever the data, as Postgres refuses it at analysis. That
+  includes a subquery no row reaches (`SELECT (SELECT nosuch FROM u) FROM t`
+  with `u` or `t` empty), a derived table inside one, a `LATERAL` body, and
+  `Prepare`/`Describe` (N-113). One exception: while a system catalog
+  (`pg_catalog`, `information_schema`) is in the subquery's scope, a name
+  is resolved only when it runs, as before. Client tools send catalog
+  queries whose unused branches name catalog columns bytdb lacks, and
+  checking those eagerly would make the whole query fail.
+  *(verified in `sql/subquery_names_test.go` and
+  `sql/difftest/corpus/9v_subquery_name_errors.sql` against Postgres 17)*
+
 - Scalar functions: `coalesce`, `nullif`, `greatest`, `least`, `lower`,
   `upper`, `length` (text or bytea), `array_to_string`, `array_length`,
   `array_cat`, `array_append`, `array_prepend`, `array_remove`,

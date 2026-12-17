@@ -49,6 +49,7 @@ package sql
 // when there are no parameters), so mutating in place would race.
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -154,6 +155,13 @@ type typer struct {
 	// note, when set (Describe), receives the type a placeholder takes
 	// from its context.
 	note func(any, bytdb.ColType)
+	// inSub counts the expression subqueries and LATERAL bodies being
+	// typed around the current node; above zero, a column reference that
+	// resolves in no enclosing scope is an error now (subNameErr, N-113).
+	// nameErr is the last such error, so typePending can tell it from
+	// the failures it leaves for evaluation.
+	inSub   int
+	nameErr error
 }
 
 // coerceLit is coerceLit under the typer's session IntervalStyle: the
@@ -219,6 +227,82 @@ func (ts *tscope) colType(c ColRef) bytdb.ColType {
 		}
 	}
 	return ""
+}
+
+// subNameErr reports a column reference inside an expression
+// subquery's body (or a LATERAL body) that resolves in no scope of its
+// chain, the way evaluation would resolve it (exEnv.lookupIn):
+// innermost first, the first scope that claims the name deciding,
+// ambiguity included. nil outside a subquery, or when it resolves.
+//
+// Why only inside subqueries (N-113): a top-level query resolves its
+// names when its plan and projection are built, before any row, so an
+// unknown column already fails at statement start. A subquery's body is
+// planned lazily, per run, so the same mistake surfaced only when a row
+// reached it: select (select nosuch from e) from t answered NULL while
+// e was empty, and nothing at all while t was. Postgres refuses both at
+// analysis. Checking here, against the chain the typing pass already
+// holds, gives the same error whatever the data, with the executor's
+// own wording (it is scope.resolve's error).
+//
+// It stays silent where the chain may not be the one evaluation sees,
+// or the name may be a gap of bytdb's rather than the user's:
+//   - no scope in the chain has a FROM: evaluation reports it on the
+//     one row such a query has;
+//   - a system catalog is in the chain: client tools send catalog
+//     queries whose subqueries name catalog columns bytdb does not
+//     have, in branches that never run, and those keep working as long
+//     as nothing evaluates them (scopeHasCatalog).
+func (t *typer) subNameErr(c ColRef, ts *tscope) error {
+	if t.inSub == 0 {
+		return nil
+	}
+	var first error
+	for s := ts; s != nil; s = s.outer {
+		if s.sc == nil {
+			continue
+		}
+		_, err := s.sc.resolve(c)
+		if err == nil {
+			return nil
+		}
+		if first == nil || s.sc.claims(c) {
+			first = err
+		}
+		if s.sc.claims(c) {
+			break
+		}
+	}
+	if first == nil || ts.hasCatalog() {
+		return nil
+	}
+	t.nameErr = first
+	return first
+}
+
+// hasCatalog reports whether any scope of the chain reads a system
+// catalog (pg_catalog or information_schema), whose bytdb shape may lack
+// a column Postgres has (subNameErr).
+func (ts *tscope) hasCatalog() bool {
+	for s := ts; s != nil; s = s.outer {
+		if s.sc != nil && scopeHasCatalog(s.sc) {
+			return true
+		}
+	}
+	return false
+}
+
+// scopeHasCatalog reports whether sc holds a system catalog. The table's
+// descriptor name is its bare name (pg_class, columns), so a user table
+// named like an information_schema view (columns, tables) counts too,
+// which only makes the check lenient for it.
+func scopeHasCatalog(sc *scope) bool {
+	for _, st := range sc.tables {
+		if sysLookup("pg_catalog."+st.desc.Name) != nil || sysLookup("information_schema."+st.desc.Name) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // innermost returns the nearest scope with tables, or nil.
@@ -406,8 +490,11 @@ func (t *typer) addPending(c *CTE) {
 // reading it types as Postgres types it (sum(s.y) is bigint, not text).
 // Only the shape is kept: execution types the body again per run
 // (deferredBody). A body that still fails, or has a star whose columns
-// cannot be named here, stays unknown, as before.
-func (t *typer) typePending(from []FromItem, outer *tscope) {
+// cannot be named here, stays unknown, as before, unless the failure is
+// a name that resolves nowhere (subNameErr, N-113): that one is the
+// statement's error now, as it is for the subquery around the derived
+// table, since the body would raise it on its first run anyway.
+func (t *typer) typePending(from []FromItem, outer *tscope) error {
 	for _, it := range from {
 		c, ok := t.pending[it.Table]
 		if !ok {
@@ -422,6 +509,9 @@ func (t *typer) typePending(from []FromItem, outer *tscope) {
 			continue
 		}
 		_, types, err := t.sel(src, outer)
+		if err != nil && t.nameErr != nil && errors.Is(err, t.nameErr) {
+			return err
+		}
 		names := aggOutputNames(src) // a set chain's names are its first arm's
 		if len(c.Cols) > 0 {
 			names = c.Cols
@@ -438,12 +528,15 @@ func (t *typer) typePending(from []FromItem, outer *tscope) {
 		}
 		t.ctes[c.Name] = &bytdb.TableDesc{Name: displayCTEName(c.Name), Columns: cols}
 	}
+	return nil
 }
 
 // core types one SELECT core: FROM's ON conditions, WHERE, the select
 // list, GROUP BY, HAVING and ORDER BY.
 func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error) {
-	t.typePending(s.From, outer)
+	if err := t.typePending(s.From, outer); err != nil {
+		return nil, nil, err
+	}
 	ts := &tscope{outer: outer}
 	// Each rebuilt part lands in its own local, and *s is copied only
 	// at the end if one of them differs: see sel for why the copy is
@@ -640,6 +733,9 @@ func (t *typer) items(in []SelectItem, ts *tscope) ([]SelectItem, []bytdb.ColTyp
 			}
 			types = append(types, outputType(typ))
 		case it.Agg != AggNone: // before Star: count(*) is an aggregate with Star set
+			if err := t.itemNameErr(it, ts); err != nil {
+				return nil, nil, false, err
+			}
 			types = append(types, t.aggType(it.Agg, it.Star, t.aggColType(it, ts), it.Col))
 		case it.Star:
 			// t.* expands at projection; its columns are not one type.
@@ -647,6 +743,9 @@ func (t *typer) items(in []SelectItem, ts *tscope) ([]SelectItem, []bytdb.ColTyp
 		case it.IsLit:
 			types = append(types, outputType(litStaticType(it.Lit, "")))
 		default:
+			if err := t.subNameErr(it.Col, ts); err != nil {
+				return nil, nil, false, err
+			}
 			types = append(types, ts.colType(it.Col))
 		}
 	}
@@ -1188,6 +1287,17 @@ func (t *typer) bools(in []BoolExpr, ts *tscope, having bool) ([]BoolExpr, bool,
 	return out, true, nil
 }
 
+// itemNameErr is subNameErr for a select-list or Pred item that names
+// a column: a plain column, or an aggregate over one (sum(x)). Other
+// items (expressions, literals, stars, count(*)) name none here; an
+// expression's columns are checked as it is typed.
+func (t *typer) itemNameErr(it SelectItem, ts *tscope) error {
+	if it.Ex != nil || it.IsLit || it.Star || it.Col.Name == "" {
+		return nil
+	}
+	return t.subNameErr(it.Col, ts)
+}
+
 // itemType is a Pred item's type: a column's, or in HAVING an
 // aggregate's result type.
 func (t *typer) itemType(it SelectItem, ts *tscope, having bool) bytdb.ColType {
@@ -1206,6 +1316,14 @@ func (t *typer) itemType(it SelectItem, ts *tscope, having bool) bytdb.ColType {
 
 // pred types a lowered comparison leaf.
 func (t *typer) pred(n *Pred, ts *tscope, having bool) (BoolExpr, error) {
+	if err := t.itemNameErr(n.Item, ts); err != nil {
+		return nil, err
+	}
+	if n.RItem != nil {
+		if err := t.itemNameErr(*n.RItem, ts); err != nil {
+			return nil, err
+		}
+	}
 	if patternOp(n.Op) && n.RItem == nil {
 		return t.bytePatternPred(n, ts, having)
 	}
@@ -1802,6 +1920,9 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 	case *exRow:
 		return nil, "", errRowConstructor()
 	case *ExCol:
+		if err := t.subNameErr(n.Col, ts); err != nil {
+			return nil, "", err
+		}
 		return n, ts.colType(n.Col), nil
 	case *ExCmp:
 		l, lt, err := t.expr(n.L, ts)
@@ -1943,7 +2064,9 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 	case *ExArith:
 		return t.arith(n, ts)
 	case *ExSub:
+		t.inSub++
 		sel, types, err := t.sel(n.Sel, ts)
+		t.inSub--
 		if err != nil {
 			return nil, "", err
 		}
@@ -1969,6 +2092,9 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 				c.Arg, changed = a, true
 			}
 		} else if !n.Star {
+			if err := t.subNameErr(n.Col, ts); err != nil {
+				return nil, "", err
+			}
 			arg = ts.colType(n.Col)
 		}
 		// The D-53 parts type like any expression; the delimiter and the

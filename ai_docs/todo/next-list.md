@@ -44,16 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
-  **A subquery's name errors only surface when a row is evaluated.**
-  `select (select nosuch from e) from t` returns NULL when `e` is empty
-  (and the same for an ambiguous column, now that NP-21 stops it
-  resolving outward); Postgres refuses both at parse/analysis. The
-  subquery bodies are prepared lazily per run, so nothing resolves them
-  when no row reaches them. Fix: resolve each subquery's references
-  against its scope when the enclosing statement is typed or prepared,
-  so the error comes at statement start whatever the data.
-
 - **N-115** · raised `2026-1213-2241-neon-phase4-hardening` · value low
   **BC timestamps print as negative years.** `('0001-01-01'::timestamp -
   interval '50 years')::text` is `-0049-01-01 00:00:00+00` here, where
@@ -495,6 +485,34 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · closed
+  2026-12-16, `@@STEM@@`. **Fixed: the typing pass refuses a name in a
+  subquery that resolves nowhere, before any row.** `typer.subNameErr`
+  resolves each column reference inside an expression subquery, a LATERAL
+  body or a derived table inside a subquery the way evaluation does
+  (innermost first, the scope that claims the name deciding). It checks
+  against the scope chain the pass already holds, at all five resolution
+  points: ExCol, plain select items, Pred leaves and both aggregate-column
+  forms. `typePending` now raises such an error for a deferred derived
+  table instead of leaving it unknown. The error is `scope.resolve`'s own,
+  so the wording and SQLSTATE (42703, 42702) are the executor's, and it
+  comes from Exec, Prepare and Describe alike. One deliberate exception:
+  while a system catalog is in the chain, the check stays silent, because
+  client tools send catalog queries whose unused branches name catalog
+  columns bytdb lacks (`docs/features.md` says so). Checked by
+  `TestN113*` (17 refusals with empty data, each also through Describe;
+  18 shapes that must still run), a new `9v_subquery_name_errors.sql`
+  (codes match PG17, and the whole corpus still passes), psql over the
+  wire, and pgx in all four modes. Original entry:
+  **A subquery's name errors only surface when a row is evaluated.**
+  `select (select nosuch from e) from t` returns NULL when `e` is empty
+  (and the same for an ambiguous column, now that NP-21 stops it
+  resolving outward); Postgres refuses both at parse/analysis. The
+  subquery bodies are prepared lazily per run, so nothing resolves them
+  when no row reaches them. Fix: resolve each subquery's references
+  against its scope when the enclosing statement is typed or prepared,
+  so the error comes at statement start whatever the data.
 
 - **N-110** · raised `2026-1209-1305-n081-server-version-17` · closed
   2026-12-16, `@@STEM@@`. **Fixed: `LATERAL` subqueries,

@@ -767,7 +767,12 @@ func (t *typer) typeFromFunc(it FromItem, ts *tscope) *fromFuncType {
 func (t *typer) typeLateralSub(it FromItem, ts *tscope) *fromFuncType {
 	ft := &fromFuncType{}
 	sub := it.FuncArgs[0].(*ExSub)
+	// Inside the body a name that resolves nowhere is an error at once
+	// (subNameErr, N-113), as in an expression subquery: the scan raises
+	// it when it is built, before any row.
+	t.inSub++
 	typed, types, err := t.sel(sub.Sel, ts)
+	t.inSub--
 	if err != nil {
 		ft.err = err
 		return ft
