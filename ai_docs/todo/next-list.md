@@ -173,7 +173,7 @@ and N-049 are closed.
   keep the definition and list the difference in `docs/gotchas.md`.
   Either way, pin it in the corpus with month-end data.
 
-- **N-153** · raised `@@STEM@@` · value low
+- **N-153** · raised `2026-1217-1421-n128-n127-n149-btypedb-readview-cursors` · value low
   **Fetch a long index range's rows in key order, in batches, where the
   order doesn't matter.** N-128's third lever. A long, non-selective
   index range (`count(*)` over `status = 'active'` where most rows are
@@ -405,7 +405,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-149** · raised `2026-1216-1519-neon-np48-50-wire-streaming` · closed
-  2026-12-17, `@@STEM@@`. **Fixed: a row-limited Execute of a plain
+  2026-12-17, `2026-1217-1421-n128-n127-n149-btypedb-readview-cursors`. **Fixed: a row-limited Execute of a plain
   SELECT runs as a cursor.** The user took it together with N-127's
   btypedb release (2026-12-17). `sql.Cursor` (`Session.OpenCursor`)
   runs the shape that streams (`DB.streamable`, and not FOR UPDATE)
@@ -462,7 +462,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   for `Tx.ReadView`), or moved to Roadmap until then?
 
 - **N-127** · raised `2026-1214-2319-neon-np44-planner-joins` · closed
-  2026-12-17, `@@STEM@@`. **Fixed, through btypedb v0.12.0's
+  2026-12-17, `2026-1217-1421-n128-n127-n149-btypedb-readview-cursors`. **Fixed, through btypedb v0.12.0's
   `Tx.ReadView`.** The user chose the btypedb release (2026-12-17). A
   DML statement's per-row clauses now read a view of the transaction
   taken before the statement's first write: DO UPDATE's SET and WHERE,
@@ -519,7 +519,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   ON CONFLICT's per-row semantics.
 
 - **N-128** · raised `2026-1214-2319-neon-np44-planner-joins` · closed
-  2026-12-17, `@@STEM@@`. **Done through btypedb v0.12.0.** On
+  2026-12-17, `2026-1217-1421-n128-n127-n149-btypedb-readview-cursors`. **Done through btypedb v0.12.0.** On
   2026-12-17 the user chose to release a new btypedb version, covering
   N-127, N-128 and N-149 together. An index scan now fetches each row
   with no allocation of its own:
