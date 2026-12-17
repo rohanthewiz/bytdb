@@ -116,6 +116,75 @@ func splitZoneName(s string) (rest string, zone *tz.Zone) {
 	return s, nil
 }
 
+// splitEra strips a trailing era word from date/time text (N-115): BC
+// or AD, any case, standing on its own after a space, or right after a
+// digit ('0050-01-01BC'), as Postgres's tokenizer splits it. bc reports
+// BC; ok is false when there is none. Postgres prints BC after
+// everything else ('0050-01-01 12:00:00+00 BC'), so that is where it is
+// looked for; ParseTimestamp also looks once more after a zone name is
+// split off ('... BC America/New_York').
+func splitEra(s string) (rest string, bc, ok bool) {
+	if len(s) < 3 {
+		return s, false, false
+	}
+	w := s[len(s)-2:]
+	switch {
+	case strings.EqualFold(w, "bc"):
+		bc = true
+	case strings.EqualFold(w, "ad"):
+	default:
+		return s, false, false
+	}
+	rest = s[:len(s)-2]
+	if c := rest[len(rest)-1]; c != ' ' && c != '\t' && (c < '0' || c > '9') {
+		return s, false, false // a word that ends in "ad" (Asia/Baghdad)
+	}
+	return strings.TrimSpace(rest), bc, true
+}
+
+// bcCycleDays is the length of the Gregorian calendar's 400-year cycle in
+// days, after which every month and day, leap days included, repeat.
+const bcCycleDays = 146097
+
+// bcYearText rewrites the year of BC date/time text (the era word already
+// split off) to a positive year Go's parser takes, and returns the days
+// to subtract from what it parses (N-115). Year Y BC is astronomical
+// year 1-Y (1 BC is year 0, a leap year). The text gets the year in
+// 1200..1599 congruent to it mod 400, so a leap day is valid exactly
+// where it is valid in the BC year ('0005-02-29 BC' is, '0002-02-29 BC'
+// is not), and the parsed instant is moved back by whole 400-year
+// cycles, which keeps month, day and time. Years before 1600 also
+// predate every tzdata transition, so a zone name reads the zone's
+// earliest (local mean time) offset there, which is the one Postgres
+// uses for a BC time.
+//
+// Only the four-digit year forms are rewritten: 'YYYY-...' and the
+// compact 'YYYYMMDD', the only shapes the layouts read a year in. Any
+// other text goes through unchanged and fails to parse as it would
+// have. Year 0 is not a year (22008, as in Postgres).
+func bcYearText(s string) (string, int64, error) {
+	n := 0
+	for n < len(s) && s[n] >= '0' && s[n] <= '9' {
+		n++
+	}
+	if !(n == 4 && len(s) > 4 && s[4] == '-') && n != 8 {
+		return s, 0, nil
+	}
+	y, _ := strconv.Atoi(s[:4])
+	if y == 0 {
+		return "", 0, errFieldRange(s + " BC")
+	}
+	a := 1 - y                   // astronomical year
+	yy := (a%400+400)%400 + 1200 // same leap pattern, before any zone transition
+	cycles := (yy - a) / 400
+	return strconv.Itoa(yy) + s[4:], int64(cycles) * bcCycleDays, nil
+}
+
+// minDateDays is Postgres's earliest date, 4714-11-24 BC (Julian day 0),
+// in days since the Unix epoch: date and timestamp input before it is
+// out of range there (DATETIME_MIN_JULIAN), and so here (N-115).
+const minDateDays = -2440588
+
 // layoutHasZone reports whether a tsLayouts entry reads a numeric zone
 // offset (Z07:00, Z0700, -07), in which case the text's own offset fixes
 // the instant and a trailing zone name has nothing to place.
@@ -148,10 +217,50 @@ func ParseTimestamp(s string) (int64, error) {
 	if v, ok := specialTime(s, time.Now()); ok {
 		return v, nil
 	}
+	orig := s
+	s, bc, era := splitEra(s)
 	var zone *tz.Zone
 	if rest, z := splitZoneName(s); z != nil {
 		s, zone = rest, z
+		if !era {
+			s, bc, _ = splitEra(s) // '... BC America/New_York'
+		}
 	}
+	// A BC year parses as a positive year with the same calendar, and
+	// the instant moves back after (bcYearText, N-115).
+	var shiftDays int64
+	if bc {
+		var err error
+		if s, shiftDays, err = bcYearText(s); err != nil {
+			return 0, err
+		}
+	}
+	if !bc && writtenYearZero(s) {
+		// Year 0000 is not a year; 1 BC is written as such (22008, as
+		// Postgres refuses it). The written year decides, not the
+		// instant: '0001-01-01 00:30:00+01' is a valid time in 1 BC.
+		return 0, errFieldRange(orig)
+	}
+	v, err := parseTimestampText(s, zone)
+	if err != nil || !bc {
+		return v, err
+	}
+	v -= shiftDays * 86_400_000_000
+	if v < minDateDays*86_400_000_000 {
+		return 0, serr.New("timestamp out of range", "value", orig)
+	}
+	return v, nil
+}
+
+// writtenYearZero reports whether date/time text writes year 0000, in
+// either of the shapes a year is read in ('0000-...', '0000MMDD').
+func writtenYearZero(s string) bool {
+	return strings.HasPrefix(s, "0000") && (len(s) == 8 || (len(s) > 4 && s[4] == '-'))
+}
+
+// parseTimestampText is ParseTimestamp's layout search over text whose
+// special words, era and zone name are already handled.
+func parseTimestampText(s string, zone *tz.Zone) (int64, error) {
 	// The shape picks the layout for the common forms (tsLayoutFor);
 	// only text it cannot place, or that fails the pick, tries every
 	// layout in order. The text is parsed as UTC and a zone name applied
@@ -438,7 +547,14 @@ func AppendTimestamp(dst []byte, micros int64) []byte {
 	case TimestampNegInfinity:
 		return append(dst, "-infinity"...)
 	}
-	dst = time.UnixMicro(micros).UTC().AppendFormat(dst, "2006-01-02 15:04:05")
+	t := time.UnixMicro(micros).UTC()
+	bc := t.Year() <= 0
+	if bc {
+		dst = appendBCDate(dst, t)
+		dst = t.AppendFormat(dst, " 15:04:05")
+	} else {
+		dst = t.AppendFormat(dst, "2006-01-02 15:04:05")
+	}
 	if frac := ((micros % 1e6) + 1e6) % 1e6; frac != 0 {
 		// ".%06d" with its trailing zeros trimmed: .5 for 500000µs.
 		var digits [7]byte
@@ -453,7 +569,32 @@ func AppendTimestamp(dst []byte, micros int64) []byte {
 		}
 		dst = append(dst, digits[:n]...)
 	}
-	return append(dst, "+00"...)
+	dst = append(dst, "+00"...)
+	if bc {
+		dst = append(dst, " BC"...) // after the zone, as Postgres prints it
+	}
+	return dst
+}
+
+// appendBCDate appends the date part of a time whose astronomical year
+// is 0 or less the way Postgres prints it (N-115): the year counted
+// back from 1 BC, padded to four digits, with month and day as usual;
+// the caller adds " BC" at the end. Astronomical year 0 is 1 BC and -49
+// is 50 BC, since there is no year 0. Go's own layout would print the
+// astronomical year ("-0049-01-01"), which no Postgres client reads.
+func appendBCDate(dst []byte, t time.Time) []byte {
+	y := 1 - t.Year()
+	if y < 1000 {
+		dst = append(dst, '0')
+		if y < 100 {
+			dst = append(dst, '0')
+			if y < 10 {
+				dst = append(dst, '0')
+			}
+		}
+	}
+	dst = strconv.AppendInt(dst, int64(y), 10)
+	return t.AppendFormat(dst, "-01-02")
 }
 
 // ParseDate reads 'YYYY-MM-DD' to days since the Unix epoch. Any
@@ -480,8 +621,22 @@ func ParseDate(s string) (int64, error) {
 	// Postgres's date_in does: '2024-01-02 UTC'::date is 2024-01-02
 	// (NP-36). ParseTimestamp strips one with splitZoneName, and ParseDate
 	// did not, so the same text read as a timestamp and failed as a date.
+	orig := s
+	s, bc, era := splitEra(s)
 	if rest, zone := splitZoneName(s); zone != nil {
 		s = rest
+		if !era {
+			s, bc, _ = splitEra(s)
+		}
+	}
+	// A BC year parses as a positive year with the same calendar, and
+	// the day moves back after (bcYearText, N-115).
+	var shiftDays int64
+	if bc {
+		var err error
+		if s, shiftDays, err = bcYearText(s); err != nil {
+			return 0, err
+		}
 	}
 	// The bare date first: by far the common input, and otherwise it
 	// would be tried last, after every timestamp layout had failed.
@@ -512,7 +667,14 @@ func ParseDate(s string) (int64, error) {
 	// Rebuilding midnight UTC from them keeps the division exact, so
 	// pre-1970 dates come out right too.
 	y, m, d := t.Date()
-	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Unix() / 86400, nil
+	if y == 0 && !bc {
+		return 0, errFieldRange(orig) // year 0000 is not a year (N-115)
+	}
+	days := floorDiv(time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Unix(), 86400) - shiftDays
+	if days < minDateDays {
+		return 0, serr.New("date out of range", "value", orig)
+	}
+	return days, nil
 }
 
 // Date sentinels for 'infinity' and '-infinity', as for timestamps;
@@ -573,7 +735,11 @@ func AppendDate(dst []byte, days int64) []byte {
 	case DateNegInfinity:
 		return append(dst, "-infinity"...)
 	}
-	return time.Unix(days*86400, 0).UTC().AppendFormat(dst, "2006-01-02")
+	t := time.Unix(days*86400, 0).UTC()
+	if t.Year() <= 0 {
+		return append(appendBCDate(dst, t), " BC"...) // N-115
+	}
+	return t.AppendFormat(dst, "2006-01-02")
 }
 
 // ParseUUID reads the canonical 8-4-4-4-12 form (case-insensitive;

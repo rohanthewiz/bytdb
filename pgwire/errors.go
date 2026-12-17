@@ -161,7 +161,9 @@ func sqlstate(msg string, hasPos bool) string {
 		strings.Contains(msg, "invalid input syntax for type date"),
 		strings.Contains(msg, "invalid input syntax for type timestamp"):
 		return "22007" // invalid_datetime_format
-	case msg == "date/time field value out of range":
+	case msg == "date/time field value out of range",
+		// make_date's (and make_date(0, ...)'s: there is no year 0, N-115).
+		strings.HasPrefix(msg, "date field value out of range: "):
 		return "22008" // datetime_field_overflow
 	// to_char(interval) with a calendar pattern (Day, Month, AM; N-069).
 	case msg == "invalid format specification for an interval value":

@@ -91,15 +91,18 @@ func FuzzJSONBCanon(f *testing.F) {
 }
 
 // FuzzTimestampRoundTrip checks micros -> text -> micros is exact over
-// the range temporal columns actually hold. Bounded to years roughly
-// 1..9999 so the property is about codec fidelity, not Go's 5-digit-year
-// formatting at the int64 extremes (a separate, documented concern).
+// the range temporal columns actually hold. Bounded to Postgres's
+// earliest instant, 4714-11-24 BC (BC text round-trips since N-115),
+// through 9999-12-31, so the property is about codec fidelity, not Go's
+// 5-digit-year formatting at the int64 extremes (a separate, documented
+// concern).
 func FuzzTimestampRoundTrip(f *testing.F) {
-	for _, m := range []int64{0, -1, 1, 1_500_000, -2_000_000, 1_704_164_645_123456} {
+	for _, m := range []int64{0, -1, 1, 1_500_000, -2_000_000, 1_704_164_645_123456,
+		-62_135_596_800_000_001, -62_167_219_200_000_000, -63_745_056_000_000_000, minDateDays * 86_400_000_000} {
 		f.Add(m)
 	}
-	const ( // microsecond bounds for 0001-01-01 .. 9999-12-31
-		loMicros = -62_135_596_800_000_000
+	const ( // microsecond bounds for 4714-11-24 BC .. 9999-12-31
+		loMicros = minDateDays * 86_400_000_000
 		hiMicros = 253_402_300_799_999_999
 	)
 	f.Fuzz(func(t *testing.T, micros int64) {
@@ -112,6 +115,28 @@ func FuzzTimestampRoundTrip(f *testing.F) {
 		}
 		if got != micros {
 			t.Fatalf("timestamp round trip: %d -> %q -> %d", micros, FormatTimestamp(micros), got)
+		}
+	})
+}
+
+// FuzzDateRoundTrip checks days -> text -> days is exact from
+// Postgres's earliest date, 4714-11-24 BC, through 9999-12-31, BC dates
+// included (N-115).
+func FuzzDateRoundTrip(f *testing.F) {
+	for _, d := range []int64{0, -1, 1, 19_723, -719_163, -719_162, -719_528, -737_790, minDateDays} {
+		f.Add(d)
+	}
+	const hiDays = 2_932_896 // 9999-12-31
+	f.Fuzz(func(t *testing.T, days int64) {
+		if days < minDateDays || days > hiDays {
+			return
+		}
+		got, err := ParseDate(FormatDate(days))
+		if err != nil {
+			t.Fatalf("ParseDate(FormatDate(%d)) = err %v", days, err)
+		}
+		if got != days {
+			t.Fatalf("date round trip: %d -> %q -> %d", days, FormatDate(days), got)
 		}
 	})
 }

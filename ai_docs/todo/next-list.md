@@ -44,18 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-115** · raised `2026-1213-2241-neon-phase4-hardening` · value low
-  **BC timestamps print as negative years.** `('0001-01-01'::timestamp -
-  interval '50 years')::text` is `-0049-01-01 00:00:00+00` here, where
-  Postgres prints `0050-01-01 00:00:00 BC`; dates likewise. NP-36 fixed
-  `to_char`'s YYYY/YY for BC years (it prints `0050 50`, as Postgres
-  does), but the timestamp and date output functions
-  (`bytdb.AppendTimestamp` / `AppendDate` and the text casts) still use
-  Go's astronomical year. Input has the matching gap: `'0050-01-01
-  BC'::timestamp` is refused as invalid syntax. Fix both directions
-  together, so a BC value round-trips through its text form (a dump
-  and restore, the wire's text format).
-
 - **N-117** · raised `2026-1214-0917-n116-np38-measured` · value low
   **Column masks match names whatever their qualifier, so a join on
   `x.id` decodes every scanned table's `id`.** `nameSet.selectNames`
@@ -485,6 +473,40 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-115** · raised `2026-1213-2241-neon-phase4-hardening` · closed
+  2026-12-16, `@@STEM@@`. **Fixed in both directions.** Output:
+  `AppendTimestamp` and `AppendDate` (every text path goes through them:
+  casts, the wire's text format, the CLI, defaults, `.dump`) print a year
+  at or before astronomical 0 as Postgres does, counting back from 1 BC
+  with ` BC` after the zone (`0050-01-01 12:00:00+00 BC`). Input:
+  `ParseTimestamp` and `ParseDate` take a trailing `BC`/`AD` word in any
+  case (`splitEra`), also right after a digit or before a zone name. A BC
+  year is parsed as the year in 1200..1599 congruent to it mod 400
+  (`bcYearText`), so Go validates leap days by the BC calendar (1 BC and
+  5 BC are leap years). The value then moves back by whole 400-year
+  cycles, and a zone name reads local mean time, as Postgres does for BC.
+  As in Postgres, year 0000 is refused (22008), and so is anything before
+  4714-11-24 BC (`date/timestamp out of range`, 22008). Also BC-aware now:
+  `date_trunc` century and millennium (`timestamp_trunc`'s formulas; Go's
+  division gave 0001 AD), and `make_date` with a negative year (-50 is
+  50 BC; year 0 refused, its error now 22008 on the wire). extract and
+  to_char already handled BC. Checked by `TestN115BCText` and
+  `TestN115BCRefusals`, both round-trip fuzz targets from 4714 BC
+  (`FuzzDateRoundTrip` is new; 30 s each, about 1.8M executions), and a new
+  `9w_bc_dates.sql` passing against PG17 with the whole corpus.
+  **Release notes:** BC values print differently (were `-0049-01-01`),
+  and `'0000-...'` input is now refused. Original entry:
+  **BC timestamps print as negative years.** `('0001-01-01'::timestamp -
+  interval '50 years')::text` is `-0049-01-01 00:00:00+00` here, where
+  Postgres prints `0050-01-01 00:00:00 BC`; dates likewise. NP-36 fixed
+  `to_char`'s YYYY/YY for BC years (it prints `0050 50`, as Postgres
+  does), but the timestamp and date output functions
+  (`bytdb.AppendTimestamp` / `AppendDate` and the text casts) still use
+  Go's astronomical year. Input has the matching gap: `'0050-01-01
+  BC'::timestamp` is refused as invalid syntax. Fix both directions
+  together, so a BC value round-trips through its text form (a dump
+  and restore, the wire's text format).
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · closed
   2026-12-16, `@@STEM@@`. **Fixed: the typing pass refuses a name in a

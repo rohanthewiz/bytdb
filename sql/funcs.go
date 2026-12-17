@@ -1685,9 +1685,17 @@ func init() {
 			if err != nil {
 				return nil, err
 			}
-			t := time.Date(int(y), time.Month(m), int(d), 0, 0, 0, 0, time.UTC)
-			if t.Year() != int(y) || t.Month() != time.Month(m) || t.Day() != int(d) {
-				return nil, serr.New(fmt.Sprintf("date field value out of range: %d-%02d-%02d", y, m, d))
+			// A negative year is BC, as in Postgres's make_date: -50 is
+			// 50 BC, astronomical year -49 (N-115). There is no year 0.
+			ay := y
+			if y < 0 {
+				ay = y + 1
+			}
+			t := time.Date(int(ay), time.Month(m), int(d), 0, 0, 0, 0, time.UTC)
+			if y == 0 || t.Year() != int(ay) || t.Month() != time.Month(m) || t.Day() != int(d) {
+				// Postgres prints the year after its BC conversion, so
+				// make_date(-2, 2, 29) reports -1-02-29.
+				return nil, serr.New(fmt.Sprintf("date field value out of range: %d-%02d-%02d", ay, m, d))
 			}
 			return t.Unix() / 86400, nil
 		}},
@@ -2226,9 +2234,21 @@ func dateTrunc(field string, micros int64) (any, error) {
 	case "decade":
 		out = time.Date(y-((y%10+10)%10), 1, 1, 0, 0, 0, 0, time.UTC)
 	case "century":
-		out = time.Date((y-1)/100*100+1, 1, 1, 0, 0, 0, 0, time.UTC)
+		// A century starts at a year ending in 01: 2001, and 100 BC
+		// (astronomical -99) for the years 100 BC .. 1 BC. y is
+		// astronomical, so the BC branch is timestamp_trunc's (N-115);
+		// Go's truncating division gave 0001 AD for every BC year.
+		if y > 0 {
+			out = time.Date((y-1)/100*100+1, 1, 1, 0, 0, 0, 0, time.UTC)
+		} else {
+			out = time.Date(-((99-(y-1))/100)*100+1, 1, 1, 0, 0, 0, 0, time.UTC)
+		}
 	case "millennium":
-		out = time.Date((y-1)/1000*1000+1, 1, 1, 0, 0, 0, 0, time.UTC)
+		if y > 0 {
+			out = time.Date((y-1)/1000*1000+1, 1, 1, 0, 0, 0, 0, time.UTC)
+		} else {
+			out = time.Date(-((999-(y-1))/1000)*1000+1, 1, 1, 0, 0, 0, 0, time.UTC)
+		}
 	default:
 		return nil, serr.New(`unit "` + field + `" not recognized for type timestamp`)
 	}
