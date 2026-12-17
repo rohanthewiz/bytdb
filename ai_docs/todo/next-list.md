@@ -421,7 +421,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sqrt/exp/ln/log/power`, was done in
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 - **N-119** · raised `2026-1214-1043-neon-np40-desc-cache` · declined
-  2026-12-16, `@@STEM@@`, after measuring, as the item asked:
+  2026-12-16, `2026-1216-2324-n117-n119-n121-level-masks-tableshared-seqkeys`, after measuring, as the item asked:
   **`Engine.TableShared`'s memo keeps its RWMutex.** The new
   `BenchmarkDLPointSelectPreparedParallel` (8 goroutines, M3) runs at
   ~735 ns/op and 40 allocs. In its CPU profile (6.2 s, 34.8 s of
@@ -453,7 +453,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-121** · raised `2026-1214-1415-neon-np41-algo-ddl-wins` · closed
-  2026-12-16, `@@STEM@@`. **Fixed: `sqlSeqKey` (and `viewKey`, which had
+  2026-12-16, `2026-1216-2324-n117-n119-n121-level-masks-tableshared-seqkeys`. **Fixed: `sqlSeqKey` (and `viewKey`, which had
   the same shape) build in a stack buffer through the new `nameKey`,
   as NP-40's `descKey` does.** `TestNameKeyMatchesEncode` pins the bytes
   against `mustEncode`, NULs and over-long names included. The profile
@@ -475,7 +475,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   the allocator. Measure with `BenchmarkDLNextValOCC`.
 
 - **N-117** · raised `2026-1214-0917-n116-np38-measured` · closed
-  2026-12-16, `@@STEM@@`. **Fixed: column references resolve by level and
+  2026-12-16, `2026-1216-2324-n117-n119-n121-level-masks-tableshared-seqkeys`. **Fixed: column references resolve by level and
   qualifier, as evaluation resolves them.** `colUse` (`sql/colneed.go`)
   replaces the name-only walk. Each reference binds at the innermost query
   level that claims it: by qualifier when it has one, by column when bare
