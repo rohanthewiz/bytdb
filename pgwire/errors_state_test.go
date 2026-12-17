@@ -49,6 +49,13 @@ func TestSQLStateMapping(t *testing.T) {
 		{`time zone "Nowhere/Land" not recognized`, false, "22023"},
 		{"LIKE pattern must not end with escape character", false, "22025"},
 		{"invalid escape string", false, "22025"},
+		// encode / decode (N-126).
+		{`unrecognized encoding: "foo"`, false, "22023"},
+		{"invalid hexadecimal data: odd number of digits", false, "22023"},
+		{`invalid hexadecimal digit: "z"`, false, "22023"},
+		{`invalid symbol "!" found while decoding base64 sequence`, false, "22023"},
+		{`unexpected "=" while decoding base64 sequence`, false, "22023"},
+		{"invalid base64 end sequence", false, "22023"},
 		// Text that is no array (N-088: tags || 'c' reads 'c' as one).
 		{`malformed array literal: "c"`, false, "22P02"},
 		{"malformed array literal", false, "22P02"},

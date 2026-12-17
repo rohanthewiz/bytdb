@@ -256,16 +256,6 @@ and N-049 are closed.
   keep the definition and list the difference in `docs/gotchas.md`.
   Either way, pin it in the corpus with month-end data.
 
-- **N-126** · raised `2026-1214-2319-neon-np44-planner-joins` · value low
-  **`to_hex`, `encode` and `decode` don't exist.** Found writing the NP-44
-  corpus: `to_hex(g % 7)` fails 42883 (and generate_series yields bigint
-  where Postgres's yields int, so even an int-only `to_hex` would need the
-  bigint variant), and `decode(text, 'hex')` / `encode(bytea, 'hex')` are
-  missing too. The corpus builds bytea values as `('\x' || ...)::bytea`
-  instead. Postgres has `to_hex(int)` and `to_hex(bigint)`, and
-  `encode`/`decode` with `hex`, `base64` and `escape`. They are common in
-  application SQL (tokens, digests) and in dump/restore scripts.
-
 - **N-127** · raised `2026-1214-2319-neon-np44-planner-joins` · value medium
   **Subqueries in ON CONFLICT DO UPDATE and RETURNING see the statement's
   own earlier writes; Postgres's don't.** `insert into t values (1, ...),
@@ -639,6 +629,27 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-126** · raised `2026-1214-2319-neon-np44-planner-joins` · closed
+  2026-12-16, `SESSDOC`. **Fixed.** `sql/encode.go` ports encode.c: hex
+  (lowercase, whitespace skipped between pairs), base64 (wrapped at 76
+  characters with Postgres's newline placement, padding read as
+  `pg_base64_decode` reads it) and escape (`\\ooo` for NUL and high-bit
+  bytes). Errors carry Postgres's text, with 22023 and 22P02 mapped in
+  pgwire. `to_hex` is 32-bit when the argument is visibly an integer (a
+  literal in range, an int/smallint cast or column; `int4Shaped`) and
+  64-bit otherwise, which a gotchas row documents. pg_proc lists the four
+  rows after regeneration. Checked against PG17 with `TestN126Functions`,
+  randomized round trips against Go's base64 (`TestN126EncodeRoundTrips`),
+  and a `9r_expr_funcs.sql` block with five coded errors. Original entry:
+  **`to_hex`, `encode` and `decode` don't exist.** Found writing the NP-44
+  corpus: `to_hex(g % 7)` fails 42883 (and generate_series yields bigint
+  where Postgres's yields int, so even an int-only `to_hex` would need the
+  bigint variant), and `decode(text, 'hex')` / `encode(bytea, 'hex')` are
+  missing too. The corpus builds bytea values as `('\x' || ...)::bytea`
+  instead. Postgres has `to_hex(int)` and `to_hex(bigint)`, and
+  `encode`/`decode` with `hex`, `base64` and `escape`. They are common in
+  application SQL (tokens, digests) and in dump/restore scripts.
 
 - **N-136** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
   2026-12-16, `SESSDOC`. **Fixed.** All four parts:

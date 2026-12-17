@@ -286,6 +286,12 @@ func sqlstate(msg string, hasPos bool) string {
 		return "0A000" // feature_not_supported
 	case strings.HasPrefix(msg, `unit "`) && strings.Contains(msg, `" not recognized for type `):
 		return "22023" // invalid_parameter_value
+	// encode / decode (sql/encode.go, N-126).
+	case strings.HasPrefix(msg, "unrecognized encoding: "),
+		strings.HasPrefix(msg, "invalid hexadecimal d"), // digit, data: odd number of digits
+		strings.HasSuffix(msg, " while decoding base64 sequence"),
+		msg == "invalid base64 end sequence":
+		return "22023" // invalid_parameter_value
 	// LIKE: a pattern ending in its escape, and an ESCAPE of more than
 	// one character (sql/like_escape.go, N-136).
 	case msg == "LIKE pattern must not end with escape character", msg == "invalid escape string":

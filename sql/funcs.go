@@ -1131,6 +1131,43 @@ func init() {
 			}
 			return parts[n-1], nil
 		}},
+		// encode(bytea, format) and decode(text, format) with hex,
+		// base64 and escape (encode.go, N-126).
+		"encode": {min: 2, max: 2, typ: func(f *funcCall) (bytdb.ColType, error) {
+			if f.types[0] == tyUnknown {
+				f.castArg(0, "bytea")
+			}
+			if (f.types[0] != bytdb.TBytes && f.types[0] != tyNull) || !textOrUnknown(f.types[1]) {
+				return "", noFunc(f.name, f.types)
+			}
+			return bytdb.TString, nil
+		}, eval: func(a []any) (any, error) {
+			b, err := argAs[[]byte](a, 0, "encode")
+			if err != nil {
+				return nil, err
+			}
+			return pgEncode(b, str(a[1]))
+		}},
+		"decode": {min: 2, max: 2, typ: textArgs(bytdb.TBytes), eval: func(a []any) (any, error) {
+			return pgDecode(str(a[0]), str(a[1]))
+		}},
+		// to_hex(integer) and to_hex(bigint): the typing pass picks the
+		// integer variant from the argument's form (int4Shaped), since
+		// every integer is an int64 at run time.
+		"to_hex": {min: 1, max: 1, ret: bytdb.TString, eval: func(a []any) (any, error) {
+			v, err := argAs[int64](a, 0, "to_hex")
+			if err != nil {
+				return nil, err
+			}
+			return toHex(v, 64), nil
+		}},
+		"to_hex" + int4Suffix: {min: 1, max: 1, ret: bytdb.TString, eval: func(a []any) (any, error) {
+			v, err := argAs[int64](a, 0, "to_hex")
+			if err != nil {
+				return nil, err
+			}
+			return toHex(v, 32), nil
+		}},
 		// like_escape(pattern, escape): the pattern re-spelled with
 		// backslash as its escape (like_escape.go); LIKE ... ESCAPE
 		// calls it.

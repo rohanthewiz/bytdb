@@ -2665,6 +2665,20 @@ func (t *typer) funcExprTyped(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error
 			return &ExLit{Val: name, Name: "pg_typeof"}, bytdb.TString, nil
 		}
 		return nil, "", noFunc(n.Name, argTypes)
+	case "to_hex":
+		// to_hex(integer) and to_hex(bigint) differ for a negative value,
+		// the two's complement at the argument's width: -1 is 'ffffffff'
+		// as an integer and 'ffffffffffffffff' as a bigint. Every bytdb
+		// integer is an int64 at run time, so the width comes from the
+		// argument's form where Postgres would type it integer
+		// (int4Shaped, encode.go): the integer variant then answers.
+		if len(argTypes) != 1 || (argTypes[0] != bytdb.TInt && argTypes[0] != tyNull) {
+			return nil, "", noFunc(n.Name, argTypes)
+		}
+		if int4Shaped(args[0], ts) {
+			return &ExFunc{Name: "to_hex" + int4Suffix, Args: args}, bytdb.TString, nil
+		}
+		return &ExFunc{Name: "to_hex", Args: args}, bytdb.TString, nil
 	case "lower", "upper":
 		// Text in, text out: upper(1) is a type error, not NULL.
 		if len(argTypes) != 1 || !textOrUnknown(argTypes[0]) {

@@ -6,9 +6,9 @@ import (
 	"testing"
 )
 
-// TestN136LikeEscape: LIKE ... ESCAPE with any single character, none
-// (''), a column or parameter escape, and like_escape itself, each as
-// Postgres 17 answers.
+// TestN136LikeEscape: LIKE ... ESCAPE with any single character, an
+// empty escape (none), a column or parameter escape, and like_escape
+// itself, each as Postgres 17 answers.
 func TestN136LikeEscape(t *testing.T) {
 	for _, c := range []struct{ pat, esc, want string }{
 		{`a#%b\c`, "#", `a\%b\\c`},

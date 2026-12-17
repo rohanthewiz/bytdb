@@ -962,6 +962,9 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
     octet_length bit_length concat concat_ws`, and `overlay(s PLACING r
     FROM n [FOR m])` (or `overlay(s, r, n[, m])`) over text, bit strings
     and bytea (`'\x0203'::bytea` reads bytea text input);
+  - `encode(bytea, format)` and `decode(text, format)` with `hex`,
+    `base64` (wrapped at 76 characters, as Postgres writes it) and
+    `escape`, and `to_hex(integer)`/`to_hex(bigint)`;
   - `format(fmt, args...)` with Postgres's specifiers (`%s`, `%I` quoted
     as an identifier, `%L` as a literal, `%%`), `n$` positions, the `-`
     flag and literal or `*`/`*n$` widths, and `quote_ident`,

@@ -191,3 +191,23 @@ select to_char(interval '1 day', 'AD');
 -- @error
 select to_char(interval '1 day', 'TZ');
 select 'it''s', 'plain', '''', '', 'a''''b';
+
+-- encode / decode (hex, base64 wrapped at 76, escape) and to_hex at the
+-- argument's width (N-126).
+select to_hex(-1), to_hex(-1::bigint), to_hex(2147483648), to_hex(255), to_hex(-5::int4), to_hex(0),
+  encode('\x00ff41'::bytea, 'hex'), encode('\x68656c6c6f015c80ff00'::bytea, 'escape'),
+  decode('00FF41', 'hex'), decode('aGVs bG8=', 'base64'), decode('aGVsbA==aGVs', 'base64'),
+  decode('a\\b\001c\377', 'escape'), decode(E'00 ff\n41', 'hex'), encode('\x00'::bytea, 'BASE64'),
+  encode(repeat('a', 58)::bytea, 'base64'), encode(repeat('a', 57)::bytea, 'base64'), encode('abc', 'hex');
+-- @ordered
+select id, to_hex(a), encode(s::bytea, 'base64'), decode(encode(s::bytea, 'hex'), 'hex') from xf order by id;
+-- @error 22023
+select encode('\x00'::bytea, 'foo');
+-- @error 22023
+select decode('0', 'hex');
+-- @error 22023
+select decode('aG!s', 'base64');
+-- @error 22023
+select decode('a', 'base64');
+-- @error 22P02
+select decode('a\', 'escape');
