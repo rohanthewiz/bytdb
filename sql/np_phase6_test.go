@@ -518,10 +518,10 @@ func TestNP42GroupByAndJoinSQL(t *testing.T) {
 // TestNP42StringAgg pins string_agg through both of its paths: streamed
 // (no ORDER BY in the call) and held (ORDER BY, one key inline or
 // several in a slice). The streamed result must be what the held items
-// joined: NULL over zero or all-NULL input, '' for one empty value, each
-// later value preceded by its own row's delimiter (a NULL delimiter
-// joins with nothing), FILTER and DISTINCT applied first, citext as
-// text. Window frames use it too: a running frame reads the builder
+// joined: NULL over zero or all-NULL input, the empty string for one
+// empty value, each later value preceded by its own row's delimiter (a
+// NULL delimiter joins with nothing), FILTER and DISTINCT applied
+// first, citext as text. Window frames use it too: a running frame reads the builder
 // after every row.
 func TestNP42StringAgg(t *testing.T) {
 	d := openDB(t)

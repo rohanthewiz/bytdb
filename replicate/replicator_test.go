@@ -616,9 +616,9 @@ func (s *flakyEpochSource) ReadLogRange(epoch uint64, offset, maxBytes int64, ds
 }
 
 // TestPruneManifestFirstAndSkipBrokenManifest (NP-05):
-// 1. Pruning a generation must delete manifest.json before any .wlog chunk.
-// 2. A newer generation with a manifest whose chunk chain is missing or short
-//    must not cause pruning to delete the only intact older generation.
+//  1. Pruning a generation must delete manifest.json before any .wlog chunk.
+//  2. A newer generation with a manifest whose chunk chain is missing or short
+//     must not cause pruning to delete the only intact older generation.
 func TestPruneManifestFirstAndSkipBrokenManifest(t *testing.T) {
 	ctx := context.Background()
 	base := newMemStore()
