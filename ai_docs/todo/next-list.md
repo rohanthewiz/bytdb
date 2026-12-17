@@ -44,60 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-120** · raised `2026-1214-1043-neon-np40-desc-cache` · value low
-  **Extended-protocol statements racing a concurrent `ALTER` fail with
-  `0A000` 5–7% of the time; Postgres would make the `ALTER` wait.**
-  Seen in NP-40's wire check: 4 pgx connections reading `SELECT * FROM
-  hot WHERE id = $1` (`QueryExecModeExec`, one round trip) while a fifth
-  ran 30 `ALTER TABLE hot ADD COLUMN` (each among 4 create/rename/drop
-  DDLs) got 376 `cached plan must not change result type` in 7,048 reads
-  (a rerun on the final tree: 484 in 7,080).
-  The baseline build (`28251e3`) gives the same 365 in 7,039, so it
-  predates NP-40. pgwire's refusal is deliberate (D-16 and NP-30: never
-  send rows under a RowDescription they don't match). In Postgres the
-  race barely exists, because parse analysis takes `AccessShareLock`,
-  and the implicit transaction holds it from Parse to Sync, so `ALTER`
-  (`AccessExclusiveLock`) waits for in-flight statements. The rate also
-  looks higher than a Parse-to-Execute window alone explains. One
-  candidate is the gap between a DDL's commit and its `catalogVer` bump:
-  there `TableShared`'s memo still serves the old descriptor to Describe
-  while Execute's snapshot has the new one. Investigate before fixing.
-  Possible fixes: re-describe and retry once inside Execute when nothing
-  has been sent yet, or have DDL wait for statements described under an
-  older version. Low value, because it takes a DDL storm under load to
-  show, but an online migration under traffic is exactly that.
-  **Investigated, and the gap fixed (2026-12-16, `2026-1216-2354-n152-n120-n128-unnamed-subqueries-ddl-memo-gap-index-profile`).** A
-  scratch bytdbd tagged each refusal site, and a pgx stress ran: 4 readers
-  doing `SELECT * FROM hot WHERE id = $1` in `QueryExecModeExec`, a writer
-  doing 30 rounds of 4 DDLs (one an ADD COLUMN on `hot`), M3. Results:
-  - About 20% of reads failed (2,300-2,600 of ~11,700). All but a handful
-    failed at the stream header check, after `revalidate` had passed, and
-    none failed once the DDL stopped.
-  - The suspected window is real and long: a DDL took ~2.7 ms in
-    `updateDDL`, and its commit is visible to new snapshots before the
-    version bump (the WAL sync sits between). Describe and typing got the
-    old descriptor from `TableShared`'s memo, while Execute's snapshot
-    read the new one.
-  - Skipping the memo while a DDL is in flight cut failures to 13.
-  The fix: `updateDDL` counts itself in flight (`Engine.ddlInFlight`)
-  from start until after its bump. `TableShared` skips the memo then
-  (reads a snapshot, memoizes nothing) and re-checks the version after a
-  memo hit. The real tree's stress then fails 8 of ~11,700 (0.07%).
-  `TestN120TableSharedDuringDDL` commits through `runDDL` without the bump
-  and fails on the old code. Single-goroutine point selects are +0.9%
-  (two atomic loads per lookup), parallel ones flat.
-  **Still open, and the user's call:** the 0.07% left is a DDL committing
-  between a statement's Describe and its Execute snapshot. Postgres has no
-  such window, because parse analysis holds `AccessShareLock` until Sync.
-  The two fixes the item names are a design choice:
-  - re-describe and retry inside Execute when the RowDescription is
-    still unflushed in the send buffer;
-  - make DDL wait for statements described under an older version, which
-    is Postgres's lock behaviour, with its DDL-behind-long-transactions
-    queueing.
-  **Question:** take one of them, or close this at the gap fix (moving
-  the residual to Non-goals)?
-
 - **N-124** · raised `2026-1214-2127-neon-np43-window-frames` · value medium
   **An aggregate or window value over a `timestamp` column is described,
   and rendered, as timestamptz.** Against PG17 (found writing the NP-43
@@ -403,6 +349,103 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-120** · raised `2026-1214-1043-neon-np40-desc-cache` · closed
+  2026-12-17, `2026-1217-1628-n120-owed-describe-ddl-race`. **Fixed: a one-round-trip Parse/Bind/Describe/Execute no
+  longer fails when a DDL races it.** The user asked for the item to be
+  done. The first fix the item named was taken in a form that needs no
+  buffer surgery. The `Describe 'P'` answer is not written and then
+  rewritten. It is held back (`conn.owedDesc`) until the next message:
+  - when that is the portal's `Execute`, it describes the shape the
+    execution produced, from the stream's or the cursor's header, or
+    from the materialized result;
+  - any other message (Flush, Sync, Close, another portal's Execute)
+    first gets the answer Describe would have given (`describePortal`).
+
+  Nothing is flushed before Sync or Flush, so the client never sees the
+  difference. The reply is what Postgres would send had the DDL committed
+  before Parse. Only statements the client was never told a shape for
+  defer (`prepared.told`: no Describe 'S', no earlier Describe 'P'). The
+  same rule lets Bind adopt a new result shape for such a statement, but
+  a changed parameter inference is still refused, because Postgres fixes
+  parameter types at Parse (`TestBindRefusesChangedParamType` holds).
+  A told statement keeps its 0A000, as Postgres answers when the DDL
+  lands between round trips. An owed Execute that fails still sends
+  RowDescription then the error. Per-column result formats that no
+  longer fit the new column count are refused with 0A000.
+  The second fix (DDL waits for statements, as Postgres's locks do) was
+  not taken: it adds DDL-behind-long-transaction queueing and deadlock
+  risk with the single writer, for a low-value item.
+  Stress (4 pgx readers of `SELECT * FROM hot WHERE id = $1` against 30
+  rounds of 4 DDLs, M1 Pro), failures in about 12k reads per run:
+
+  | pgx mode | base `e976889` | now |
+  |---|---|---|
+  | exec (one round trip) | 10-14 | 0 in ~52k over 4 runs (one with 8 readers, 60 rounds) |
+  | describe-exec (two) | 55-62 | 63, as Postgres |
+  | cache statement | not measured | 120 = 30 ADD COLUMNs x 4 readers, as Postgres |
+  | simple | not measured | 0 |
+
+  No row ever decoded under a description it did not match. `TestN120*`
+  (`pgwire/n120_owed_desc_test.go`) cover the stream, cursor and
+  materialized paths, an error after an owed Describe, per-column
+  formats, a told statement's refusal, Bind adoption, and the answer
+  before Flush, Sync, Close and another portal's Execute. The adoption
+  tests fail with the deferral switched off. Wire benchmarks
+  (DLWirePointRead, NP48ExtendedRaw, NP48PipelinedRaw) are flat.
+  `docs/gotchas.md` and `docs/architecture.md` updated. Original entry:
+  **Extended-protocol statements racing a concurrent `ALTER` fail with
+  `0A000` 5–7% of the time; Postgres would make the `ALTER` wait.**
+  Seen in NP-40's wire check: 4 pgx connections reading `SELECT * FROM
+  hot WHERE id = $1` (`QueryExecModeExec`, one round trip) while a fifth
+  ran 30 `ALTER TABLE hot ADD COLUMN` (each among 4 create/rename/drop
+  DDLs) got 376 `cached plan must not change result type` in 7,048 reads
+  (a rerun on the final tree: 484 in 7,080).
+  The baseline build (`28251e3`) gives the same 365 in 7,039, so it
+  predates NP-40. pgwire's refusal is deliberate (D-16 and NP-30: never
+  send rows under a RowDescription they don't match). In Postgres the
+  race barely exists, because parse analysis takes `AccessShareLock`,
+  and the implicit transaction holds it from Parse to Sync, so `ALTER`
+  (`AccessExclusiveLock`) waits for in-flight statements. The rate also
+  looks higher than a Parse-to-Execute window alone explains. One
+  candidate is the gap between a DDL's commit and its `catalogVer` bump:
+  there `TableShared`'s memo still serves the old descriptor to Describe
+  while Execute's snapshot has the new one. Investigate before fixing.
+  Possible fixes: re-describe and retry once inside Execute when nothing
+  has been sent yet, or have DDL wait for statements described under an
+  older version. Low value, because it takes a DDL storm under load to
+  show, but an online migration under traffic is exactly that.
+  **Investigated, and the gap fixed (2026-12-16, `2026-1216-2354-n152-n120-n128-unnamed-subqueries-ddl-memo-gap-index-profile`).** A
+  scratch bytdbd tagged each refusal site, and a pgx stress ran: 4 readers
+  doing `SELECT * FROM hot WHERE id = $1` in `QueryExecModeExec`, a writer
+  doing 30 rounds of 4 DDLs (one an ADD COLUMN on `hot`), M3. Results:
+  - About 20% of reads failed (2,300-2,600 of ~11,700). All but a handful
+    failed at the stream header check, after `revalidate` had passed, and
+    none failed once the DDL stopped.
+  - The suspected window is real and long: a DDL took ~2.7 ms in
+    `updateDDL`, and its commit is visible to new snapshots before the
+    version bump (the WAL sync sits between). Describe and typing got the
+    old descriptor from `TableShared`'s memo, while Execute's snapshot
+    read the new one.
+  - Skipping the memo while a DDL is in flight cut failures to 13.
+  The fix: `updateDDL` counts itself in flight (`Engine.ddlInFlight`)
+  from start until after its bump. `TableShared` skips the memo then
+  (reads a snapshot, memoizes nothing) and re-checks the version after a
+  memo hit. The real tree's stress then fails 8 of ~11,700 (0.07%).
+  `TestN120TableSharedDuringDDL` commits through `runDDL` without the bump
+  and fails on the old code. Single-goroutine point selects are +0.9%
+  (two atomic loads per lookup), parallel ones flat.
+  **Still open, and the user's call:** the 0.07% left is a DDL committing
+  between a statement's Describe and its Execute snapshot. Postgres has no
+  such window, because parse analysis holds `AccessShareLock` until Sync.
+  The two fixes the item names are a design choice:
+  - re-describe and retry inside Execute when the RowDescription is
+    still unflushed in the send buffer;
+  - make DDL wait for statements described under an older version, which
+    is Postgres's lock behaviour, with its DDL-behind-long-transactions
+    queueing.
+  **Question:** take one of them, or close this at the gap fix (moving
+  the residual to Non-goals)?
 
 - **N-149** · raised `2026-1216-1519-neon-np48-50-wire-streaming` · closed
   2026-12-17, `2026-1217-1421-n128-n127-n149-btypedb-readview-cursors`. **Fixed: a row-limited Execute of a plain
