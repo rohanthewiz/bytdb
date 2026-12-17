@@ -147,6 +147,7 @@ Parse-time rejections with pointed errors:
 | `WITH RECURSIVE`; `WITH` on INSERT/UPDATE/DELETE; data-modifying CTEs | CTEs are SELECT-only and non-recursive |
 | Writable or materialized views; `WITH CHECK OPTION` | Views are read-only, materialized per statement |
 | FK `MATCH FULL/PARTIAL`, `ON UPDATE CASCADE`, `ON DELETE/UPDATE SET NULL/DEFAULT` | `MATCH SIMPLE` with `NO ACTION`/`RESTRICT`/`ON DELETE CASCADE` only — rejected rather than silently weakened |
+| Postgres's order-dependent answer when one child row references the same parent row through a `NO ACTION` key and an `ON DELETE CASCADE` key | bytdb runs every cascade, then checks the `NO ACTION` keys at the statement's end, so deleting the parent row succeeds (the cascade removes the child) whichever key was created first. Postgres fires its foreign-key triggers in creation order: if the `NO ACTION` key is older, its check runs while the child still exists and the delete fails with 23503; created the other way round, it succeeds as in bytdb. Give both keys the same action if the answer matters (N-148) |
 | `TRUNCATE ... CASCADE` | Name every referencing table: `TRUNCATE parent, child` (the error's HINT lists them) |
 | `ON CONFLICT ON CONSTRAINT name`, index predicates in the conflict target | Name the columns: `ON CONFLICT (col, ...)` |
 | Time-of-day, `CHAR(n)` | `TIME` → use `TIMESTAMP` |

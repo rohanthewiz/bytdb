@@ -302,20 +302,6 @@ and N-049 are closed.
   serializable mode, and fetching rows in key order (sorted pk batches)
   for long index ranges.
 
-- **N-148** · raised `2026-1215-1908-neon-np47-streaming-fk` · value low
-  **Two foreign keys from one child to one parent with different ON
-  DELETE actions: Postgres's answer depends on their creation order.**
-  `wc (pid references wp(id), pcode references wp(code) on delete
-  cascade)`: deleting a referenced `wp` row succeeds in bytdb (the
-  cascade removes the child, then the NO ACTION check at end of
-  statement finds nothing) but fails in Postgres with 23503. Postgres
-  fires its RI triggers by name, so by creation order, and the NO ACTION
-  trigger here was created before the cascade's, so it fires while the
-  child still exists. Created the other way round, Postgres succeeds as
-  bytdb does. Found by NP-47's wire check; on `fe8c437` too.
-  `docs/gotchas.md` could say so, or bytdb could order its checks by
-  creation order to match.
-
 - **N-149** · raised `2026-1216-1519-neon-np48-50-wire-streaming` · value low
   **A suspended portal that fails mid-scan sends no rows before the
   error.** `Execute` with maxRows 2 on `select id, 100 / a from t where
@@ -513,6 +499,28 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-148** · raised `2026-1215-1908-neon-np47-streaming-fk` · closed
+  2026-12-16, `SESSDOC`. **Documented, not matched.** Matching would mean
+  reproducing Postgres's per-row, name-ordered RI trigger interleaving for
+  this one shape. bytdb's answer doesn't depend on the order the
+  constraints were created and equals Postgres's for the other order, so I
+  kept it. A `docs/gotchas.md` row explains the difference and advises
+  giving both keys the same action. Re-checked against PG17: with the NO
+  ACTION key created first PG fails with 23503 and bytdb succeeds; the
+  other order succeeds in both. Original entry:
+  **Two foreign keys from one child to one parent with different ON
+  DELETE actions: Postgres's answer depends on their creation order.**
+  `wc (pid references wp(id), pcode references wp(code) on delete
+  cascade)`: deleting a referenced `wp` row succeeds in bytdb (the
+  cascade removes the child, then the NO ACTION check at end of
+  statement finds nothing) but fails in Postgres with 23503. Postgres
+  fires its RI triggers by name, so by creation order, and the NO ACTION
+  trigger here was created before the cascade's, so it fires while the
+  child still exists. Created the other way round, Postgres succeeds as
+  bytdb does. Found by NP-47's wire check; on `fe8c437` too.
+  `docs/gotchas.md` could say so, or bytdb could order its checks by
+  creation order to match.
 
 - **N-151** · raised `2026-1216-1844-n134-n135-n129-regex-classes-zones` · closed
   2026-12-16, `SESSDOC`. **Fixed.** When `time.LoadLocation` misses,
