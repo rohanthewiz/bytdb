@@ -69,6 +69,8 @@ const (
 	oidPgOperatorRel = int64(2617)
 	oidPgCastRel     = int64(2605)
 	oidPgLanguageRel = int64(2612)
+	// pg_am's: the access methods' descriptions (N-110, psql's \dA+).
+	oidPgAmRel = int64(2601)
 )
 
 func init() {
@@ -274,6 +276,12 @@ func psqlSysTables() map[string]*sysTableDef {
 		"pg_catalog.pg_default_acl": empty("pg_default_acl",
 			c("oid", i64), c("defaclrole", i64), c("defaclnamespace", i64),
 			c("defaclobjtype", str), c("defaclacl", arr)),
+		// Privileges granted on configuration parameters (GRANT SET ON
+		// PARAMETER, Postgres 15): bytdb has no such grants. psql's
+		// \dconfig+ LEFT JOINs it for its Access privileges column
+		// (N-110); paracl is aclitem[] there, text[] like the other ACLs.
+		"pg_catalog.pg_parameter_acl": empty("pg_parameter_acl",
+			c("oid", i64), c("parname", str), c("paracl", arr)),
 
 		// Operator classes and families. bytdb's indexes order keys by
 		// its own codec, so there are no opclasses to list (pg_am's

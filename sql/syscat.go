@@ -789,13 +789,21 @@ var sysTables = map[string]*sysTableDef{
 	// zero rows (pg_constraint and pg_attrdef, among them, do carry
 	// real rows): bytdb has no collations, inheritance, policies,
 	// extended statistics, or publications.
+	//
+	// amhandler is regproc in Postgres, whose text form is the handler
+	// function's name; psql's \dA+ prints it as the Handler column
+	// (N-110). bytdb's other regproc columns hold oids (pg_proc's
+	// prosupport), but the handlers (heap_tableam_handler, bthandler)
+	// return pseudo-types, so pg_proc has no rows for them and an oid
+	// could never print as a name: the column carries the name as text,
+	// in Postgres's position, which is what a reader of it sees there.
 	"pg_catalog.pg_am": {
 		static: true, // NP-46: built once per process (sysTableDef.static)
 		desc: sysDesc("pg_am",
 			sysCol("oid", bytdb.TInt), sysCol("amname", bytdb.TString),
-			sysCol("amtype", bytdb.TString)),
+			sysCol("amhandler", bytdb.TString), sysCol("amtype", bytdb.TString)),
 		rows: func(*DB) [][]any {
-			return [][]any{{amHeap, "heap", "t"}, {amBtree, "btree", "i"}}
+			return [][]any{{amHeap, "heap", "heap_tableam_handler", "t"}, {amBtree, "btree", "bthandler", "i"}}
 		},
 	},
 	"pg_catalog.pg_attrdef": {

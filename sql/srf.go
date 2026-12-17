@@ -669,6 +669,16 @@ type fromFuncType struct {
 	// cannot type (array_upper over int2[]) inside subqueries that never
 	// run, and they worked while such a scan was only an error if built.
 	err error
+	// sub is a LATERAL subquery item's typed body (N-110), and names its
+	// output column names; calls then holds the one *ExSub, kept for the
+	// walkers, and the rows come from running sub, not from calls.
+	sub   *Select
+	names []string
+	// hidden is how many leading tables of the join a lateral item must
+	// not see: 1 under UPDATE ... FROM and DELETE ... USING, whose join
+	// starts with the target table, which Postgres keeps out of the
+	// FROM items' scope (typeTargetFuncs).
+	hidden int
 }
 
 // fromFuncName is the library name of a FROM function item:
@@ -708,6 +718,9 @@ func fromFuncCalls(it FromItem) []*ExFunc {
 // Aggregates are refused as Postgres refuses them; anything else the
 // typing pass accepts as a function call is accepted.
 func (t *typer) typeFromFunc(it FromItem, ts *tscope) *fromFuncType {
+	if it.Lateral {
+		return t.typeLateralSub(it, ts)
+	}
 	ft := &fromFuncType{}
 	for _, call := range fromFuncCalls(it) {
 		if _, agg := aggNames[call.Name]; agg {
@@ -728,6 +741,149 @@ func (t *typer) typeFromFunc(it FromItem, ts *tscope) *fromFuncType {
 	return ft
 }
 
+// --- LATERAL subqueries (N-110) ---
+//
+// A LATERAL (subquery) item is a function item whose one argument is the
+// subquery (FromItem.Lateral). From there on it takes the lateral
+// function path: typed with the FROM items to its left in scope
+// (typer.core), it joins per combined row of those items (joinRun.rec,
+// fromFuncScan.streamAt), never by hash, and holds no index or column
+// mask, like any virtual table.
+//
+//	FROM t, LATERAL (SELECT u.v FROM u WHERE u.k = t.k ORDER BY u.v LIMIT 2) s
+//	     │          └─ body: typed with scope {t} as its enclosing query
+//	     └─ per row of t: runSubSelect(body, outer row = t's row) ─► rows of s
+//
+// The body runs through runSubSelect, the full SELECT executor a
+// correlated expression subquery uses, with the combined row so far as
+// its outer row. Its ORDER BY, LIMIT, grouping and set operations are
+// therefore the same code as everywhere else.
+
+// typeLateralSub types a lateral subquery item's body in ts (the
+// enclosing queries, plus the FROM items to its left once it has any)
+// and derives its shape: the body's output names, with the types the
+// pass found. A failure rides in the verdict, raised when the scan is
+// built, as a function item's does.
+func (t *typer) typeLateralSub(it FromItem, ts *tscope) *fromFuncType {
+	ft := &fromFuncType{}
+	sub := it.FuncArgs[0].(*ExSub)
+	typed, types, err := t.sel(sub.Sel, ts)
+	if err != nil {
+		ft.err = err
+		return ft
+	}
+	names, colTypes, err := lateralShape(t.lookup, typed, types)
+	if err != nil {
+		ft.err = err
+		return ft
+	}
+	ft.sub, ft.names, ft.types = typed, names, colTypes
+	ft.calls = []Expr{&ExSub{Sel: typed}}
+	return ft
+}
+
+// lateralShape lists a SELECT's output columns without running it, by
+// projectSelect's rule: an item's AS alias, else the name its
+// expression gives (exprName), a literal's, an aggregate's or the
+// column's own, with itemTypes[i] (the typing pass's type of item i) as
+// its type; a star expands to its tables' columns with their declared
+// types, which needs the body's own FROM scope (lookup must see the
+// shapes the typing pass registered for its CTEs). The typing pass
+// gives a t.* item one "" in itemTypes, and a whole-list * the
+// expanded types, so the two are read differently. A set operation's
+// names are its first arm's, as in Postgres, and its types are the
+// ones the pass resolved across the arms. An undetermined type (a
+// NULL or untyped literal) reads as text, as Postgres resolves an
+// unknown subquery output.
+func lateralShape(lookup tableLookup, sel *Select, itemTypes []bytdb.ColType) ([]string, []bytdb.ColType, error) {
+	var sc *scope
+	scopeOf := func() (*scope, error) {
+		if sc == nil {
+			var err error
+			if sc, err = buildScope(lookup, sel.From); err != nil {
+				return nil, err
+			}
+		}
+		return sc, nil
+	}
+	var names []string
+	var types []bytdb.ColType
+	add := func(name string, typ bytdb.ColType) {
+		if !concrete(typ) {
+			typ = bytdb.TString
+		}
+		names = append(names, name)
+		types = append(types, typ)
+	}
+	addTables := func(sts []scopeTable) {
+		for _, st := range sts {
+			for _, c := range st.desc.Columns {
+				add(c.Name, c.Type)
+			}
+		}
+	}
+	if sel.Star {
+		s, err := scopeOf()
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(s.tables) == 0 {
+			return nil, nil, serr.New("SELECT * requires a FROM clause")
+		}
+		addTables(s.tables)
+		return names, types, nil
+	}
+	for i, it := range sel.Items {
+		if it.Star && it.Agg == AggNone {
+			s, err := scopeOf()
+			if err != nil {
+				return nil, nil, err
+			}
+			sts, err := s.starTables(it)
+			if err != nil {
+				return nil, nil, err
+			}
+			addTables(sts)
+			continue
+		}
+		var typ bytdb.ColType
+		if i < len(itemTypes) {
+			typ = itemTypes[i]
+		}
+		add(aggOutputName(it), typ)
+	}
+	return names, types, nil
+}
+
+// lateralRows runs a lateral subquery's body once, for the combined row
+// row of the FROM items in sc (the items to the item's left; empty for
+// a first item), and yields its rows. env is the join's environment:
+// the body's enclosing queries are env's outer chain behind sc, the
+// shape it was typed with (typer.core).
+func (fs *fromFuncScan) lateralRows(env *exEnv, sc *scope, row []any, yield func(row []any) bool) error {
+	if env == nil || env.d == nil {
+		return serr.New("LATERAL subquery run without a database")
+	}
+	if fs.hidden > 0 && len(sc.tables) >= fs.hidden {
+		// The tables keep their offsets into the combined row, so the
+		// narrowed scope still reads row as it is.
+		sc = &scope{tables: sc.tables[fs.hidden:], width: sc.width, merged: sc.merged}
+	}
+	subEnv := &exEnv{d: env.d, tx: env.tx, sc: sc, row: row, outer: env.outer, subs: env.subs}
+	res, err := runSubSelect(subEnv, fs.sub)
+	if err != nil {
+		return err
+	}
+	for _, r := range res.Rows {
+		// The result's rows belong to this run alone, so each is handed
+		// over as the fresh row stream promises its consumer.
+		if !yield(r) {
+			break
+		}
+	}
+	return nil
+}
+
 // typeTargetFuncs types the function items of UPDATE ... FROM and
 // DELETE ... USING as core types a SELECT's, with no enclosing query.
 // The target table is never in a FROM function's scope, in Postgres
@@ -744,6 +900,25 @@ func (t *typer) typeTargetFuncs(table, alias string, items []FromItem) ([]FromIt
 		}
 		if out == nil {
 			out = append([]FromItem(nil), items...)
+		}
+		if it.Lateral {
+			// A LATERAL subquery (N-110) reads the FROM items to its left,
+			// as in a SELECT, but not the target, which is not in its
+			// scope (a reference to it fails to type, as Postgres refuses
+			// it). At run time the join's prefix starts with the target,
+			// so the scan hides that table from the body (hidden).
+			ts, lateral := &tscope{}, false
+			if k > 0 {
+				if sc, err := buildScope(t.lookup, out[:k]); err == nil {
+					ts, lateral = &tscope{sc: sc}, true
+				}
+			}
+			out[k].fn = t.typeFromFunc(it, ts)
+			out[k].fn.lateral = lateral
+			if lateral {
+				out[k].fn.hidden = 1
+			}
+			continue
 		}
 		if sc, err := buildScope(t.lookup, target); err == nil {
 			if _, ok := refIn(it.FuncArgs, sc); ok {
@@ -770,6 +945,14 @@ func (t *typer) typeTargetFuncs(table, alias string, items []FromItem) ([]FromIt
 // run over it: the calls as written, typed statically.
 func untypedFromFunc(it FromItem) *fromFuncType {
 	ft := &fromFuncType{}
+	if it.Lateral {
+		// A lateral subquery's shape and its outer references come from
+		// the typing pass (typeLateralSub), which every statement path
+		// that builds a FROM runs first. Running the body untyped could
+		// resolve a name to the wrong level silently, so refuse instead.
+		ft.err = serr.New("LATERAL subquery was not typed before its scan was built")
+		return ft
+	}
 	empty := &scope{}
 	for _, call := range fromFuncCalls(it) {
 		typ := exprType(empty, call)
@@ -789,6 +972,11 @@ type fromFuncScan struct {
 	runner     srfRunner
 	ordinality bool
 	lateral    bool // arguments read earlier FROM items: run per combined row (N-083)
+	// sub is a LATERAL subquery item's typed body (N-110): its rows come
+	// from running it (lateralRows), and runner is unused. hidden is
+	// fromFuncType.hidden.
+	sub    *Select
+	hidden int
 }
 
 // fromFuncTable builds a function item's virtual-table shape. Column
@@ -813,7 +1001,12 @@ func fromFuncTable(it FromItem, tableName string) (*bytdb.TableDesc, *fromFuncSc
 			names[i] = funcDisplayName(call.Name)
 		}
 	}
-	if n == 1 && it.Alias != "" {
+	if ft.sub != nil {
+		// A lateral subquery's columns are its body's output columns;
+		// the table alias names the item only, as for a derived table.
+		n = len(ft.names)
+		names = append(make([]string, 0, n), ft.names...)
+	} else if n == 1 && it.Alias != "" {
 		names[0] = it.Alias
 	}
 	// A composite function's columns carry its row type's names
@@ -837,7 +1030,8 @@ func fromFuncTable(it FromItem, tableName string) (*bytdb.TableDesc, *fromFuncSc
 		cols[i] = bytdb.Column{Name: names[i], Type: types[i]}
 	}
 	desc := &bytdb.TableDesc{Name: tableName, Columns: cols}
-	return desc, &fromFuncScan{runner: srfRunner{exprs: ft.calls}, ordinality: it.Ordinality, lateral: ft.lateral}, nil
+	return desc, &fromFuncScan{runner: srfRunner{exprs: ft.calls}, ordinality: it.Ordinality, lateral: ft.lateral,
+		sub: ft.sub, hidden: ft.hidden}, nil
 }
 
 // stream produces the function's rows for one join run, each a fresh
@@ -855,6 +1049,9 @@ func (fs *fromFuncScan) stream(env *exEnv, yield func(row []any) bool) error {
 // combined row built so far, so FROM t, unnest(t.tags) unnests each
 // row's own tags.
 func (fs *fromFuncScan) streamAt(env *exEnv, sc *scope, row []any, yield func(row []any) bool) error {
+	if fs.sub != nil {
+		return fs.lateralRows(env, sc, row, yield)
+	}
 	argEnv := &exEnv{sc: sc, row: row}
 	if env != nil {
 		argEnv.d, argEnv.tx, argEnv.outer, argEnv.subs = env.d, env.tx, env.outer, env.subs

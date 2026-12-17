@@ -143,7 +143,7 @@ type builtinIndex struct {
 	oper       map[int64]*builtinOper
 	operByName map[string][]*builtinOper
 	// descr is pg_description's rows: (objoid, classoid) -> text, for
-	// the functions, operators and languages.
+	// the functions, operators, languages and access methods.
 	descr map[[2]int64]string
 }
 
@@ -173,16 +173,20 @@ var builtins = sync.OnceValue(func() *builtinIndex {
 	for _, l := range builtinLangs {
 		ix.descr[[2]int64{l.oid, oidPgLanguageRel}] = l.descr
 	}
+	// pg_am's two rows, with Postgres 17's text for the same oids, which
+	// psql's \dA+ shows as their Description (N-110).
+	ix.descr[[2]int64{amHeap, oidPgAmRel}] = "heap table access method"
+	ix.descr[[2]int64{amBtree, oidPgAmRel}] = "b-tree index access method"
 	return ix
 })
 
 // builtinDescription is obj_description's answer for objoid in the
 // catalog whose oid is classoid (0 for any, the one-argument form):
-// the description Postgres gives a built-in function, operator or
-// language, or nil.
+// the description Postgres gives a built-in function, operator,
+// language or access method, or nil.
 func builtinDescription(objoid, classoid int64) any {
 	ix := builtins()
-	for _, cls := range []int64{oidPgProcRel, oidPgOperatorRel, oidPgLanguageRel} {
+	for _, cls := range []int64{oidPgProcRel, oidPgOperatorRel, oidPgLanguageRel, oidPgAmRel} {
 		if classoid != 0 && classoid != cls {
 			continue
 		}

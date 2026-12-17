@@ -486,7 +486,8 @@ func TestPsqlShowView(t *testing.T) {
 // TestPsqlCatalogLists runs psql 17's catalog query for each
 // meta-command in testdata/psql17_catalog_lists.sql (N-091): \df \da
 // \dT+ \dD \do \dC \dc \dL \dF* \dy \dRs \des \dew \det \deu \drds \dl
-// \ddp \dX \dd \dO \dA* \lo_list and their + forms. Each failed on a
+// \ddp \dX \dd \dO \dA* \lo_list and their + forms, and (N-110) \dP+
+// \dA+ \dconfig+. Each failed on a
 // missing catalog, column or function: pg_proc, pg_type.typrelid,
 // tableoid, getdatabaseencoding(), format(), pg_options_to_table, a
 // pg_catalog-qualified string_agg, and more. They list object kinds

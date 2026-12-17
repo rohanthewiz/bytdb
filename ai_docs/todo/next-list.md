@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-152
+**Next ID:** N-153
 
 ## Open
 
@@ -43,21 +43,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
-
-- **N-110** · raised `2026-1209-1305-n081-server-version-17` · value low
-  **psql 17's `\dP+`, `\dA+` and `\dconfig+` fail against bytdbd.** Found
-  by the N-081 sweep (100 meta-commands, psql 17.11 and 16.15), the same at
-  advertised version 16 and 17. `\dP+` is a syntax error (`want ')', got
-  'pg_catalog'`) at `LATERAL (SELECT pg_catalog.pg_size_pretty(sum(CASE
-  WHEN ppt.isleaf AND ppt.level = 1 THEN pg_catalog.pg_table_size(ppt.relid)
-  ELSE 0 END)) AS dps, ... FROM pg_catalog.pg_partition_tree(c.oid) ppt) s`,
-  comma-joined after two LEFT JOINs; not yet narrowed to which construct
-  fails, and `pg_partition_tree` may be missing too. `\dA+` reads
-  `pg_am.amhandler` (regproc in Postgres), which bytdb's pg_am lacks.
-  `\dconfig+` LEFT JOINs `pg_catalog.pg_parameter_acl`, which does not
-  exist (an empty catalog would do, `paracl` as text[] like the other
-  ACLs). Get each query with `psql -E` against a scratch bytdbd and add it
-  to `sql/testdata/psql17_catalog_lists.sql`.
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · value low
   **A subquery's name errors only surface when a row is evaluated.**
@@ -315,6 +300,17 @@ and N-049 are closed.
   for JDBC-style fetch sizes. The open snapshot then lives as long as
   the portal.
 
+- **N-152** · raised `@@STEM@@` · value low
+  **A subquery in FROM needs an alias here; Postgres 16 and later don't.**
+  `select * from (select 1 a)` and `select * from t, lateral (select 1
+  b)` are refused with `subquery in FROM must have an alias` (the wording
+  Postgres used before 16); PG17 runs both. Its unaliased subquery can't
+  be named by a qualifier (`unnamed_subquery.a` fails there too), so it
+  only needs a name no identifier can take. `parser.tableRef` and
+  `parser.lateralRef` raise the refusal. Give the item a synthetic
+  name instead. `docs/features.md` ("the alias is mandatory, as in
+  Postgres") then needs rewording. Found by N-110's PG17 comparison.
+
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -499,6 +495,46 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-110** · raised `2026-1209-1305-n081-server-version-17` · closed
+  2026-12-16, `@@STEM@@`. **Fixed: `LATERAL` subqueries,
+  `pg_partition_tree`, `pg_am.amhandler` and `pg_parameter_acl`.** `\dP+`
+  failed because bytdb had no explicit `LATERAL` at all: only the implicit
+  one for functions (N-083). A `LATERAL (query) alias [(cols)]` item now
+  parses (`parser.lateralRef`) into a function item whose one argument is
+  the subquery (`FromItem.Lateral`). It is typed with the items to its left
+  in scope (`typeLateralSub`, `lateralShape`) and run per combined row
+  through `runSubSelect` (`fromFuncScan.lateralRows`). Every walker over
+  function arguments (parameters, column masks, view dependencies,
+  correlation) reaches the body through its `*ExSub` case. It works in
+  comma, CROSS, INNER and LEFT joins, in `UPDATE ... FROM` and `DELETE ...
+  USING` (the body never sees the target, as in Postgres), nested, and
+  inside subqueries and views. `LATERAL f(...)` is the existing implicit
+  lateral, and a table named `lateral` still works. `pg_partition_tree`
+  is a composite function that is always empty (bytdb has no partitions,
+  and Postgres returns no rows for a plain relation). `pg_am` gained
+  `amhandler` as text (`bthandler`, `heap_tableam_handler`; the handlers
+  have no pg_proc rows, so an oid could not print as their names), and
+  pg_description gained Postgres's two access-method descriptions. The
+  empty `pg_parameter_acl` catalog is added. psql 17 runs all three
+  commands over the wire; `\dA+` matches PG17's rows for btree and heap.
+  Checked by `TestN110*` (`sql/lateral_test.go`), the three queries added
+  to `psql17_catalog_lists.sql`, and a new `9u_lateral_subqueries.sql`
+  passing against PG17 along with the rest of the corpus.
+  `docs/features.md` has a LATERAL entry under Joins. Original entry:
+  **psql 17's `\dP+`, `\dA+` and `\dconfig+` fail against bytdbd.** Found
+  by the N-081 sweep (100 meta-commands, psql 17.11 and 16.15), the same at
+  advertised version 16 and 17. `\dP+` is a syntax error (`want ')', got
+  'pg_catalog'`) at `LATERAL (SELECT pg_catalog.pg_size_pretty(sum(CASE
+  WHEN ppt.isleaf AND ppt.level = 1 THEN pg_catalog.pg_table_size(ppt.relid)
+  ELSE 0 END)) AS dps, ... FROM pg_catalog.pg_partition_tree(c.oid) ppt) s`,
+  comma-joined after two LEFT JOINs; not yet narrowed to which construct
+  fails, and `pg_partition_tree` may be missing too. `\dA+` reads
+  `pg_am.amhandler` (regproc in Postgres), which bytdb's pg_am lacks.
+  `\dconfig+` LEFT JOINs `pg_catalog.pg_parameter_acl`, which does not
+  exist (an empty catalog would do, `paracl` as text[] like the other
+  ACLs). Get each query with `psql -E` against a scratch bytdbd and add it
+  to `sql/testdata/psql17_catalog_lists.sql`.
 
 - **N-148** · raised `2026-1215-1908-neon-np47-streaming-fk` · closed
   2026-12-16, `2026-1216-1959-n145-n151-n148-empty-setop-tz-case-fk-order`. **Documented, not matched.** Matching would mean

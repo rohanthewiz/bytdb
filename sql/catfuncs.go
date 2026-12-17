@@ -114,6 +114,33 @@ func encodingName(n int64) string {
 // order, so the columns of a row always come from the same element.
 var compositeSRFs = map[string][]string{
 	"pg_options_to_table": {"option_name", "option_value"},
+	"pg_partition_tree":   {"relid", "parentrelid", "isleaf", "level"},
+}
+
+// partitionTreeCol types one column of pg_partition_tree(regclass), the
+// function psql's \dP+ reads each relation's size through (N-110). Its
+// argument is a relation's oid, or a name an untyped literal resolves
+// as regclass, as Postgres's one regclass overload takes it. bytdb has
+// no partitioned tables, and Postgres returns no rows for a relation
+// that is not one (or names nothing), so the function yields no rows
+// whatever the argument; the column types are Postgres's, with
+// regclass carried as bigint like bytdb's other reg* values.
+func partitionTreeCol(ret bytdb.ColType) *scalarFunc {
+	return &scalarFunc{min: 1, max: 1,
+		typ: func(f *funcCall) (bytdb.ColType, error) {
+			if len(f.types) != 1 {
+				return "", noFunc(funcDisplayName(f.name), f.types)
+			}
+			switch f.types[0] {
+			case bytdb.TInt, "", tyNull:
+			case tyUnknown:
+				f.castArg(0, "regclass")
+			default:
+				return "", noFunc(funcDisplayName(f.name), f.types)
+			}
+			return ret, nil
+		},
+		set: func([]any) (srfIter, error) { return sliceIter(nil), nil }}
 }
 
 // optionsTyp types pg_options_to_table's one argument: a text[] of
@@ -238,4 +265,8 @@ func registerCatalogFuncs(lib map[string]*scalarFunc) {
 
 	lib["pg_options_to_table~option_name"] = &scalarFunc{min: 1, max: 1, typ: optionsTyp, set: optionsColumn(false)}
 	lib["pg_options_to_table~option_value"] = &scalarFunc{min: 1, max: 1, typ: optionsTyp, set: optionsColumn(true)}
+	lib["pg_partition_tree~relid"] = partitionTreeCol(bytdb.TInt)
+	lib["pg_partition_tree~parentrelid"] = partitionTreeCol(bytdb.TInt)
+	lib["pg_partition_tree~isleaf"] = partitionTreeCol(bytdb.TBool)
+	lib["pg_partition_tree~level"] = partitionTreeCol(bytdb.TInt)
 }

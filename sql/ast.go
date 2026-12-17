@@ -1332,8 +1332,8 @@ type FromItem struct {
 	FuncArgs []Expr // non-nil: a set-returning function call in FROM
 	// (generate_series(1, 3) g): Table is the function's name and its
 	// rows are produced when the scan starts (N-077, srf.go). The
-	// arguments may reference an enclosing query's row but not the
-	// other FROM items, since bytdb has no LATERAL.
+	// arguments may reference an enclosing query's row, and the FROM
+	// items to the function's left (implicit LATERAL, N-083).
 	// Using is JOIN ... USING (cols): equality of each named column
 	// between this table and the one earlier table that has it, ANDed
 	// into On when the FROM is prepared (prepareFrom), since only then
@@ -1344,6 +1344,17 @@ type FromItem struct {
 	// the function's rows from 1. Both are set only on function items.
 	ColAliases []string
 	Ordinality bool
+	// Lateral marks a LATERAL (subquery) item (N-110): FuncArgs holds
+	// exactly one *ExSub, the subquery, and Table is lateralTable. It
+	// rides as a function item because that is what it is at run time:
+	// a virtual table whose rows are produced per combined row of the
+	// FROM items to its left, which the lateral function path (N-083)
+	// already does. Carrying the body as an expression argument also
+	// lets every walker that visits FuncArgs (parameters, column
+	// masks, view dependencies, correlation, sequences) reach it
+	// through its existing *ExSub case. See srf.go's lateral subquery
+	// section.
+	Lateral bool
 	// fn is the typing pass's verdict on a function item: the typed
 	// calls, one per output column, or the typing error, which is raised
 	// only when the scan is built (srf.go). nil before typing.

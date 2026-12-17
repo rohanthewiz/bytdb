@@ -522,6 +522,11 @@ func (x *explainer) stepScan(fp *fromPlan, step *joinStep, claimed map[BoolExpr]
 	if alias := step.st.name; alias != display {
 		display += " " + alias
 	}
+	if step.st.fn != nil && step.st.fn.sub != nil {
+		// A LATERAL subquery (N-110), run per row of the steps before
+		// it; its internal Table name means nothing to a reader.
+		return &planNode{title: "Subquery Scan on " + step.st.name}, nil
+	}
 	if step.st.fn != nil { // a function in FROM, Postgres's node name
 		return &planNode{title: "Function Scan on " + display}, nil
 	}

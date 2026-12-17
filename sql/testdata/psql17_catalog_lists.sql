@@ -19,6 +19,10 @@
 -- casts are catalogued (N-093), so \dC and the S and pattern forms of
 -- \df list them.
 --
+-- N-110 added \dP+, \dA+ and \dconfig+ (a LATERAL subquery over
+-- pg_partition_tree, pg_am.amhandler, pg_parameter_acl); \dA+ lists
+-- the access methods bytdb has, as @row lines.
+--
 -- A new psql catalog gap goes here: capture the query with
 --   docker exec bytdb-pg17 psql -h host.docker.internal -p <port> -X -E -c '\<cmd>'
 -- against a scratch bytdbd, and paste it under its own @cmd.
@@ -1122,3 +1126,60 @@ WHERE p.proname OPERATOR(pg_catalog.~) '^(abs)$' COLLATE pg_catalog.default
         OR pg_catalog.format_type(t0.oid, NULL) OPERATOR(pg_catalog.~) '^(bigint)$' COLLATE pg_catalog.default)
   AND pg_catalog.pg_type_is_visible(t0.oid)
 ORDER BY 1, 2, 4;
+
+-- @cmd \dP+
+-- The partitioned-relation listing reads each relation's size through
+-- a LATERAL subquery over pg_partition_tree (N-110). bytdb has no
+-- partitioned tables, so it lists none, as Postgres does on a database
+-- without them.
+-- @cols Schema|Name|Owner|Type|Table|Total size|Description
+SELECT n.nspname as "Schema",
+  c.relname as "Name",
+  pg_catalog.pg_get_userbyid(c.relowner) as "Owner",
+  CASE c.relkind WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type",
+ c2.oid::pg_catalog.regclass as "Table",
+  s.tps as "Total size",
+  pg_catalog.obj_description(c.oid, 'pg_class') as "Description"
+FROM pg_catalog.pg_class c
+     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+     LEFT JOIN pg_catalog.pg_class c2 ON i.indrelid = c2.oid,
+     LATERAL (SELECT pg_catalog.pg_size_pretty(sum(
+                 CASE WHEN ppt.isleaf AND ppt.level = 1
+                      THEN pg_catalog.pg_table_size(ppt.relid) ELSE 0 END)) AS dps,
+                     pg_catalog.pg_size_pretty(sum(pg_catalog.pg_table_size(ppt.relid))) AS tps
+              FROM pg_catalog.pg_partition_tree(c.oid) ppt) s
+WHERE c.relkind IN ('p','I','')
+ AND NOT c.relispartition
+      AND n.nspname <> 'pg_catalog'
+      AND n.nspname !~ '^pg_toast'
+      AND n.nspname <> 'information_schema'
+  AND pg_catalog.pg_table_is_visible(c.oid)
+ORDER BY "Schema", "Type" DESC, "Name";
+
+-- @cmd \dA+
+-- pg_am.amhandler and the access methods' descriptions (N-110). The rows
+-- are Postgres 17's for the two access methods bytdb has.
+-- @cols Name|Type|Handler|Description
+-- @row btree|Index|bthandler|b-tree index access method
+-- @row heap|Table|heap_tableam_handler|heap table access method
+SELECT amname AS "Name",
+  CASE amtype WHEN 'i' THEN 'Index' WHEN 't' THEN 'Table' END AS "Type",
+  amhandler AS "Handler",
+  pg_catalog.obj_description(oid, 'pg_am') AS "Description"
+FROM pg_catalog.pg_am
+ORDER BY 1;
+
+-- @cmd \dconfig+
+-- LEFT JOINs pg_parameter_acl (N-110), empty: bytdb grants nothing on
+-- parameters. An embedded session has no setting a client changed, so
+-- the listing is empty here; over the wire psql's application_name is
+-- one.
+-- @cols Parameter|Value|Type|Context|Access privileges
+SELECT s.name AS "Parameter", pg_catalog.current_setting(s.name) AS "Value", s.vartype AS "Type", s.context AS "Context", CASE WHEN pg_catalog.array_length(p.paracl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(p.paracl, E'\n') END AS "Access privileges"
+FROM pg_catalog.pg_settings s
+  LEFT JOIN pg_catalog.pg_parameter_acl p
+  ON pg_catalog.lower(s.name) = p.parname
+WHERE s.source <> 'default' AND
+      s.setting IS DISTINCT FROM s.boot_val
+ORDER BY 1;

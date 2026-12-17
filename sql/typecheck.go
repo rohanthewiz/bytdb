@@ -453,8 +453,8 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 	fromCopied := false
 
 	// Functions in FROM are typed first, since their result types are
-	// their columns' types. Their arguments see the enclosing queries
-	// only (no LATERAL), so their scope has no FROM of its own. A call
+	// their columns' types. Their arguments see the enclosing queries,
+	// plus the FROM items to their left when they name one (below). A call
 	// that fails to type keeps its error for the scan to raise if it is
 	// ever built (fromFuncType.err), and the rest of this core goes
 	// untyped, as a core over an unknown table does.
@@ -469,11 +469,17 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 		// per combined row of those items. Items to its right, and its
 		// own columns, are not in scope in Postgres either, so a name
 		// matching only those reads the outer query.
+		//
+		// A LATERAL subquery (N-110) gets the same scope, always: refIn
+		// does not look inside a subquery, and a lateral body is written
+		// to read its left. Past the first item it therefore runs per
+		// combined row, even in the rare body that reads nothing to its
+		// left, which costs time but not correctness.
 		fnScope := &tscope{outer: outer}
 		lateral := false
 		if k > 0 {
 			if left, err := buildScope(t.lookup, from[:k]); err == nil {
-				if _, ok := refIn(it.FuncArgs, left); ok {
+				if _, ok := refIn(it.FuncArgs, left); ok || it.Lateral {
 					fnScope, lateral = &tscope{sc: left, outer: outer}, true
 				}
 			}
@@ -493,7 +499,17 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 	if len(s.From) > 0 {
 		sc, err := buildScope(t.lookup, from)
 		if err != nil {
-			return s, nil, nil // unknown table and the like: the executor reports it
+			// Unknown table and the like: the executor reports it. The
+			// function items' verdicts typed above are kept, though: a
+			// LATERAL subquery (N-110) cannot run untyped, and its own
+			// error (a column alias list too long, say) is the one the
+			// executor's scan build should raise.
+			if fromCopied {
+				c := *s
+				c.From = from
+				return &c, nil, nil
+			}
+			return s, nil, nil
 		}
 		ts.sc = sc
 	}

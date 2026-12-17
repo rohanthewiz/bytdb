@@ -4065,6 +4065,12 @@ func (p *parser) subSelect() (Statement, error) {
 // correlated column to generate_series), so its rows are produced each
 // time the scan starts, not once per statement (srf.go, N-077).
 func (p *parser) tableRef() (FromItem, error) {
+	if lat, err := p.lateralRef(); lat != nil || err != nil {
+		if err != nil {
+			return FromItem{}, err
+		}
+		return *lat, nil
+	}
 	if t := p.cur(); t.kind == tOp && t.text == "(" {
 		p.advance()
 		// (SELECT ...), (VALUES ...), or a parenthesized set expression.
@@ -4146,6 +4152,84 @@ func (p *parser) tableRef() (FromItem, error) {
 	if it.FuncArgs != nil && it.Alias != "" && p.cur().kind == tOp && p.cur().text == "(" {
 		if it.ColAliases, err = p.identList("a column alias"); err != nil {
 			return FromItem{}, err
+		}
+	}
+	return it, nil
+}
+
+// lateralTable is the Table of every LATERAL subquery item (N-110). It
+// has a '*', which no identifier can, so it never meets a catalog
+// name; the item is always referenced by its alias, which is required.
+const lateralTable = "*lateral*"
+
+// lateralRef parses a FROM item that starts with LATERAL (N-110), and
+// returns nil, nil when the item does not:
+//
+//	LATERAL ( query ) [AS] alias [(col, ...)]   a lateral subquery
+//	LATERAL f(args) ...                         a function item, as without the keyword
+//
+// A function in FROM is already lateral when its arguments name an
+// earlier item (implicit LATERAL, N-083), so the keyword only has to
+// be skipped there. A lateral subquery may name the FROM items to its
+// left, so it cannot lower to a CTE materialized once per statement
+// as a plain derived table does: it becomes a function item whose one
+// argument is the subquery (FromItem.Lateral), run per combined row of
+// the items before it.
+//
+// LATERAL is a reserved word in Postgres, but not here: a table named
+// lateral keeps working (FROM lateral, FROM lateral l), because the
+// keyword is only read when "(" or a function call follows it.
+func (p *parser) lateralRef() (*FromItem, error) {
+	t := p.cur()
+	if t.kind != tIdent || t.text != "lateral" {
+		return nil, nil
+	}
+	next := p.tokAt(1)
+	switch {
+	case next.kind == tOp && next.text == "(":
+	case next.kind == tIdent && (p.peekOpAt(2, "(") ||
+		(p.peekOpAt(2, ".") && p.tokAt(3).kind == tIdent && p.peekOpAt(4, "("))):
+		// LATERAL f(...) or LATERAL schema.f(...): a function item.
+		p.advance()
+		it, err := p.tableRef()
+		if err != nil {
+			return nil, err
+		}
+		return &it, nil
+	default:
+		return nil, nil
+	}
+	p.advance() // lateral
+	p.advance() // (
+	// The body is parsed one subquery level down, as an expression
+	// subquery is (subSelect): a derived table inside it may read the
+	// items this item is lateral to, which do not exist when the
+	// statement materializes its CTEs, so it must be marked InSub and
+	// deferred to each run of the body (N-103).
+	p.subDepth++
+	st, err := p.queryExpr()
+	p.subDepth--
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expectOp(")"); err != nil {
+		return nil, err
+	}
+	it := &FromItem{Table: lateralTable, Lateral: true, FuncArgs: []Expr{&ExSub{Sel: st}}}
+	if p.acceptKw("as") {
+		if it.Alias, err = p.ident("an alias"); err != nil {
+			return nil, err
+		}
+	} else if t := p.cur(); t.kind == tQIdent || (t.kind == tIdent && !noAlias[t.text]) {
+		it.Alias, _ = p.ident("an alias")
+	}
+	if it.Alias == "" {
+		// The same rule, and wording, as a plain derived table.
+		return nil, serr.New("subquery in FROM must have an alias")
+	}
+	if p.cur().kind == tOp && p.cur().text == "(" {
+		if it.ColAliases, err = p.identList("a column alias"); err != nil {
+			return nil, err
 		}
 	}
 	return it, nil

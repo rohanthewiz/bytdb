@@ -529,6 +529,36 @@ flowchart TD
   Join` with a `Hash Cond:` line. *(verified in `sql/hashjoin_test.go`,
   including a 3000×3000-row unindexed join as the linearity guard)*
 
+**`LATERAL` subqueries** (N-110) read the `FROM` items to their left, in
+comma, `CROSS JOIN`, `[INNER] JOIN … ON` and `LEFT JOIN … ON` form:
+
+```sql
+-- the two newest orders of each user, users without orders kept
+SELECT u.name, o.id FROM users u
+    LEFT JOIN LATERAL (SELECT id FROM orders
+                       WHERE orders.user_id = u.id
+                       ORDER BY id DESC LIMIT 2) o ON true
+```
+
+- The body runs once per combined row of the items to its left, through the
+  full `SELECT` executor, so `ORDER BY`, `LIMIT`, grouping, windows, set
+  operations and `VALUES` all work inside it, and so do further lateral
+  items (a second one may read the first). Such a step is always a nested
+  loop: it is never hashed and never probes an index on its own side.
+- The alias is required, as for any derived table here, and may rename a
+  prefix of the columns (`AS s(a, b)`). A first `FROM` item has nothing to
+  its left and runs once.
+- `UPDATE … FROM` and `DELETE … USING` take them too; the body sees the
+  `FROM` items, never the target table, as in Postgres.
+- `LATERAL` before a function call (`LATERAL generate_series(1, t.n)`) is the
+  same as without it: a function's arguments already read the items to its
+  left (see Set-returning functions).
+- `EXPLAIN` shows `Subquery Scan on <alias>`. Postgres often flattens a
+  lateral body into a join, so its plan differs; the rows do not.
+
+*(verified in `sql/lateral_test.go` and
+`sql/difftest/corpus/9u_lateral_subqueries.sql` against Postgres 17)*
+
 ### CTEs, derived tables, and views
 
 ```sql
