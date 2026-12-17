@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-156
+**Next ID:** N-157
 
 ## Open
 
@@ -311,6 +311,33 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-156** · raised `2026-1217-1736-n124-timestamp-without-time-zone` · closed
+  2026-12-17, `2026-1217-1736-n124-timestamp-without-time-zone`. **Fixed: regexp_replace sizes its output before
+  building it, and writes its replacement in runs.** CI's `test
+  (macos-latest)` failed on two runs in a row (N-120's push and N-124's) on
+  `TestNP16StringBombs`: "did not finish within 20s", in the `-race`
+  step only. Timing each of its statements under `-race` on the M1 Pro:
+  `regexp_replace(repeat('a', 100000), 'a', repeat('b', 10000), 'g')`
+  took 8.7 s of the test's 10.4 s (0.7 s without `-race`); finding the
+  100,000 matches cost 0.6 s of that. The expander wrote the
+  replacement one `WriteByte` per byte and checked the size only after
+  each match, so the refusal came after building 256 MiB, about 268M
+  instrumented calls. Plain `replace` refuses the same request in 1 ms,
+  because it computes the size first. The replacement is now parsed
+  once per call (`pgRepl`: literal runs and `\&`/`\1`..`\9`
+  references). Each match's size is summed before anything is written,
+  with the same rule as before (refuse once the text written up to a
+  match's end passes `maxStringBytes`), and the output is built once
+  into a pre-sized buffer. That query now refuses in 0.016 s; the test
+  takes 2.6 s under `-race` (`format` and citext `replace` are the rest).
+  Tests: `sql/n156_test.go` keeps the old expander as an oracle and
+  checks all 37,449 replacement strings of up to five symbols from an
+  alphabet that hits every escape case, over three match shapes
+  (112,347 cases); and
+  checks the N'th-match forms, an exact-cap result (2^28 bytes) and the
+  refusal one byte past it. The expected values match PG17. Root and
+  pgwire suites, difftest against PG17, vet, gofmt and staticcheck pass.
 
 - **N-124** · raised `2026-1214-2127-neon-np43-window-frames` · closed
   2026-12-17, `2026-1217-1736-n124-timestamp-without-time-zone`. **Fixed: `timestamp without time zone` is its

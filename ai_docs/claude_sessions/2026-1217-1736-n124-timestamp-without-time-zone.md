@@ -118,6 +118,30 @@ change accepted.
 - `date + interval`, `localtimestamp` and `x AT TIME ZONE z` over a
   timestamptz are now typed `timestamp`, as in Postgres.
 
+## N-156: the macOS `-race` timeout
+
+After the push, CI's `test (macos-latest)` failed on
+`TestNP16StringBombs` ("did not finish within 20s"), as it had on
+N-120's push, so it was not from N-124. The user asked to record it as
+N-156 and find the slow query. A throwaway probe test timed each
+statement under `-race`. The probe was deleted afterwards.
+`regexp_replace(repeat('a', 100000), 'a', repeat('b', 10000), 'g')` took
+8.7 s of 10.4 s. Matching cost 0.6 s; writing the replacement cost the
+rest. `expandPGRepl` wrote it one `WriteByte` per byte and the size cap
+was checked after each match, so 256 MiB was built before the refusal.
+
+The fix, in `sql/regexp_funcs.go`:
+- `pgRepl` parses the replacement once into literal runs and
+  references.
+- The output size is summed from the matches first, with the same
+  refusal rule as before.
+- The output is built once into a pre-sized buffer.
+
+The query now refuses in 0.016 s, and the test takes 2.6 s under
+`-race`. `sql/n156_test.go` keeps the old expander as an oracle over
+112,347 cases. Its SQL expectations were checked on a second throwaway
+PG17 (stopped afterwards), and difftest passes.
+
 ## Housekeeping
 
 - A scratch bytdbd (`-db probe.bytdb`, 127.0.0.1:55499) and a `bab6b4a`
@@ -127,6 +151,7 @@ change accepted.
 
 ## Next
 
-Closed: N-124. Declined: None. Raised: N-154, N-155. Deferred: None.
+Closed: N-124, N-156. Declined: None. Raised: N-154, N-155, N-156.
+Deferred: None.
 Promoted: None. Moved: None. Updated: N-130, N-133 (notes).
 Full list: `ai_docs/todo/next-list.md`.
