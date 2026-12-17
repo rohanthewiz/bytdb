@@ -501,7 +501,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-148** · raised `2026-1215-1908-neon-np47-streaming-fk` · closed
-  2026-12-16, `SESSDOC`. **Documented, not matched.** Matching would mean
+  2026-12-16, `2026-1216-1959-n145-n151-n148-empty-setop-tz-case-fk-order`. **Documented, not matched.** Matching would mean
   reproducing Postgres's per-row, name-ordered RI trigger interleaving for
   this one shape. bytdb's answer doesn't depend on the order the
   constraints were created and equals Postgres's for the other order, so I
@@ -523,7 +523,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   creation order to match.
 
 - **N-151** · raised `2026-1216-1844-n134-n135-n129-regex-classes-zones` · closed
-  2026-12-16, `SESSDOC`. **Fixed.** When `time.LoadLocation` misses,
+  2026-12-16, `2026-1216-1959-n145-n151-n148-empty-setop-tz-case-fk-order`. **Fixed.** When `time.LoadLocation` misses,
   `tz.Load` now falls back to `foldZone` (`internal/tz/fold.go`). It
   searches Go's own tzdata sources in Go's order (`$ZONEINFO`, the
   platform directories, GOROOT's zoneinfo.zip) ignoring case: directories
@@ -548,7 +548,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   N-135's PG17 probe.
 
 - **N-145** · raised `2026-1215-1908-neon-np47-streaming-fk` · closed
-  2026-12-16, `SESSDOC`. **Fixed.** The cause was not scoping. A set
+  2026-12-16, `2026-1216-1959-n145-n151-n148-empty-setop-tz-case-fk-order`. **Fixed.** The cause was not scoping. A set
   operation that keeps nothing (an empty INTERSECT or EXCEPT) returns nil
   rows, and a vtab holding nil rows reads as a stored table, so the scan
   planned a point get against the engine, which has no such relation. The
