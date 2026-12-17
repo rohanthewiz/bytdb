@@ -210,6 +210,31 @@ and N-049 are closed.
   take Postgres's direction for a `timestamp` column. The common idiom
   `t at time zone 'UTC' at time zone 'X'` gives the right wall time with
   the wrong type. base `08ce005` behaves the same.
+  **Needs the user (2026-12-16, `SESSDOC`).** The premise that "a bare
+  `ts` column reads right" does not hold. bytdb has no
+  without-time-zone kind anywhere. `bytdb.Column` has no flag for it,
+  and the parser folds `WITHOUT TIME ZONE` away. A plain
+  `ts timestamp` column is described as timestamptz (1184) and renders
+  `2024-02-29 12:00:00+00`, where PG17 gives 1114 and
+  `2024-02-29 12:00:00` (checked over the wire). So this item asks for
+  a second timestamp type, not for carrying an existing refinement.
+  That means:
+  - a persisted column flag, like `IntBytes` (old descriptors read as
+    timestamptz)
+  - 1114 on the wire, and rendering without the zone
+  - casts between the two kinds
+  - AT TIME ZONE reading a naive value as wall time
+  - carrying the kind through aggregates, CASE and the value functions
+
+  This changes what drivers return for existing `timestamp` columns
+  (naive datetimes instead of aware ones). It contradicts the
+  documented one-type design (`docs/features.md`, `docs/gotchas.md`).
+  **Question:** add a real `timestamp without time zone` kind along
+  those lines? Or keep one timestamp type and move N-124 to Non-goals
+  with the gotchas row as its record? The recommendation is the flag,
+  because it makes the common `t at time zone 'UTC' at time zone 'X'`
+  idiom and naive-datetime drivers behave as on Postgres. But it is a
+  visible change for current users.
 
 - **N-125** · raised `2026-1214-2127-neon-np43-window-frames` · value medium
   **Under a calendar-month RANGE offset, Postgres's frame head never
