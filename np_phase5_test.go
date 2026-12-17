@@ -254,9 +254,10 @@ func TestNP37CorruptIndexEntries(t *testing.T) {
 	}
 }
 
-// TestNP37IndexEntryAllocs: resolving an index entry costs at most one
-// allocation (the row key string) on top of fetching and decoding the
-// row itself. Before NP-37 it cost about four more — the entry's
+// TestNP37IndexEntryAllocs: resolving an index entry costs no
+// allocation on top of fetching and decoding the row itself (N-128;
+// NP-37 left one, the row key string). Before NP-37 it cost about
+// four more — the entry's
 // []byte copy, the decoded pk slice, the boxed pk value, and the
 // re-encoded key — for every row any index scan returned. The pk is
 // above 255 so a boxed int64 would allocate, as it does in practice.
@@ -310,15 +311,21 @@ func TestNP37IndexEntryAllocs(t *testing.T) {
 			key, val = k, v
 			break
 		}
-		row, err := rowFromIndexEntry(tx.tx, desc, idx, key, val, need, nil)
+		// The scan's row-key buffer, reused from entry to entry as
+		// scanIndexRows reuses it.
+		var rkBuf []byte
+		row, err := rowFromIndexEntry(tx.tx, desc, idx, key, val, need, nil, &rkBuf)
 		if err != nil || row.Vals[0] != int64(1000) {
 			t.Fatalf("%s: resolved to %v, %v", name, row.Vals, err)
 		}
 		got := testing.AllocsPerRun(100, func() {
-			rowFromIndexEntry(tx.tx, desc, idx, key, val, need, nil) //nolint:errcheck
+			rowFromIndexEntry(tx.tx, desc, idx, key, val, need, nil, &rkBuf) //nolint:errcheck
 		})
-		if got > base+1 {
-			t.Fatalf("%s: resolving an entry allocates %v times, the row alone %v; want at most one more", name, got, base)
+		// N-128: the row-key string, the one allocation NP-37 left,
+		// is gone too outside serializable mode (the row key is
+		// borrowed from the reused buffer for the lookup).
+		if got > base {
+			t.Fatalf("%s: resolving an entry allocates %v times, the row alone %v; want no more", name, got, base)
 		}
 	}
 }

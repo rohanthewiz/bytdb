@@ -351,6 +351,7 @@ func scanIndexRowsRev(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any,
 		}
 		// See scanRows on why the full claim is marked (serializable).
 		markReadRange(v, start, end)
+		var rk []byte // row-key buffer, reused per entry (see rowFromIndexEntry)
 		for k, val := range v.Descend(end) {
 			if k >= end {
 				continue
@@ -358,7 +359,7 @@ func scanIndexRowsRev(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any,
 			if k < start {
 				return
 			}
-			row, err := rowFromIndexEntry(v, desc, idx, k, val, need, buf)
+			row, err := rowFromIndexEntry(v, desc, idx, k, val, need, buf, &rk)
 			if !yield(row, err) || err != nil {
 				return
 			}
@@ -395,11 +396,12 @@ func scanIndexRows(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, to
 		}
 		// See scanRows on why the full claim is marked (serializable).
 		markReadRange(v, start, end)
+		var rk []byte // row-key buffer, reused per entry (see rowFromIndexEntry)
 		for k, val := range v.Ascend(start) {
 			if k >= end {
 				return
 			}
-			row, err := rowFromIndexEntry(v, desc, idx, k, val, need, buf)
+			row, err := rowFromIndexEntry(v, desc, idx, k, val, need, buf, &rk)
 			if !yield(row, err) || err != nil {
 				return
 			}
@@ -514,13 +516,22 @@ func indexBound(desc *TableDesc, idx *IndexDesc, prefix []byte, vals []any) (str
 // discarded values, decoded the pk into a fresh []any (boxing each
 // value), and re-encoded it with rowKey, only for decodeRowCols to
 // decode the pk once more — about four allocations per entry before the
-// row was even fetched. Skipping and copying leaves one: the row key
-// string itself, which must be heap-owned because markRead retains it
-// in the transaction's read set.
+// row was even fetched. Skipping and copying left one: the row key
+// string. N-128 removed that too, outside serializable mode: the row
+// key is built in rk, a buffer the scan reuses for every entry, and
+// fetched with the buffer borrowed (getMarked). A string is still made
+// when the read is recorded, since markRead keeps its key in the
+// transaction's read set.
+//
+// rk is the scan's, not a stack array of this function: any key handed
+// to btype's lookup escapes (the search runs through a function value
+// that escape analysis cannot see into), so a stack buffer would move
+// to the heap and allocate once per entry anyway. One heap buffer per
+// scan, grown at most a few times, costs nothing per entry.
 //
 // buf, when non-nil, is the slice the row is decoded into (see
 // decodeRowInto); nil decodes into a fresh one.
-func rowFromIndexEntry(v kvView, desc *TableDesc, idx *IndexDesc, key string, val []byte, need []bool, buf []any) (Row, error) {
+func rowFromIndexEntry(v kvView, desc *TableDesc, idx *IndexDesc, key string, val []byte, need []bool, buf []any, rk *[]byte) (Row, error) {
 	// The skips below need []byte, and key is a string. Converting with
 	// []byte(key) heap-allocates for any key over 32 bytes — nearly every
 	// index entry (18 header bytes plus at least one indexed value and
@@ -568,18 +579,22 @@ func rowFromIndexEntry(v kvView, desc *TableDesc, idx *IndexDesc, key string, va
 	if len(rest) != 0 {
 		return Row{}, serr.New("index entry primary key has wrong arity", "table", desc.Name, "index", idx.Name)
 	}
-	// Row key = primary-index prefix + the pk bytes verbatim. The prefix
-	// and pk are assembled on the stack and copied once into the string.
-	var rkBuf [keyBufCap]byte
-	rk := string(append(appendIndexPrefix(rkBuf[:0], desc.ID, primaryIndexID), pkBytes...))
+	// Row key = primary-index prefix + the pk bytes verbatim, assembled
+	// in the scan's reused buffer. getMarked fetches the row without
+	// turning the key into a string unless the read must be recorded
+	// (N-128: that string was the one allocation per entry an index
+	// scan made beyond the row's own values), and the pk is decoded
+	// from the same buffer.
+	//
 	// The scan's range claim covers only the index entries; the row
 	// fetched through one is a separate read — an update to a
 	// non-indexed column rewrites the row key without ever entering
 	// the index range, and must still conflict (serializable mode).
-	markRead(v, rk)
-	rv, ok := v.Get(rk)
+	// getMarked records it whenever the view records reads.
+	*rk = append(appendIndexPrefix((*rk)[:0], desc.ID, primaryIndexID), pkBytes...)
+	rv, ok := getMarked(v, *rk)
 	if !ok {
 		return Row{}, serr.New("index entry points at a missing row", "table", desc.Name, "index", idx.Name)
 	}
-	return decodeRowInto(desc, rk, rv, need, buf)
+	return decodeRowPKInto(desc, (*rk)[indexPrefixLen:], rv, need, buf)
 }

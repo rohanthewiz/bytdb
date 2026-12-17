@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-153
+**Next ID:** N-154
 
 ## Open
 
@@ -206,38 +206,6 @@ and N-049 are closed.
   UPDATE and RETURNING, then write. That is larger, and riskier for
   ON CONFLICT's per-row semantics.
 
-- **N-128** · raised `2026-1214-2319-neon-np44-planner-joins` · value low
-  **A secondary-index scan costs about 4.6x a full scan per row.**
-  Measured for NP-44: 100k rows, 99% in the scanned group, `count(*)`:
-  index 22 ms and 99k allocations, full scan 4.7 ms and 1.1k. Each entry
-  becomes a row-key string (`rowFromIndexEntry`, `index.go:571`, one
-  allocation) and a B-tree `Get`, and the serializable read mark takes
-  the same string. A non-selective value equality on an indexed column
-  (`status = 'active'` where most rows are active) pays this today, and
-  it is why NP-44 pushes IS NULL only beside another condition. Look at
-  a `[]byte` get in btypedb (no string), skipping the mark outside
-  serializable mode, and fetching rows in key order (sorted pk batches)
-  for long index ranges.
-  **Profiled (2026-12-16, `2026-1216-2354-n152-n120-n128-unnamed-subqueries-ddl-memo-gap-index-profile`), and the big parts are in btypedb.**
-  `BenchmarkDLIndexScan/by_k` (M3): 2.5 ms, 39.7k allocs for 40k entries.
-  `rowFromIndexEntry` is 55% of CPU. Within it:
-  - btypedb's `Tx.Get`: 63%. Of that, the B-tree search
-    (`dbState.get`, `strSearch`/`cmpbody`) is 1.13 s, and a `time.Now()`
-    on every `Get`, for its TTL check, is 0.39 s: about 9% of all CPU.
-  - `decodeRowInto`: 28%.
-  - The row-key string (`slicebytetostring`): 4%, plus its share of GC.
-  - `markRead`: under 1% (btypedb records nothing unless `TrackReads`).
-  So the item's bytdb-only part, a reused key buffer read through an
-  unsafe string outside serializable mode (btypedb has no
-  `TracksReads()` accessor, so bytdb would plumb its own flag), buys about
-  4-5%. The larger levers need btypedb changes:
-  - skip `time.Now()` in `Get` while the tx has no TTL entries;
-  - a `[]byte`-keyed get;
-  - batched gets in key order, for long ranges.
-  They reach bytdb only through a btypedb release, the same question as
-  N-127's `Tx.ReadView`. **Question:** bundle these btypedb changes into
-  that release, or keep N-128 low and do only the bytdb-side key buffer?
-
 - **N-149** · raised `2026-1216-1519-neon-np48-50-wire-streaming` · value low
   **A suspended portal that fails mid-scan sends no rows before the
   error.** `Execute` with maxRows 2 on `select id, 100 / a from t where
@@ -267,6 +235,23 @@ and N-049 are closed.
   it, streaming could only cover autocommit, where no paging client
   works. **Question:** is this item taken with N-127 (the btypedb release
   for `Tx.ReadView`), or moved to Roadmap until then?
+
+- **N-153** · raised `@@STEM@@` · value low
+  **Fetch a long index range's rows in key order, in batches, where the
+  order doesn't matter.** N-128's third lever. A long, non-selective
+  index range (`count(*)` over `status = 'active'` where most rows are
+  active) fetches each row with a B-tree search from the root, about
+  135 ns in order and more when the index order scatters the pks.
+  Sorting a batch of entries' pks and walking the primary tree once
+  would cut that. It could merge, or use btype's `IndexOf` to choose
+  between a merge and point gets by how many keys the span holds. But it
+  yields rows in pk order, not index order. Only a consumer that doesn't
+  need the index's order may use it: an aggregate, a count, a hash
+  join's build side, or an unordered SELECT whose plan picked the index
+  for its filter. The planner has to say so, and btypedb needs a
+  batch-get API (another release), shaped by that consumer. Measure
+  against a full scan first: NP-44 measured an index scan at 4.6x a
+  full scan per row, and N-128 took about a sixth off that.
 
 ## Validate
 
@@ -481,6 +466,63 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-128** · raised `2026-1214-2319-neon-np44-planner-joins` · closed
+  2026-12-17, `@@STEM@@`. **Done through btypedb v0.12.0.** On
+  2026-12-17 the user chose to release a new btypedb version, covering
+  N-127, N-128 and N-149 together. An index scan now fetches each row
+  with no allocation of its own:
+  - btypedb's `Get` reads the clock only for a key that has a deadline.
+    In-order `Tx.Get` over 100k keys went from 162 to 135 ns.
+  - btypedb's `GetBytes` reads with a borrowed `[]byte` key, and
+    `Tx.TracksReads` says when a key must be owned instead (`MarkRead`
+    keeps it until Commit). bytdb's `getMarked` uses both.
+    `rowFromIndexEntry` builds the row key in a buffer the scan reuses,
+    and decodes the pk from that buffer (`decodeRowPKInto`). It makes a
+    string only under SERIALIZABLE.
+  - A stack buffer would not have worked. btype's search runs through a
+    function value, so any key passed to it escapes, and the buffer
+    moved to the heap once per entry. One heap buffer per scan costs
+    nothing per entry.
+
+  `BenchmarkDLIndexScan` (M1 Pro, against v0.11.1), on all four
+  indexes: time -16.8%, allocations 39.7k to 29.7k, bytes -25%.
+  `TestNP37IndexEntryAllocs` now requires no allocation beyond the
+  row's own. The third lever, batched gets in key order for long ranges,
+  is N-153: it changes the scan's output order, so it needs a consumer
+  that doesn't care, and its btypedb API should be shaped by that
+  consumer. The release is v0.12.0, not the v0.11.2 that N-127 named:
+  it adds API, as v0.10.0 and v0.11.0 did. Original entry:
+  **A secondary-index scan costs about 4.6x a full scan per row.**
+  Measured for NP-44: 100k rows, 99% in the scanned group, `count(*)`:
+  index 22 ms and 99k allocations, full scan 4.7 ms and 1.1k. Each entry
+  becomes a row-key string (`rowFromIndexEntry`, `index.go:571`, one
+  allocation) and a B-tree `Get`, and the serializable read mark takes
+  the same string. A non-selective value equality on an indexed column
+  (`status = 'active'` where most rows are active) pays this today, and
+  it is why NP-44 pushes IS NULL only beside another condition. Look at
+  a `[]byte` get in btypedb (no string), skipping the mark outside
+  serializable mode, and fetching rows in key order (sorted pk batches)
+  for long index ranges.
+  **Profiled (2026-12-16, `2026-1216-2354-n152-n120-n128-unnamed-subqueries-ddl-memo-gap-index-profile`), and the big parts are in btypedb.**
+  `BenchmarkDLIndexScan/by_k` (M3): 2.5 ms, 39.7k allocs for 40k entries.
+  `rowFromIndexEntry` is 55% of CPU. Within it:
+  - btypedb's `Tx.Get`: 63%. Of that, the B-tree search
+    (`dbState.get`, `strSearch`/`cmpbody`) is 1.13 s, and a `time.Now()`
+    on every `Get`, for its TTL check, is 0.39 s: about 9% of all CPU.
+  - `decodeRowInto`: 28%.
+  - The row-key string (`slicebytetostring`): 4%, plus its share of GC.
+  - `markRead`: under 1% (btypedb records nothing unless `TrackReads`).
+  So the item's bytdb-only part, a reused key buffer read through an
+  unsafe string outside serializable mode (btypedb has no
+  `TracksReads()` accessor, so bytdb would plumb its own flag), buys about
+  4-5%. The larger levers need btypedb changes:
+  - skip `time.Now()` in `Get` while the tx has no TTL entries;
+  - a `[]byte`-keyed get;
+  - batched gets in key order, for long ranges.
+  They reach bytdb only through a btypedb release, the same question as
+  N-127's `Tx.ReadView`. **Question:** bundle these btypedb changes into
+  that release, or keep N-128 low and do only the bytdb-side key buffer?
 
 - **N-152** · raised `2026-1216-2256-n110-n113-n115-lateral-subquery-names-bc-dates` · closed
   2026-12-16, `2026-1216-2354-n152-n120-n128-unnamed-subqueries-ddl-memo-gap-index-profile`. **Fixed: a subquery in FROM may go without an

@@ -1235,12 +1235,6 @@ func decodeRowCols(desc *TableDesc, key string, val []byte, need []bool) (Row, e
 // so a consumer that keeps a value read from a lent row keeps it
 // safely; only the slice is shared from row to row.
 func decodeRowInto(desc *TableDesc, key string, val []byte, need []bool, dst []any) (Row, error) {
-	vals := dst
-	if vals == nil || len(vals) != len(desc.Columns) {
-		vals = make([]any, len(desc.Columns))
-	} else {
-		clear(vals)
-	}
 	// Every caller hands over a key it found under, or built from,
 	// tablePrefix(desc.ID), so its first indexPrefixLen bytes are that
 	// prefix; the length check only stops a foreign key from panicking.
@@ -1251,7 +1245,21 @@ func decodeRowInto(desc *TableDesc, key string, val []byte, need []bool, dst []a
 	// byte strings are copied out), so the copy never escapes and the
 	// buffer stays on the stack unless the key outgrows it.
 	var keyBuf [2 * keyBufCap]byte
-	kb := append(keyBuf[:0], key[indexPrefixLen:]...)
+	return decodeRowPKInto(desc, append(keyBuf[:0], key[indexPrefixLen:]...), val, need, dst)
+}
+
+// decodeRowPKInto is decodeRowInto for a caller that holds the row
+// key's primary-key bytes already (the key past its indexPrefixLen
+// prefix), as a byte slice: rowFromIndexEntry builds the row key in a
+// stack buffer to fetch the row, and decodes the pk from that buffer
+// without a string round trip. kb is only read, never kept.
+func decodeRowPKInto(desc *TableDesc, kb []byte, val []byte, need []bool, dst []any) (Row, error) {
+	vals := dst
+	if vals == nil || len(vals) != len(desc.Columns) {
+		vals = make([]any, len(desc.Columns))
+	} else {
+		clear(vals)
+	}
 	var err error
 	for _, ord := range desc.PKCols {
 		if len(kb) == 0 {

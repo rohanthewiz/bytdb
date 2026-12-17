@@ -1699,6 +1699,27 @@ func markRead(v kvView, key string) {
 	}
 }
 
+// getMarked is markRead(v, key) then v.Get(key), for a key the caller
+// holds in a byte buffer it reuses, such as one built on the stack.
+//
+// When v is a btypedb transaction that records no reads (every view but
+// a SERIALIZABLE writer's), nothing keeps the key past the lookup, so
+// btypedb.GetBytes reads with the buffer borrowed and no string is
+// made. Otherwise the key becomes a string the read set can own:
+// MarkRead keeps it until Commit, and a borrowed buffer would change
+// under it. A read view of a SERIALIZABLE writer (Txn.ReadView) records
+// its reads on that writer and reports TracksReads accordingly, so it
+// takes the string path as well. Any view of another type takes it too,
+// so a view that may record is never handed a borrowed key.
+func getMarked(v kvView, key []byte) ([]byte, bool) {
+	if tx, ok := v.(*btypedb.Tx[string, []byte]); ok && !tx.TracksReads() {
+		return btypedb.GetBytes(tx, key)
+	}
+	k := string(key)
+	markRead(v, k)
+	return v.Get(k)
+}
+
 func markReadRange(v kvView, min, max string) {
 	if m, ok := v.(readMarker); ok {
 		m.MarkReadRange(min, max)
