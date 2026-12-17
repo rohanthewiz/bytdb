@@ -317,28 +317,6 @@ and N-049 are closed.
   int)` and `jsonb_array_element_text`, the functions behind the
   operators (42883 here).
 
-- **N-133** · raised `2026-1215-1407-n130-np45-pg17-checks` · value medium
-  **`to_char` prints unsupported template patterns as literal text, and
-  doesn't recognize lowercase patterns.** `to_char(ts, 'yyyy-mm-dd
-  hh24:mi:ss')` returns the template unchanged, where Postgres reads
-  lowercase patterns. `toCharPatterns` (`sql/funcs.go:2205`) knows
-  MONTH/Month/month, HH24, HH12, YYYY, DAY/Day/day, MON/Mon/mon, DDD,
-  DY/Dy/dy, YY, MM, DD, HH, MI, SS, MS, US, AM/PM/am/pm, Q and D.
-  Everything else passes through as text or is misread:
-  - `FM` (`FMMonth` gives `F03onth`), `TH`/`th`;
-  - `IYYY`/`IYY`/`IY`/`I`, `IW`, `ID`, `WW`, `W`, `J`, `CC`;
-  - `Y,YYY`, `YYY`, `Y`, `RM`/`rm`;
-  - `SSSS`/`SSSSS` (`0707S`), `FF1`..`FF6`;
-  - `A.M.`/`a.m.`/`P.M.`/`p.m.` (only some are read);
-  - lowercase `hh`/`mi`/`ss`/`yyyy`/`mm`/`dd`;
-  - `TZ`/`tz`/`OF`.
-
-  Interval `to_char` has the same gaps (`FMDD`). Found by N-130's wire
-  check: 13 of 22 templates differ, and base `08ce005` gives the same
-  output. Postgres's own table is `DCH_keywords` in `formatting.c`. Port
-  it with its longest-match order and the FM/TH modifiers, and keep
-  `TestNP45ToCharMatchesOld` for the patterns that exist today.
-
 - **N-134** · raised `2026-1215-1407-n130-np45-pg17-checks` · value medium
   **Regex character classes are ASCII-only, and case-insensitive
   matching folds by Go's rules, not the database locale's.** Patterns
@@ -707,6 +685,46 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-133** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
+  2026-12-16, `SESSDOC`. **Fixed: to_char ports Postgres's formatting.c.**
+  It uses the `DCH_keywords` table in Postgres's order (case-sensitive;
+  lowercase numeric patterns render as their upper-case selves), the FM/TM
+  prefixes, the TH/th/SP suffixes, `parse_format`'s quoting and backslash
+  rules, and `DCH_to_char`'s switch. Postgres's `date2j` and `date2iso*`
+  are ported for J, IW, IDDD and the ISO years. Timestamps and intervals
+  share one renderer (`sql/tochar.go`). Checked against PG17 17.11 by a
+  scratch harness of 773 templates (every keyword plain, FM, TH, th,
+  FM+th, TM, SP, plus mixed templates): 10 timestamps (7,730 rows, BC and
+  year 12345 included) and 8 intervals (6,184 rows, errors included) gave
+  0 differences. Pinned by `TestN133ToCharTemplates` and a
+  `9r_expr_funcs.sql` block. `TestNP45ToCharMatchesOld` keeps the old
+  renderer as oracle for templates made of the old patterns only. Two
+  behaviour changes follow Postgres: AM/PM are now accepted for an
+  interval, and a negative interval day prints `-3` for DD, not `-03`. TZ
+  prints `UTC` for every value, since bytdb can't yet tell a timestamp
+  without time zone, which prints an empty TZ in Postgres (N-124).
+  Original entry:
+  **`to_char` prints unsupported template patterns as literal text, and
+  doesn't recognize lowercase patterns.** `to_char(ts, 'yyyy-mm-dd
+  hh24:mi:ss')` returns the template unchanged, where Postgres reads
+  lowercase patterns. `toCharPatterns` (`sql/funcs.go:2205`) knows
+  MONTH/Month/month, HH24, HH12, YYYY, DAY/Day/day, MON/Mon/mon, DDD,
+  DY/Dy/dy, YY, MM, DD, HH, MI, SS, MS, US, AM/PM/am/pm, Q and D.
+  Everything else passes through as text or is misread:
+  - `FM` (`FMMonth` gives `F03onth`), `TH`/`th`;
+  - `IYYY`/`IYY`/`IY`/`I`, `IW`, `ID`, `WW`, `W`, `J`, `CC`;
+  - `Y,YYY`, `YYY`, `Y`, `RM`/`rm`;
+  - `SSSS`/`SSSSS` (`0707S`), `FF1`..`FF6`;
+  - `A.M.`/`a.m.`/`P.M.`/`p.m.` (only some are read);
+  - lowercase `hh`/`mi`/`ss`/`yyyy`/`mm`/`dd`;
+  - `TZ`/`tz`/`OF`.
+
+  Interval `to_char` has the same gaps (`FMDD`). Found by N-130's wire
+  check: 13 of 22 templates differ, and base `08ce005` gives the same
+  output. Postgres's own table is `DCH_keywords` in `formatting.c`. Port
+  it with its longest-match order and the FM/TH modifiers, and keep
+  `TestNP45ToCharMatchesOld` for the patterns that exist today.
 
 - **N-118** · raised `2026-1214-0959-neon-np39-lent-rows` · closed
   2026-12-16, `SESSDOC`. **Merged into N-146** (same fix: `Txn.GetWith`

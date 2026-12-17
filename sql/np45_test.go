@@ -759,6 +759,15 @@ func TestNP45JsonbSQL(t *testing.T) {
 
 // --- 7. to_char, translate, lexer ---
 
+// toCharPatternsNP45 is the pattern list toChar knew before N-133 ported
+// Postgres's whole keyword table; toCharOld and the oracle test below
+// cover only these.
+var toCharPatternsNP45 = []string{
+	"MONTH", "Month", "month", "HH24", "HH12", "YYYY", "DAY", "Day", "day",
+	"MON", "Mon", "mon", "DDD", "DY", "Dy", "dy", "YY", "MM", "DD", "HH", "MI", "SS", "MS", "US",
+	"AM", "PM", "am", "pm", "Q", "D",
+}
+
 // toCharOld is toChar before NP-45, the reference.
 func toCharOld(micros int64, layout string) string {
 	t := time.UnixMicro(micros).UTC()
@@ -775,7 +784,7 @@ func toCharOld(micros int64, layout string) string {
 			continue
 		}
 		matched := ""
-		for _, p := range toCharPatterns {
+		for _, p := range toCharPatternsNP45 {
 			if strings.HasPrefix(layout[i:], p) {
 				matched = p
 				break
@@ -856,7 +865,7 @@ func TestNP45ToCharMatchesOld(t *testing.T) {
 	templates := []string{"YYYY-MM-DD HH24:MI:SS", "Day, DD Month YYYY", "HH12:MI am", "YYYYMMDD",
 		`"quoted YYYY" YYYY`, `"unclosed MM`, "DDD Q D", "MS US", "MONTH month Mon mon DY dy",
 		"PM pm AM", "YY", "HH HH12 HH24", "", "x", `""`, "YYYYY", "MMDD"}
-	parts := append(slices.Clone(toCharPatterns), `"`, "-", " ", "x", ":", `"q"`)
+	parts := append(slices.Clone(toCharPatternsNP45), `"`, "-", " ", "x", ":", `"q"`)
 	for range 300 {
 		var b strings.Builder
 		for range rng.Intn(6) {
@@ -872,12 +881,37 @@ func TestNP45ToCharMatchesOld(t *testing.T) {
 		instants = append(instants, rng.Int63n(2*253402300800_000_000)-253402300800_000_000)
 	}
 	for _, layout := range templates {
+		// Since N-133 a template can mean more than the old renderer
+		// knew: YYYYY is YYYY then Y (the year's last digit), not YYYY
+		// and a letter, and the pieces joined here can spell FM, TH or
+		// another of Postgres's patterns. The old renderer is the oracle
+		// only for templates the new parser reads as the old patterns
+		// and literal text; tochar_test.go covers the rest.
+		if !onlyNP45Patterns(layout) {
+			continue
+		}
 		for _, m := range instants {
 			if got, want := toChar(m, layout), toCharOld(m, layout); got != want {
 				t.Fatalf("to_char(%d, %q) = %q, want %q", m, layout, got, want)
 			}
 		}
 	}
+}
+
+// onlyNP45Patterns reports whether layout parses into the patterns
+// toCharOld knew, with no FM/TM/TH modifier, and literal text that the
+// old renderer would copy the same way: its literal pieces must not
+// hold a backslash (now an escape before a quote).
+func onlyNP45Patterns(layout string) bool {
+	for _, tk := range toCharTokens(layout) {
+		if tk.fm || tk.tm || tk.th != 0 || strings.Contains(tk.lit, `\`) {
+			return false
+		}
+		if tk.pat != "" && !slices.Contains(toCharPatternsNP45, tk.src) {
+			return false
+		}
+	}
+	return true
 }
 
 // translateOld is translateRunes before NP-45, the reference.

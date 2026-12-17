@@ -76,6 +76,12 @@ func TestToCharInterval(t *testing.T) {
 		{`select to_char(interval '14 mons', 'YY Q')`, "01 1"},
 		{`select to_char(interval '1 year', 'Q')`, ""},
 		{`select to_char(interval '3 days', '"days:" DD')`, "days: 03"},
+		// AM/PM read the hours as a clock, which Postgres allows for an
+		// interval (N-133; bytdb refused it before).
+		{`select to_char(interval '1 hour', 'HH AM')`, "01 AM"},
+		{`select to_char(interval '13 hours', 'HH a.m.')`, "01 p.m."},
+		// FM drops the padding (N-133).
+		{`select to_char(interval '3 days 4 hours', 'FMDD FMHH24')`, "3 4"},
 	}
 	for _, c := range cases {
 		res := exec(t, d, c.q)
@@ -86,8 +92,9 @@ func TestToCharInterval(t *testing.T) {
 	for _, q := range []string{
 		`select to_char(interval '1 day', 'Day')`,
 		`select to_char(interval '1 mon', 'Month')`,
-		`select to_char(interval '1 hour', 'HH AM')`,
 		`select to_char(interval '1 day', 'D')`,
+		`select to_char(interval '1 day', 'BC')`,
+		`select to_char(interval '1 day', 'TZ')`,
 	} {
 		if _, err := d.Exec(q); err == nil || !strings.Contains(err.Error(), "invalid format specification for an interval value") {
 			t.Errorf("%s: %v", q, err)

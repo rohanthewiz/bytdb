@@ -122,4 +122,23 @@ select id, length(s), char_length(ci), octet_length(s), translate(s, 'oe', '0'),
 -- @ordered
 select id, to_char(ts at time zone 'UTC', 'Day, DD Month YYYY'), to_char(ts at time zone 'UTC', 'DY dy Dy MON mon Q DDD D'),
   to_char(ts at time zone 'UTC', 'HH12:MI:SS.MS am "at" YY'), to_char(ts at time zone 'UTC', 'US') from xf order by id;
+-- Postgres's whole template table (N-133): lowercase patterns, FM, TM and
+-- TH/th modifiers, ISO weeks and years, Y,YYY, CC, J, RM, SSSS, FF1..FF6,
+-- a.m./A.D. forms, zone fields, quoting and escapes. The values are
+-- timestamptz, shown in UTC.
+-- @ordered
+select id, to_char(ts, 'yyyy-mm-dd hh24:mi:ss'), to_char(ts, 'FMDay, FMDDth "of" FMMonth YYYY'),
+  to_char(ts, 'IYYY-IW-ID IDDD WW W J CC Y,YYY YYY Y'), to_char(ts, 'RM rm FMRM SSSS SSSSS FF1 FF3 FF6'),
+  to_char(ts, 'A.M. p.m. AD b.c. TZ tz OF TZH:TZM'), to_char(ts, 'TMMonth TMDy DDTH ddth MMSP'),
+  to_char(ts, '"quo\"ted" \"YYYY FMx Dd YYYYY') from xf order by id;
+select to_char(ts, f) from (values (timestamptz '2021-01-03 00:00:00+00'), (timestamptz '2020-12-31 23:59:59.999999+00'),
+  (timestamptz '0001-03-01 12:00:00+00' - interval '50 years')) v(ts),
+  (values ('IYYY IW IDDD Iy i'), ('CC cc FMCC CCth'), ('YYYY FMYYYY y,yyy AD bc'), ('Month|FMMonth|month|MON')) f(f);
+select to_char(i, f) from (values (interval '-1 year -2 mons 3 days 04:05:06.789'), (interval '14 mons 40 days 100:00:00.5'),
+  (interval '-13 hours')) v(i),
+  (values ('FMDD FMHH24 FMMI DDth'), ('J W WW IW IDDD IYYY'), ('CC Y,YYY YYY YY Y'), ('RM rm SSSS FF2 FF4'), ('HH a.m. PM Q')) f(f);
+-- @error
+select to_char(interval '1 day', 'AD');
+-- @error
+select to_char(interval '1 day', 'TZ');
 select 'it''s', 'plain', '''', '', 'a''''b';
