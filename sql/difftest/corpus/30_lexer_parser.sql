@@ -91,3 +91,16 @@ select U&"";
 select U&"\0041";
 -- @error 42703
 select U & 'x';
+-- An empty select list (N-150): a zero-column query that yields its rows.
+select from i;
+select from i where v is null;
+select;
+select where false;
+select from i order by v desc limit 2;
+select from i union all select from i;
+select exists (select from i where id = 1), exists (select from i where id = -1);
+select count(*) from (select from i) s;
+-- @error 42601
+select distinct from i;
+-- @error 42601
+select id, from i;

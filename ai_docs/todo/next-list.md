@@ -345,15 +345,6 @@ and N-049 are closed.
   for JDBC-style fetch sizes. The open snapshot then lives as long as
   the portal.
 
-- **N-150** · raised `2026-1216-1519-neon-np48-50-wire-streaming` · value low
-  **`SELECT FROM t` (a zero-column select) is a syntax error.** bytdb
-  reads `from` as a column (42703 `column "from" does not exist`);
-  Postgres returns one empty row per table row (`SELECT 3`). The wire
-  layer already handles a zero-column result (`wireStream.silent`), so
-  only the parser and planner need it. Rarely written by hand; some
-  `EXISTS`-style generators and `SELECT FROM ... WHERE` probes emit it.
-  Same on `18b8b33`. Found by NP-48..50's wire check.
-
 - **N-151** · raised `2026-1216-1844-n134-n135-n129-regex-classes-zones` · value low
   **tzdata zone names are case-sensitive on Linux.** Postgres's
   `pg_tzset` finds a tzdata file case-insensitively, so `AT TIME ZONE
@@ -550,6 +541,27 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-150** · raised `2026-1216-1519-neon-np48-50-wire-streaming` · closed
+  2026-12-16, `SESSDOC`. **Fixed.** The parser accepts an empty select
+  list after SELECT [ALL] (`emptyTargetList`), but not after DISTINCT or a
+  trailing comma, which are 42601 as in PG. One token of lookahead keeps
+  bytdb's unquoted keyword columns working (`select order from t`, `select
+  offset, id from t`). The wire layer was not ready after all: it sent a
+  bare CommandComplete, which clients read as no rows. Now Describe
+  answers a query with a zero-field RowDescription (not NoData), and each
+  row goes out as an empty DataRow, via the new `Stmt.ReturnsRows`;
+  `wireStream.silent` is gone. Checked with `TestN150ZeroColumnSelect`,
+  `TestN150ZeroColumnWire` (all four pgx modes), psql (`--` and `(3 rows)`
+  as in PG), and corpus lines in `30_lexer_parser.sql` against PG17.
+  Original entry:
+  **`SELECT FROM t` (a zero-column select) is a syntax error.** bytdb
+  reads `from` as a column (42703 `column "from" does not exist`);
+  Postgres returns one empty row per table row (`SELECT 3`). The wire
+  layer already handles a zero-column result (`wireStream.silent`), so
+  only the parser and planner need it. Rarely written by hand; some
+  `EXISTS`-style generators and `SELECT FROM ... WHERE` probes emit it.
+  Same on `18b8b33`. Found by NP-48..50's wire check.
 
 - **N-137** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
   2026-12-16, `SESSDOC`. **Fixed.** The lexer now reads `U&'…'` strings

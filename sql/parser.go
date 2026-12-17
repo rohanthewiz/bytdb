@@ -3170,6 +3170,62 @@ func (p *parser) lockingClause(s *Select) error {
 // selectCore parses one SELECT's items, FROM, WHERE, GROUP BY, and
 // HAVING — the part a UNION arm owns; ORDER BY, LIMIT, and OFFSET
 // belong to the whole statement.
+// targetListEnd are the reserved words that can follow SELECT [ALL]
+// when the select list is empty: the clauses after it, and the set
+// operators (N-150).
+var targetListEnd = map[string]bool{
+	"from": true, "where": true, "group": true, "having": true, "window": true,
+	"order": true, "limit": true, "offset": true, "fetch": true, "for": true,
+	"union": true, "intersect": true, "except": true,
+}
+
+// emptyTargetList reports whether the select list is empty: the next
+// token ends it (a closing parenthesis, the statement's end, or a clause
+// keyword).
+//
+// Every word in targetListEnd is reserved in Postgres, so there it can
+// only be a clause. bytdb has always accepted them as unquoted column
+// names too (SELECT order FROM items, SELECT offset, id FROM t), so a
+// keyword ends the list only when the token after it reads as the
+// clause's, which keeps those queries working:
+//
+//	order, group   only before BY
+//	the rest       not before what follows a bare column item:
+//	               , FROM AS, an operator (other than '('), or the end
+//
+// So SELECT FROM t, SELECT WHERE false, SELECT LIMIT 1 and SELECT UNION
+// ALL SELECT are empty lists, while SELECT limit FROM t still names the
+// column. A column named from must be quoted to begin a select list
+// with an alias (SELECT "from" x), as in Postgres.
+func (p *parser) emptyTargetList() bool {
+	t := p.cur()
+	switch t.kind {
+	case tEOF:
+		return true
+	case tOp:
+		return t.text == ")" || t.text == ";"
+	case tIdent:
+		if !targetListEnd[t.text] {
+			return false
+		}
+	default:
+		return false
+	}
+	next := p.toks[min(p.i+1, len(p.toks)-1)]
+	if t.text == "order" || t.text == "group" {
+		return next.kind == tIdent && next.text == "by"
+	}
+	switch next.kind {
+	case tEOF:
+		return false
+	case tOp:
+		return next.text == "("
+	case tIdent:
+		return next.text != "from" && next.text != "as"
+	}
+	return true // a number, string, quoted name or placeholder
+}
+
 func (p *parser) selectCore() (*Select, error) {
 	s := &Select{Limit: -1}
 	// The WINDOW clause follows HAVING but names windows the select list
@@ -3198,7 +3254,16 @@ func (p *parser) selectCore() (*Select, error) {
 	// Alone it stays Select.Star, the form every consumer has always
 	// read. It is parsed here, not in selectListItem, which RETURNING
 	// shares; returningClause takes a bare * the same way (N-138).
-	for {
+	// An empty select list (SELECT FROM t, SELECT;) is a zero-column
+	// query, as in Postgres, which yields its rows with no columns
+	// (N-150). Its grammar's target list is optional except after
+	// DISTINCT, so SELECT DISTINCT FROM t stays a syntax error.
+	if s.Distinct && p.emptyTargetList() {
+		return nil, p.unexpected("a select list")
+	}
+	// The check is made before the first item; after a comma an item
+	// must follow (SELECT a, FROM t is a syntax error).
+	for empty := p.emptyTargetList(); !empty; {
 		var item SelectItem
 		if t := p.cur(); t.kind == tOp && t.text == "*" {
 			p.advance()
@@ -3212,6 +3277,9 @@ func (p *parser) selectCore() (*Select, error) {
 		s.Items = append(s.Items, item)
 		if !p.acceptOp(",") {
 			break
+		}
+		if p.emptyTargetList() { // SELECT a, FROM t
+			return nil, p.unexpected("a select list item")
 		}
 	}
 	if len(s.Items) == 1 && s.Items[0].Star && s.Items[0].Agg == AggNone && s.Items[0].Col.Table == "" {

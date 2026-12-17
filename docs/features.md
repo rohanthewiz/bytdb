@@ -917,7 +917,9 @@ intervals the comparison is the element type's: `array_remove(ARRAY[1.50,
   Unicode escapes `U&'d\0061t'` (`\XXXX`, `\+XXXXXX`, surrogate pairs, and
   `UESCAPE '!'` for another escape character; `U&"…"` for identifiers),
   and constants continued across a newline (`'foo'` newline `'bar'`);
-  unquoted identifiers may be non-ASCII; `public.t.col` names a column
+  unquoted identifiers may be non-ASCII; an empty select list (`SELECT FROM
+  t WHERE …`, `SELECT;`) is a zero-column query that yields its rows, sent
+  over the wire as Postgres sends it; `public.t.col` names a column
 - Correlated scalar subqueries, `EXISTS`, `ARRAY(SELECT ...)`:
 
 ```sql

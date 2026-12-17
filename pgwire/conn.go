@@ -994,7 +994,10 @@ func (c *conn) simpleQuery(q string) {
 			c.sendStreamedComplete(st.Command(), res)
 			continue
 		}
-		if len(res.Cols) > 0 {
+		// A query is described and its rows sent even with no columns:
+		// SELECT FROM t answers with an empty RowDescription and one
+		// empty DataRow per row, as Postgres does (N-150).
+		if len(res.Cols) > 0 || st.ReturnsRows() {
 			c.sendRowDescription(res.Cols, res.Types, nil)
 			if !c.sendDataRows(res.Rows, nil, res.Types, res.Cols) {
 				// An encoding error (reported) or a dead socket. Either
@@ -1318,7 +1321,10 @@ func (c *conn) describe(r *rbuf) {
 			b.int32(int(p.paramOID(i)))
 		}
 		c.send(msgParamDesc, b)
-		if p.info == nil || len(p.info.Cols) == 0 {
+		// A query with no columns (SELECT FROM t) is still described,
+		// with zero fields, as Postgres does; NoData is for statements
+		// that return no rows (N-150).
+		if p.info == nil || (len(p.info.Cols) == 0 && !p.stmt.ReturnsRows()) {
 			c.send(msgNoData, nil)
 			return
 		}
@@ -1341,7 +1347,7 @@ func (c *conn) describe(r *rbuf) {
 			c.sendError(err, pt.prep.query, 0)
 			return
 		}
-		if pt.prep.info == nil || len(pt.prep.info.Cols) == 0 {
+		if pt.prep.info == nil || (len(pt.prep.info.Cols) == 0 && !pt.prep.stmt.ReturnsRows()) {
 			c.send(msgNoData, nil)
 			return
 		}
@@ -1420,7 +1426,7 @@ func (c *conn) execute(r *rbuf) {
 	}
 	if streamed {
 		// Delivered whole: the portal is done, and keeps nothing.
-		pt.ran, pt.rows = true, !c.strm.silent
+		pt.ran, pt.rows = true, true
 		c.sendStreamedComplete(pt.prep.info.Command, res)
 		return
 	}
@@ -1436,7 +1442,7 @@ func (c *conn) execute(r *rbuf) {
 		c.sendError(serr.New(errResultTypeChanged), pt.prep.query, 0)
 		return
 	}
-	pt.ran, pt.rows = true, len(res.Cols) > 0
+	pt.ran, pt.rows = true, len(res.Cols) > 0 || pt.prep.stmt.ReturnsRows()
 	if !pt.rows {
 		c.sendCommandComplete(pt.prep.info.Command, res)
 		return
@@ -1844,11 +1850,10 @@ type wireStream struct {
 	cols     []string
 	types    []bytdb.ColType
 	ivStyle  interval.Style
-	// started: Header ran, so the result went out as a stream. silent:
-	// the result has no columns, so rows are counted, not sent (see
-	// streamHeader). n counts rows delivered (or counted).
-	started, silent bool
-	n               int
+	// started: Header ran, so the result went out as a stream. n counts
+	// rows delivered.
+	started bool
+	n       int
 	// pendingDesc: the RowDescription is owed, and goes out with the
 	// first row or with CommandComplete, whichever comes first (see
 	// streamHeader).
@@ -1859,13 +1864,11 @@ type wireStream struct {
 func (c *conn) streamHeader(cols []string, types []bytdb.ColType) error {
 	st := &c.strm
 	st.started, st.cols, st.types = true, cols, types
-	// A result without columns (SELECT FROM t) goes out as a bare
-	// CommandComplete with its row count, as the materialized path
-	// always sent it: no RowDescription, no DataRows.
-	st.silent = len(cols) == 0
-	if st.silent {
-		return nil
-	}
+	// Only a query streams, so a result without columns is SELECT FROM
+	// t: it is described with zero fields and each of its rows goes out
+	// as an empty DataRow, as Postgres sends them (N-150). It used to go
+	// out as a bare CommandComplete, which a client reads as no rows.
+	//
 	// A DDL can still commit between revalidate and the statement's own
 	// snapshot. The rows would then carry a shape the client was never
 	// described: refused before the first row (see execute).
@@ -1886,9 +1889,6 @@ func (c *conn) streamHeader(cols []string, types []bytdb.ColType) error {
 func (c *conn) streamRow(row []any) error {
 	st := &c.strm
 	st.n++
-	if st.silent {
-		return nil
-	}
 	if st.pendingDesc {
 		st.pendingDesc = false
 		c.sendRowDescription(st.cols, st.types, st.formats)

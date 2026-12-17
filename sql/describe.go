@@ -444,6 +444,20 @@ func describeCore(lk tableLookup, st *Select, note func(any, bytdb.ColType), res
 // CREATE TABLE, ... — from the parse alone, without catalog access.
 func (s *Stmt) Command() string { return command(s.st) }
 
+// ReturnsRows reports whether the statement is a query, whose result
+// is rows under a row description even when it has no columns: SELECT
+// FROM t yields one empty row per row of t (N-150). A wire server
+// describes such a statement with a RowDescription of zero fields and
+// sends its empty DataRows, as Postgres does, where a statement that
+// is not a query gets NoData. A nil Stmt (the empty query) is none.
+func (s *Stmt) ReturnsRows() bool {
+	if s == nil {
+		return false
+	}
+	_, ok := s.st.(*Select)
+	return ok
+}
+
 // command is the statement's command tag word(s).
 func command(st Statement) string {
 	if tc, ok := st.(*TxnControl); ok {
