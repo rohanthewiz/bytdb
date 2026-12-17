@@ -257,7 +257,7 @@ and N-049 are closed.
   to change their answers. A fix would run these subqueries against a
   snapshot taken at statement start (btypedb's shared read snapshots,
   N-046), as UPDATE's pass 1 does by evaluating before writing (D-29).
-  **Needs the user (2026-12-16, `SESSDOC`):** btypedb has no way to read
+  **Needs the user (2026-12-16, `2026-1216-1814-n138-n146-n133-returning-getwith-tochar`):** btypedb has no way to read
   a write transaction's state as of an earlier point. `Savepoint` copies
   that state in O(1), but only `RollbackTo` can use the copy, and N-046's
   snapshots are read transactions over the committed head, which would
@@ -687,7 +687,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-133** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
-  2026-12-16, `SESSDOC`. **Fixed: to_char ports Postgres's formatting.c.**
+  2026-12-16, `2026-1216-1814-n138-n146-n133-returning-getwith-tochar`. **Fixed: to_char ports Postgres's formatting.c.**
   It uses the `DCH_keywords` table in Postgres's order (case-sensitive;
   lowercase numeric patterns render as their upper-case selves), the FM/TM
   prefixes, the TH/th/SP suffixes, `parse_format`'s quoting and backslash
@@ -727,7 +727,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `TestNP45ToCharMatchesOld` for the patterns that exist today.
 
 - **N-118** · raised `2026-1214-0959-neon-np39-lent-rows` · closed
-  2026-12-16, `SESSDOC`. **Merged into N-146** (same fix: `Txn.GetWith`
+  2026-12-16, `2026-1216-1814-n138-n146-n133-returning-getwith-tochar`. **Merged into N-146** (same fix: `Txn.GetWith`
   with Cols, MaskKey, ReuseVals and Scratch, and the get path passing the
   mask and the join step's slot). Lent get rows reuse rec's existing
   `lent` flag: a get given a slot is flagged lent like a scan row.
@@ -749,7 +749,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   API, so it belongs in the release notes.
 
 - **N-146** · raised `2026-1215-1908-neon-np47-streaming-fk` · closed
-  2026-12-16, `SESSDOC`. **Fixed: new `Txn.GetWith(table, GetOptions{Cols,
+  2026-12-16, `2026-1216-1814-n138-n146-n133-returning-getwith-tochar`. **Fixed: new `Txn.GetWith(table, GetOptions{Cols,
   MaskKey, ReuseVals, Scratch}, pk...)`. A point get past a join's first
   step takes the step's column mask and decodes into the step's slot.**
   This is new public API, so the next release's notes must mention it.
@@ -778,7 +778,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   plan. That is new public API, so it waits for a release note.
 
 - **N-138** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
-  2026-12-16, `SESSDOC`. **Fixed: RETURNING resolves against the joined
+  2026-12-16, `2026-1216-1814-n138-n146-n133-returning-getwith-tochar`. **Fixed: RETURNING resolves against the joined
   scope under UPDATE ... FROM and DELETE ... USING.** The new
   `prepareReturningJoined` (`sql/exec.go`) projects over `targetJoinRows`'
   scope. Each output row is the target row (post-update, or pre-delete)
