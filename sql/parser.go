@@ -4639,23 +4639,21 @@ func (p *parser) inTail(e Expr, not bool) (Expr, error) {
 
 // likeTail parses what follows [NOT] LIKE / [NOT] ILIKE: the pattern
 // (an additive expression, so `col LIKE '%' || $1 || '%'` composes)
-// and an optional ESCAPE clause. Only the default backslash escape is
-// implemented; a different character is rejected rather than silently
-// matching with the wrong escape semantics.
+// and an optional ESCAPE clause, which rewrites the pattern through
+// like_escape as Postgres's grammar does (like_escape.go, N-136). It
+// used to accept only the default backslash.
 func (p *parser) likeTail(e Expr, ilike, not bool) (Expr, error) {
 	r, err := p.exprOther()
 	if err != nil {
 		return nil, err
 	}
 	if p.acceptKw("escape") {
-		t := p.cur()
-		if t.kind != tString {
-			return nil, p.unexpected("a quoted escape character")
+		esc, err := p.exprOther()
+		if err != nil {
+			return nil, err
 		}
-		p.advance()
-		if t.text != `\` {
-			return nil, serr.New("only the default backslash ESCAPE character is supported",
-				"escape", t.text)
+		if r, err = likeEscapeExpr(r, esc); err != nil {
+			return nil, err
 		}
 	}
 	op := OpLike

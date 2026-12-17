@@ -62,8 +62,21 @@ select id from xf where ci like '%off\_%';
 select id, s like s, s ilike upper(s), s like s || '%' from xf;
 select a.id, b.id from xf a join xf b on a.s like '%' || b.s || '%';
 select a.id, b.id from xf a join xf b on a.s ilike b.s || '%';
--- @error
+-- @error 22025
 select 'abc' like 'a\';
+-- ESCAPE with any one character, or none, rewrites the pattern through
+-- like_escape as Postgres's grammar does (N-136).
+select 'a%c' like 'a#%c' escape '#', 'abc' like 'a#%c' escape '#', 'a\c' like 'a\c' escape '',
+  'a#c' like 'a##c' escape '#', 'a\c' like 'a#\c' escape '#', 'AB_' ilike 'ab!_' escape '!',
+  'ab' not like 'a!b' escape '!', like_escape('a#%b\c', '#'), like_escape('a\b', ''), 'é_x' like 'éé_x' escape 'é';
+select id, s like '%!%%' escape '!', s like 'note%' escape '' from xf order by id;
+-- @error 22025
+select 'abc' like 'a#' escape '#';
+-- @error 22025
+select 'a' like 'a' escape 'ab';
+-- A column ambiguous inside a call is reported as itself.
+-- @error 42702
+select split_part('a.b', c.n, n) from (values ('.')) c(n), generate_series(1, 2) n;
 
 -- citext replace and split_part: the needle is quoted, matched without case.
 select id, replace(ci, '.', '*'), replace(ci, 'n', '[N]'), replace(ci, '%', '\&\&'), split_part(ci, ' ', 2) from xf;

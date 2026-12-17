@@ -304,27 +304,6 @@ and N-049 are closed.
   int)` and `jsonb_array_element_text`, the functions behind the
   operators (42883 here).
 
-- **N-136** · raised `2026-1215-1407-n130-np45-pg17-checks` · value low
-  **Three error messages go out as XX000, and an ambiguous column inside
-  a function call gets a misleading message.** From N-130's runs against
-  PG17:
-  - A LIKE pattern ending in its escape (`'abc' like 'a\'`) is 22025 in
-    Postgres.
-  - ~~An unknown zone in AT TIME ZONE (`'Nowhere/Land'`,
-    `'posix/Europe/Berlin'`) is 22023.~~ Done with N-135 (2026-12-16):
-    pgwire maps `time zone "..." not recognized` to 22023, and the
-    corpus line carries the code.
-  - A non-default `ESCAPE` is refused by design (`parser.go:4635`,
-    documented) and should be 0A000, like the other unsupported features.
-
-  pgwire's map (`pgwire/errors.go`) has none of these messages.
-  Separately, `select split_part('a.b', c.n, n) from (values ('.')) c(n),
-  generate_series(1, 2) n` is 42883 `function split_part(unknown, text, )
-  does not exist` here. Postgres says 42702 `column reference "n" is
-  ambiguous`, as bytdb does for the same column outside a call. Once
-  these are fixed, the bare LIKE `@error` line in `9r_expr_funcs.sql` can
-  carry its code (the zone one already does).
-
 - **N-137** · raised `2026-1215-1407-n130-np45-pg17-checks` · value low
   **`U&'...'` Unicode-escape string literals don't lex.** `select
   U&'d\0061t\+000061'` is 42703 here, read as a column `U`; PG17 gives
@@ -635,6 +614,43 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-136** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
+  2026-12-16, `SESSDOC`. **Fixed.** All four parts:
+  - The zone error went out with N-135 (22023).
+  - `'abc' like 'a\'` and the new `invalid escape string` map to 22025.
+  - A non-default `ESCAPE` is now supported rather than refused:
+    `likeTail` rewrites the pattern through a ported `like_escape`
+    (`sql/like_escape.go`), as Postgres's grammar does. A literal pattern
+    and escape fold at parse time. `like_escape` is also a function, and
+    it is in the regenerated pg_proc.
+  - An argument column that resolves nowhere now reports its own
+    42702/42703 instead of 42883 (`funcExpr` wraps `funcExprTyped`). This
+    applies only when the call already failed to match.
+
+  Checked against PG17 with `TestN136LikeEscape`, the error-state rows,
+  and `9r_expr_funcs.sql` lines (two with codes, the ESCAPE cases, and
+  split_part's 42702). The gotchas bullet on ESCAPE is gone. Original
+  entry:
+  **Three error messages go out as XX000, and an ambiguous column inside
+  a function call gets a misleading message.** From N-130's runs against
+  PG17:
+  - A LIKE pattern ending in its escape (`'abc' like 'a\'`) is 22025 in
+    Postgres.
+  - ~~An unknown zone in AT TIME ZONE (`'Nowhere/Land'`,
+    `'posix/Europe/Berlin'`) is 22023.~~ Done with N-135 (2026-12-16):
+    pgwire maps `time zone "..." not recognized` to 22023, and the
+    corpus line carries the code.
+  - A non-default `ESCAPE` is refused by design (`parser.go:4635`,
+    documented) and should be 0A000, like the other unsupported features.
+
+  pgwire's map (`pgwire/errors.go`) has none of these messages.
+  Separately, `select split_part('a.b', c.n, n) from (values ('.')) c(n),
+  generate_series(1, 2) n` is 42883 `function split_part(unknown, text, )
+  does not exist` here. Postgres says 42702 `column reference "n" is
+  ambiguous`, as bytdb does for the same column outside a call. Once
+  these are fixed, the bare LIKE `@error` line in `9r_expr_funcs.sql` can
+  carry its code (the zone one already does).
 
 - **N-129** · raised `2026-1215-1253-neon-np45-expr-funcs` · closed
   2026-12-16, `2026-1216-1844-n134-n135-n129-regex-classes-zones`. **Fixed with N-135.** `splitZoneName` resolves

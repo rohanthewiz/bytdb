@@ -74,11 +74,13 @@ func TestLikeOperators(t *testing.T) {
 		t.Fatalf("param pattern: %v", res.Rows)
 	}
 
-	// The default backslash ESCAPE clause is accepted; any other
-	// escape character is rejected, not silently misinterpreted.
+	// The default backslash ESCAPE clause is accepted, and so, since
+	// N-136, is any other single character (like_escape_test.go has the
+	// cases); a longer escape is Postgres's "invalid escape string".
 	exec(t, d, `select id from docs where title like '%\%%' escape '\'`)
-	if msg := execErr(t, d, `select id from docs where title like '%x%' escape '#'`); !strings.Contains(msg, "backslash") {
-		t.Fatalf("non-default escape error: %q", msg)
+	exec(t, d, `select id from docs where title like '%x%' escape '#'`)
+	if msg := execErr(t, d, `select id from docs where title like '%x%' escape '##'`); !strings.Contains(msg, "invalid escape string") {
+		t.Fatalf("long escape error: %q", msg)
 	}
 	// A trailing escape character has nothing to escape (Postgres's
 	// error, surfaced at evaluation).

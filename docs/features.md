@@ -789,9 +789,10 @@ WHERE x BETWEEN SYMMETRIC 20 AND 10   -- bounds in either order
 *(verified in `sql/like_array_test.go` and `sql/between_test.go`)*
 
 - `LIKE`/`ILIKE` share the regex machinery (`~ !~ ~* !~*` also work, and
-  as in Postgres `.` matches a newline in them). An
-  `ESCAPE` character other than backslash is rejected rather than silently
-  misapplied, and `LIKE` on a non-text column errors rather than coercing.
+  as in Postgres `.` matches a newline in them). `ESCAPE` takes any one
+  character, or `''` for none, and rewrites the pattern through
+  `like_escape` as Postgres does; `LIKE` on a non-text column errors
+  rather than coercing.
 - `BETWEEN` has no AST node of its own — it desugars at parse into the plain
   comparisons (`x >= a AND x <= b`), so parameter binding, `EXPLAIN`, index
   pushdown, and CHECK constraints all see shapes they already handle.

@@ -286,6 +286,10 @@ func sqlstate(msg string, hasPos bool) string {
 		return "0A000" // feature_not_supported
 	case strings.HasPrefix(msg, `unit "`) && strings.Contains(msg, `" not recognized for type `):
 		return "22023" // invalid_parameter_value
+	// LIKE: a pattern ending in its escape, and an ESCAPE of more than
+	// one character (sql/like_escape.go, N-136).
+	case msg == "LIKE pattern must not end with escape character", msg == "invalid escape string":
+		return "22025" // invalid_escape_sequence
 	// AT TIME ZONE / timezone() with a name that is no abbreviation,
 	// tzdata zone or POSIX string (internal/tz, N-136).
 	case strings.HasPrefix(msg, `time zone "`) && strings.HasSuffix(msg, `" not recognized`):

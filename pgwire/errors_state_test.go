@@ -47,6 +47,8 @@ func TestSQLStateMapping(t *testing.T) {
 		{"precision for type float must be at least 1 bit", false, "22023"},
 		// AT TIME ZONE with no such zone (N-136).
 		{`time zone "Nowhere/Land" not recognized`, false, "22023"},
+		{"LIKE pattern must not end with escape character", false, "22025"},
+		{"invalid escape string", false, "22025"},
 		// Text that is no array (N-088: tags || 'c' reads 'c' as one).
 		{`malformed array literal: "c"`, false, "22P02"},
 		{"malformed array literal", false, "22P02"},

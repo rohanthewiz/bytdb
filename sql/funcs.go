@@ -1131,6 +1131,12 @@ func init() {
 			}
 			return parts[n-1], nil
 		}},
+		// like_escape(pattern, escape): the pattern re-spelled with
+		// backslash as its escape (like_escape.go); LIKE ... ESCAPE
+		// calls it.
+		"like_escape": {min: 2, max: 2, typ: textArgs(bytdb.TString), eval: func(a []any) (any, error) {
+			return likeEscape(str(a[0]), str(a[1]))
+		}},
 		"split_part": {min: 3, max: 3, typ: textArgs(bytdb.TString, 2), eval: func(a []any) (any, error) {
 			n, err := intArg(a[2])
 			if err != nil {

@@ -2482,6 +2482,63 @@ func widenBranch(e Expr, from, to bytdb.ColType) Expr {
 
 // funcExpr types a function call's arguments and its result.
 func (t *typer) funcExpr(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error) {
+	e, typ, err := t.funcExprTyped(n, ts)
+	if err != nil && strings.HasPrefix(err.Error(), "function ") && strings.Contains(err.Error(), ") does not exist") {
+		// An argument column that does not resolve types as "" (colType
+		// leaves the reason to the executor), and the call then failed
+		// to match: `split_part('a.b', c.n, n)` with two n in scope was
+		// 42883 "function split_part(unknown, text, ) does not exist".
+		// Postgres reports the column first (42702 ambiguous, 42703
+		// missing), as bytdb does for the same column outside a call
+		// (N-136). Only a call already failing is affected.
+		if cerr := ts.unresolvedIn(n.Args); cerr != nil {
+			return nil, "", cerr
+		}
+	}
+	return e, typ, err
+}
+
+// unresolvedIn returns the resolution error of the first column in
+// args that resolves in no scope, ambiguity included; nil when every
+// column resolves. Subqueries are not entered: they type in their own
+// scope.
+func (ts *tscope) unresolvedIn(args []Expr) error {
+	var found error
+	for _, a := range args {
+		walkExpr(a, func(e Expr) bool {
+			c, ok := e.(*ExCol)
+			if !ok || found != nil {
+				return found == nil
+			}
+			var first error
+			for s := ts; s != nil; s = s.outer {
+				if s.sc == nil {
+					continue
+				}
+				_, err := s.sc.resolve(c.Col)
+				if err == nil {
+					return false
+				}
+				if first == nil || strings.Contains(err.Error(), "ambiguous") {
+					first = err
+				}
+				if strings.Contains(err.Error(), "ambiguous") {
+					break // the innermost claim stands, as in resolveOuter
+				}
+			}
+			found = first
+			return false
+		})
+		if found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+// funcExprTyped types a function call (funcExpr without its column
+// check).
+func (t *typer) funcExprTyped(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error) {
 	args := n.Args
 	changed := false
 	argTypes := make([]bytdb.ColType, len(n.Args))
