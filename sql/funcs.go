@@ -724,7 +724,9 @@ func init() {
 			return s, nil
 		}
 	}
-	extremum := func(greatest bool) func([]any) (any, error) {
+	// extremum is greatest (or least); arr orders text[] arguments
+	// element by element, for the ~arr variants the typer picks (N-139).
+	extremum := func(greatest, arr bool) func([]any) (any, error) {
 		return func(a []any) (any, error) {
 			var best any
 			for _, v := range a {
@@ -735,7 +737,7 @@ func init() {
 					best = v
 					continue
 				}
-				c, ok := compareVals(v, best)
+				c, ok := compareValsArr(v, best, arr)
 				if !ok {
 					return nil, serr.New("greatest/least arguments are not comparable")
 				}
@@ -932,8 +934,10 @@ func init() {
 		"random": {min: 0, max: 0, ret: bytdb.TFloat, eval: func([]any) (any, error) { return rand.Float64(), nil }},
 		// greatest/least ignore NULLs; the typing pass unifies their
 		// arguments (typer.funcExpr), as it does coalesce's.
-		"greatest": {min: 1, max: -1, nullSafe: true, eval: extremum(true)},
-		"least":    {min: 1, max: -1, nullSafe: true, eval: extremum(false)},
+		"greatest":             {min: 1, max: -1, nullSafe: true, eval: extremum(true, false)},
+		"least":                {min: 1, max: -1, nullSafe: true, eval: extremum(false, false)},
+		"greatest" + arrSuffix: {min: 1, max: -1, nullSafe: true, ret: bytdb.TTextArray, eval: extremum(true, true)},
+		"least" + arrSuffix:    {min: 1, max: -1, nullSafe: true, ret: bytdb.TTextArray, eval: extremum(false, true)},
 
 		// --- strings ---
 		// substring of a bit string is a bit string (Postgres's bitsubstr
@@ -1160,6 +1164,20 @@ func init() {
 				return nil, err
 			}
 			return toHex(v, 64), nil
+		}},
+		// The order-preserving key of a text[] value, which the typer
+		// wraps both operands of a text[] ordering comparison in
+		// (array_order.go, N-139). Internal: the suffix keeps it out of
+		// reach of SQL text.
+		arrayKeyFunc: {min: 1, max: 1, ret: bytdb.TString, eval: func(a []any) (any, error) {
+			s, ok := a[0].(string)
+			if !ok {
+				return a[0], nil
+			}
+			if k, ok := textArrayKey(s); ok {
+				return k, nil
+			}
+			return s, nil
 		}},
 		"to_hex" + int4Suffix: {min: 1, max: 1, ret: bytdb.TString, eval: func(a []any) (any, error) {
 			v, err := argAs[int64](a, 0, "to_hex")

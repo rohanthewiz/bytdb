@@ -112,7 +112,7 @@ func (wx *winExec) newAggWin() *aggWin {
 	}
 	spec := &accumSpec{filter: w.Filter, sepEx: w.Sep, elemType: argType}
 	aw.tmpl = accum{fn: w.Agg, ord: -1, argEx: w.Arg, intSum: intSum, numArg: numArg, distinct: w.Distinct,
-		money: argType == bytdb.TMoney, spec: spec}
+		money: argType == bytdb.TMoney, arr: argType == bytdb.TTextArray, spec: spec}
 	if aw.memo {
 		aw.tmpl.spec = &accumSpec{sepEx: w.Sep, elemType: argType}
 		aw.tmpl.argEx = nil
@@ -670,7 +670,7 @@ func (af *aggFrame) minMax() error {
 				continue
 			}
 			for len(q) > head {
-				c, ok := compareVals(v, af.vals[q[len(q)-1]])
+				c, ok := compareValsArr(v, af.vals[q[len(q)-1]], af.aw.tmpl.arr)
 				if !ok {
 					return af.recompute()
 				}

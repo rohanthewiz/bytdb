@@ -581,7 +581,7 @@ func (d *DB) execSelectAggWindow(s *Select) (*Result, error) {
 			}
 			slices.SortStableFunc(order, func(a, b int) int {
 				for k, sk := range q.sorts {
-					c := keyCmp(sortVals[a][k], sortVals[b][k], sk.desc, sk.nulls)
+					c := keyCmpArr(sortVals[a][k], sortVals[b][k], sk.desc, sk.nulls, sk.arr)
 					if c != 0 {
 						return c
 					}
@@ -665,6 +665,10 @@ type winExec struct {
 	// agg is an aggregate window's per-call setup (window_agg.go), built
 	// by the first partition that needs it.
 	agg *aggWin
+
+	// obArr flags the window ORDER BY keys that are text[], ordered
+	// element by element (N-139); typed once, in computeWindow.
+	obArr []bool
 }
 
 // eval evaluates e against one base row.
@@ -686,6 +690,10 @@ func computeWindow(env *exEnv, sc *scope, base [][]any, w *ExWindow, wi int, win
 	}
 	re := *env
 	wx := &winExec{env: &re, sc: sc, w: w, fs: fs, wi: wi, base: base, winvals: winvals}
+	wx.obArr = make([]bool, len(w.OrderBy))
+	for j, o := range w.OrderBy {
+		wx.obArr[j] = o.Ex != nil && exprType(sc, o.Ex) == bytdb.TTextArray
+	}
 	parts, err := wx.partitions()
 	if err != nil {
 		return err
@@ -811,9 +819,9 @@ func (wx *winExec) sortPartition(idxs []int) ([][]any, error) {
 		ents[n] = winEnt{ri: ri, key: kv}
 	}
 	if k == 1 {
-		desc, nulls := ob[0].Desc, ob[0].Nulls
+		desc, nulls, arr := ob[0].Desc, ob[0].Nulls, wx.obArr[0]
 		slices.SortFunc(ents, func(a, b winEnt) int {
-			if c := keyCmp(a.key[0], b.key[0], desc, nulls); c != 0 {
+			if c := keyCmpArr(a.key[0], b.key[0], desc, nulls, arr); c != 0 {
 				return c
 			}
 			return cmp.Compare(a.ri, b.ri)
@@ -821,7 +829,7 @@ func (wx *winExec) sortPartition(idxs []int) ([][]any, error) {
 	} else {
 		slices.SortFunc(ents, func(a, b winEnt) int {
 			for j := range ob {
-				if c := keyCmp(a.key[j], b.key[j], ob[j].Desc, ob[j].Nulls); c != 0 {
+				if c := keyCmpArr(a.key[j], b.key[j], ob[j].Desc, ob[j].Nulls, wx.obArr[j]); c != 0 {
 					return c
 				}
 			}

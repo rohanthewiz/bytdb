@@ -996,7 +996,7 @@ func sortOffsetProject(res *Result, rows [][]any, keys []sortKey, proj []projEnt
 	if len(keys) > 0 {
 		slices.SortStableFunc(rows, func(a, b []any) int {
 			for _, k := range keys {
-				c := keyCmp(a[k.ord], b[k.ord], k.desc, k.nulls)
+				c := k.cmp(a[k.ord], b[k.ord])
 				if c != 0 {
 					return c
 				}
@@ -1049,20 +1049,27 @@ type sortKey struct {
 	ord   int
 	desc  bool
 	nulls NullsOrder
+	// arr: the key is text[], ordered element by element rather than by
+	// its literal's text (array_order.go, N-139).
+	arr bool
 }
 
-// keyCmp orders two values of one ORDER BY key: orderCmp (NULLs last),
-// reversed for DESC, with an explicit NULLS FIRST/LAST placing a NULL
-// against a value whatever the direction. Every sort — plain, DISTINCT,
-// top-N, aggregate, window — compares through it.
-func keyCmp(a, b any, desc bool, nulls NullsOrder) int {
+// cmp orders two values of this key (see keyCmpArr).
+func (k sortKey) cmp(a, b any) int { return keyCmpArr(a, b, k.desc, k.nulls, k.arr) }
+
+// keyCmpArr orders two values of one ORDER BY key: orderCmp (NULLs
+// last), reversed for DESC, with an explicit NULLS FIRST/LAST placing a
+// NULL against a value whatever the direction, and arr ordering a text[]
+// key element by element (N-139). Every sort — plain, DISTINCT, top-N,
+// aggregate, window — compares through it.
+func keyCmpArr(a, b any, desc bool, nulls NullsOrder, arr bool) int {
 	if nulls != NullsDefault && (a == nil) != (b == nil) {
 		if (a == nil) == (nulls == NullsFirst) {
 			return -1
 		}
 		return 1
 	}
-	c := orderCmp(a, b)
+	c := orderCmpArr(a, b, arr)
 	if desc {
 		c = -c
 	}
@@ -1084,12 +1091,12 @@ func buildSortKeys(sc *scope, s *Select, cols []string, proj []projEntry, exprs 
 				return nil, nil, err
 			}
 			if pe.ord >= 0 {
-				keys = append(keys, sortKey{pe.ord, o.Desc, o.Nulls})
+				keys = append(keys, sortKey{pe.ord, o.Desc, o.Nulls, false})
 			}
 			continue // a literal output is a constant key: no effect
 		}
 		if o.Ex != nil { // a hidden sort expression, appended like an item
-			keys = append(keys, sortKey{sc.width + len(exprs), o.Desc, o.Nulls})
+			keys = append(keys, sortKey{sc.width + len(exprs), o.Desc, o.Nulls, false})
 			exprs = append(exprs, o.Ex)
 			continue
 		}
@@ -1107,7 +1114,7 @@ func buildSortKeys(sc *scope, s *Select, cols []string, proj []projEntry, exprs 
 			}
 			if i >= 0 {
 				if pe := proj[i]; pe.ord >= 0 {
-					keys = append(keys, sortKey{pe.ord, o.Desc, o.Nulls})
+					keys = append(keys, sortKey{pe.ord, o.Desc, o.Nulls, false})
 				}
 				continue // a literal output is a constant key: no effect
 			}
@@ -1116,7 +1123,19 @@ func buildSortKeys(sc *scope, s *Select, cols []string, proj []projEntry, exprs 
 		if err != nil {
 			return nil, nil, err
 		}
-		keys = append(keys, sortKey{ord, o.Desc, o.Nulls})
+		keys = append(keys, sortKey{ord, o.Desc, o.Nulls, false})
+	}
+	// A text[] key orders element by element (N-139): its type is the
+	// FROM column's, or the select item's or hidden expression's that
+	// the ordinal points at past the FROM columns.
+	for i, k := range keys {
+		var t bytdb.ColType
+		if k.ord < sc.width {
+			t = sc.column(k.ord).Type
+		} else if j := k.ord - sc.width; j < len(exprs) {
+			t = exprType(sc, exprs[j])
+		}
+		keys[i].arr = t == bytdb.TTextArray
 	}
 	return keys, exprs, nil
 }
@@ -1138,7 +1157,10 @@ func orderedScan(fp *fromPlan, s *Select, keys []sortKey) (*plan, bool, error) {
 	}
 	width := len(step.st.desc.Columns)
 	for _, k := range keys {
-		if k.ord < 0 || k.ord >= width {
+		// A text[] key orders element by element, which the stored
+		// (literal text) order of an index or primary key does not
+		// follow (N-139), so it is always sorted.
+		if k.ord < 0 || k.ord >= width || k.arr {
 			return nil, false, nil
 		}
 	}
@@ -1356,7 +1378,10 @@ func ordinalEntry(lit any, proj []projEntry) (projEntry, error) {
 
 // orderCmp is compareVals for sorting: NULLs order last ascending
 // (and so first descending), per Postgres defaults.
-func orderCmp(a, b any) int {
+func orderCmp(a, b any) int { return orderCmpArr(a, b, false) }
+
+// orderCmpArr is orderCmp with text[] ordering when arr is set.
+func orderCmpArr(a, b any, arr bool) int {
 	switch {
 	case a == nil && b == nil:
 		return 0
@@ -1365,7 +1390,7 @@ func orderCmp(a, b any) int {
 	case b == nil:
 		return -1
 	}
-	c, _ := compareVals(a, b)
+	c, _ := compareValsArr(a, b, arr)
 	return c
 }
 
@@ -2482,6 +2507,7 @@ func (d *DB) execUnion(s *Select) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	markArrayKeys(keys, res.Types)
 	res.Rows = sortLimitRows(rows, keys, s.Offset, s.Limit)
 	res.RowsAffected = 0
 	return res, nil
@@ -2560,6 +2586,7 @@ func (d *DB) execSelectDistinct(s *Select) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	markArrayKeys(keys, res.Types)
 	res.Rows = sortLimitRows(rows, keys, s.Offset, s.Limit)
 	return res, nil
 }
@@ -2689,7 +2716,7 @@ func outputSortKeys(order []OrderItem, cols []string, errName, errShape string, 
 				return nil, serr.New("ORDER BY position is not in the select list",
 					"position", fmt.Sprint(n))
 			}
-			keys = append(keys, sortKey{int(n - 1), o.Desc, o.Nulls})
+			keys = append(keys, sortKey{int(n - 1), o.Desc, o.Nulls, false})
 		case o.Ex == nil && o.Agg == AggNone && o.Col.Table == "":
 			found, err := outputByName("ORDER BY", cols, o.Col.Name, same)
 			if err != nil {
@@ -2698,12 +2725,20 @@ func outputSortKeys(order []OrderItem, cols []string, errName, errShape string, 
 			if found < 0 {
 				return nil, serr.New(errName, "column", o.Col.Name)
 			}
-			keys = append(keys, sortKey{found, o.Desc, o.Nulls})
+			keys = append(keys, sortKey{found, o.Desc, o.Nulls, false})
 		default:
 			return nil, serr.New(errShape)
 		}
 	}
 	return keys, nil
+}
+
+// markArrayKeys flags the keys whose output column is text[] (types is
+// the result's column types), so they order element by element (N-139).
+func markArrayKeys(keys []sortKey, types []bytdb.ColType) {
+	for i, k := range keys {
+		keys[i].arr = k.ord < len(types) && types[k.ord] == bytdb.TTextArray
+	}
 }
 
 // sortLimitRows finishes a materialized (already projected) result:
@@ -2712,7 +2747,7 @@ func sortLimitRows(rows [][]any, keys []sortKey, offset, limit int64) [][]any {
 	if len(keys) > 0 {
 		slices.SortStableFunc(rows, func(a, b []any) int {
 			for _, k := range keys {
-				c := keyCmp(a[k.ord], b[k.ord], k.desc, k.nulls)
+				c := k.cmp(a[k.ord], b[k.ord])
 				if c != 0 {
 					return c
 				}

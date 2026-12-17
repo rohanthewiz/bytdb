@@ -57,6 +57,7 @@ type accum struct {
 	seen     map[string]bool // per group; allocated by newGroup
 	intSum   bool
 	money    bool // the argument is money: an int64 total of cents, "money out of range" on overflow
+	arr      bool // the argument is text[]: min and max order element by element (N-139)
 	sawFloat bool // a float value actually arrived at runtime
 	// hasDec: sumD holds part of the total — a numeric input arrived,
 	// or AVG's integer total outgrew int64 and was folded in (N-048).
@@ -317,11 +318,11 @@ func (a *accum) add(env *exEnv, vals []any) error {
 	// decides which spelling comes back when equal values differ in it:
 	// 1.0 and 1.00, '1 mon' and '30 days'.
 	case AggMin:
-		if c, ok := compareVals(v, a.min); a.min == nil || (ok && c <= 0) {
+		if c, ok := compareValsArr(v, a.min, a.arr); a.min == nil || (ok && c <= 0) {
 			a.min = v
 		}
 	case AggMax:
-		if c, ok := compareVals(v, a.max); a.max == nil || (ok && c >= 0) {
+		if c, ok := compareValsArr(v, a.max, a.arr); a.max == nil || (ok && c >= 0) {
 			a.max = v
 		}
 	case AggBoolAnd, AggBoolOr, AggEvery:
@@ -491,7 +492,7 @@ func (a *accum) sortItems() {
 	order := a.spec.order
 	slices.SortStableFunc(a.items, func(x, y aggItem) int {
 		for i, o := range order {
-			if c := keyCmp(x.sortKey(i), y.sortKey(i), o.desc, o.nulls); c != 0 {
+			if c := keyCmpArr(x.sortKey(i), y.sortKey(i), o.desc, o.nulls, o.arr); c != 0 {
 				return c
 			}
 		}
@@ -650,6 +651,7 @@ type aggSortKey struct {
 	ex    Expr // rewritten: evaluates per group
 	desc  bool
 	nulls NullsOrder
+	arr   bool // the key is text[]: ordered element by element (N-139)
 }
 
 // aggQuery is a resolved aggregate SELECT: the group keys, the
@@ -942,7 +944,8 @@ func resolveAgg(sc *scope, s *Select, rowMode bool) (*aggQuery, error) {
 				return nil, serr.New("ORDER BY position is not in the select list",
 					"position", fmt.Sprint(n))
 			}
-			q.sorts = append(q.sorts, aggSortKey{ex: q.outs[n-1], desc: o.Desc, nulls: o.Nulls})
+			q.sorts = append(q.sorts, aggSortKey{ex: q.outs[n-1], desc: o.Desc, nulls: o.Nulls,
+				arr: aggItemIsArray(sc, s.Items[n-1])})
 			continue
 		}
 		// A bare name matching an output column's name — its alias or
@@ -956,7 +959,8 @@ func resolveAgg(sc *scope, s *Select, rowMode bool) (*aggQuery, error) {
 				return nil, err
 			}
 			if i >= 0 {
-				q.sorts = append(q.sorts, aggSortKey{ex: q.outs[i], desc: o.Desc, nulls: o.Nulls})
+				q.sorts = append(q.sorts, aggSortKey{ex: q.outs[i], desc: o.Desc, nulls: o.Nulls,
+					arr: aggItemIsArray(sc, s.Items[i])})
 				continue
 			}
 		}
@@ -968,9 +972,20 @@ func resolveAgg(sc *scope, s *Select, rowMode bool) (*aggQuery, error) {
 		if err != nil {
 			return nil, err
 		}
-		q.sorts = append(q.sorts, aggSortKey{ex: r, desc: o.Desc, nulls: o.Nulls})
+		q.sorts = append(q.sorts, aggSortKey{ex: r, desc: o.Desc, nulls: o.Nulls,
+			arr: exprType(sc, ex) == bytdb.TTextArray})
 	}
 	return q, nil
+}
+
+// aggItemIsArray reports whether a grouped query's select item is
+// text[], typed before the aggregate rewrite (exprType reads an
+// aggregate call as its result type), so an ORDER BY naming it orders
+// element by element (N-139). An item that does not convert (a star)
+// is not.
+func aggItemIsArray(sc *scope, it SelectItem) bool {
+	ex, err := aggItemExpr(it)
+	return err == nil && exprType(sc, ex) == bytdb.TTextArray
 }
 
 // addDependentKeys adds, as dependent keys (see aggQuery.grouping), every column
@@ -1273,6 +1288,7 @@ func (q *aggQuery) accumFor(n *ExAgg) (int, error) {
 		tot := sumArgType(n.Fn, argType, int8Expr(q.sc.colLookup(), n.Arg))
 		a.argEx, a.intSum, a.numArg = n.Arg, intSumType(tot), tot == bytdb.TNumeric
 		a.money = argType == bytdb.TMoney
+		a.arr = argType == bytdb.TTextArray
 		key = "e:" + txt
 	case !n.Star:
 		ord, err := q.sc.resolve(n.Col)
@@ -1290,6 +1306,7 @@ func (q *aggQuery) accumFor(n *ExAgg) (int, error) {
 		tot := sumArgType(n.Fn, t, int8Col(q.sc.column(ord), q.sc.storedOrd(ord))) // N-094
 		a.ord, a.intSum, a.numArg = ord, intSumType(tot), tot == bytdb.TNumeric
 		a.money = t == bytdb.TMoney
+		a.arr = t == bytdb.TTextArray
 		argType = t
 		key = fmt.Sprintf("c%d", ord)
 	}
@@ -1370,7 +1387,8 @@ func (q *aggQuery) extendAccum(a *accumSpec, n *ExAgg, argType bytdb.ColType, ar
 		// rest (count, sum, min, ...) the clause is accepted and has no
 		// effect, so it costs nothing per row.
 		if n.Fn == AggStringAgg || n.Fn == AggArrayAgg {
-			a.order = append(a.order, aggSortKey{ex: o.Ex, desc: o.Desc, nulls: o.Nulls})
+			a.order = append(a.order, aggSortKey{ex: o.Ex, desc: o.Desc, nulls: o.Nulls,
+				arr: exprType(q.sc, o.Ex) == bytdb.TTextArray})
 		}
 	}
 	return b.String(), nil
@@ -1629,7 +1647,7 @@ func (q *aggQuery) expandedLayout() ([]sortKey, []projEntry) {
 			ord = hidden
 			hidden++
 		}
-		keys[i] = sortKey{ord: ord, desc: sk.desc, nulls: sk.nulls}
+		keys[i] = sortKey{ord: ord, desc: sk.desc, nulls: sk.nulls, arr: sk.arr}
 	}
 	proj := make([]projEntry, len(q.outs))
 	for j := range proj {
@@ -2085,7 +2103,7 @@ func sortGroups(env *exEnv, q *aggQuery, kept []*group, offset, limit int64) ([]
 	ns := len(q.sorts)
 	keys := make([]sortKey, ns)
 	for i, sk := range q.sorts {
-		keys[i] = sortKey{ord: i, desc: sk.desc, nulls: sk.nulls}
+		keys[i] = sortKey{ord: i, desc: sk.desc, nulls: sk.nulls, arr: sk.arr}
 	}
 	eval := func(g *group, vs []any) error {
 		env.grp = g
@@ -2129,7 +2147,7 @@ func sortGroups(env *exEnv, q *aggQuery, kept []*group, offset, limit int64) ([]
 	}
 	slices.SortStableFunc(order, func(a, b sorted) int {
 		for i, k := range keys {
-			if c := keyCmp(a.vs[i], b.vs[i], k.desc, k.nulls); c != 0 {
+			if c := k.cmp(a.vs[i], b.vs[i]); c != 0 {
 				return c
 			}
 		}

@@ -1002,6 +1002,11 @@ func exprText(e Expr) string {
 		b.WriteString(" END")
 		return b.String()
 	case *ExFunc:
+		if n.Name == arrayKeyFunc && len(n.Args) == 1 {
+			// The typer's wrapper for a text[] ordering comparison
+			// (N-139) is not part of the query: show the operand.
+			return exprText(n.Args[0])
+		}
 		name := funcDisplayName(n.Name)
 		if field, ok := extractField(n); ok && name == "extract" {
 			// Shown in the SQL form it came from, as Postgres's ruleutils

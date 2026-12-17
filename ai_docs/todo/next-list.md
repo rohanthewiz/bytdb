@@ -309,20 +309,6 @@ and N-049 are closed.
   rare in application SQL, but some SQL generators emit them for
   non-ASCII text. Found by N-130.
 
-- **N-139** · raised `2026-1215-1407-n130-np45-pg17-checks` · value low
-  **text[] values compare as their text form.** `array['a b'] <
-  array['a']` is true here and false in Postgres, which compares element
-  by element, so `{a}` sorts before `{"a b"}` because "a" is a prefix of
-  "a b". `max()` and ORDER BY over a text[] follow the same wrong order:
-  - here: `{"a b"}`, `{"i "}`, `{ac}`, `{a}`;
-  - PG17: `{a}`, `{"a b"}`, `{ac}`, `{"i "}`.
-
-  Both use C collation. The quoting and braces of the output form decide
-  the order. Compare decoded elements in `compareVals`
-  (`sql/exec.go:538`), with a shorter prefix first and NULL elements
-  last, as `array_cmp` does. Found by N-130, through `regexp_matches`
-  ordered by its text[] result.
-
 - **N-145** · raised `2026-1215-1908-neon-np47-streaming-fk` · value low
   **A set operation nested in a UNION chain sometimes can't find its
   derived arm.** `select a from se union all select a from sd where id < 0
@@ -571,6 +557,39 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-139** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
+  2026-12-16, `SESSDOC`. **Fixed.** text[] values still ride as their
+  literal text, so ordering is chosen from the static type, with one
+  comparator: `textArrayKey` (`sql/array_order.go`), an order-preserving
+  key that encodes array_cmp. It covers:
+  - the ordering operators: the typer wraps both sides of a text[]
+    `< <= > >=` in `array_key~text`, and a WHERE leaf becomes a `Cond`,
+    so it cannot push into an index range in text order;
+  - `sortKey.arr` / `aggSortKey.arr` for plain, top-N, DISTINCT, set-op,
+    grouped, window and in-aggregate sorts; `orderedScan` refuses a
+    text[] key;
+  - `accum.arr` for min/max, plain and over a sliding window;
+  - `greatest~arr` / `least~arr`.
+
+  Equality is unchanged. EXPLAIN shows the operand, not the wrapper.
+  Checked by `TestN139KeyMatchesArrayCmp` (20k random pairs against a
+  direct array_cmp), `TestN139Queries`, and a new `94_array_order.sql`
+  against PG17. features.md has an ordering paragraph; the gotchas
+  non-text-arrays row now notes `ARRAY[10] > ARRAY[9]` is false here.
+  Original entry:
+  **text[] values compare as their text form.** `array['a b'] <
+  array['a']` is true here and false in Postgres, which compares element
+  by element, so `{a}` sorts before `{"a b"}` because "a" is a prefix of
+  "a b". `max()` and ORDER BY over a text[] follow the same wrong order:
+  - here: `{"a b"}`, `{"i "}`, `{ac}`, `{a}`;
+  - PG17: `{a}`, `{"a b"}`, `{ac}`, `{"i "}`.
+
+  Both use C collation. The quoting and braces of the output form decide
+  the order. Compare decoded elements in `compareVals`
+  (`sql/exec.go:538`), with a shorter prefix first and NULL elements
+  last, as `array_cmp` does. Found by N-130, through `regexp_matches`
+  ordered by its text[] result.
 
 - **N-143** · raised `2026-1215-1705-neon-np46-caches-catalog` · closed
   2026-12-16, `2026-1216-1911-n114-n141-n142-n143-interval-indexdef-settings`. **Fixed.** `settingName` (`sql/vars.go`) gives

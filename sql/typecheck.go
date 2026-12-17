@@ -1197,6 +1197,9 @@ func (t *typer) pred(n *Pred, ts *tscope, having bool) (BoolExpr, error) {
 		return n, nil // IS NULL, patterns, jsonb operators: not typed here
 	}
 	lt := t.itemType(n.Item, ts, having)
+	if c, ok, err := t.arrayPred(n, lt, ts, having); ok || err != nil {
+		return c, err
+	}
 	if n.RItem != nil {
 		rt := t.itemType(*n.RItem, ts, having)
 		if !concrete(lt) || !concrete(rt) {
@@ -1243,6 +1246,39 @@ func (t *typer) pred(n *Pred, ts *tscope, having bool) (BoolExpr, error) {
 		return nil, err
 	}
 	return n, nil
+}
+
+// arrayPred lowers a text[] ordering leaf (v < '{b}', v >= w) to a Cond
+// over the typed comparison, which compares order-preserving keys
+// (array_order.go, N-139). A Pred would compare the literals' text, and
+// could push into a scan whose stored order is that text. ok is false
+// when the leaf is not one (it is then typed as before); HAVING leaves,
+// whose items may be aggregates, are left alone.
+func (t *typer) arrayPred(n *Pred, lt bytdb.ColType, ts *tscope, having bool) (BoolExpr, bool, error) {
+	if having || lt == "" {
+		return nil, false, nil
+	}
+	var r Expr
+	var rt bytdb.ColType
+	if n.RItem != nil {
+		r, rt = itemToExpr(*n.RItem), t.itemType(*n.RItem, ts, having)
+	} else {
+		if n.Val == nil {
+			return nil, false, nil // v < NULL is NULL either way
+		}
+		r, rt = &ExLit{Val: n.Val, Bound: n.Bound}, litStaticType(n.Val, "")
+		if _, isParam := n.Val.(Param); isParam {
+			rt = tyUnknown
+		}
+	}
+	if !arrayOrdered(n.Op, lt, rt) {
+		return nil, false, nil
+	}
+	ex, _, err := t.expr(&ExCmp{Op: n.Op, L: itemToExpr(n.Item), R: r}, ts)
+	if err != nil {
+		return nil, true, err
+	}
+	return &Cond{Ex: ex}, true, nil
 }
 
 // foldCastPred turns col <op> 'literal'::type (either way round) into
@@ -1763,6 +1799,11 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 		if orderingOp(n.Op) {
 			if l, r, err = t.cmpPair(n.Op, l, lt, r, rt); err != nil {
 				return nil, "", err
+			}
+			// text[] < text[] compares element by element (N-139): both
+			// sides become order-preserving keys (array_order.go).
+			if arrayOrdered(n.Op, lt, rt) {
+				l, r = arrayKeyOf(l), arrayKeyOf(r)
 			}
 		} else if patternOp(n.Op) {
 			if l, r, err = t.patternPair(n.Op, l, lt, r, rt); err != nil {
@@ -2751,6 +2792,11 @@ func (t *typer) funcExprTyped(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error
 	}
 	if ci {
 		return citextRewrite(n.Name, args), typ, nil
+	}
+	// greatest/least over text[] pick by element order (N-139): the
+	// variant compares as array_cmp does (array_order.go).
+	if typ == bytdb.TTextArray && (n.Name == "greatest" || n.Name == "least") {
+		return &ExFunc{Name: n.Name + arrSuffix, Args: args}, typ, nil
 	}
 	if !changed {
 		return n, typ, nil

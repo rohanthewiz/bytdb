@@ -867,6 +867,14 @@ beside an array is read as an array, so append a bare string with a cast:
 (`@>`, `&&`) or subscripting yet; `unnest` expands an array into rows (see
 set-returning functions below).
 
+Arrays order as Postgres's `array_cmp` does (N-139): element by element,
+a NULL element after every value, and an array that is a prefix of another
+first, so `{a}` < `{a,b}` < `{"a b"}` < `{b}` < `{NULL}`. That holds for
+`<`, `<=`, `>`, `>=`, `BETWEEN`, every `ORDER BY` (top level, `DISTINCT`,
+set operations, grouped, window and inside an aggregate), `min`/`max` and
+`greatest`/`least`. An index on a `text[]` column serves equality only: its
+stored order is the literal's text, so ordering by the column always sorts.
+
 The functions behind `||` are there too (N-090): `array_cat(a, b)`,
 `array_append(a, x)` and `array_prepend(x, a)`, with the same results and
 NULL rules — except that an untyped argument in an element position is an
