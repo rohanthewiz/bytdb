@@ -173,7 +173,10 @@ func (t *typer) coerceLit(v any, ct bytdb.ColType) (any, error) {
 
 func (d *DB) newTyper(note func(any, bytdb.ColType)) *typer {
 	tableFn := d.e.TableShared
-	if d.tx != nil {
+	switch {
+	case d.rtx != nil: // a cursor types against the catalog it reads
+		tableFn = d.rtx.TableShared
+	case d.tx != nil:
 		tableFn = d.tx.TableShared
 	}
 	return &typer{d: d, base: d.shapeLookup(tableFn), note: note}

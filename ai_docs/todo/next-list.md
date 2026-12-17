@@ -173,36 +173,6 @@ and N-049 are closed.
   keep the definition and list the difference in `docs/gotchas.md`.
   Either way, pin it in the corpus with month-end data.
 
-- **N-149** · raised `2026-1216-1519-neon-np48-50-wire-streaming` · value low
-  **A suspended portal that fails mid-scan sends no rows before the
-  error.** `Execute` with maxRows 2 on `select id, 100 / a from t where
-  id >= 147` (division by zero at 150): Postgres sends 2 DataRows,
-  PortalSuspended, the next row, then the ErrorResponse; bytdb sends
-  the ErrorResponse alone, because an `Execute` with a row limit still
-  materializes the whole result first (NP-49 streams only `Execute`
-  without one). Same on `18b8b33`. Found by NP-48..50's wire check.
-  Fix: let a suspended portal hold an open stream (a cursor over the
-  join) instead of `pt.rows`, which would also drop the result's memory
-  for JDBC-style fetch sizes. The open snapshot then lives as long as
-  the portal.
-  **Needs the user (2026-12-16, `2026-1216-2341-n122-n123-n149-sparse-ids-lent-combos-portal-question`): it waits on N-127's question.**
-  The clients that page through Execute row limits do it inside a
-  transaction block: PG JDBC uses a fetch size only with autocommit off,
-  and psycopg named cursors and asyncpg cursors need a transaction too.
-  Inside a block, a SELECT reads through the block's own write transaction
-  (`DB.read` uses `d.tx`). A suspended stream would therefore keep a B-tree
-  walk open on a transaction that the block's next statements write
-  through, between Executes, and nothing makes that safe. Postgres gives a
-  cursor the snapshot from when it opened (the transaction's earlier
-  writes included, later ones not). That is N-127's proposed `Tx.ReadView`
-  in btypedb: a read-only COW view of the writer's state. With it, the
-  portal would stream on a view taken at its first Execute, through a pull
-  adapter over `Session.ExecStmtStream` (`iter.Pull`: a coroutine
-  handoff, so the session is never touched from two goroutines). Without
-  it, streaming could only cover autocommit, where no paging client
-  works. **Question:** is this item taken with N-127 (the btypedb release
-  for `Tx.ReadView`), or moved to Roadmap until then?
-
 - **N-153** · raised `@@STEM@@` · value low
   **Fetch a long index range's rows in key order, in batches, where the
   order doesn't matter.** N-128's third lever. A long, non-selective
@@ -433,6 +403,63 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-149** · raised `2026-1216-1519-neon-np48-50-wire-streaming` · closed
+  2026-12-17, `@@STEM@@`. **Fixed: a row-limited Execute of a plain
+  SELECT runs as a cursor.** The user took it together with N-127's
+  btypedb release (2026-12-17). `sql.Cursor` (`Session.OpenCursor`)
+  runs the shape that streams (`DB.streamable`, and not FOR UPDATE)
+  through the NP-49 row sink as an `iter.Pull2` coroutine. Each Execute
+  resumes the scan for its page and leaves it suspended inside the
+  sink's Row.
+  - It reads a view of the block's transaction (`Txn.ReadView`) taken
+    at the first Execute, or a snapshot in autocommit, through the new
+    `DB.rtx` read override. `DB.tx` still names the block, for
+    `txid_current` and the like.
+  - `statement_timeout` and CancelRequest apply per Execute (the
+    query's context delegates to the current one).
+  - An error fails the block it opened in.
+
+  pgwire keeps the cursor on the portal (`portal.cur`). Every path that
+  drops a portal closes it: Close, rebinding the unnamed one, `ready`
+  at a transaction's end, `finishPortal`, and connection teardown.
+  Other statements materialize as before. The item's case now answers
+  `D D s D E(22012)`, as Postgres does (it was `E(22012)` alone).
+  `TestN149*` (race-clean) cover it in a block and in an autocommit
+  pipeline, the snapshot against the block's later inserts, deletes
+  and updates, the per-Execute timeout, and closing mid-scan.
+  Paging 100k rows 1000 at a time costs 58 ms against 54 ms
+  materialized (a coroutine switch per row), and the server no longer
+  holds the result. `docs/gotchas.md` and `docs/architecture.md`
+  updated. Original entry:
+  **A suspended portal that fails mid-scan sends no rows before the
+  error.** `Execute` with maxRows 2 on `select id, 100 / a from t where
+  id >= 147` (division by zero at 150): Postgres sends 2 DataRows,
+  PortalSuspended, the next row, then the ErrorResponse; bytdb sends
+  the ErrorResponse alone, because an `Execute` with a row limit still
+  materializes the whole result first (NP-49 streams only `Execute`
+  without one). Same on `18b8b33`. Found by NP-48..50's wire check.
+  Fix: let a suspended portal hold an open stream (a cursor over the
+  join) instead of `pt.rows`, which would also drop the result's memory
+  for JDBC-style fetch sizes. The open snapshot then lives as long as
+  the portal.
+  **Needs the user (2026-12-16, `2026-1216-2341-n122-n123-n149-sparse-ids-lent-combos-portal-question`): it waits on N-127's question.**
+  The clients that page through Execute row limits do it inside a
+  transaction block: PG JDBC uses a fetch size only with autocommit off,
+  and psycopg named cursors and asyncpg cursors need a transaction too.
+  Inside a block, a SELECT reads through the block's own write transaction
+  (`DB.read` uses `d.tx`). A suspended stream would therefore keep a B-tree
+  walk open on a transaction that the block's next statements write
+  through, between Executes, and nothing makes that safe. Postgres gives a
+  cursor the snapshot from when it opened (the transaction's earlier
+  writes included, later ones not). That is N-127's proposed `Tx.ReadView`
+  in btypedb: a read-only COW view of the writer's state. With it, the
+  portal would stream on a view taken at its first Execute, through a pull
+  adapter over `Session.ExecStmtStream` (`iter.Pull`: a coroutine
+  handoff, so the session is never touched from two goroutines). Without
+  it, streaming could only cover autocommit, where no paging client
+  works. **Question:** is this item taken with N-127 (the btypedb release
+  for `Tx.ReadView`), or moved to Roadmap until then?
 
 - **N-127** · raised `2026-1214-2319-neon-np44-planner-joins` · closed
   2026-12-17, `@@STEM@@`. **Fixed, through btypedb v0.12.0's

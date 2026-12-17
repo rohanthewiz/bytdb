@@ -471,6 +471,14 @@ type DB struct {
 	// runs inside it instead of opening its own.
 	tx *bytdb.Txn
 
+	// rtx, when set, is the transaction every read goes through instead
+	// of tx (or a snapshot of its own): a cursor's read view (cursor.go,
+	// N-149). Kept apart from tx, which still names the session's block,
+	// so whatever asks "is a block open, and which one" (txid_current,
+	// advisory locks, the autocommit bookkeeping in run) answers as it
+	// did for the statement before it became a cursor.
+	rtx *bytdb.Txn
+
 	// seq is the sequence-function state lastval()/currval() read.
 	// Sessions each carry their own; a bare DB is one shared session.
 	seq *seqSession
@@ -602,6 +610,9 @@ func (d *DB) CatalogVersion() uint64 { return d.e.CatalogVersion() }
 // read runs fn over the open session transaction, or a fresh
 // read-only snapshot in autocommit.
 func (d *DB) read(fn func(*bytdb.Txn) error) error {
+	if d.rtx != nil {
+		return fn(d.rtx) // a cursor's view (see DB.rtx)
+	}
 	if d.tx != nil {
 		return fn(d.tx)
 	}

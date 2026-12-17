@@ -318,11 +318,19 @@ func sameResultShape(a, b *sql.StmtInfo) bool {
 //
 // A portal runs its statement once, on its first Execute (NP-30, Q1).
 // An Execute with a row limit delivers that many rows and answers
-// PortalSuspended; the result waits in res and a later Execute on the
-// same portal continues from sent. That is how JDBC's setFetchSize,
-// asyncpg and psycopg cursors page through a result. The engine
-// materializes every result anyway, so suspension only spreads delivery
-// over several Executes. It never runs the statement a second time.
+// PortalSuspended, and a later Execute on the same portal continues
+// where it stopped. That is how JDBC's setFetchSize, asyncpg and
+// psycopg cursors page through a result. It never runs the statement a
+// second time.
+//
+// How the rest waits depends on the statement. A plain SELECT (the
+// shape that streams) is a cursor (sql.Cursor, N-149): its scan stays
+// suspended between Executes and resumes for each page, reading a view
+// of the transaction taken at the first Execute, so it holds no rows,
+// and an error part-way arrives after the rows before it, as in
+// Postgres. Any other statement (a RETURNING, an aggregate) runs to
+// completion at the first Execute; its rows wait in res and are handed
+// out from sent.
 //
 //	Bind ──► [not run] ──Execute(max=0, or rows < max)──► [done]
 //	              │                                          ▲
@@ -344,6 +352,35 @@ type portal struct {
 	rows bool        // its result has columns (a SELECT, a RETURNING, SHOW, ...)
 	res  *sql.Result // non-nil only while suspended: rows still to deliver
 	sent int         // rows of res already delivered
+	// cur is the open cursor of a suspended SELECT portal (N-149), in
+	// place of res. Every path that drops the portal must close it
+	// (closeCursor), or its scan and read view stay pinned.
+	cur *sql.Cursor
+}
+
+// closeCursor closes the portal's cursor, if it has one.
+func (pt *portal) closeCursor() {
+	if pt.cur != nil {
+		pt.cur.Close()
+		pt.cur = nil
+	}
+}
+
+// dropPortal removes one portal, closing its cursor.
+func (c *conn) dropPortal(name string) {
+	if pt, ok := c.portals[name]; ok {
+		pt.closeCursor()
+		delete(c.portals, name)
+	}
+}
+
+// dropPortals removes every portal, closing their cursors: at the end of
+// a transaction (ready) and of the connection.
+func (c *conn) dropPortals() {
+	for _, pt := range c.portals {
+		pt.closeCursor()
+	}
+	clear(c.portals)
 }
 
 // paramOID is parameter i's wire type: the client's declaration when
@@ -1267,6 +1304,8 @@ func (c *conn) bind(r *rbuf) {
 			args[i] = v
 		}
 	}
+	// Replacing the unnamed portal ends the old one, cursor and all.
+	c.dropPortal(pname)
 	c.portals[pname] = &portal{name: pname, prep: p, args: args, formats: formats}
 	c.send(msgBindComplete, nil)
 }
@@ -1399,20 +1438,34 @@ func (c *conn) execute(r *rbuf) {
 	start := time.Now()
 	// Without a row limit a plain SELECT streams (NP-49), checked
 	// against the described shape before its first row (streamHeader).
-	// A row-limited Execute may suspend the portal part-way, which needs
-	// the rows held (see portal), so it materializes.
+	// With one, the same SELECT opens a cursor (N-149) that delivers
+	// this Execute's rows and stays suspended for the next; anything
+	// else materializes, and a suspended portal hands out the held rows
+	// (see portal).
+	var want []bytdb.ColType
+	if pt.prep.info != nil {
+		want = pt.prep.info.Types
+	}
 	var res *sql.Result
 	var err error
 	streamed := false
 	if maxRows <= 0 {
-		var want []bytdb.ColType
-		if pt.prep.info != nil {
-			want = pt.prep.info.Types
-		}
 		res, err = c.execStreamed(ctx, pt.prep.stmt, pt.args, pt.formats, false, want)
 		streamed = c.strm.started
 	} else {
-		res, err = c.sess.ExecStmtCtx(ctx, pt.prep.stmt, pt.args...)
+		var cur *sql.Cursor
+		cur, err = c.sess.OpenCursor(pt.prep.stmt, cursorHeader(want), pt.args...)
+		if cur != nil {
+			pt.ran, pt.rows, pt.cur = true, true, cur
+			err = c.fetchCursor(ctx, pt, maxRows)
+			c.logQuery(pt.prep.query, start, err)
+			c.statIdle()
+			c.disarmCancel()
+			return
+		}
+		if err == nil {
+			res, err = c.sess.ExecStmtCtx(ctx, pt.prep.stmt, pt.args...)
+		}
 	}
 	c.logQuery(pt.prep.query, start, err)
 	c.statIdle()
@@ -1463,6 +1516,16 @@ func (c *conn) execute(r *rbuf) {
 // until it tries to read one. The next Execute gets zero rows and the
 // CommandComplete.
 func (c *conn) fetch(pt *portal, maxRows int) {
+	if pt.cur != nil {
+		// A suspended cursor: this Execute resumes its scan, so it is a
+		// running statement again, cancellable and visible as active.
+		ctx := c.armCancel()
+		c.statActive(pt.prep.query)
+		c.fetchCursor(ctx, pt, maxRows) //nolint:errcheck // reported to the client already
+		c.statIdle()
+		c.disarmCancel()
+		return
+	}
 	cmd := pt.prep.info.Command
 	if pt.res == nil {
 		if !pt.rows {
@@ -1507,6 +1570,64 @@ func (c *conn) fetch(pt *portal, maxRows int) {
 // finished portal held open until its transaction ends pins nothing.
 func (c *conn) finishPortal(pt *portal) {
 	pt.res, pt.sent = nil, 0
+	pt.closeCursor()
+}
+
+// fetchCursor delivers up to maxRows of a cursor portal's rows (N-149),
+// each encoded as the scan produces it, then answers PortalSuspended
+// when the limit was reached or CommandComplete at the end. As fetch's
+// paging does, the end's tag counts the rows this Execute delivered
+// (all of them, when one Execute took the whole result). An error comes
+// after the rows already sent, as Postgres sends it, and ends the
+// portal; the error is returned for the query log, already reported.
+func (c *conn) fetchCursor(ctx context.Context, pt *portal, maxRows int) error {
+	cur := pt.cur
+	ivStyle := c.sess.IntervalStyle()
+	n, done, err := cur.Fetch(ctx, maxRows, func(row []any) error {
+		return c.sendDataRow(row, pt.formats, cur.Types(), cur.Cols(), ivStyle)
+	})
+	if err != nil {
+		// Fetch closed the cursor and failed the block it ran in.
+		pt.cur = nil
+		if errors.Is(err, errClientGone) {
+			// As in sendDataRows: nothing can reach the client; the
+			// connection ends at run's next write check.
+			c.sess.Fail()
+			return err
+		}
+		c.sendError(err, pt.prep.query, 0)
+		return err
+	}
+	if !done {
+		c.send(msgPortalSuspended, nil)
+		return nil
+	}
+	pt.cur = nil // the cursor closed itself at the end
+	res := cur.Result()
+	if res == nil {
+		res = &sql.Result{}
+	}
+	if res.Notice != "" {
+		c.sendNotice(res.Notice)
+	}
+	c.sendCommandCompleteN(pt.prep.info.Command, res, n)
+	return nil
+}
+
+// cursorHeader is a cursor's result-shape check: a DDL can commit
+// between revalidate and the cursor's view, and rows of a shape the
+// client was never described must not go out (see execute). want nil
+// means no description to hold the rows to.
+func cursorHeader(want []bytdb.ColType) func([]string, []bytdb.ColType) error {
+	if want == nil {
+		return nil
+	}
+	return func(_ []string, types []bytdb.ColType) error {
+		if !sameResultOIDs(want, types) {
+			return serr.New(errResultTypeChanged)
+		}
+		return nil
+	}
 }
 
 // deallocate is the session's DEALLOCATE / DISCARD ALL hook: it drops
@@ -1600,7 +1721,7 @@ func (c *conn) closeTarget(r *rbuf) {
 	case 'S':
 		delete(c.stmts, name)
 	case 'P':
-		delete(c.portals, name)
+		c.dropPortal(name)
 	default:
 		c.protoError("bad Close kind")
 		return
@@ -1683,7 +1804,7 @@ func (c *conn) msgEnd(b wbuf) {
 func (c *conn) ready() {
 	status := c.sess.Status()
 	if status == sql.TxIdle && len(c.portals) > 0 {
-		clear(c.portals)
+		c.dropPortals()
 	}
 	b := c.msgBegin(msgReadyForQuery)
 	b.byte(byte(status))

@@ -171,7 +171,7 @@ Parse-time rejections with pointed errors:
 | `SELECT DISTINCT ... ORDER BY <expression>` | Order by output column names or positions — a sort key the projection dropped would decide which duplicate survives |
 | `DROP SEQUENCE ... CASCADE`, `OWNED BY table.column` | Nothing can depend on a sequence yet; `OWNED BY NONE` parses |
 | `COPY` | — |
-| Streaming a large result through portal suspension | `Execute` row limits page a result as in Postgres, but the whole result is computed (and held) on the first `Execute`; a cursor saves round trips, not server memory |
+| Streaming every result through portal suspension | A plain `SELECT` (the shape that streams: no sort, aggregate, window, `DISTINCT`, set operation, `WITH`, view, sequence write or `FOR UPDATE`) pages as in Postgres: its scan stays suspended between row-limited `Execute`s and holds no rows (N-149). Any other statement is computed (and held) whole on the first `Execute`; paging it saves round trips, not server memory |
 
 Out-of-band query cancellation **works**: the server issues real
 BackendKeyData secrets, honors `CancelRequest` (SQLSTATE 57014), and

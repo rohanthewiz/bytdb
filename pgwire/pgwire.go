@@ -543,6 +543,9 @@ func (s *Server) Serve(ln net.Listener) error {
 			defer func() {
 				// A dropped connection rolls back. No session means the
 				// client never authenticated (see conn.openSession).
+				// Suspended cursors first (N-149): each holds a scan
+				// paused on a read view, released only by its Close.
+				c.dropPortals()
 				if c.sess != nil {
 					c.sess.Close()
 				}

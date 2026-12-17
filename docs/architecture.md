@@ -569,9 +569,13 @@ each row to the sink as its join yields it, so the connection encodes the
 row straight into its 64 KiB write buffer. The whole result is never held
 as `[][]any`: a 100k-row scan allocated 37.8 MB before its first `DataRow`,
 and now allocates about 6 MB, most of it the rows' own values. Everything
-else (sorts, groups, a suspended portal's `Execute` with a row limit)
-still collects a `*Result` first. Streaming changes three things, all as
-in Postgres:
+else (sorts, groups) still collects a `*Result` first. An `Execute` with a
+row limit streams the same shape through a `sql.Cursor` (N-149): the scan
+runs as a coroutine (`iter.Pull2`) that each `Execute` resumes for its page
+and leaves suspended, reading a read view of the block's transaction
+(`Txn.ReadView`) taken at the first `Execute`, so the block's later
+statements neither disturb nor show in it. Streaming changes three things,
+all as in Postgres:
 
 - Rows can reach the client before an error that comes later in the
   scan, so a client may see rows, then an `ErrorResponse`.
