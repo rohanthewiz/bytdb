@@ -200,6 +200,23 @@ and N-049 are closed.
   join) instead of `pt.rows`, which would also drop the result's memory
   for JDBC-style fetch sizes. The open snapshot then lives as long as
   the portal.
+  **Needs the user (2026-12-16, `2026-1216-2341-n122-n123-n149-sparse-ids-lent-combos-portal-question`): it waits on N-127's question.**
+  The clients that page through Execute row limits do it inside a
+  transaction block: PG JDBC uses a fetch size only with autocommit off,
+  and psycopg named cursors and asyncpg cursors need a transaction too.
+  Inside a block, a SELECT reads through the block's own write transaction
+  (`DB.read` uses `d.tx`). A suspended stream would therefore keep a B-tree
+  walk open on a transaction that the block's next statements write
+  through, between Executes, and nothing makes that safe. Postgres gives a
+  cursor the snapshot from when it opened (the transaction's earlier
+  writes included, later ones not). That is N-127's proposed `Tx.ReadView`
+  in btypedb: a read-only COW view of the writer's state. With it, the
+  portal would stream on a view taken at its first Execute, through a pull
+  adapter over `Session.ExecStmtStream` (`iter.Pull`: a coroutine
+  handoff, so the session is never touched from two goroutines). Without
+  it, streaming could only cover autocommit, where no paging client
+  works. **Question:** is this item taken with N-127 (the btypedb release
+  for `Tx.ReadView`), or moved to Roadmap until then?
 
 - **N-152** · raised `2026-1216-2256-n110-n113-n115-lateral-subquery-names-bc-dates` · value low
   **A subquery in FROM needs an alias here; Postgres 16 and later don't.**
@@ -427,7 +444,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-123** · raised `2026-1214-1504-neon-np42-hash-keys` · closed
-  2026-12-16, `@@STEM@@`. **Fixed: a step's combined rows are built in
+  2026-12-16, `2026-1216-2341-n122-n123-n149-sparse-ids-lent-combos-portal-question`. **Fixed: a step's combined rows are built in
   one reused slice per step and run (`joinRun.comboFor`), flagged lent
   like a scan row.** A consumer that only reads (`runJoinLent`) takes it
   as is. One that keeps rows gets a copy at the yield, so it now pays per
@@ -468,7 +485,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   it runs.
 
 - **N-122** · raised `2026-1214-1415-neon-np41-algo-ddl-wins` · closed
-  2026-12-16, `@@STEM@@`. **Fixed: past the 4096 ID cap, a wide table's
+  2026-12-16, `2026-1216-2341-n122-n123-n149-sparse-ids-lent-combos-portal-question`. **Fixed: past the 4096 ID cap, a wide table's
   column IDs go in a map** (`TableDesc.ordBySparseID`, sized by the column
   count, built by `buildOrdByID`, dropped by `clone`). `colOrdinalByID`
   tries the direct table, then the map, then the scan. A narrow table
