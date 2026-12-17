@@ -7,6 +7,7 @@ package pgwire
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	crand "crypto/rand"
 	"crypto/tls"
@@ -115,6 +116,32 @@ type conn struct {
 	// implicitArmed: an Execute in the current extended-protocol Sync
 	// segment has armed an implicit transaction (cleared at Sync).
 	implicitArmed bool
+
+	// owedDesc is the portal whose Describe 'P' has not been answered
+	// yet (N-120), nil when none. The answer waits for the next message:
+	//
+	//	Bind ─► Describe 'P' ─► Execute (same portal) ─► Sync
+	//	            │                 │
+	//	            └─ owed ──────────┴─► RowDescription of the shape the
+	//	                                  execution produced, then its rows
+	//
+	//	Describe 'P' ─► anything else ─► describePortal first (the answer
+	//	                                 Describe would have given), then
+	//	                                 that message
+	//
+	// The client reads nothing between the two messages: Postgres, and
+	// this server, flush only at Sync, at Flush, or when the output
+	// buffer fills, and the owed answer has not entered the buffer. Only
+	// a statement the client was never told a shape for defers
+	// (prepared.told: no Describe 'S', no earlier Describe 'P'). So
+	// answering Describe with the shape Execute produced is the reply a
+	// Postgres client would get if the DDL had committed before Parse.
+	// Without it, a DDL committing between Describe and Execute (an
+	// ALTER TABLE ADD COLUMN under SELECT *) left Execute rows the
+	// client had been told a different shape for. pgwire refuses those
+	// rows with 0A000 (D-16), and pgx's QueryExecModeExec, libpq's
+	// PQexecParams and most drivers send exactly this pipeline.
+	owedDesc *portal
 }
 
 // newCancelSecret draws the BackendKeyData secret. Failure of the
@@ -213,6 +240,21 @@ type prepared struct {
 	// committed since, and info may describe a result the statement no
 	// longer produces; see revalidate.
 	catVer uint64
+	// told: the client has been sent this statement's shape, by a
+	// Describe 'S' or by a Describe 'P' of one of its portals. Until
+	// then nothing the client holds can go stale. Parse answers only
+	// ParseComplete, so Bind adopts a DDL's new shape instead of
+	// refusing it (N-120): a pipelined Parse/Bind/Describe/Execute then
+	// runs as if the DDL had committed before Parse.
+	told bool
+}
+
+// describesRows reports whether a Describe of this statement answers
+// RowDescription rather than NoData. A query with no columns (SELECT
+// FROM t) is still described, with zero fields, as Postgres does; NoData
+// is for statements that return no rows (N-150).
+func (p *prepared) describesRows() bool {
+	return p.info != nil && (len(p.info.Cols) > 0 || p.stmt.ReturnsRows())
 }
 
 // errResultTypeChanged is Postgres's refusal to run a prepared statement
@@ -229,18 +271,24 @@ const errResultTypeChanged = "cached plan must not change result type"
 // ADD COLUMN under SELECT * the extra column indexed past the described
 // types and panicked the connection (deep-look D-16). A changed
 // description that still decodes the same (a renamed column) is
-// adopted silently, and so is any change when adopt is set: a Describe
-// of the statement itself is where the client learns the shape, so it
-// gets the new one. Costs one atomic load when nothing changed.
+// adopted silently, and so is a changed result when adoptResult is set:
+// a Describe of the statement itself is where the client learns the
+// shape, so it gets the new one, and Bind of a statement the client was
+// never told a shape for has nothing stale to protect (N-120). Costs one
+// atomic load when nothing changed.
 //
 // The parameters are held to the same rule (NP-30). A client encodes
 // its Bind values by the parameter types Describe reported. If DDL
 // changed what a $n infers (ALTER COLUMN n TYPE text under
 // where n = $1), decoding its binary int8 as the new type would
 // misread the bytes. Bind therefore revalidates too, and an inferred
-// parameter type change is refused like a result change. Parameters
-// the client declared at Parse never change, so they are not compared.
-func (c *conn) revalidate(p *prepared, adopt bool) error {
+// parameter type change is refused like a result change unless
+// adoptParams is set (Describe 'S' only). Parameters the client
+// declared at Parse never change, so they are not compared. A client
+// that never saw a ParameterDescription is held to this too. Postgres
+// fixes a statement's parameter types at Parse, and the client may have
+// encoded its values by the schema as it stood then.
+func (c *conn) revalidate(p *prepared, adoptResult, adoptParams bool) error {
 	if p.stmt == nil || p.info == nil {
 		return nil
 	}
@@ -252,7 +300,7 @@ func (c *conn) revalidate(p *prepared, adopt bool) error {
 	if err != nil {
 		return err // what executing would report (a dropped table, say)
 	}
-	if !adopt && (!sameResultShape(p.info, info) || !p.sameParamOIDs(info)) {
+	if (!adoptResult && !sameResultShape(p.info, info)) || (!adoptParams && !p.sameParamOIDs(info)) {
 		return serr.New(errResultTypeChanged)
 	}
 	p.info, p.catVer = info, v
@@ -491,6 +539,16 @@ func (c *conn) run() (err error) {
 				return c.terminateForShutdown()
 			}
 			return err
+		}
+		// An owed Describe 'P' (see conn.owedDesc) is answered now unless
+		// this message is that portal's Execute, which answers it with the
+		// shape it produces. This comes before the inErr check: the answer
+		// can be an error (a DDL dropped the table), and then this message
+		// is discarded like any other after an error. owedDesc is only set
+		// by a Describe that ran while inErr was clear, so it never sends
+		// output inside the discard state.
+		if c.owedDesc != nil && (typ != msgExecute || !c.executesOwed(body)) {
+			c.answerOwed()
 		}
 		if c.inErr && typ != msgSync && typ != msgTerminate {
 			continue
@@ -1243,7 +1301,16 @@ func (c *conn) bind(r *rbuf) {
 	// DDL since the statement was described may have changed what its
 	// parameters infer. The values below are decoded by those types,
 	// so the check comes first (NP-30, see revalidate).
-	if err := c.revalidate(p, false); err != nil {
+	//
+	// A statement whose result shape the client was never sent (Parse,
+	// then straight to Bind, as pgx's exec mode and libpq's PQexecParams
+	// pipeline it) adopts a new result shape instead (N-120). The client
+	// holds no RowDescription for it, so none can be stale; this is the
+	// statement Postgres would have parsed had the DDL come first. A
+	// changed parameter inference is still refused. Postgres fixes the
+	// parameter types at Parse, and the client may have encoded its
+	// values by them.
+	if err := c.revalidate(p, !p.told, false); err != nil {
 		c.sendError(err, p.query, 0)
 		return
 	}
@@ -1346,10 +1413,11 @@ func (c *conn) describe(r *rbuf) {
 			c.sendError(serr.New(`prepared statement "`+name+`" does not exist`), "", 0)
 			return
 		}
-		if err := c.revalidate(p, true); err != nil {
+		if err := c.revalidate(p, true, true); err != nil {
 			c.sendError(err, p.query, 0)
 			return
 		}
+		p.told = true
 		var b wbuf
 		n := 0
 		if p.stmt != nil {
@@ -1374,26 +1442,118 @@ func (c *conn) describe(r *rbuf) {
 			c.sendError(serr.New(`portal "`+name+`" does not exist`), "", 0)
 			return
 		}
-		if pt.res != nil {
-			// Suspended: its rows are already shaped, and the client
-			// holds the description it decodes them by. Describing the
-			// statement again could report a shape the stored rows do
-			// not have.
-			c.sendRowDescription(pt.res.Cols, pt.res.Types, pt.formats)
+		// A portal that has not run and returns rows has its answer
+		// deferred to the next message (see conn.owedDesc): its Execute,
+		// if that comes next, describes the shape it actually produces.
+		// A statement without rows answers NoData now. No DDL can give it
+		// rows, so there is nothing to wait for.
+		//
+		// Only a statement the client was never told a shape for defers.
+		// A client that holds a Describe 'S' reply may decode by it.
+		// Postgres never sends a portal description that differs from
+		// it, because the locks Bind takes hold until Sync. So for such
+		// a statement the DDL keeps its 0A000 (Bind's or Execute's
+		// refusal), which is what Postgres answers when the DDL lands
+		// between the two round trips.
+		if !pt.ran && pt.res == nil && !pt.prep.told && pt.prep.describesRows() {
+			c.owedDesc = pt
 			return
 		}
-		if err := c.revalidate(pt.prep, false); err != nil {
-			c.sendError(err, pt.prep.query, 0)
-			return
-		}
-		if pt.prep.info == nil || (len(pt.prep.info.Cols) == 0 && !pt.prep.stmt.ReturnsRows()) {
-			c.send(msgNoData, nil)
-			return
-		}
-		c.sendRowDescription(pt.prep.info.Cols, pt.prep.info.Types, pt.formats)
+		c.describePortal(pt)
 	default:
 		c.protoError("bad Describe kind")
 	}
+}
+
+// describePortal answers Describe 'P' for pt now: its stored rows' shape
+// when it is suspended, else its statement's description, revalidated
+// against DDL since it was made.
+func (c *conn) describePortal(pt *portal) {
+	switch {
+	case pt.res != nil:
+		// Suspended: its rows are already shaped, and the client holds
+		// the description it decodes them by. Describing the statement
+		// again could report a shape the stored rows do not have.
+		c.sendRowDescription(pt.res.Cols, pt.res.Types, pt.formats)
+		return
+	case pt.cur != nil:
+		// A suspended cursor, likewise (N-149). Its first Fetch ran the
+		// query to its first row, so the shape is known. An owed Execute
+		// may have described a shape the statement's own description
+		// no longer matches (N-120), and the cursor's is what its rows
+		// carry.
+		c.sendRowDescription(pt.cur.Cols(), pt.cur.Types(), pt.formats)
+		return
+	}
+	if err := c.revalidate(pt.prep, false, false); err != nil {
+		c.sendError(err, pt.prep.query, 0)
+		return
+	}
+	if !pt.prep.describesRows() {
+		c.send(msgNoData, nil)
+		return
+	}
+	pt.prep.told = true
+	c.sendRowDescription(pt.prep.info.Cols, pt.prep.info.Types, pt.formats)
+}
+
+// executesOwed reports whether an Execute message's body runs the
+// portal whose Describe is owed. Only the name needs comparing: nothing
+// ran between that Describe and this message, so the name still maps to
+// the same portal. The body must also be whole (the name's terminator
+// and the 4-byte row limit), so execute cannot fail to parse a message
+// that this check accepted. The name is compared without converting it
+// to a string, which would allocate.
+func (c *conn) executesOwed(body []byte) bool {
+	i := bytes.IndexByte(body, 0)
+	return i >= 0 && len(body)-(i+1) >= 4 && string(body[:i]) == c.owedDesc.name
+}
+
+// answerOwed answers an owed Describe 'P' as Describe would have, when
+// the next message is not that portal's Execute.
+func (c *conn) answerOwed() {
+	pt := c.owedDesc
+	c.owedDesc = nil
+	c.describePortal(pt)
+}
+
+// payOwedShape answers the owed Describe 'P' with the shape the portal's
+// Execute produced: cols and types as the result carries them. It runs
+// before the first row, from the stream's or the cursor's header, or
+// once a materialized result exists. Bind's result formats were checked
+// against the shape known then. One code applies to every column and
+// fits any shape, but one code per column only fits the same count. A
+// different count is refused (0A000) as before, and sendError then pays
+// the description Describe would have given (payOwedFallback).
+func (c *conn) payOwedShape(cols []string, types []bytdb.ColType) error {
+	pt := c.owedDesc
+	if len(pt.formats) > 1 && len(pt.formats) != len(cols) {
+		return serr.New(errResultTypeChanged)
+	}
+	c.owedDesc = nil
+	pt.prep.told = true
+	c.sendRowDescription(cols, types, pt.formats)
+	return nil
+}
+
+// payOwedFallback answers an owed Describe 'P' when its Execute fails
+// before the result has a shape, or with a shape it cannot describe.
+// The answer is the statement's description, as Describe would have sent
+// it, and the error follows it, as it follows Postgres's RowDescription.
+// That is also this server's reply before N-120. No rows follow an
+// error, so the description cannot mislead the client about any. A
+// description whose column count no longer fits per-column formats
+// (a Describe 'S' adopted a new shape after Bind) is left out. Building
+// it would index the formats out of range.
+func (c *conn) payOwedFallback() {
+	pt := c.owedDesc
+	c.owedDesc = nil
+	info := pt.prep.info
+	if len(pt.formats) > 1 && len(pt.formats) != len(info.Cols) {
+		return
+	}
+	pt.prep.told = true
+	c.sendRowDescription(info.Cols, info.Types, pt.formats)
 }
 
 // execute runs a bound portal, or continues a suspended one. maxRows is
@@ -1421,9 +1581,25 @@ func (c *conn) execute(r *rbuf) {
 		c.fetch(pt, maxRows)
 		return
 	}
-	if err := c.revalidate(pt.prep, false); err != nil {
-		c.sendError(err, pt.prep.query, 0)
-		return
+	// owed: this Execute answers its portal's Describe 'P' (see
+	// conn.owedDesc). run() answers any other owed Describe before
+	// dispatching a message, and lets an Execute through only when
+	// executesOwed matched it to the owed portal. The early returns above
+	// cannot be taken then: the body is whole, the portal exists, and an
+	// owed portal has a statement and has not run.
+	//
+	// An owed Execute skips revalidate. The client has no shape for this
+	// result to hold the rows to (the description goes out with the
+	// result, see payOwedShape), and Bind already decoded its
+	// parameters. A statement that DDL broke (its table dropped) fails
+	// when it runs, as it would after revalidate passed and the DDL
+	// landed after that.
+	owed := c.owedDesc != nil
+	if !owed {
+		if err := c.revalidate(pt.prep, false, false); err != nil {
+			c.sendError(err, pt.prep.query, 0)
+			return
+		}
 	}
 	// Extended-protocol statements before Sync share one implicit
 	// transaction (D-32, NP-09) unless the buffered wire bytes prove this
@@ -1442,8 +1618,13 @@ func (c *conn) execute(r *rbuf) {
 	// this Execute's rows and stays suspended for the next; anything
 	// else materializes, and a suspended portal hands out the held rows
 	// (see portal).
+	//
+	// An owed Execute holds the result to no description (want nil).
+	// The stream's header (streamHeader) or the cursor's (payOwedShape)
+	// describes whatever shape the statement produced, before its first
+	// row.
 	var want []bytdb.ColType
-	if pt.prep.info != nil {
+	if pt.prep.info != nil && !owed {
 		want = pt.prep.info.Types
 	}
 	var res *sql.Result
@@ -1454,7 +1635,11 @@ func (c *conn) execute(r *rbuf) {
 		streamed = c.strm.started
 	} else {
 		var cur *sql.Cursor
-		cur, err = c.sess.OpenCursor(pt.prep.stmt, cursorHeader(want), pt.args...)
+		header := cursorHeader(want)
+		if owed {
+			header = c.payOwedShape
+		}
+		cur, err = c.sess.OpenCursor(pt.prep.stmt, header, pt.args...)
 		if cur != nil {
 			pt.ran, pt.rows, pt.cur = true, true, cur
 			err = c.fetchCursor(ctx, pt, maxRows)
@@ -1474,6 +1659,16 @@ func (c *conn) execute(r *rbuf) {
 		c.sendError(err, pt.prep.query, 0)
 		return
 	}
+	// A materialized result answers an owed Describe here, with its own
+	// shape. This comes before the notice, so the description precedes
+	// everything this Execute sends, as Postgres's Describe reply does.
+	// A streamed result's header has answered it already.
+	if owed && !streamed {
+		if err := c.payOwedShape(res.Cols, res.Types); err != nil {
+			c.sendError(err, pt.prep.query, 0)
+			return
+		}
+	}
 	if res.Notice != "" {
 		c.sendNotice(res.Notice)
 	}
@@ -1490,8 +1685,9 @@ func (c *conn) execute(r *rbuf) {
 	// The comparison is by wire OID, the thing the client decodes by
 	// (NP-30). It used to compare only the column count, so ALTER COLUMN
 	// n TYPE text landing in that window sent text bytes under an int8
-	// description.
-	if pt.prep.info != nil && len(res.Cols) > 0 && !sameResultOIDs(pt.prep.info.Types, res.Types) {
+	// description. An owed Execute described res itself (above), so its
+	// rows match by construction.
+	if !owed && pt.prep.info != nil && len(res.Cols) > 0 && !sameResultOIDs(pt.prep.info.Types, res.Types) {
 		c.sendError(serr.New(errResultTypeChanged), pt.prep.query, 0)
 		return
 	}
@@ -1823,6 +2019,14 @@ func (c *conn) sendError(err error, query string, base int) {
 	if c.sess != nil {
 		c.sess.Fail()
 	}
+	// An Execute that fails before answering its portal's owed Describe
+	// (N-120) answers it first, with the statement's description, so the
+	// error follows a RowDescription as it does in Postgres and did here
+	// before descriptions were deferred. Nothing is sent after an error,
+	// so the description cannot be followed by rows it does not fit.
+	if c.owedDesc != nil {
+		c.payOwedFallback()
+	}
 	c.send(msgErrorResponse, errorBody(err, query, base))
 	c.inErr = true
 }
@@ -1995,6 +2199,14 @@ func (c *conn) streamHeader(cols []string, types []bytdb.ColType) error {
 	// described: refused before the first row (see execute).
 	if st.want != nil && !sameResultOIDs(st.want, types) {
 		return serr.New(errResultTypeChanged)
+	}
+	// An Execute that answers its portal's owed Describe (N-120, see
+	// conn.owedDesc) describes the shape it produces, now rather than
+	// with the first row. In the extended protocol the description
+	// always precedes Execute's output (it is Describe's reply), and an
+	// error before the first row follows it there too.
+	if c.owedDesc != nil {
+		return c.payOwedShape(cols, types)
 	}
 	// The RowDescription waits for the first row (or the end of an empty
 	// result) instead of going out now. A statement that fails before

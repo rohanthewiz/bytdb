@@ -599,6 +599,26 @@ in one retained send buffer, and `Bind`'s temporary slices are reused. A
 pipelined batch of 16 `Bind`/`Execute` pairs went from 1,059 allocations
 to 753.
 
+**A DDL racing a pipelined statement changes its result, not its outcome
+(N-120).** Rows must match the `RowDescription` the client decodes them by,
+so a prepared statement whose result a DDL changed is refused with 0A000
+(`revalidate`, and the header check before the first row). Postgres avoids
+the race for a one-round-trip `Parse`/`Bind`/`Describe 'P'`/`Execute`
+pipeline, because its locks make the `ALTER` wait. bytdb defers the
+`Describe 'P'` answer instead, for a statement the client was never told a
+shape for (`prepared.told`). Nothing is flushed before `Sync` or `Flush`,
+so the answer can wait for the next message. When that message is the
+portal's `Execute`, the `RowDescription` goes out with the shape the
+execution produced. Any other message first gets the answer `Describe`
+would have given. A statement the client did get a `Describe 'S'` for
+keeps its 0A000, which Postgres also answers when the DDL lands between
+round trips.
+
+```
+ Describe 'P' ─► owed ─┬─ Execute (same portal) ─► RowDescription(actual shape), rows
+                       └─ any other message     ─► RowDescription(statement's), then it
+```
+
 What makes ORMs work is less the protocol than the **system catalog emulation**:
 `pg_class` (tables, indexes, sequences, and views), `pg_attribute`,
 `pg_attrdef`, `pg_type`, `pg_index`, `pg_constraint` (primary keys,

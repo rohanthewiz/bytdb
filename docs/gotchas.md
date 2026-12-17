@@ -334,6 +334,16 @@ Four semantic notes that surprise people (all Postgres-faithful):
 - A cascading drop sends one `drop cascades to …` NOTICE per dropped object.
   Postgres sends one notice, "drop cascades to N other objects", with the
   list in its DETAIL, when there is more than one.
+- **A schema change under a prepared statement answers 0A000 as in Postgres**
+  ("cached plan must not change result type"). That happens when the client
+  holds the statement's description from an earlier round trip (pgx's
+  statement cache, `QueryExecModeDescribeExec`). pgx then re-prepares. The
+  one-round-trip pipeline `Parse`/`Bind`/`Describe`/`Execute`/`Sync` (pgx's
+  `QueryExecModeExec`, libpq's `PQexecParams`) runs with the new shape
+  instead (N-120). Postgres gets that by holding locks from Parse to Sync,
+  which makes the `ALTER` wait. bytdb doesn't make the DDL wait. It
+  answers the `Describe` with the shape the `Execute` produced, which is
+  what Postgres would send had the DDL committed first.
 - Dropped-column data is not rewritten out of existing rows — it lingers under
   a retired column ID (invisible, but occupying space) until rows are updated
   or compaction-adjacent rewrites happen. Re-adding the same name gets a fresh
