@@ -210,7 +210,7 @@ and N-049 are closed.
   take Postgres's direction for a `timestamp` column. The common idiom
   `t at time zone 'UTC' at time zone 'X'` gives the right wall time with
   the wrong type. base `08ce005` behaves the same.
-  **Needs the user (2026-12-16, `SESSDOC`).** The premise that "a bare
+  **Needs the user (2026-12-16, `2026-1216-1902-n136-n126-n132-like-escape-encode-jsonb`).** The premise that "a bare
   `ts` column reads right" does not hold. bytdb has no
   without-time-zone kind anywhere. `bytdb.Column` has no flag for it,
   and the parser folds `WITHOUT TIME ZONE` away. A plain
@@ -614,7 +614,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-132** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
-  2026-12-16, `SESSDOC`. **Fixed.** With an integer key, `jsonbStep` (the
+  2026-12-16, `2026-1216-1902-n136-n126-n132-like-escape-encode-jsonb`. **Fixed.** With an integer key, `jsonbStep` (the
   walk) and `jsonbGet` (the decode path) now read a jsonb scalar as a
   one-element array: index 0 and -1 return the scalar, and others miss.
   `#>`/`#>>` are unchanged. `jsonb_array_element` and
@@ -640,7 +640,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   operators (42883 here).
 
 - **N-126** · raised `2026-1214-2319-neon-np44-planner-joins` · closed
-  2026-12-16, `SESSDOC`. **Fixed.** `sql/encode.go` ports encode.c: hex
+  2026-12-16, `2026-1216-1902-n136-n126-n132-like-escape-encode-jsonb`. **Fixed.** `sql/encode.go` ports encode.c: hex
   (lowercase, whitespace skipped between pairs), base64 (wrapped at 76
   characters with Postgres's newline placement, padding read as
   `pg_base64_decode` reads it) and escape (`\ooo` for NUL and high-bit
@@ -661,7 +661,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   application SQL (tokens, digests) and in dump/restore scripts.
 
 - **N-136** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
-  2026-12-16, `SESSDOC`. **Fixed.** All four parts:
+  2026-12-16, `2026-1216-1902-n136-n126-n132-like-escape-encode-jsonb`. **Fixed.** All four parts:
   - The zone error went out with N-135 (22023).
   - `'abc' like 'a\'` and the new `invalid escape string` map to 22025.
   - A non-default `ESCAPE` is now supported rather than refused:
