@@ -260,10 +260,11 @@ func TestNP46PgIndexesMatchesIndexdef(t *testing.T) {
 			t.Errorf("%s: %v, want %s", r[1], r[2], w)
 		}
 	}
-	// pg_get_indexdef(oid, n, true): the n-th key column's bare name.
+	// pg_get_indexdef(oid, n, true): the n-th key column as an
+	// identifier, quoted when it needs to be, as in Postgres (N-141).
 	r := exec(t, d, `select pg_get_indexdef(c.oid, 1, true), pg_get_indexdef(c.oid, 2, true), pg_get_indexdef(c.oid, 3, true)
 		from pg_class c where c.relname = 'Ia Odd'`)
-	if got := fmt.Sprint(r.Rows); got != "[[Odd Col id ]]" {
+	if got := fmt.Sprint(r.Rows); got != `[["Odd Col" id ]]` {
 		t.Errorf("per-column forms: %s", got)
 	}
 }

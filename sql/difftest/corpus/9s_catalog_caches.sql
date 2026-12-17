@@ -46,10 +46,8 @@ where tablename in ('ia', 'Ib') order by 1, 2;
 -- @ordered
 select c.relname::text, regexp_replace(pg_get_indexdef(c.oid)::text, ' ON [a-z0-9_]+[.]', ' ON ') from pg_class c
 where c.relname in ('ia_ab', 'Ia Odd', 'Ib_pkey', 'ia_b_key', 'ia_pkey') order by 1;
--- @todo N-142: pg_get_indexdef has no result type, so regexp_replace finds no overload
 select regexp_replace(pg_get_indexdef(c.oid), ' ON [a-z0-9_]+[.]', ' ON ') from pg_class c where c.relname = 'ia_ab';
 select pg_get_indexdef(c.oid, 2, true) from pg_class c where c.relname = 'Ia Odd';
--- @todo N-141: the per-column form returns a column name unquoted
 select pg_get_indexdef(c.oid, 1, true) from pg_class c where c.relname = 'Ia Odd';
 
 -- Catalog tables inside a read-only block: twice (the second read is

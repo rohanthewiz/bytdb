@@ -2500,7 +2500,7 @@ func formatType(typid, typmod any) any {
 }
 
 // indexdef renders pg_get_indexdef for one of the catalog's index
-// oids; colNo > 0 returns just that key column's name. psql keeps the
+// oids; colNo > 0 returns just that key column, as an identifier. psql keeps the
 // text after " USING " for its Indexes: listing.
 func indexdef(d *DB, oid int64, colNo int64) any {
 	for _, desc := range d.userDescs() {
@@ -2523,9 +2523,12 @@ func indexdef(d *DB, oid int64, colNo int64) any {
 		if !found {
 			continue
 		}
-		if colNo > 0 { // the per-column form returns the bare column name
+		if colNo > 0 {
+			// The per-column form prints the key column as an identifier,
+			// quoted when it needs to be ("Odd Col"), as Postgres's
+			// pg_get_indexdef_worker does for a column key (N-141).
 			if int(colNo) <= len(cols) {
-				return desc.Columns[cols[colNo-1]].Name
+				return quoteIdent(desc.Columns[cols[colNo-1]].Name)
 			}
 			return ""
 		}
@@ -3291,6 +3294,25 @@ var funcTypes = map[string]bytdb.ColType{
 	// Text, so pg_char_to_encoding(pg_encoding_to_char(n)) types: an
 	// untyped result was refused by its argument check (N-091).
 	"pg_encoding_to_char": bytdb.TString,
+	// The rest of the catalog functions evalFunc's switch serves, text
+	// in Postgres (pg_get_userbyid is name there, which bytdb's catalogs
+	// carry as text). Untyped, they made an enclosing call fail to
+	// resolve: regexp_replace(pg_get_indexdef(oid), ...) was 42883
+	// (N-142).
+	"format_type":                     bytdb.TString,
+	"pg_get_userbyid":                 bytdb.TString,
+	"pg_get_indexdef":                 bytdb.TString,
+	"pg_get_constraintdef":            bytdb.TString,
+	"pg_get_expr":                     bytdb.TString,
+	"pg_get_viewdef":                  bytdb.TString,
+	"pg_get_partkeydef":               bytdb.TString,
+	"pg_get_triggerdef":               bytdb.TString,
+	"pg_get_ruledef":                  bytdb.TString,
+	"pg_get_statisticsobjdef_columns": bytdb.TString,
+	"col_description":                 bytdb.TString,
+	"shobj_description":               bytdb.TString,
+	"pg_size_pretty":                  bytdb.TString,
+	"array_to_string":                 bytdb.TString,
 }
 
 func castColType(typ string) bytdb.ColType {

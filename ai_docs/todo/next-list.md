@@ -323,29 +323,6 @@ and N-049 are closed.
   last, as `array_cmp` does. Found by N-130, through `regexp_matches`
   ordered by its text[] result.
 
-- **N-141** · raised `2026-1215-1705-neon-np46-caches-catalog` · value low
-  **`pg_get_indexdef(oid, n, true)` returns a key column's name
-  unquoted.** For an index on `("Odd Col" desc, id)`, column 1 is `Odd
-  Col` here and `"Odd Col"` in Postgres, which prints the column as an
-  identifier. The full form quotes correctly. `indexdef`
-  (`sql/expr.go`, the `colNo > 0` branch) returns the bare name, which
-  its comment calls deliberate. Pinned `@todo N-141` in
-  `9s_catalog_caches.sql`. Fix: `quoteIdent` the name there, and check
-  that psql's `\d` index listing still reads right.
-
-- **N-142** · raised `2026-1215-1705-neon-np46-caches-catalog` · value low
-  **Catalog functions like `pg_get_indexdef` have no result type, so
-  `regexp_replace(pg_get_indexdef(oid), ...)` fails with 42883.** The
-  typer finds no `funcTypes` entry (`sql/expr.go`) for
-  `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_viewdef` or
-  `pg_get_expr` (it has `pg_indexes_size` and the other size
-  functions), so their result is untyped and overload resolution for
-  an enclosing function fails: `function regexp_replace(, unknown,
-  unknown) does not exist`. Postgres types them text. Pinned `@todo
-  N-142` in `9s_catalog_caches.sql`; casting to text works around it.
-  Fix: add the catalog functions' result types and sweep `funcs.go`'s
-  list for others missing.
-
 - **N-143** · raised `2026-1215-1705-neon-np46-caches-catalog` · value low
   **`pg_settings` lists every name in lower case.** Postgres lists
   `DateStyle`, `IntervalStyle` and `TimeZone` in mixed case, so
@@ -603,6 +580,46 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-142** · raised `2026-1215-1705-neon-np46-caches-catalog` · closed
+  2026-12-16, `SESSDOC`. **Fixed.** `funcTypes` now types every catalog
+  function that `evalFunc`'s legacy switch serves as text. That covers
+  `pg_get_indexdef`, `_constraintdef`, `_viewdef`, `_expr`, `_partkeydef`,
+  `_triggerdef`, `_ruledef` and `_statisticsobjdef_columns`, plus
+  `format_type`, `pg_get_userbyid`, `col_description`,
+  `shobj_description`, `pg_size_pretty` and `array_to_string`. All are
+  text in PG17 (`pg_get_userbyid` is name there, carried as text like the
+  catalogs' names). `regexp_replace(pg_get_indexdef(oid), ...)` now
+  resolves. The corpus `@todo N-142` line is removed and checked against
+  PG17. Original entry:
+  **Catalog functions like `pg_get_indexdef` have no result type, so
+  `regexp_replace(pg_get_indexdef(oid), ...)` fails with 42883.** The
+  typer finds no `funcTypes` entry (`sql/expr.go`) for
+  `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_viewdef` or
+  `pg_get_expr` (it has `pg_indexes_size` and the other size
+  functions), so their result is untyped and overload resolution for
+  an enclosing function fails: `function regexp_replace(, unknown,
+  unknown) does not exist`. Postgres types them text. Pinned `@todo
+  N-142` in `9s_catalog_caches.sql`; casting to text works around it.
+  Fix: add the catalog functions' result types and sweep `funcs.go`'s
+  list for others missing.
+
+- **N-141** · raised `2026-1215-1705-neon-np46-caches-catalog` · closed
+  2026-12-16, `SESSDOC`. **Fixed.** `indexdef`'s per-column branch now
+  returns `quoteIdent` of the key column, as `pg_get_indexdef_worker`
+  prints a column key. `TestNP46PgIndexesMatchesIndexdef` now expects
+  `"Odd Col"`. The corpus `@todo N-141` line is removed, so the line is
+  checked against PG17. Over the wire, psql's `\\d "Ia Odd"` shows
+  Definition `"Odd Col"` as Postgres does, and `\\d ia`'s Indexes listing
+  is unchanged. Original entry:
+  **`pg_get_indexdef(oid, n, true)` returns a key column's name
+  unquoted.** For an index on `("Odd Col" desc, id)`, column 1 is `Odd
+  Col` here and `"Odd Col"` in Postgres, which prints the column as an
+  identifier. The full form quotes correctly. `indexdef`
+  (`sql/expr.go`, the `colNo > 0` branch) returns the bare name, which
+  its comment calls deliberate. Pinned `@todo N-141` in
+  `9s_catalog_caches.sql`. Fix: `quoteIdent` the name there, and check
+  that psql's `\d` index listing still reads right.
 
 - **N-114** · raised `2026-1213-1429-neon-phase3-correctness` · closed
   2026-12-16, `SESSDOC`. **Checked: parity confirmed.** PG17 17.11 prints
