@@ -397,31 +397,98 @@ func stripExpanded(pat string) string {
 	return b.String()
 }
 
-// expandPGRepl appends regexp_replace's replacement for one match m of
-// s: \1..\9 are capture groups (empty when absent or unmatched), \& is
-// the whole match, \\ a backslash, and any other backslash is kept with
-// the character after it.
-func expandPGRepl(b *strings.Builder, repl, s string, m []int) {
+// pgRepl is a regexp_replace replacement string parsed once per call:
+// \1..\9 are capture groups (empty when absent or unmatched), \& is the
+// whole match, \\ a backslash, and any other backslash is kept with the
+// character after it, as is a backslash that ends the string. So
+//
+//	'<\1>\\x\q'  parses to  [lit "<"] [ref 1] [lit ">\x\q"]
+//
+// Parsing once, rather than reading the string at every match, turns a
+// match's expansion into a few WriteString calls, and lets the output's
+// size be summed before any of it is written (N-156). The byte-at-a-time
+// expander it replaced wrote 268M bytes one call each before
+// TestNP16StringBombs's 10 KB replacement over 100,000 matches reached
+// the size cap; under -race that alone took 9-20 s.
+type pgRepl []replPiece
+
+// replPiece is literal text (ref < 0) or a reference: 0 for the whole
+// match, 1..9 for a capture group.
+type replPiece struct {
+	lit string
+	ref int
+}
+
+// parsePGRepl splits repl into pieces, merging adjacent literal text.
+func parsePGRepl(repl string) pgRepl {
+	var p pgRepl
+	var lit strings.Builder
+	flush := func() {
+		if lit.Len() > 0 {
+			p = append(p, replPiece{lit: lit.String(), ref: -1})
+			lit.Reset()
+		}
+	}
 	for i := 0; i < len(repl); i++ {
-		c := repl[i]
-		if c != '\\' || i+1 == len(repl) {
-			b.WriteByte(c)
-			continue
+		// Copy the run up to the next backslash in one call.
+		j := strings.IndexByte(repl[i:], '\\')
+		if j < 0 {
+			lit.WriteString(repl[i:])
+			break
+		}
+		lit.WriteString(repl[i : i+j])
+		i += j
+		if i+1 == len(repl) { // a trailing backslash is kept
+			lit.WriteByte('\\')
+			break
 		}
 		i++
 		switch d := repl[i]; {
 		case d == '&':
-			b.WriteString(s[m[0]:m[1]])
+			flush()
+			p = append(p, replPiece{ref: 0})
 		case d == '\\':
-			b.WriteByte('\\')
+			lit.WriteByte('\\')
 		case d >= '1' && d <= '9':
-			if g := int(d - '0'); 2*g+1 < len(m) && m[2*g] >= 0 {
-				b.WriteString(s[m[2*g]:m[2*g+1]])
-			}
+			flush()
+			p = append(p, replPiece{ref: int(d - '0')})
 		default:
-			b.WriteByte('\\')
-			b.WriteByte(d)
+			lit.WriteByte('\\')
+			lit.WriteByte(d)
 		}
+	}
+	flush()
+	return p
+}
+
+// text is the piece's text for match m of s: the literal, or the slice
+// of s the reference names. A group the pattern lacks (m too short) or
+// that did not take part in the match is empty. Slicing s allocates
+// nothing, so sizing a match costs what expanding it would, minus the
+// copy.
+func (r replPiece) text(s string, m []int) string {
+	if r.ref < 0 {
+		return r.lit
+	}
+	if g := r.ref; 2*g+1 < len(m) && m[2*g] >= 0 {
+		return s[m[2*g]:m[2*g+1]]
+	}
+	return ""
+}
+
+// size is the number of bytes expand writes for match m of s.
+func (r pgRepl) size(s string, m []int) int {
+	n := 0
+	for _, p := range r {
+		n += len(p.text(s, m))
+	}
+	return n
+}
+
+// expand appends the replacement for match m of s.
+func (r pgRepl) expand(b *strings.Builder, s string, m []int) {
+	for _, p := range r {
+		b.WriteString(p.text(s, m))
 	}
 }
 
@@ -674,7 +741,7 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 				n = 0
 			}
 		}
-		s, repl := str(a[0]), str(a[2])
+		s, repl := str(a[0]), parsePGRepl(str(a[2]))
 		off := runeOffset(s, start)
 		if off < 0 {
 			return s, nil
@@ -685,24 +752,37 @@ func registerRegexpFuncs(lib map[string]*scalarFunc) {
 		if err != nil {
 			return nil, err
 		}
-		var b strings.Builder
-		last := 0
-		for i, m := range all {
-			if n > 0 && int64(i+1) != n {
-				continue
+		// replaced yields the matches that get replaced: the N'th
+		// alone, or all of them.
+		replaced := all
+		if n > 0 {
+			replaced = nil
+			if int64(len(all)) >= n {
+				replaced = all[n-1 : n]
 			}
-			b.WriteString(s[last:m[0]])
-			expandPGRepl(&b, repl, s, m)
+		}
+		// Size the output before writing any of it. Every match
+		// appends the replacement, so a short pattern over a long input
+		// multiplies it (NP-16): refuse once the text written up to a
+		// match's end passes the cap, as the check made while building
+		// did, but without building it (N-156). The walk stops at the
+		// first match past the cap, so a refusal costs no more than the
+		// matches that led up to it.
+		written, last := 0, 0
+		for _, m := range replaced {
+			written += m[0] - last + repl.size(s, m)
 			last = m[1]
-			// Every match appends the replacement, so a short pattern
-			// over a long input multiplies it; check the total as it
-			// grows (NP-16).
-			if b.Len() > maxStringBytes {
+			if written > maxStringBytes {
 				return nil, errStringTooLarge()
 			}
-			if n > 0 {
-				break
-			}
+		}
+		var b strings.Builder
+		b.Grow(written + len(s) - last)
+		last = 0
+		for _, m := range replaced {
+			b.WriteString(s[last:m[0]])
+			repl.expand(&b, s, m)
+			last = m[1]
 		}
 		b.WriteString(s[last:])
 		return b.String(), nil
