@@ -63,8 +63,13 @@ type SeqDesc struct {
 }
 
 // sqlSeqKey is a sequence object's key in the system sequences table.
+//
+// It is built in a stack buffer (nameKey, N-121), not through the
+// variadic encoder: nextval builds it on every draw, and mustEncode's
+// []any, boxed name and grown buffer were 3 of Engine.NextVal's 6
+// allocations under concurrent writes.
 func sqlSeqKey(name string) string {
-	return string(mustEncode(int64(sysSeqTableID), int64(sqlSeqIndexID), name))
+	return nameKey(sysSeqTableID, sqlSeqIndexID, name)
 }
 
 // sqlSeqPrefix covers every sequence object, for listing.

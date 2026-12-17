@@ -67,17 +67,6 @@ and N-049 are closed.
   older version. Low value, because it takes a DDL storm under load to
   show, but an online migration under traffic is exactly that.
 
-- **N-121** · raised `2026-1214-1415-neon-np41-algo-ddl-wins` · value low
-  **`sqlSeqKey` builds every sequence key through the variadic encoder.**
-  After NP-41 took the empty WriteTxn off `Engine.NextVal` under
-  concurrent writes (13 -> 6 allocs, 324 -> 122 ns), its profile is all
-  key building: `sqlSeqKey` -> `mustEncode` -> `tuple.Append` (4 of the
-  6 allocations: boxing, slice growth, the string) and `allocSeqObj` (2).
-  SQL `nextval()` pays the same through `Txn.NextVal`. NP-40's `descKey`
-  fix applies: a stack buffer, `appendIndexPrefix` and
-  `tuple.AppendString`, one allocation for the string. Or cache the key on
-  the allocator. Measure with `BenchmarkDLNextValOCC`.
-
 - **N-122** · raised `2026-1214-1415-neon-np41-algo-ddl-wins` · value low
   **Past column ID 4096 a table decodes rows with a linear column
   scan.** `buildOrdByID` caps its direct ID -> ordinal table at ID 4096
@@ -462,6 +451,28 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-121** · raised `2026-1214-1415-neon-np41-algo-ddl-wins` · closed
+  2026-12-16, `@@STEM@@`. **Fixed: `sqlSeqKey` (and `viewKey`, which had
+  the same shape) build in a stack buffer through the new `nameKey`,
+  as NP-40's `descKey` does.** `TestNameKeyMatchesEncode` pins the bytes
+  against `mustEncode`, NULs and over-long names included. The profile
+  then showed allocSeqObj's other allocation: `defer a.mu.Unlock()`
+  inside its retry loop could not be open-coded, so it heap-allocated a
+  record per draw. The locked draw is now its own method (`drawSeqObj`),
+  with the same lock scope. `BenchmarkDLNextValOCC` (M3, n=6): 120.4 ->
+  38.1 ns (-68%), 6 -> 1 allocs (the key string), 116 -> 28 B.
+  Serialized-mode `Txn.NextVal` reads and writes through the same key.
+  The sequence tests pass under `-race`. Original entry:
+  **`sqlSeqKey` builds every sequence key through the variadic encoder.**
+  After NP-41 took the empty WriteTxn off `Engine.NextVal` under
+  concurrent writes (13 -> 6 allocs, 324 -> 122 ns), its profile is all
+  key building: `sqlSeqKey` -> `mustEncode` -> `tuple.Append` (4 of the
+  6 allocations: boxing, slice growth, the string) and `allocSeqObj` (2).
+  SQL `nextval()` pays the same through `Txn.NextVal`. NP-40's `descKey`
+  fix applies: a stack buffer, `appendIndexPrefix` and
+  `tuple.AppendString`, one allocation for the string. Or cache the key on
+  the allocator. Measure with `BenchmarkDLNextValOCC`.
 
 - **N-117** · raised `2026-1214-0917-n116-np38-measured` · closed
   2026-12-16, `@@STEM@@`. **Fixed: column references resolve by level and

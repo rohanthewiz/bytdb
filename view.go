@@ -21,7 +21,7 @@ type ViewDesc struct {
 
 // viewKey is a view's key in the system views table.
 func viewKey(name string) string {
-	return string(mustEncode(int64(sysViewTableID), int64(primaryIndexID), name))
+	return nameKey(sysViewTableID, primaryIndexID, name) // as sqlSeqKey (N-121)
 }
 
 // CreateView stores a view. The name must be free across the relation

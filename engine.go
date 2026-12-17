@@ -1714,6 +1714,15 @@ func descKey(name string) string {
 	return string(appendDescKey(stack[:0], name))
 }
 
+// nameKey is a catalog key made of a two-ID prefix and a name, the
+// bytes mustEncode(int64(tableID), int64(indexID), name) gives, built
+// the way descKey is: in a stack buffer, with one allocation for the
+// string (N-121). TestNameKeyMatchesEncode pins the equivalence.
+func nameKey(tableID, indexID uint64, name string) string {
+	var stack [descKeyBufCap]byte
+	return string(tuple.AppendString(appendIndexPrefix(stack[:0], tableID, indexID), name))
+}
+
 // descKeyBufCap fits any name up to MaxIdentLen bytes with no 0x00 in
 // it: the two-ID prefix, the string tag, the name, and the two-byte
 // terminator. A longer name (a legacy one; see N-063) grows the buffer

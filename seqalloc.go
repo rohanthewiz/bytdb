@@ -539,35 +539,47 @@ func (e *Engine) allocSeqObj(name string) (int64, error) {
 	name = e.storedRelNameNow(name)
 	key := sqlSeqKey(name)
 	for range seqAllocRetries {
-		a := e.seqObjAllocFor(key)
-		a.mu.Lock()
-		if a.dead {
-			a.mu.Unlock()
-			continue
+		if v, ok, err := e.drawSeqObj(e.seqObjAllocFor(key), key, name); ok {
+			return v, err
 		}
-		defer a.mu.Unlock()
-		if a.reserved == 0 {
-			if err := a.reserveLocked(e, name); err != nil {
-				// A failed reservation leaves nothing cached (reserved is
-				// still 0), so dropping the allocator loses nothing — and
-				// keeping it leaked one map entry per distinct name a
-				// caller tried, nextval('no_such_seq') included, which
-				// SQL can reach at will (deep-look D-20).
-				e.dropSeqObjAlloc(key, a)
-				return 0, err
-			}
-		}
-		// Within a reservation the step cannot fail: the scratch walk
-		// above proved these k draws exist, and stepping is
-		// deterministic.
-		v, err := stepSeq(&a.desc, name)
-		if err != nil {
-			return 0, err
-		}
-		a.reserved--
-		return v, nil
 	}
 	return 0, serr.New("sequence allocation kept losing to concurrent resets", "sequence", name)
+}
+
+// drawSeqObj is one attempt of allocSeqObj: draw from allocator a under
+// its lock. ok is false when a was retired (dead) before the lock was
+// taken, and the caller retries with a fresh allocator.
+//
+// It is its own function for the defer: a defer inside allocSeqObj's
+// retry loop cannot be open-coded, so it heap-allocated its record on
+// every draw, one of Engine.NextVal's allocations (N-121). Here the
+// lock is held to the same point as before: nothing follows the draw.
+func (e *Engine) drawSeqObj(a *seqObjAlloc, key, name string) (v int64, ok bool, err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.dead {
+		return 0, false, nil
+	}
+	if a.reserved == 0 {
+		if err := a.reserveLocked(e, name); err != nil {
+			// A failed reservation leaves nothing cached (reserved is
+			// still 0), so dropping the allocator loses nothing — and
+			// keeping it leaked one map entry per distinct name a
+			// caller tried, nextval('no_such_seq') included, which
+			// SQL can reach at will (deep-look D-20).
+			e.dropSeqObjAlloc(key, a)
+			return 0, true, err
+		}
+	}
+	// Within a reservation the step cannot fail: the scratch walk
+	// above proved these k draws exist, and stepping is
+	// deterministic.
+	v, err = stepSeq(&a.desc, name)
+	if err != nil {
+		return 0, true, err
+	}
+	a.reserved--
+	return v, true, nil
 }
 
 // setValDirect is setval's OCC path: reposition the stored descriptor
