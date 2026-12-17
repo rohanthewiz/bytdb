@@ -5,11 +5,17 @@
 - **Base:** `bab6b4a` (N-120's session doc). Origin had nothing new.
 - **Machine:** Apple M1 Pro. PG17 ran in a throwaway container
   (`postgres:17`, 17.11, on 127.0.0.1:55434), never the :55433 app-pg.
-- **Commits:**
-  - the code, tests and corpus: `timestamp without time zone` as its
-    own type, plus the LAG/LEAD default fix found on the way;
-  - the docs (`docs/features.md`, `docs/gotchas.md`, the bytdb skill);
-  - then this doc, with the next-list update.
+- **Commits** (pushed to origin/main with `/sw`):
+  - `c6fa86c`: the code, tests and corpus: `timestamp without time
+    zone` as its own type, plus the LAG/LEAD default fix found on the
+    way;
+  - `475ff36`: the docs (`docs/features.md`, `docs/gotchas.md`, the
+    bytdb skill);
+  - `f48b569`: this doc, with the next-list update, then the commit
+    that filled in these hashes.
+- **CI note:** `pgwire-released-pin` (allowed to fail) will fail until
+  the next release: pgwire now uses new root API (`TTimestampNTZ`,
+  `IsTimestamp`, `AppendTimestampNTZ`, `ParseTimestampNTZ`).
 
 The user pasted N-124, which was marked "Needs the user": add a real
 `timestamp without time zone` kind, or keep one timestamp type and move
