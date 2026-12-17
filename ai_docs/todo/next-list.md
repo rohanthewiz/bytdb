@@ -278,7 +278,7 @@ and N-049 are closed.
   for JDBC-style fetch sizes. The open snapshot then lives as long as
   the portal.
 
-- **N-152** · raised `@@STEM@@` · value low
+- **N-152** · raised `2026-1216-2256-n110-n113-n115-lateral-subquery-names-bc-dates` · value low
   **A subquery in FROM needs an alias here; Postgres 16 and later don't.**
   `select * from (select 1 a)` and `select * from t, lateral (select 1
   b)` are refused with `subquery in FROM must have an alias` (the wording
@@ -475,7 +475,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-115** · raised `2026-1213-2241-neon-phase4-hardening` · closed
-  2026-12-16, `@@STEM@@`. **Fixed in both directions.** Output:
+  2026-12-16, `2026-1216-2256-n110-n113-n115-lateral-subquery-names-bc-dates`. **Fixed in both directions.** Output:
   `AppendTimestamp` and `AppendDate` (every text path goes through them:
   casts, the wire's text format, the CLI, defaults, `.dump`) print a year
   at or before astronomical 0 as Postgres does, counting back from 1 BC
@@ -509,7 +509,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   and restore, the wire's text format).
 
 - **N-113** · raised `2026-1213-1429-neon-phase3-correctness` · closed
-  2026-12-16, `@@STEM@@`. **Fixed: the typing pass refuses a name in a
+  2026-12-16, `2026-1216-2256-n110-n113-n115-lateral-subquery-names-bc-dates`. **Fixed: the typing pass refuses a name in a
   subquery that resolves nowhere, before any row.** `typer.subNameErr`
   resolves each column reference inside an expression subquery, a LATERAL
   body or a derived table inside a subquery the way evaluation does
@@ -537,7 +537,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   so the error comes at statement start whatever the data.
 
 - **N-110** · raised `2026-1209-1305-n081-server-version-17` · closed
-  2026-12-16, `@@STEM@@`. **Fixed: `LATERAL` subqueries,
+  2026-12-16, `2026-1216-2256-n110-n113-n115-lateral-subquery-names-bc-dates`. **Fixed: `LATERAL` subqueries,
   `pg_partition_tree`, `pg_am.amhandler` and `pg_parameter_acl`.** `\dP+`
   failed because bytdb had no explicit `LATERAL` at all: only the implicit
   one for functions (N-083). A `LATERAL (query) alias [(cols)]` item now
