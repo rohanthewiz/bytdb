@@ -75,6 +75,15 @@ select regexp_substr('a1b22c333', '[0-9]+', 1, 2), regexp_instr('a1b22c333', '[0
   regexp_substr('a1b22c333', '[0-9]+', 4, 1), regexp_count('a1b22c333', '[0-9]', 5);
 select regexp_instr('abcabc', 'b', 1, 2, 1), regexp_substr('ABCabc', 'b', 1, 2, 'i'),
   regexp_replace('ABCabc', 'b', 'X', 1, 2, 'i');
+-- Character classes on non-ASCII text, by the locale as Postgres reads
+-- them (N-134): \w, \s and the POSIX classes, [:upper:]/[:lower:] as
+-- [:alpha:] under case-insensitivity, and the \m \M \y \Y \Z escapes.
+select regexp_match('héllo wörld', '(\w+) (\w+)'), 'ωΩ' ~ '[[:upper:]]', 'ǅ' ~ '[[:lower:]]',
+  '٣' ~ '[[:alpha:]]', '٣' ~ '\d', '²' ~ '[[:punct:]]', 'Ⅷ' ~ '[[:upper:]]', 'ª' ~ '[[:lower:]]',
+  regexp_replace('a b' || chr(12288) || 'c' || chr(160) || 'd', '\s', '_', 'g'), '中' ~* '[[:upper:]]';
+select regexp_replace('foo bar baz', '\mba', 'X', 'g'), regexp_replace('foo bar baz', 'o\M', '0', 'g'),
+  regexp_replace('one two', '\y', '|', 'g'), regexp_replace('one two', '\Y', '.', 'g'), 'abc' ~ 'c\Z',
+  regexp_replace('ÀÉ ü', '[[:lower:]]', '_', 'gi'), regexp_replace('x-y_z é', '[\w-]+', '#', 'g');
 
 -- AT TIME ZONE on every row: named zones (across DST changes) and POSIX offsets.
 -- @ordered

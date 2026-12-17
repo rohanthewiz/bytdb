@@ -1005,6 +1005,9 @@ func buildRegexp(k patKey) (*regexp.Regexp, error) {
 	src := k.pat
 	switch {
 	case k.fn:
+		// Postgres's classes and word-boundary escapes, in RE2 terms
+		// (N-134, regex_classes.go).
+		src = translateARE(src, strings.Contains(k.prefix, "i"))
 		if k.shifted {
 			src = "(?s:.)(" + src + ")"
 		}
@@ -1021,7 +1024,7 @@ func buildRegexp(k patKey) (*regexp.Regexp, error) {
 		// The ~ operators read the pattern with Postgres's default
 		// flags, under which . matches a newline (N-074): E'a\nb' ~
 		// 'a.b' is true. ~* adds case-insensitivity.
-		src = "(?s)" + src
+		src = "(?s)" + translateARE(src, k.insensitive)
 		if k.insensitive {
 			src = "(?i)" + src
 		}

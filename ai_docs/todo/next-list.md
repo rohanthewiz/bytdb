@@ -317,33 +317,6 @@ and N-049 are closed.
   int)` and `jsonb_array_element_text`, the functions behind the
   operators (42883 here).
 
-- **N-134** · raised `2026-1215-1407-n130-np45-pg17-checks` · value medium
-  **Regex character classes are ASCII-only, and case-insensitive
-  matching folds by Go's rules, not the database locale's.** Patterns
-  run on RE2. `docs/gotchas.md` documents that for backreferences and
-  lookaround, but three more differences aren't written down:
-  1. **ASCII-only classes.** `\w`, `\d`, `\s` and the POSIX classes
-     (`[[:alpha:]]`, `[[:upper:]]`, ...) match ASCII only in RE2, where
-     Postgres under `en_US.utf8` matches by locale.
-     `regexp_match('héllo wörld', '(\w+) (\w+)')` is `{llo,w}` here and
-     `{héllo,wörld}` in PG17, and `'ωΩ' ~ '[[:upper:]]'` is false here.
-     That is a silent wrong answer on non-ASCII text. Rewriting the
-     classes when the pattern is translated fixes most of it
-     (`buildRegexp`, `sql/expr.go:1004`): `\w` to `[\p{L}\p{N}_]`,
-     `[[:upper:]]` to `\p{Lu}`, and so on.
-  2. **ARE-only escapes.** `\m`, `\M`, `\y` and `\Y` fail with 2201B.
-  3. **Case folding.** `~*`, ILIKE and citext fold by Go's Unicode
-     orbits: ſ (U+017F) matches s, the Kelvin sign matches k and ς
-     matches σ, while İ (U+0130) does not match i. Postgres lowercases
-     both sides with the locale's `lower()` for ILIKE (İ becomes i; ſ and
-     ς stay), and for `~*` it takes case variants of the pattern only (so
-     the Kelvin sign does not match k). This depends on the database's
-     collation provider, so (3) wants a gotchas line rather than a fix.
-
-  Found by N-130's 30,251-pair LIKE/ILIKE cross and 4,225-pair regex
-  cross. Every differing pair involves one of these characters or
-  classes, and base `08ce005` answers the same.
-
 - **N-135** · raised `2026-1215-1407-n130-np45-pg17-checks` · value medium
   **AT TIME ZONE ignores Postgres's time zone abbreviations and POSIX
   zone strings, and timestamp text in a DST gap or overlap resolves to a
@@ -685,6 +658,48 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-134** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
+  2026-12-16, `SESSDOC`. **Fixed: classes (1) and escapes (2); case
+  folding (3) documented.** `translateARE` (`sql/regex_classes.go`)
+  rewrites `\w \W \s \S`, `[\w]`, `[\s]` and every POSIX class into
+  explicit RE2 classes before a `~` or `regexp_*` pattern compiles.
+  Members follow glibc's `en_US.UTF-8` generator rules (alpha = Alphabetic
+  plus non-ASCII Nd; `\d` stays ASCII; `[:blank:]` is space and tab).
+  Case-insensitive `[:upper:]`/`[:lower:]` read as `[:alpha:]`, as in
+  regcomp.c. `\y`/`\Y` become `\b`/`\B`, `\m`/`\M` become `\b`, and
+  `\Z` becomes `\z`. Checked against PG17 17.11: 78 code points × 23
+  class tests give 0 differences (pinned by
+  `TestN134ClassesMatchPostgres`). Escapes and functions are covered by
+  `TestN134EscapesAndText` and a `9r_expr_funcs.sql` block. The gotchas
+  now list case folding (ſ, K, ς, İ), ASCII-only boundaries, and that
+  `\b` here is a word boundary where ARE reads a backspace. Original
+  entry:
+  **Regex character classes are ASCII-only, and case-insensitive
+  matching folds by Go's rules, not the database locale's.** Patterns
+  run on RE2. `docs/gotchas.md` documents that for backreferences and
+  lookaround, but three more differences aren't written down:
+  1. **ASCII-only classes.** `\w`, `\d`, `\s` and the POSIX classes
+     (`[[:alpha:]]`, `[[:upper:]]`, ...) match ASCII only in RE2, where
+     Postgres under `en_US.utf8` matches by locale.
+     `regexp_match('héllo wörld', '(\w+) (\w+)')` is `{llo,w}` here and
+     `{héllo,wörld}` in PG17, and `'ωΩ' ~ '[[:upper:]]'` is false here.
+     That is a silent wrong answer on non-ASCII text. Rewriting the
+     classes when the pattern is translated fixes most of it
+     (`buildRegexp`, `sql/expr.go:1004`): `\w` to `[\p{L}\p{N}_]`,
+     `[[:upper:]]` to `\p{Lu}`, and so on.
+  2. **ARE-only escapes.** `\m`, `\M`, `\y` and `\Y` fail with 2201B.
+  3. **Case folding.** `~*`, ILIKE and citext fold by Go's Unicode
+     orbits: ſ (U+017F) matches s, the Kelvin sign matches k and ς
+     matches σ, while İ (U+0130) does not match i. Postgres lowercases
+     both sides with the locale's `lower()` for ILIKE (İ becomes i; ſ and
+     ς stay), and for `~*` it takes case variants of the pattern only (so
+     the Kelvin sign does not match k). This depends on the database's
+     collation provider, so (3) wants a gotchas line rather than a fix.
+
+  Found by N-130's 30,251-pair LIKE/ILIKE cross and 4,225-pair regex
+  cross. Every differing pair involves one of these characters or
+  classes, and base `08ce005` answers the same.
 
 - **N-133** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
   2026-12-16, `2026-1216-1814-n138-n146-n133-returning-getwith-tochar`. **Fixed: to_char ports Postgres's formatting.c.**
