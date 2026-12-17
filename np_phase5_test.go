@@ -1817,15 +1817,15 @@ func TestNP41TimestampLayoutPick(t *testing.T) {
 		if v, ok := specialTime(s, time.Now()); ok {
 			return v, nil
 		}
-		in := time.UTC
-		if rest, loc := splitZoneName(s); loc != nil {
-			s, in = rest, loc
+		rest, zone := splitZoneName(s)
+		if zone != nil {
+			s = rest
 		}
 		var rangeErr bool
 		for _, layout := range tsLayouts {
-			t, err := time.ParseInLocation(layout, s, in)
+			t, err := time.Parse(layout, s)
 			if err == nil {
-				return t.UnixMicro(), nil
+				return inZone(t, layout, zone), nil
 			}
 			rangeErr = rangeErr || isFieldRangeErr(err)
 		}

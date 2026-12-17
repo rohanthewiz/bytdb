@@ -427,7 +427,8 @@ tree, which the parse cache shares between sessions (NP-45):
 - **Process-wide bounded caches** hold what depends only on a constant:
   LIKE matchers and `~` regexes (512 for each case mode), regexp function
   patterns (256, each with its compiled form per flag set), citext
-  needles (256), time zones (256), parsed `to_char` templates (128), and
+  needles (256), time zones (256, in `internal/tz`, shared with timestamp
+  input), parsed `to_char` templates (128), and
   decoded jsonb constants and text-array paths (256 each). The caches
   read on every row are keyed by the text alone, one cache per flag
   combination, because `sync.Map` hashes a struct key about seven times

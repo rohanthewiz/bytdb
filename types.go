@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/rohanthewiz/bytdb/decimal"
+	"github.com/rohanthewiz/bytdb/internal/tz"
 	"github.com/rohanthewiz/serr"
 )
 
@@ -98,25 +99,38 @@ func specialTime(s string, now time.Time) (micros int64, ok bool) {
 	return 0, false
 }
 
-// splitZoneName splits a trailing zone name off a timestamp: ' UTC',
-// ' GMT', ' Z', or an IANA name (' America/New_York'). loc is nil when
-// there is none, or the trailing word is not a zone.
-func splitZoneName(s string) (rest string, loc *time.Location) {
+// splitZoneName splits a trailing zone name off a timestamp: one of
+// Postgres's time zone abbreviations (' UTC', ' Z', ' PST', ' CET',
+// ' MSK', any case) or a tzdata name (' America/New_York'). zone is nil
+// when there is none, or the trailing word is not a zone. tz.ForInput
+// resolves the word through a cache, so a bulk load of such text no
+// longer reads the zone's file per value (N-129).
+func splitZoneName(s string) (rest string, zone *tz.Zone) {
 	i := strings.LastIndexByte(s, ' ')
 	if i < 0 {
 		return s, nil
 	}
-	name := s[i+1:]
-	switch strings.ToUpper(name) {
-	case "UTC", "GMT", "Z", "ZULU":
-		return strings.TrimSpace(s[:i]), time.UTC
-	}
-	if strings.Contains(name, "/") {
-		if l, err := time.LoadLocation(name); err == nil {
-			return strings.TrimSpace(s[:i]), l
-		}
+	if z := tz.ForInput(s[i+1:]); z != nil {
+		return strings.TrimSpace(s[:i]), z
 	}
 	return s, nil
+}
+
+// layoutHasZone reports whether a tsLayouts entry reads a numeric zone
+// offset (Z07:00, Z0700, -07), in which case the text's own offset fixes
+// the instant and a trailing zone name has nothing to place.
+func layoutHasZone(layout string) bool { return strings.Contains(layout, "07") }
+
+// inZone reads t's clock fields, parsed as UTC, as a wall time in zone
+// (N-135): the zone's offset at that wall time, a DST gap or overlap
+// resolved as Postgres resolves it, and a fixed or dynamic abbreviation
+// as Postgres defines it. Go's ParseInLocation did this before, and
+// picked the other reading in both a gap and an overlap.
+func inZone(t time.Time, layout string, zone *tz.Zone) int64 {
+	if zone == nil || layoutHasZone(layout) {
+		return t.UnixMicro()
+	}
+	return zone.Instant(t.Unix())*1_000_000 + int64(t.Nanosecond()/1000)
 }
 
 // ParseTimestamp reads Postgres-style timestamp text ('2024-01-02
@@ -125,32 +139,33 @@ func splitZoneName(s string) (rest string, loc *time.Location) {
 // UTC — bytdb stores instants, not local wall clocks.
 //
 // Beyond those (deep-look D-55): the time without seconds, unpadded
-// dates, a trailing zone name (UTC, GMT, Z, or an IANA name such as
-// America/New_York, which places a zone-less time in that zone), and the
-// special words epoch, infinity, -infinity, now, today, tomorrow and
-// yesterday.
+// dates, a trailing zone name (a Postgres abbreviation such as UTC, Z,
+// PST or CET, or an IANA name such as America/New_York, which places a
+// zone-less time in that zone), and the special words epoch, infinity,
+// -infinity, now, today, tomorrow and yesterday.
 func ParseTimestamp(s string) (int64, error) {
 	s = strings.TrimSpace(s)
 	if v, ok := specialTime(s, time.Now()); ok {
 		return v, nil
 	}
-	in := time.UTC
-	if rest, loc := splitZoneName(s); loc != nil {
-		s, in = rest, loc
+	var zone *tz.Zone
+	if rest, z := splitZoneName(s); z != nil {
+		s, zone = rest, z
 	}
 	// The shape picks the layout for the common forms (tsLayoutFor);
 	// only text it cannot place, or that fails the pick, tries every
-	// layout in order.
+	// layout in order. The text is parsed as UTC and a zone name applied
+	// after (inZone).
 	if layout := tsLayoutFor(s); layout != "" {
-		if t, err := time.ParseInLocation(layout, s, in); err == nil {
-			return t.UnixMicro(), nil
+		if t, err := time.Parse(layout, s); err == nil {
+			return inZone(t, layout, zone), nil
 		}
 	}
 	var rangeErr bool
 	for _, layout := range tsLayouts {
-		t, err := time.ParseInLocation(layout, s, in)
+		t, err := time.Parse(layout, s)
 		if err == nil {
-			return t.UnixMicro(), nil
+			return inZone(t, layout, zone), nil
 		}
 		rangeErr = rangeErr || isFieldRangeErr(err)
 	}
@@ -465,7 +480,7 @@ func ParseDate(s string) (int64, error) {
 	// Postgres's date_in does: '2024-01-02 UTC'::date is 2024-01-02
 	// (NP-36). ParseTimestamp strips one with splitZoneName, and ParseDate
 	// did not, so the same text read as a timestamp and failed as a date.
-	if rest, loc := splitZoneName(s); loc != nil {
+	if rest, zone := splitZoneName(s); zone != nil {
 		s = rest
 	}
 	// The bare date first: by far the common input, and otherwise it

@@ -92,8 +92,35 @@ select id, to_char(ts at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
   to_char(ts at time zone 'Asia/Kolkata', 'HH24:MI'), to_char(ts at time zone '+05:30', 'HH24:MI'),
   to_char(ts at time zone '-08', 'HH24:MI'), to_char(timezone('Europe/Berlin', ts), 'YYYY-MM-DD HH24:MI')
   from xf order by id;
--- @error
+-- @error 22023
 select now() at time zone 'Nowhere/Land';
+-- Postgres's zone abbreviations before tzdata: CET is a fixed +01 even in
+-- July, MSK a dynamic one read in Moscow's history (+04 in 2012), and
+-- POSIX strings, whose offsets count west (N-135).
+-- @ordered
+select id, to_char(ts at time zone 'CET', 'YYYY-MM-DD HH24:MI'), to_char(ts at time zone 'pst', 'HH24:MI'),
+  to_char(ts at time zone 'MSK', 'HH24:MI'), to_char(ts at time zone 'UTC+3', 'HH24:MI'),
+  to_char(ts at time zone '<+0330>-03:30', 'HH24:MI'), to_char(ts at time zone 'EST5EDT,M3.2.0,M11.1.0', 'MM-DD HH24:MI'),
+  to_char(ts at time zone 'NZST-12NZDT,M9.5.0,M4.1.0/3', 'MM-DD HH24:MI'), to_char(ts at time zone 'XYZ+3junk', 'HH24:MI')
+  from xf order by id;
+select to_char(timestamptz '2012-07-01 12:00+00' at time zone 'MSK', 'HH24:MI'),
+  to_char(timestamptz '1990-07-01 12:00+00' at time zone 'msk', 'HH24:MI'),
+  to_char(timestamptz '2024-07-01 12:00+00' at time zone 'IRKT', 'HH24:MI'),
+  to_char(timestamptz '2024-01-15 12:00+00' at time zone 'LHDT', 'HH24:MI'),
+  to_char(timestamptz '2024-07-01 12:00+00' at time zone '5', 'HH24:MI'),
+  to_char(timestamptz '2024-07-01 12:00+00' at time zone 'XYZ+167', 'MM-DD HH24:MI');
+-- @error 22023
+select now() at time zone '+0530';
+-- @error 22023
+select now() at time zone 'XYZ';
+-- Timestamp text ending in a zone: an abbreviation, and a wall time a DST
+-- change repeated (the later reading, standard time) or skipped (the
+-- offset from before the change).
+select '2024-01-02 03:04 PST'::timestamptz, '2024-07-02 03:04 cet'::timestamptz, '2012-07-01 12:00 MSK'::timestamptz,
+  '2024-11-03 01:30 America/New_York'::timestamptz, '2024-03-10 02:30 America/New_York'::timestamptz,
+  '2024-10-27 02:30 Europe/Berlin'::timestamptz, '2024-03-31 02:30 Europe/Berlin'::timestamptz,
+  '2024-04-07 02:30 Australia/Sydney'::timestamptz, '2014-10-26 01:30 Europe/Moscow'::timestamptz,
+  '2050-03-13 02:30 America/New_York'::timestamptz, '2024-11-03 01:30:00 EDT'::timestamptz;
 
 -- jsonb accessors, alone and chained.
 -- @ordered

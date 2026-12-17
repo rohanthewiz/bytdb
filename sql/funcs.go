@@ -43,6 +43,7 @@ import (
 
 	"github.com/rohanthewiz/bytdb"
 	"github.com/rohanthewiz/bytdb/decimal"
+	"github.com/rohanthewiz/bytdb/internal/tz"
 	"github.com/rohanthewiz/bytdb/interval"
 	"github.com/rohanthewiz/serr"
 )
@@ -1656,7 +1657,11 @@ func init() {
 			// zone's offset there. Done in integer microseconds with an
 			// overflow check, so a timestamp near the edge of the range
 			// errors instead of wrapping or landing on a sentinel.
-			_, off := time.UnixMicro(micros).In(loc).Zone()
+			sec := micros / 1_000_000
+			if micros%1_000_000 < 0 {
+				sec-- // floor: the second the instant falls in
+			}
+			off := loc.OffsetAt(sec)
 			shift := int64(off) * 1_000_000
 			out := micros + shift
 			if (shift > 0 && out < micros) || (shift < 0 && out > micros) ||
@@ -1814,63 +1819,16 @@ func nullIfNoPart[T any](v T, err error) (any, error) {
 	return v, nil
 }
 
-// zoneLocation reads AT TIME ZONE's zone: UTC/GMT/Z, an IANA name, or a
-// numeric offset (+05, -08:00).
-func zoneLocation(name string) (*time.Location, error) {
-	if loc, ok := zoneCache.load(name); ok {
-		return loc.(*time.Location), nil
-	}
-	loc, err := loadZone(name)
-	if err != nil {
-		return nil, err
-	}
-	return zoneCache.store(name, loc).(*time.Location), nil
-}
-
-// zoneCache memoizes zoneLocation by the zone text as written (NP-45).
-// time.LoadLocation reads and parses the zone's file on every call (Go
-// caches only UTC and Local), so AT TIME ZONE 'America/New_York' cost a
-// file open, read and parse per row (~12 µs). An offset such as
-// '+05:30' was worse: LoadLocation first searches every zoneinfo source
-// for a zone of that name, the last being Go's embedded zoneinfo.zip,
-// whose directory it reads and fails in, ~41 KB allocated per row.
-//
-// A *time.Location is immutable and safe to share. Only names that
-// resolve are cached, so a bad name still errors through loadZone. The
-// bound (two generations of 256: about 600 IANA names exist, offsets
-// and case variants add more) keeps a data-driven zone column from
-// pinning every distinct text it holds.
-var zoneCache = newBoundedCache[string](256)
+// zoneLocation resolves AT TIME ZONE's zone as Postgres does
+// (internal/tz): one of its abbreviations ('PST', 'CET' fixed all year,
+// 'MSK' read in Moscow's history), a tzdata name, or a POSIX string
+// ('UTC+3', '+05', 'EST5EDT,M3.2.0,M11.1.0'), whose offsets count WEST
+// of UTC (N-135). The memo that NP-45 added here (zoneCache) moved into
+// tz.Lookup, which timestamp input shares (N-129).
+func zoneLocation(name string) (*tz.Zone, error) { return tz.Lookup(name) }
 
 // loadZone is zoneLocation without the cache.
-func loadZone(name string) (*time.Location, error) {
-	switch strings.ToUpper(strings.TrimSpace(name)) {
-	case "UTC", "GMT", "Z", "ZULU":
-		return time.UTC, nil
-	}
-	if loc, err := time.LoadLocation(name); err == nil {
-		return loc, nil
-	}
-	s := strings.TrimSpace(name)
-	if s != "" && (s[0] == '+' || s[0] == '-') {
-		h, m, _ := strings.Cut(s[1:], ":")
-		hh, err1 := strconv.Atoi(h)
-		mm := 0
-		var err2 error
-		if m != "" {
-			mm, err2 = strconv.Atoi(m)
-		}
-		if err1 == nil && err2 == nil {
-			off := hh*3600 + mm*60
-			// POSIX-style: Postgres reads '+05' as five hours WEST of UTC.
-			if s[0] == '+' {
-				off = -off
-			}
-			return time.FixedZone(name, off), nil
-		}
-	}
-	return nil, serr.New(`time zone "` + name + `" not recognized`)
-}
+func loadZone(name string) (*tz.Zone, error) { return tz.Load(name) }
 
 // dateVariantSuffix marks extract's date variant (funcCall.variant).
 const dateVariantSuffix = "~date"

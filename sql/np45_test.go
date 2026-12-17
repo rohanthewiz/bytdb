@@ -401,17 +401,15 @@ func TestNP45ZoneCache(t *testing.T) {
 			if (gerr == nil) != (werr == nil) {
 				t.Fatalf("%q round %d: error %v, want %v", name, round, gerr, werr)
 			}
+			// That a failed name is not cached is internal/tz's test now
+			// (TestLookupCachesOnlySuccesses), where the cache lives.
 			if gerr != nil {
-				if _, cached := zoneCache.load(name); cached {
-					t.Fatalf("%q: a failed zone was cached", name)
-				}
 				continue
 			}
 			for _, at := range instants {
-				gn, goff := at.In(got).Zone()
-				wn, woff := at.In(want).Zone()
-				if gn != wn || goff != woff {
-					t.Fatalf("%q at %v: %s%+d, want %s%+d", name, at, gn, goff, wn, woff)
+				goff, woff := got.OffsetAt(at.Unix()), want.OffsetAt(at.Unix())
+				if goff != woff {
+					t.Fatalf("%q at %v: %+d, want %+d", name, at, goff, woff)
 				}
 			}
 		}

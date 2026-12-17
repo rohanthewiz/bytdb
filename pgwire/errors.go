@@ -286,6 +286,10 @@ func sqlstate(msg string, hasPos bool) string {
 		return "0A000" // feature_not_supported
 	case strings.HasPrefix(msg, `unit "`) && strings.Contains(msg, `" not recognized for type `):
 		return "22023" // invalid_parameter_value
+	// AT TIME ZONE / timezone() with a name that is no abbreviation,
+	// tzdata zone or POSIX string (internal/tz, N-136).
+	case strings.HasPrefix(msg, `time zone "`) && strings.HasSuffix(msg, `" not recognized`):
+		return "22023" // invalid_parameter_value
 	// Bind-time parameter decoding (values.go). A malformed binary value
 	// is Postgres's 22P03; a malformed text value is the same 22P02 as a
 	// bad literal. The space count pins the text form to "bad <type>

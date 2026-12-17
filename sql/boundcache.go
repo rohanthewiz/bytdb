@@ -4,10 +4,11 @@ package sql
 // values that are expensive to build and keyed by user data: compiled
 // regexes (patCache, reOpCaches), LIKE matchers (likeCaches),
 // Postgres-flavoured regexps (pgreCache), citext needles
-// (ciNeedleCache), time zones (zoneCache), to_char templates
-// (toCharTemplates), and decoded jsonb constants (jsonbDocCache,
-// jsonbPathCache). The caches read on every row are keyed by strings:
-// sync.Map hashes a struct key about 7x slower (see patCache).
+// (ciNeedleCache), to_char templates (toCharTemplates), and decoded
+// jsonb constants (jsonbDocCache, jsonbPathCache). Time zones moved to
+// internal/tz's copy of this design, which timestamp input shares. The
+// caches read on every row are keyed by strings: sync.Map hashes a
+// struct key about 7x slower (see patCache).
 //
 // The cache has two generations, current and previous:
 //

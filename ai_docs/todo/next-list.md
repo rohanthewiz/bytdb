@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-151
+**Next ID:** N-152
 
 ## Open
 
@@ -287,19 +287,6 @@ and N-049 are closed.
   serializable mode, and fetching rows in key order (sorted pk batches)
   for long index ranges.
 
-- **N-129** · raised `2026-1215-1253-neon-np45-expr-funcs` · value low
-  **Timestamp text ending in a zone name loads the zone on every value.**
-  `splitZoneName` (`types.go:115`) calls `time.LoadLocation` for each
-  timestamp literal ending in an IANA name (`'2024-01-02 03:04
-  America/New_York'`). That reads and parses the zone's file every time:
-  NP-45 measured about 12 µs per call (on an M5) for the same call in
-  `AT TIME ZONE`, which it now caches (`sql/funcs.go` `zoneLocation`,
-  128.9 ms → 1.5 ms over 10k rows). A bulk INSERT or COPY of such text
-  still pays it per value. The sql package's `boundedCache` is unexported,
-  and root can't import sql. Either move the cache to an internal package
-  both import, or give root its own small cache. Cache only successes, as
-  `zoneLocation` does.
-
 - **N-132** · raised `2026-1215-1407-n130-np45-pg17-checks` · value low
   **`->` and `->>` with an integer return NULL on a jsonb scalar, where
   Postgres returns the scalar for 0 and -1.** Found by N-130's PG17 run
@@ -317,38 +304,16 @@ and N-049 are closed.
   int)` and `jsonb_array_element_text`, the functions behind the
   operators (42883 here).
 
-- **N-135** · raised `2026-1215-1407-n130-np45-pg17-checks` · value medium
-  **AT TIME ZONE ignores Postgres's time zone abbreviations and POSIX
-  zone strings, and timestamp text in a DST gap or overlap resolves to a
-  different instant.**
-  - **Abbreviations:** Postgres looks a zone name up in its abbreviation
-    table first and in tzdata second (`timestamptz_zone`), so `'CET'` is
-    a fixed +01 there. bytdb loads tzdata's `CET` with its DST, so
-    summer values come out an hour later, silently. `'PST'` and `'MSK'`
-    are refused here (XX000 `time zone "PST" not recognized`).
-  - **POSIX strings:** `'UTC+3'` and `'<+0330>-03:30'` are refused too.
-  - **DST overlap and gap on input:**
-    - `'2024-11-03 01:30 America/New_York'::timestamptz` (the repeated
-      hour) is `05:30+00` here and `06:30+00` in PG17, which takes
-      standard time.
-    - `'2024-03-10 02:30 America/New_York'` (the skipped hour) is
-      `06:30+00` here and `07:30+00` in PG17, which uses the offset
-      before the transition.
-
-  Code: `zoneLocation`/`loadZone` (`sql/funcs.go:1819`) and
-  `splitZoneName` (`types.go:104`). An abbreviation table needs
-  Postgres's `Default` set (`timezonesets/Default`), which is separate
-  data, not tzdata. Found by N-130; base `08ce005` behaves the same.
-  Related: N-129 (a zone loaded per value on input).
-
 - **N-136** · raised `2026-1215-1407-n130-np45-pg17-checks` · value low
   **Three error messages go out as XX000, and an ambiguous column inside
   a function call gets a misleading message.** From N-130's runs against
   PG17:
   - A LIKE pattern ending in its escape (`'abc' like 'a\'`) is 22025 in
     Postgres.
-  - An unknown zone in AT TIME ZONE (`'Nowhere/Land'`,
-    `'posix/Europe/Berlin'`) is 22023.
+  - ~~An unknown zone in AT TIME ZONE (`'Nowhere/Land'`,
+    `'posix/Europe/Berlin'`) is 22023.~~ Done with N-135 (2026-12-16):
+    pgwire maps `time zone "..." not recognized` to 22023, and the
+    corpus line carries the code.
   - A non-default `ESCAPE` is refused by design (`parser.go:4635`,
     documented) and should be 0A000, like the other unsupported features.
 
@@ -357,8 +322,8 @@ and N-049 are closed.
   generate_series(1, 2) n` is 42883 `function split_part(unknown, text, )
   does not exist` here. Postgres says 42702 `column reference "n" is
   ambiguous`, as bytdb does for the same column outside a call. Once
-  these are fixed, the two bare `@error` lines in `9r_expr_funcs.sql` can
-  carry their codes.
+  these are fixed, the bare LIKE `@error` line in `9r_expr_funcs.sql` can
+  carry its code (the zone one already does).
 
 - **N-137** · raised `2026-1215-1407-n130-np45-pg17-checks` · value low
   **`U&'...'` Unicode-escape string literals don't lex.** `select
@@ -464,6 +429,18 @@ and N-049 are closed.
   only the parser and planner need it. Rarely written by hand; some
   `EXISTS`-style generators and `SELECT FROM ... WHERE` probes emit it.
   Same on `18b8b33`. Found by NP-48..50's wire check.
+
+- **N-151** · raised `SESSDOC` · value low
+  **tzdata zone names are case-sensitive on Linux.** Postgres's
+  `pg_tzset` finds a tzdata file case-insensitively, so `AT TIME ZONE
+  'america/new_york'` works there. bytdb resolves names through Go's
+  `time.LoadLocation` (`internal/tz` `Load`), which matches case as the
+  file system does. That means refused on Linux and accepted on macOS's
+  case-insensitive APFS. `docs/gotchas.md` documents it. A fix would build a
+  lower-case index of zone names once, on the first miss, from the same
+  sources Go reads (`$ZONEINFO`, `/usr/share/zoneinfo`, Go's
+  `zoneinfo.zip`), and retry with the canonical spelling. Found by
+  N-135's PG17 probe.
 
 ## Validate
 
@@ -658,6 +635,67 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-129** · raised `2026-1215-1253-neon-np45-expr-funcs` · closed
+  2026-12-16, `SESSDOC`. **Fixed with N-135.** `splitZoneName` resolves
+  the word through `tz.ForInput`, whose tzdata names go through
+  `tz.Lookup`'s two-generation cache (the design of `sql/boundcache.go`;
+  the sql `zoneCache` moved there, shared with AT TIME ZONE).
+  Abbreviations are a stack-lowered map lookup.
+  `TestZoneHitsDoNotAllocate` covers the hit, the abbreviation and the
+  offset paths. Original entry:
+  **Timestamp text ending in a zone name loads the zone on every value.**
+  `splitZoneName` (`types.go:115`) calls `time.LoadLocation` for each
+  timestamp literal ending in an IANA name (`'2024-01-02 03:04
+  America/New_York'`). That reads and parses the zone's file every time:
+  NP-45 measured about 12 µs per call (on an M5) for the same call in
+  `AT TIME ZONE`, which it now caches (`sql/funcs.go` `zoneLocation`,
+  128.9 ms → 1.5 ms over 10k rows). A bulk INSERT or COPY of such text
+  still pays it per value. The sql package's `boundedCache` is unexported,
+  and root can't import sql. Either move the cache to an internal package
+  both import, or give root its own small cache. Cache only successes, as
+  `zoneLocation` does.
+
+- **N-135** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
+  2026-12-16, `SESSDOC`. **Fixed.** The new `internal/tz` package resolves
+  a zone name in Postgres's order. First come its 195 `Default`
+  abbreviations (generated table, `abbrevs.go`): 145 fixed, so `CET` is
+  +01 all year, and 50 dynamic, read in the zone's history as
+  `pg_interpret_timezone_abbrev` does, so `MSK` is +04 in 2012. Then
+  tzdata. Then POSIX strings, parsed to tzparse's grammar and limits
+  (empty std, hours up to 167, `:60`, J/n/M rules, US default rules) and
+  evaluated by Go through a built TZif footer. Wall times in DST gaps and
+  overlaps resolve per `DetermineTimeZoneOffsetInternal` (the later
+  instant). `sql` `zoneLocation` and root `splitZoneName`/`ParseTimestamp`
+  use it, and `''`/`Local`/` UTC` are now refused as in Postgres. Checked
+  against PG17 17.11: 92 AT TIME ZONE spellings × 4 instants and 45 input
+  texts give no differences beyond system tzdata (macOS backward links,
+  Amsterdam before 1940). Pinned in `internal/tz/zone_test.go` and
+  `zone_input_test.go`, plus a `9r_expr_funcs.sql` block. Also found and
+  fixed: Go reports a rule-derived zone bound in leap years as December
+  31, which would stall a transition walk (`nextBound`). Original entry:
+  **AT TIME ZONE ignores Postgres's time zone abbreviations and POSIX
+  zone strings, and timestamp text in a DST gap or overlap resolves to a
+  different instant.**
+  - **Abbreviations:** Postgres looks a zone name up in its abbreviation
+    table first and in tzdata second (`timestamptz_zone`), so `'CET'` is
+    a fixed +01 there. bytdb loads tzdata's `CET` with its DST, so
+    summer values come out an hour later, silently. `'PST'` and `'MSK'`
+    are refused here (XX000 `time zone "PST" not recognized`).
+  - **POSIX strings:** `'UTC+3'` and `'<+0330>-03:30'` are refused too.
+  - **DST overlap and gap on input:**
+    - `'2024-11-03 01:30 America/New_York'::timestamptz` (the repeated
+      hour) is `05:30+00` here and `06:30+00` in PG17, which takes
+      standard time.
+    - `'2024-03-10 02:30 America/New_York'` (the skipped hour) is
+      `06:30+00` here and `07:30+00` in PG17, which uses the offset
+      before the transition.
+
+  Code: `zoneLocation`/`loadZone` (`sql/funcs.go:1819`) and
+  `splitZoneName` (`types.go:104`). An abbreviation table needs
+  Postgres's `Default` set (`timezonesets/Default`), which is separate
+  data, not tzdata. Found by N-130; base `08ce005` behaves the same.
+  Related: N-129 (a zone loaded per value on input).
 
 - **N-134** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
   2026-12-16, `SESSDOC`. **Fixed: classes (1) and escapes (2); case
