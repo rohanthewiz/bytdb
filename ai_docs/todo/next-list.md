@@ -44,24 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-119** · raised `2026-1214-1043-neon-np40-desc-cache` · value low
-  **`Engine.TableShared`'s memo still takes an RWMutex per call.** NP-40
-  made the descriptor parse cache lock-free (`atomic.Pointer` to a
-  copy-on-write map of per-name slots), which took `cacheMu.RLock` off
-  every one-shot `Get`/`Insert`/`Delete` (`BenchmarkDLEngineGetParallel`
-  -20%). The SQL layer mostly resolves through `TableShared` instead, whose
-  per-catalog-version memo (`latest`, D-40) does `latestMu.RLock()` on
-  every statement for every table it names: the same shared cache line
-  bouncing between cores under parallel SQL load. Nothing measures it
-  yet. Every SQL benchmark runs on one goroutine. First add a
-  `BenchmarkDLPointSelectPreparedParallel`, and convert only if
-  `RWMutex.RLock` shows in its profile. A plain copy-on-write map does
-  not fit this memo, because it is rebuilt name by name after every DDL
-  and also memoizes absent names (capped at `maxLatestNames`, 4096), so
-  each new name would copy up to 4096 entries. Publish one immutable
-  `{ver, map}` per version that only grows by slots, or use a
-  `sync.Map` per version.
-
 - **N-120** · raised `2026-1214-1043-neon-np40-desc-cache` · value low
   **Extended-protocol statements racing a concurrent `ALTER` fail with
   `0A000` 5–7% of the time; Postgres would make the `ALTER` wait.**
@@ -449,6 +431,35 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   already reads the bigint. The item's other half, exact numeric
   `sqrt/exp/ln/log/power`, was done in
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
+- **N-119** · raised `2026-1214-1043-neon-np40-desc-cache` · declined
+  2026-12-16, `@@STEM@@`, after measuring, as the item asked:
+  **`Engine.TableShared`'s memo keeps its RWMutex.** The new
+  `BenchmarkDLPointSelectPreparedParallel` (8 goroutines, M3) runs at
+  ~735 ns/op and 40 allocs. In its CPU profile (6.2 s, 34.8 s of
+  samples), `RWMutex.RLock` and `RUnlock` under `Engine.TableShared` are
+  0.17 s, about 0.5%. About 70% is the allocator and GC (`usleep`,
+  `madvise`, `pthread_cond_wait`, `mallocgc`). Removing the lock would
+  gain at most that 0.5%, and the memo does not fit a plain
+  copy-on-write map (it grows name by name after each DDL and memoizes
+  absent names), so the rewrite would cost more than it saves.
+  Allocations per statement are the parallel lever, as N-144 found.
+  Revisit if a profile shows the lock well above this. Original entry:
+  **`Engine.TableShared`'s memo still takes an RWMutex per call.** NP-40
+  made the descriptor parse cache lock-free (`atomic.Pointer` to a
+  copy-on-write map of per-name slots), which took `cacheMu.RLock` off
+  every one-shot `Get`/`Insert`/`Delete` (`BenchmarkDLEngineGetParallel`
+  -20%). The SQL layer mostly resolves through `TableShared` instead, whose
+  per-catalog-version memo (`latest`, D-40) does `latestMu.RLock()` on
+  every statement for every table it names: the same shared cache line
+  bouncing between cores under parallel SQL load. Nothing measures it
+  yet. Every SQL benchmark runs on one goroutine. First add a
+  `BenchmarkDLPointSelectPreparedParallel`, and convert only if
+  `RWMutex.RLock` shows in its profile. A plain copy-on-write map does
+  not fit this memo, because it is rebuilt name by name after every DDL
+  and also memoizes absent names (capped at `maxLatestNames`, 4096), so
+  each new name would copy up to 4096 entries. Publish one immutable
+  `{ver, map}` per version that only grows by slots, or use a
+  `sync.Map` per version.
 
 ## Closed
 
