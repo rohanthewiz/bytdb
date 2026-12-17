@@ -365,6 +365,9 @@ func (t *Txn) NextVal(name string) (int64, error) {
 	if err := t.open("nextval"); err != nil {
 		return 0, err
 	}
+	if t.seqTo != nil {
+		return t.seqTo.NextVal(name) // a read view draws on its transaction (ReadView)
+	}
 	if t.e.occ {
 		if !t.tx.Writable() {
 			return 0, serr.Wrap(btypedb.ErrTxNotWritable, "op", "nextval", "sequence", name)
@@ -395,6 +398,9 @@ func (t *Txn) NextVal(name string) (int64, error) {
 func (t *Txn) SetVal(name string, v int64, called bool) error {
 	if err := t.open("setval"); err != nil { // see NextVal
 		return err
+	}
+	if t.seqTo != nil {
+		return t.seqTo.SetVal(name, v, called) // see NextVal
 	}
 	if t.e.occ {
 		if !t.tx.Writable() {

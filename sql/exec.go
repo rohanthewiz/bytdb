@@ -1408,12 +1408,24 @@ type retProj struct {
 // its target table, filling res.Cols and res.Types. A statement
 // without the clause resolves to nil — the executor's signal to skip
 // row collection entirely.
-func (d *DB) prepareReturning(tx *bytdb.Txn, table string, desc *bytdb.TableDesc, r *Returning, res *Result) (*retProj, error) {
+//
+// RETURNING runs per affected row, after that row's write, so a
+// subquery in it reads through the statement's view (sv, N-127): the
+// state before the statement's first write, as under Postgres's
+// statement snapshot.
+func (d *DB) prepareReturning(sv *stmtView, table string, desc *bytdb.TableDesc, r *Returning, res *Result) (*retProj, error) {
 	if !r.hasReturning() {
 		return nil, nil
 	}
-	env := d.tableEnv(tx, table, desc)
-	env.subs.writesBetween = true // RETURNING runs per row, after its write (keepHashes)
+	rtx, err := sv.readTx(returningHasSub(r))
+	if err != nil {
+		return nil, err
+	}
+	env := d.tableEnv(rtx, table, desc)
+	// Writes land between runs only if the subqueries read the live
+	// transaction, and they never do: readTx gave them the view, which
+	// no write of the statement reaches (keepHashes).
+	env.subs.writesBetween = rtx == sv.tx
 	proj, exprs, err := projectSelect(env.sc, r.retSelect(), res)
 	if err != nil {
 		return nil, err
@@ -1434,14 +1446,22 @@ func (d *DB) prepareReturning(tx *bytdb.Txn, table string, desc *bytdb.TableDesc
 // combination that matched it, the same layout as joinEnv's rows. The
 // env is a copy with its own subquery memo, flagged as RETURNING's
 // (writesBetween), so it shares no row or memo with the join's env.
-func (d *DB) prepareReturningJoined(joinEnv *exEnv, r *Returning, res *Result) (*retProj, error) {
+//
+// Its subqueries read through the statement's view, as prepareReturning's
+// do; the join's own env keeps the live transaction.
+func (d *DB) prepareReturningJoined(joinEnv *exEnv, sv *stmtView, r *Returning, res *Result) (*retProj, error) {
 	if !r.hasReturning() {
 		return nil, nil
 	}
+	rtx, err := sv.readTx(returningHasSub(r))
+	if err != nil {
+		return nil, err
+	}
 	env := *joinEnv
+	env.tx = rtx
 	env.row = nil
 	env.subs = newSubMemo()
-	env.subs.writesBetween = true
+	env.subs.writesBetween = rtx == sv.tx // see prepareReturning
 	proj, exprs, err := projectSelect(env.sc, r.retSelect(), res)
 	if err != nil {
 		return nil, err
@@ -1593,7 +1613,11 @@ func (d *DB) execInsert(s *Insert) (*Result, error) {
 		if desc == nil {
 			return noSuchTable(s.Table)
 		}
-		ret, err := d.prepareReturning(tx, s.Table, desc, &s.Returning, res)
+		// The statement snapshot for the clauses evaluated in between
+		// its writes: VALUES rows, DO UPDATE, RETURNING (N-127).
+		sv := &stmtView{tx: tx}
+		defer sv.close()
+		ret, err := d.prepareReturning(sv, s.Table, desc, &s.Returning, res)
 		if err != nil {
 			return err
 		}
@@ -1619,7 +1643,7 @@ func (d *DB) execInsert(s *Insert) (*Result, error) {
 		if err != nil {
 			return err
 		}
-		up, err := d.prepareUpsert(tx, s.Table, desc, s.Conflict, checks)
+		up, err := d.prepareUpsert(sv, s.Table, desc, s.Conflict, checks)
 		if err != nil {
 			return err
 		}
@@ -1637,8 +1661,15 @@ func (d *DB) execInsert(s *Insert) (*Result, error) {
 		// fail. Built once; VALUES expressions never read a row.
 		// Seeding the subquery memo here gives uncorrelated subqueries in
 		// VALUES statement-snapshot semantics (evaluated once), matching
-		// Postgres rather than re-running per VALUES row.
-		venv := &exEnv{d: d, tx: tx, sc: &scope{}, subs: newSubMemo()}
+		// Postgres rather than re-running per VALUES row. Each row is
+		// evaluated just before its write, so a subquery in a later row
+		// reads through the statement's view, not past the rows written
+		// before it (N-127).
+		vtx, err := sv.readTx(valuesHaveSub(s.Rows))
+		if err != nil {
+			return err
+		}
+		venv := &exEnv{d: d, tx: vtx, sc: &scope{}, subs: newSubMemo()}
 		// Without ON CONFLICT every row is exactly one write, so a batch
 		// that cannot fit under the transaction write cap is refused
 		// whole, before the first row is staged. With ON CONFLICT the
@@ -1887,13 +1918,18 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 			return noSuchTable(s.Table)
 		}
 		name := targetName(s.Table, s.Alias)
+		// RETURNING's statement snapshot (N-127). SET and WHERE need
+		// none: every row is materialized and every SET value computed
+		// before the first write (D-29).
+		sv := &stmtView{tx: tx}
+		defer sv.close()
 		// UPDATE ... FROM resolves RETURNING once the join's scope
 		// exists (prepareReturningJoined, below); before any write, so
 		// a bad RETURNING still fails with nothing staged.
 		var ret *retProj
 		var err error
 		if len(s.From) == 0 {
-			if ret, err = d.prepareReturning(tx, name, desc, &s.Returning, res); err != nil {
+			if ret, err = d.prepareReturning(sv, name, desc, &s.Returning, res); err != nil {
 				return err
 			}
 		}
@@ -1975,7 +2011,7 @@ func (d *DB) execUpdate(s *Update) (*Result, error) {
 			if err != nil {
 				return err
 			}
-			if ret, err = d.prepareReturningJoined(setEnv, &s.Returning, res); err != nil {
+			if ret, err = d.prepareReturningJoined(setEnv, sv, &s.Returning, res); err != nil {
 				return err
 			}
 		} else {
@@ -2194,12 +2230,16 @@ func (d *DB) execDelete(s *Delete) (*Result, error) {
 			return noSuchTable(s.Table)
 		}
 		name := targetName(s.Table, s.Alias)
+		// RETURNING's statement snapshot (N-127); WHERE is evaluated
+		// before the first delete.
+		sv := &stmtView{tx: tx}
+		defer sv.close()
 		// DELETE ... USING resolves RETURNING against the joined scope
 		// once the join has run (prepareReturningJoined, below).
 		var ret *retProj
 		var err error
 		if len(s.Using) == 0 {
-			if ret, err = d.prepareReturning(tx, name, desc, &s.Returning, res); err != nil {
+			if ret, err = d.prepareReturning(sv, name, desc, &s.Returning, res); err != nil {
 				return err
 			}
 		}
@@ -2235,7 +2275,7 @@ func (d *DB) execDelete(s *Delete) (*Result, error) {
 			if err != nil {
 				return err
 			}
-			if ret, err = d.prepareReturningJoined(joinEnv, &s.Returning, res); err != nil {
+			if ret, err = d.prepareReturningJoined(joinEnv, sv, &s.Returning, res); err != nil {
 				return err
 			}
 			retRows = combined

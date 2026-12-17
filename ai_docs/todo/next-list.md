@@ -173,39 +173,6 @@ and N-049 are closed.
   keep the definition and list the difference in `docs/gotchas.md`.
   Either way, pin it in the corpus with month-end data.
 
-- **N-127** · raised `2026-1214-2319-neon-np44-planner-joins` · value medium
-  **Subqueries in ON CONFLICT DO UPDATE and RETURNING see the statement's
-  own earlier writes; Postgres's don't.** `insert into t values (1, ...),
-  (3, ...), (2, ...) on conflict (id) do update set v = (select count(*)
-  from u join t t2 on t2.k = u.k where u.id = excluded.id)`, with rows 1
-  and 2 already present: bytdb counts row 3 (inserted between the two
-  conflicts) for row 2's update, giving 3 where PG17 gives 2. Postgres
-  runs every subquery of the statement under its snapshot, which excludes
-  the statement's own writes. bytdb evaluates DO UPDATE per conflicting
-  row and RETURNING per affected row, each after the rows before it were
-  written. The uncorrelated subquery memo already freezes at its first
-  run (so it sees the writes before that run only), and NP-44 keeps no
-  hash table under these statements (`subMemo.writesBetween`) so as not
-  to change their answers. A fix would run these subqueries against a
-  snapshot taken at statement start (btypedb's shared read snapshots,
-  N-046), as UPDATE's pass 1 does by evaluating before writing (D-29).
-  **Needs the user (2026-12-16, `2026-1216-1814-n138-n146-n133-returning-getwith-tochar`):** btypedb has no way to read
-  a write transaction's state as of an earlier point. `Savepoint` copies
-  that state in O(1), but only `RollbackTo` can use the copy, and N-046's
-  snapshots are read transactions over the committed head, which would
-  miss the transaction's earlier statements. The fix would add
-  `Tx.ReadView()` to btypedb: a read-only `Tx` over a COW copy of the
-  writer's current state, released by Rollback, built the way `Savepoint`
-  copies its state. bytdb would add a matching `Txn` (the same catalog,
-  reads forwarded to the parent's read set under SERIALIZABLE), and DO
-  UPDATE and RETURNING would evaluate with it. bytdb's go.mod pins
-  btypedb v0.11.1 and CI builds without the sibling checkout, so this
-  only lands after a btypedb release. **Question: add `Tx.ReadView` to
-  btypedb and cut a btypedb release (v0.11.2) for it?** Or rewrite the
-  upsert as two passes in bytdb alone: find every conflict, evaluate DO
-  UPDATE and RETURNING, then write. That is larger, and riskier for
-  ON CONFLICT's per-row semantics.
-
 - **N-149** · raised `2026-1216-1519-neon-np48-50-wire-streaming` · value low
   **A suspended portal that fails mid-scan sends no rows before the
   error.** `Execute` with maxRows 2 on `select id, 100 / a from t where
@@ -466,6 +433,63 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-127** · raised `2026-1214-2319-neon-np44-planner-joins` · closed
+  2026-12-17, `@@STEM@@`. **Fixed, through btypedb v0.12.0's
+  `Tx.ReadView`.** The user chose the btypedb release (2026-12-17). A
+  DML statement's per-row clauses now read a view of the transaction
+  taken before the statement's first write: DO UPDATE's SET and WHERE,
+  RETURNING (INSERT, UPDATE, DELETE, and the FROM / USING forms), and
+  VALUES rows (a later row's subquery saw the earlier rows' inserts too).
+  - `Txn.ReadView` wraps btypedb's view. Row writes fail, and
+    nextval/setval/identity restarts go to the transaction the view came
+    from. Under SERIALIZABLE, btypedb records the view's reads on that
+    transaction.
+  - `sql/stmtview.go` takes one view per statement, and only for a clause
+    that has a subquery. An open view makes each write copy the B-tree
+    path it shares, like a savepoint, so a plain INSERT pays nothing.
+  - The memos of those clauses are no longer `writesBetween`, so NP-44's
+    kept hash tables apply there again. The answers match a build per
+    run (`TestNP44NoKeptTablesAcrossWrites` now asserts Postgres's
+    answers).
+
+  Checked against PG17 with the new `9x_statement_snapshot.sql` (the
+  item's case gives 2, as Postgres does, where bytdb gave 3), and the
+  whole corpus passes. `TestN127*` cover blocks, nextval beside a
+  subquery, the serializable read set, and the engine API, with hash
+  tables both kept and rebuilt. `docs/features.md` (RETURNING) says so.
+  Original entry:
+  **Subqueries in ON CONFLICT DO UPDATE and RETURNING see the statement's
+  own earlier writes; Postgres's don't.** `insert into t values (1, ...),
+  (3, ...), (2, ...) on conflict (id) do update set v = (select count(*)
+  from u join t t2 on t2.k = u.k where u.id = excluded.id)`, with rows 1
+  and 2 already present: bytdb counts row 3 (inserted between the two
+  conflicts) for row 2's update, giving 3 where PG17 gives 2. Postgres
+  runs every subquery of the statement under its snapshot, which excludes
+  the statement's own writes. bytdb evaluates DO UPDATE per conflicting
+  row and RETURNING per affected row, each after the rows before it were
+  written. The uncorrelated subquery memo already freezes at its first
+  run (so it sees the writes before that run only), and NP-44 keeps no
+  hash table under these statements (`subMemo.writesBetween`) so as not
+  to change their answers. A fix would run these subqueries against a
+  snapshot taken at statement start (btypedb's shared read snapshots,
+  N-046), as UPDATE's pass 1 does by evaluating before writing (D-29).
+  **Needs the user (2026-12-16, `2026-1216-1814-n138-n146-n133-returning-getwith-tochar`):** btypedb has no way to read
+  a write transaction's state as of an earlier point. `Savepoint` copies
+  that state in O(1), but only `RollbackTo` can use the copy, and N-046's
+  snapshots are read transactions over the committed head, which would
+  miss the transaction's earlier statements. The fix would add
+  `Tx.ReadView()` to btypedb: a read-only `Tx` over a COW copy of the
+  writer's current state, released by Rollback, built the way `Savepoint`
+  copies its state. bytdb would add a matching `Txn` (the same catalog,
+  reads forwarded to the parent's read set under SERIALIZABLE), and DO
+  UPDATE and RETURNING would evaluate with it. bytdb's go.mod pins
+  btypedb v0.11.1 and CI builds without the sibling checkout, so this
+  only lands after a btypedb release. **Question: add `Tx.ReadView` to
+  btypedb and cut a btypedb release (v0.11.2) for it?** Or rewrite the
+  upsert as two passes in bytdb alone: find every conflict, evaluate DO
+  UPDATE and RETURNING, then write. That is larger, and riskier for
+  ON CONFLICT's per-row semantics.
 
 - **N-128** · raised `2026-1214-2319-neon-np44-planner-joins` · closed
   2026-12-17, `@@STEM@@`. **Done through btypedb v0.12.0.** On

@@ -99,6 +99,10 @@ type Txn struct {
 	// every counter access in a Txn follows). Unused, and empty, under
 	// concurrent writes.
 	ids idCounters
+	// seqTo is set on a read view (ReadView) of a writable transaction:
+	// the transaction the view was taken from, where the view's
+	// sequence writes go (see ReadView). nil on every other Txn.
+	seqTo *Txn
 }
 
 // savepointMark is one saveWrites entry.
@@ -517,6 +521,54 @@ func (t *Txn) Release(sp *Savepoint) error {
 		t.saveWrites = t.saveWrites[:i]
 	}
 	return nil
+}
+
+// ReadView returns a read-only Txn over this transaction's state as it
+// stands now: its own writes so far included, any it makes afterward
+// excluded. Finish it with Rollback; it stays readable after the
+// transaction itself ends.
+//
+// It gives a statement Postgres's snapshot inside a transaction. A
+// statement's subqueries read the database as of the statement's start
+// and never see the rows the statement itself writes, even where they
+// run after some of those writes: an upsert's DO UPDATE runs once per
+// conflict and RETURNING once per affected row (N-127). A view taken
+// before the first write serves those reads. A cursor that pages
+// through a query across a transaction's later statements reads one too
+// (N-149).
+//
+// The view is btypedb's Tx.ReadView, an O(1) copy-on-write copy of the
+// transaction's state. Its cost comes later: until the view is
+// released, each of the transaction's writes copies the B-tree nodes on
+// its path that the view still shares, as after a savepoint. So take
+// one only for a statement that will read through it.
+//
+// What the view does with what is not a plain read:
+//   - Writes to rows fail (btypedb.ErrTxNotWritable), as in any
+//     read-only transaction.
+//   - Sequence writes (nextval, setval, an identity restart) go to the
+//     transaction the view came from. An expression such as
+//     ON CONFLICT DO UPDATE SET v = nextval('s') evaluates through the
+//     view and still draws, the way it does without one. A draw after
+//     that transaction has ended fails with ErrTxClosed.
+//   - Under SERIALIZABLE, btypedb records the view's reads on the
+//     transaction, whose Commit validates them with its own.
+//
+// The catalog needs nothing: DDL never runs inside a Txn, so the view's
+// schema is the transaction's.
+func (t *Txn) ReadView() (*Txn, error) {
+	if err := t.open("read view"); err != nil {
+		return nil, err
+	}
+	v, err := t.tx.ReadView()
+	if err != nil {
+		return nil, err
+	}
+	view := &Txn{tx: v, e: t.e}
+	if t.tx.Writable() {
+		view.seqTo = t
+	}
+	return view, nil
 }
 
 // saveMark finds sp on the saveWrites stack, or -1. The search runs

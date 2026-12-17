@@ -489,6 +489,13 @@ func (t *Txn) RestartIdentityAfter(table, column string, last int64) error {
 
 // setIdentityCounter overwrites the identity counter's next value.
 func (t *Txn) setIdentityCounter(table, column string, next uint64) error {
+	if t.seqTo != nil {
+		// A read view's sequence writes are its transaction's (ReadView).
+		if err := t.open("restart identity"); err != nil {
+			return err
+		}
+		return t.seqTo.setIdentityCounter(table, column, next)
+	}
 	desc, err := t.desc(table)
 	if err != nil {
 		return err

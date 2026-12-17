@@ -44,11 +44,16 @@ type upsert struct {
 }
 
 // prepareUpsert resolves an INSERT's ON CONFLICT clause inside the
-// statement's transaction; nil clause prepares to nil.
-func (d *DB) prepareUpsert(tx *bytdb.Txn, table string, desc *bytdb.TableDesc, oc *OnConflict, checks []namedCheck) (*upsert, error) {
+// statement's transaction; nil clause prepares to nil. DO UPDATE's SET
+// and WHERE run once per conflict, after the rows before it were
+// written, so their subqueries read through the statement's view (sv,
+// N-127); the conflict probes and the update itself use the live
+// transaction, which must see this statement's earlier rows.
+func (d *DB) prepareUpsert(sv *stmtView, table string, desc *bytdb.TableDesc, oc *OnConflict, checks []namedCheck) (*upsert, error) {
 	if oc == nil {
 		return nil, nil
 	}
+	tx := sv.tx
 	u := &upsert{oc: oc, table: table, desc: desc, checks: checks}
 	if err := u.resolveArbiters(); err != nil {
 		return nil, err
@@ -70,14 +75,21 @@ func (d *DB) prepareUpsert(tx *bytdb.Txn, table string, desc *bytdb.TableDesc, o
 	u.touched = map[string]bool{}
 	u.checkEnv = d.tableEnv(tx, table, desc)
 	w := len(desc.Columns)
-	u.env = &exEnv{d: d, tx: tx, sc: &scope{
+	rtx, err := sv.readTx(conflictHasSub(oc))
+	if err != nil {
+		return nil, err
+	}
+	u.env = &exEnv{d: d, tx: rtx, sc: &scope{
 		tables: []scopeTable{
 			{name: table, desc: desc},
 			{name: "excluded", desc: desc, off: w},
 		},
 		width: 2 * w,
 	}, subs: newSubMemo()}
-	u.env.subs.writesBetween = true // DO UPDATE runs per conflict, after earlier rows' writes (keepHashes)
+	// A view holds still while DO UPDATE runs per conflict, so kept
+	// hash tables stay right (keepHashes); only subqueries reading the
+	// live transaction would see the writes in between.
+	u.env.subs.writesBetween = rtx == tx
 	u.b = binds{}
 	if err := u.b.bind(oc.Where, u.env.sc); err != nil {
 		return nil, err

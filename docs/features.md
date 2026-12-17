@@ -423,6 +423,13 @@ DELETE FROM users WHERE city = 'nyc' RETURNING id, name AS gone;
 - Embedded callers get the same without SQL: `Engine.InsertReturning` /
   `Txn.InsertReturning` / `Txn.UpdateReturning` return the stored `Row`
   (verified in `returning_test.go`).
+- A subquery in RETURNING, in `ON CONFLICT DO UPDATE`'s SET or WHERE, or in
+  a VALUES row reads the database as of the statement's start, as under
+  Postgres's statement snapshot: it never sees the rows the statement
+  itself writes, though bytdb evaluates these clauses row by row in between
+  the writes. `INSERT ... RETURNING (SELECT count(*) FROM t)` reports the
+  count before the insert on every row (N-127; verified in
+  `sql/statement_snapshot_test.go` and the difftest corpus).
 
 ## Upsert (ON CONFLICT)
 

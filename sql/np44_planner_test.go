@@ -690,10 +690,13 @@ func TestNP44KeptHashTables(t *testing.T) {
 
 // TestNP44NoKeptTablesAcrossWrites: where a statement writes between a
 // subquery's runs (ON CONFLICT DO UPDATE per conflicting row, RETURNING
-// per affected row), each run reads the writes before it, so a kept
-// table, frozen at its first run, would change the answer. Those memos
-// are writesBetween and keep nothing: the answers match a build per run.
-// (Postgres would read none of the statement's writes: N-127.)
+// per affected row), a kept table must give the answers a build per run
+// gives. NP-44 kept none there, because each run read the writes before
+// it and a table frozen at its first run would have changed the answer.
+// Since N-127 those subqueries read the statement's snapshot, which no
+// write of the statement reaches, as in Postgres. The runs read the
+// same state, so a kept table is safe again (the memos are no longer
+// writesBetween), and both builds give Postgres's answers.
 func TestNP44NoKeptTablesAcrossWrites(t *testing.T) {
 	run := func(keep bool) string {
 		old := keepHashTables
@@ -717,7 +720,11 @@ func TestNP44NoKeptTablesAcrossWrites(t *testing.T) {
 	if kept != rebuilt {
 		t.Fatalf("writes between runs:\nkept:\n%s\nrebuilt:\n%s", kept, rebuilt)
 	}
-	if !strings.Contains(rebuilt, "int64:2|int64:3|") {
-		t.Fatalf("the conflict after row 3's insert should count it (today's semantics):\n%s", rebuilt)
+	// Row 2's conflict comes after row 3's insert and must not count it
+	// (2, not 3), and each RETURNING run counts the three rows there were
+	// before the statement, not the ones it inserted.
+	want := "int64:1|int64:2|\nint64:2|int64:2|\nint64:3|int64:0|\nint64:4|int64:3|\nint64:5|int64:3|\nint64:6|int64:3|"
+	if strings.TrimSpace(rebuilt) != want {
+		t.Fatalf("answers differ from Postgres's statement snapshot (N-127):\n%s\nwant:\n%s", rebuilt, want)
 	}
 }
