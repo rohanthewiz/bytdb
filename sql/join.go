@@ -1092,6 +1092,11 @@ type joinRun struct {
 	// rather than copying them for a consumer that might keep them.
 	lend bool
 
+	// combos holds, per step, the slice that step's combined rows are
+	// built in (comboFor, N-123): the earlier steps' row followed by
+	// this step's, lent like a scan row.
+	combos [][]any
+
 	// scratch holds, per step, the row slice that step's scans decode
 	// into (scanPlan's scratch, NP-39), so a nested loop's inner step
 	// reuses one slice across every outer row's scan. It is per run,
@@ -1127,23 +1132,41 @@ func (j *joinRun) stepRows(k int) [][]any {
 
 // scratchFor is step k's scan scratch slot (see joinRun.scratch).
 func (j *joinRun) scratchFor(k int) *[]any {
-	if j.scratch == nil {
-		j.scratch = make([][]any, len(j.fp.steps))
-	}
+	j.slots()
 	return &j.scratch[k]
+}
+
+// comboFor is step k's reused combined-row slice (stepNext, N-123), per
+// run for the reason scratch is.
+func (j *joinRun) comboFor(k int) *[]any {
+	j.slots()
+	return &j.combos[k]
+}
+
+// slots makes scratch and combos together, as the two halves of one
+// array: a run that scans with a lent slot and also combines rows (any
+// join past its first step) then pays one allocation for both, which
+// matters for a correlated subquery's join, run once per outer row.
+func (j *joinRun) slots() {
+	if j.scratch == nil {
+		n := len(j.fp.steps)
+		both := make([][]any, 2*n)
+		j.scratch, j.combos = both[:n:n], both[n:]
+	}
 }
 
 // rec extends partial, the combined row of steps 0..k-1, with step k's
 // candidates, and at the last step applies the WHERE and yields.
 //
-// lent records whether partial is a slice this run does not own: a
-// stored table's row in its scan's reused scratch, or a virtual table's
-// shared materialized row. Only a row that passed through stepNext
-// uncopied can be lent — a combination built from a non-empty partial
-// is a fresh slice — so the flag is decided where the combined row is
+// lent records whether partial is a slice the consumer may not keep: a
+// stored table's row in its scan's reused scratch, a virtual table's
+// shared materialized row, or (N-123) a combination in a step's reused
+// combined-row slice. The flag is decided where the combined row is
 // made and carried down with it:
 //
-//	step 0 row ─passthrough─► partial (lent) ─► step 1 ─fresh copy─► partial (not lent)
+//	step 0 row ─passthrough─► partial (lent) ─► step 1 ─copy into combos[1]─► partial (lent)
+//
+// Only a LEFT JOIN's NULL-extended row is fresh (not lent).
 //
 // At the leaf a lent row is copied before it reaches a consumer that
 // keeps rows (runJoin), and yielded as is to one that only reads them
@@ -1480,10 +1503,36 @@ func (j *joinRun) stepNext(k int, partial, rowVals []any, rowLent bool, matched 
 		// first table (len(partial) is 0 there too) on the copying
 		// path, since borrowed covers single-step plans only.
 		vals, lent = rowVals, rowLent
-	} else {
+	} else if !lendRows {
+		// Lending off (a test switch): every combination fresh, as before.
 		vals = make([]any, len(partial)+len(rowVals))
 		copy(vals, partial)
 		copy(vals[len(partial):], rowVals)
+	} else {
+		// A combination of an earlier row with this step's row goes in
+		// this step's reused slice, lent like a scan row (N-123): rec
+		// copies it at the yield for a consumer that keeps rows, and one
+		// that only reads them (runJoinLent: aggregates, subqueries)
+		// takes it as is. Before, every match was a fresh slice: 100k of
+		// DLHashJoin's 227k allocations. A consumer that keeps rows now
+		// pays for the rows the WHERE keeps, not for every match.
+		//
+		// Reuse is safe because nothing holds a combined row past the
+		// call that made it: a later step copies it into its own
+		// combination, rowPlan and the correlated subquery templates
+		// copy values out of it, a LEFT JOIN's NULL extension copies it,
+		// and a lateral function or subquery reads it only while it runs
+		// (inside rec below). The slice is only overwritten by this
+		// step's next match, after rec for this one has returned.
+		n := len(partial) + len(rowVals)
+		buf := j.comboFor(k)
+		if cap(*buf) < n {
+			*buf = make([]any, n)
+		}
+		vals = (*buf)[:n]
+		copy(vals, partial)
+		copy(vals[len(partial):], rowVals)
+		lent = true
 	}
 	if step.it.On != nil {
 		t, err := evalPreds(step.it.On, &j.fp.b, j.env, vals)
@@ -1758,8 +1807,8 @@ func (j *joinRun) runFlipped() {
 	var capErr error
 	n := 0
 	// Both scans lend their rows (NP-39): add copies the left rows it
-	// keeps, and stepNext builds each match's combined row afresh, so
-	// the right row is only read.
+	// keeps, and stepNext copies each match into its combined row (the
+	// step's reused slice, N-123), so the right row is only read.
 	var lscratch, rscratch []any
 	var lslot, rslot *[]any
 	if lendRows {

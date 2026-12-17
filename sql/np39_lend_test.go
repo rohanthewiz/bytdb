@@ -107,6 +107,19 @@ var np39Queries = []string{
 	`select distinct cust, extra from o where id > 40 order by 1, 2`,
 	`select extra from o where id < 10 union select name from c order by 1`,
 	`select extra from o where id < 13 union all select extra from o where id > 50 order by 1 nulls first`,
+	// N-123: combinations past the first step are lent too (each step's
+	// reused combined-row slice), to readers and to keepers, through
+	// nested loops, hash joins, three steps, a WHERE that rejects most
+	// combinations, LEFT JOIN NULL extension, a lateral subquery, and a
+	// correlated subquery whose own join runs once per outer row.
+	`select o.id, c.name from o join c on c.id = o.cust order by o.id`,
+	`select o.id, c.name, x.note from o join c on c.id = o.cust join o x on x.id = o.id + 1 where x.extra is null order by 1`,
+	`select count(*), sum(c.region), max(o.note) from o join c on c.name = 'c' || o.cust`,
+	`select c.name, o.id from c left join o on o.cust = c.id and o.id < 4 order by 1, 2`,
+	`select o.id, s.n from o, lateral (select count(*) n from c where c.id <= o.cust) s where o.id < 8 order by 1`,
+	`select c.id, (select count(*) from o join c c2 on c2.id = o.cust where o.cust = c.id and c2.region = c.region) from c order by 1`,
+	`select o.status, count(*), max(c.name) from o join c on c.region = o.cust % 2 group by o.status order by 1`,
+	`select o.id, c.name from o join c on c.id = o.cust order by c.name, o.id limit 5`,
 }
 
 // np39DML are statements that change the data, run in order after the

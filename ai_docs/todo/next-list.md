@@ -67,21 +67,6 @@ and N-049 are closed.
   older version. Low value, because it takes a DDL storm under load to
   show, but an online migration under traffic is exactly that.
 
-- **N-123** · raised `2026-1214-1504-neon-np42-hash-keys` · value low
-  **Every matching join combination is a fresh slice, even for a
-  consumer that only reads it.** `stepNext` copies the outer row and
-  the inner row into a new `[]any` for each match past the first table.
-  NP-39 made a scan's own rows lent, but a combined row is always
-  fresh, so `runJoinLent`'s consumers (aggregates, subqueries) pay one
-  allocation per match. After NP-42 that is 100k of `DLHashJoin`'s
-  227.4k allocations and most of its 16.9 MiB, and the same in
-  `DLIndexNLJoin`. A per-step scratch slice, flagged lent like a scan
-  row (rec copies it at the yield for a consumer that keeps rows), would
-  remove it. Check that nothing below a step keeps `partial`: a later
-  step's combination copies it, `rowPlan` reads values out of it, LEFT
-  JOIN null-extension copies it, and a lateral function reads it while
-  it runs.
-
 - **N-124** · raised `2026-1214-2127-neon-np43-window-frames` · value medium
   **An aggregate or window value over a `timestamp` column is described,
   and rendered, as timestamptz.** Against PG17 (found writing the NP-43
@@ -440,6 +425,47 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-123** · raised `2026-1214-1504-neon-np42-hash-keys` · closed
+  2026-12-16, `@@STEM@@`. **Fixed: a step's combined rows are built in
+  one reused slice per step and run (`joinRun.comboFor`), flagged lent
+  like a scan row.** A consumer that only reads (`runJoinLent`) takes it
+  as is. One that keeps rows gets a copy at the yield, so it now pays per
+  row the WHERE keeps rather than per match. The item's checklist holds:
+  - a later step copies the combination;
+  - `rowPlan` and `subPrep.bind` copy values out of it;
+  - LEFT JOIN NULL extension builds a fresh slice;
+  - lateral functions and subqueries read it only while they run;
+  - the slice is overwritten only after `rec` for the previous match has
+    returned.
+  The scan-scratch and combo slot arrays are one allocation (`slots`),
+  so a correlated subquery's join, run per outer row, costs nothing
+  extra. `lendRows=false` restores fresh combinations, so
+  `TestNP39LendingDoesNotChangeAnswers` compares old and new; it gained
+  8 multi-step join queries. A not-lent mutant breaks 14 of its
+  statements. Measured on the M3 against `7bf7184` (n=6-8):
+  - `DLHashJoin`: 227.4k -> 127.4k allocs (-44%), -81% bytes, -20% time
+    (`DLHashJoinBuildLeft` the same);
+  - `DLIndexNLJoin`: 395k -> 295k (-25%), -5.7%;
+  - `DLExprJoinQualified`: -17%, -5.1%;
+  - `DLHashJoinNumericKey`: -17%, -4%;
+  - `DLCatalogColumns200`: -3.8% time;
+  - `DLCatalogAttributes200`: +2 of 189 allocs, time flat;
+  - the rest flat.
+  The PG17 corpus passes. Original entry:
+  **Every matching join combination is a fresh slice, even for a
+  consumer that only reads it.** `stepNext` copies the outer row and
+  the inner row into a new `[]any` for each match past the first table.
+  NP-39 made a scan's own rows lent, but a combined row is always
+  fresh, so `runJoinLent`'s consumers (aggregates, subqueries) pay one
+  allocation per match. After NP-42 that is 100k of `DLHashJoin`'s
+  227.4k allocations and most of its 16.9 MiB, and the same in
+  `DLIndexNLJoin`. A per-step scratch slice, flagged lent like a scan
+  row (rec copies it at the yield for a consumer that keeps rows), would
+  remove it. Check that nothing below a step keeps `partial`: a later
+  step's combination copies it, `rowPlan` reads values out of it, LEFT
+  JOIN null-extension copies it, and a lateral function reads it while
+  it runs.
 
 - **N-122** · raised `2026-1214-1415-neon-np41-algo-ddl-wins` · closed
   2026-12-16, `@@STEM@@`. **Fixed: past the 4096 ID cap, a wide table's
