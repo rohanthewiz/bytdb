@@ -86,6 +86,16 @@ func lexNoticed(src string) ([]token, []string, error) {
 			}
 			toks = append(toks, token{tString, text, i})
 			i += 1 + n
+		case (c == 'u' || c == 'U') && i+2 < len(src) && src[i+1] == '&' && (src[i+2] == '\'' || src[i+2] == '"'):
+			// U&'...' and U&"..." Unicode-escape literals (lex_unicode.go,
+			// N-137), with an optional UESCAPE clause. Only at a token's
+			// start, as in Postgres: menu&'x' is menu & 'x'.
+			tok, n, err := scanUnicodeLit(src, i, &notices)
+			if err != nil {
+				return nil, nil, err
+			}
+			toks = append(toks, tok)
+			i += n
 		case isIdentStart(c):
 			start := i
 			for i < len(src) && isIdentPart(src[i]) {
@@ -114,21 +124,8 @@ func lexNoticed(src string) ([]token, []string, error) {
 			// a newline are one constant, as the SQL standard and Postgres
 			// have it ('foo'\n'bar' is 'foobar'); on one line the second
 			// is a syntax error, as there (deep-look D-52).
-			for {
-				j, newline := i, false
-				for j < len(src) && (src[j] == ' ' || src[j] == '\t' || src[j] == '\n' || src[j] == '\r') {
-					newline = newline || src[j] == '\n'
-					j++
-				}
-				if !newline || j >= len(src) || src[j] != '\'' {
-					break
-				}
-				more, m, err := scanQuoted(src[j:], '\'')
-				if err != nil {
-					return nil, nil, serr.Wrap(err, "pos", fmt.Sprint(j))
-				}
-				text += more
-				i = j + m
+			if text, i, err = joinContinuations(src, i, text); err != nil {
+				return nil, nil, err
 			}
 			toks = append(toks, token{tString, text, start})
 		case isDigit(c) || (c == '.' && i+1 < len(src) && isDigit(src[i+1])):

@@ -302,13 +302,6 @@ and N-049 are closed.
   serializable mode, and fetching rows in key order (sorted pk batches)
   for long index ranges.
 
-- **N-137** · raised `2026-1215-1407-n130-np45-pg17-checks` · value low
-  **`U&'...'` Unicode-escape string literals don't lex.** `select
-  U&'d\0061t\+000061'` is 42703 here, read as a column `U`; PG17 gives
-  `data`. `UESCAPE` and `U&"..."` identifiers are missing too. They are
-  rare in application SQL, but some SQL generators emit them for
-  non-ASCII text. Found by N-130.
-
 - **N-145** · raised `2026-1215-1908-neon-np47-streaming-fk` · value low
   **A set operation nested in a UNION chain sometimes can't find its
   derived arm.** `select a from se union all select a from sd where id < 0
@@ -557,6 +550,25 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-137** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
+  2026-12-16, `SESSDOC`. **Fixed.** The lexer now reads `U&'…'` strings
+  and `U&"…"` identifiers (`sql/lex_unicode.go`), only at a token's start
+  as in Postgres. It handles `\XXXX` and `\+XXXXXX` escapes, surrogate
+  pairs, a doubled escape character, and an optional `UESCAPE` clause
+  after whitespace or comments, whose operand may be a plain or E string.
+  String continuation is joined before the escapes are read. The checks,
+  messages and their order port `str_udeescape` and `check_uescapechar`,
+  and every error is 42601 with Postgres's hint. The plain-string
+  continuation loop moved into a shared `joinContinuations`. Checked with
+  `TestN137UnicodeLiterals`, 32 probes against PG17 (values and messages),
+  psql over the wire (42601, caret, HINT), and a block in
+  `30_lexer_parser.sql`. Original entry:
+  **`U&'...'` Unicode-escape string literals don't lex.** `select
+  U&'d\0061t\+000061'` is 42703 here, read as a column `U`; PG17 gives
+  `data`. `UESCAPE` and `U&"..."` identifiers are missing too. They are
+  rare in application SQL, but some SQL generators emit them for
+  non-ASCII text. Found by N-130.
 
 - **N-139** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
   2026-12-16, `SESSDOC`. **Fixed.** text[] values still ride as their

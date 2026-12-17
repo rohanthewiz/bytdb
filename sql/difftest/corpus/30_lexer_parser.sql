@@ -57,3 +57,37 @@ select 10 - -0b11;
 select 'a' ~~ 'a', 'abc' !~~ 'a%', 'ABC' ~~* 'a%', 'ABC' !~~* 'a%', 'abc'~~'a_c';
 select 'a' || 'b' ~~ 'ab', 'x' ~~ any (array['a%', 'x%']), 'x' !~~ all (array['a%', 'b%']);
 select null ~~ 'a', 'a' ~~ null;
+-- Unicode-escape literals (N-137): U&'...' strings and U&"..."
+-- identifiers, \XXXX and \+XXXXXX escapes, surrogate pairs, a doubled
+-- escape character, UESCAPE after whitespace or a comment, and string
+-- continuation joined before the escapes are read.
+select U&'d\0061t\+000061', u&'d!0061t' uescape '!', U&'d#0061t' /* c */ UESCAPE '#', U&'\\', U&'it''s';
+select U&'\D83D\DE00', U&'\d83d\de00', U&'\+00D83D\+00DE00', length(U&'\00e9'), U&'\0041' || 'b';
+select U&'a'
+'\0062', u&'x' uescape '\', U&'\0041' uescape E'\\';
+select 1 as U&"d\0061t";
+select U&"d!0061t" UESCAPE '!' from (select 1 as dat) s;
+-- @error 42601
+select U&'\0000';
+-- @error 42601
+select U&'\XYZW';
+-- @error 42601
+select U&'a\';
+-- @error 42601
+select U&'\D83Dx';
+-- @error 42601
+select U&'\DE00';
+-- @error 42601
+select U&'\+110000';
+-- @error 42601
+select U&'x' UESCAPE 'ab';
+-- @error 42601
+select U&'x' UESCAPE '+';
+-- @error 42601
+select U&'x' UESCAPE;
+-- @error 42601
+select U&"";
+-- @error 42703
+select U&"\0041";
+-- @error 42703
+select U & 'x';

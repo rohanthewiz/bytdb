@@ -914,6 +914,8 @@ intervals the comparison is the element type's: `array_remove(ARRAY[1.50,
   must be the type's `pg_type` name, so `integer(5)` is no cast, as in
   Postgres.
 - String constants: `'…'`, `E'…'`, dollar quotes `$$…$$` / `$tag$…$tag$`,
+  Unicode escapes `U&'d\0061t'` (`\XXXX`, `\+XXXXXX`, surrogate pairs, and
+  `UESCAPE '!'` for another escape character; `U&"…"` for identifiers),
   and constants continued across a newline (`'foo'` newline `'bar'`);
   unquoted identifiers may be non-ASCII; `public.t.col` names a column
 - Correlated scalar subqueries, `EXISTS`, `ARRAY(SELECT ...)`:
