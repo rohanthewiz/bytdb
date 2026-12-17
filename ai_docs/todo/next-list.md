@@ -103,23 +103,6 @@ and N-049 are closed.
   reading an outer `t.id`). Not part of the neon plan, but it moves the
   plan's IndexNLJoin target (40–60% fewer allocs).
 
-- **N-118** · raised `2026-1214-0959-neon-np39-lent-rows` · value low
-  **A point get decodes every column into a fresh row, whatever the
-  plan's mask.** `scanPlanOne`'s get path calls `tx.Get`, which decodes
-  the whole row (`decodeRow`, no mask) into a new slice. The plan's
-  `cols` mask is documented as ignored by point gets, and NP-39's row
-  lending cannot reach them. That is the inner side of every primary-key
-  nested-loop join and of every correlated subquery on a key, once per
-  outer row. `BenchmarkDLIndexNLJoin` (`... JOIN cust c ON c.id =
-  o.cust`) is ~7.9 allocations per outer row after NP-39. Each `cust` get
-  pays its row slice and the boxed `name` string (two allocations) for a
-  count that reads only `c.id`: an estimated ~2–3 of those 7.9, not yet
-  measured. Fix: add a `Txn.GetWith(table, opts, pk...)` taking `Cols`,
-  `MaskKey`, `ReuseVals` and `Scratch` as `ScanWith` does, and have the
-  get path pass the plan's mask and the join step's slot. Lent rows then
-  need the same `lent` flag at the yield as scans (`rec`). New public
-  API, so it belongs in the release notes.
-
 - **N-119** · raised `2026-1214-1043-neon-np40-desc-cache` · value low
   **`Engine.TableShared`'s memo still takes an RWMutex per call.** NP-40
   made the descriptor parse cache lock-free (`atomic.Pointer` to a
@@ -479,17 +462,6 @@ and N-049 are closed.
   without running it. `TestNP47UnionAllMatchesWholeArms` skips the shape
   for now.
 
-- **N-146** · raised `2026-1215-1908-neon-np47-streaming-fk` · value medium
-  **A point get decodes every column, even ones the query never reads.**
-  `SELECT amount FROM orders WHERE id = $1` decodes `cust`, `status` and
-  `note` too: 5 of the prepared point select's 39 allocations after
-  NP-47. Scans take a column mask (`ScanOptions.Cols`, NP-38), but
-  `Txn.Get` has none, and `joinStep.rowPlan` skips the mask for a get
-  ("not worth computing"). Fix: an engine API for a masked get (for
-  example `Txn.GetWith(table, GetOptions{Cols}, pk...)`), with
-  `scanPlanOne` passing `p.cols` and the step computing the mask once per
-  plan. That is new public API, so it waits for a release note.
-
 - **N-148** · raised `2026-1215-1908-neon-np47-streaming-fk` · value low
   **Two foreign keys from one child to one parent with different ON
   DELETE actions: Postgres's answer depends on their creation order.**
@@ -719,6 +691,57 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-118** · raised `2026-1214-0959-neon-np39-lent-rows` · closed
+  2026-12-16, `SESSDOC`. **Merged into N-146** (same fix: `Txn.GetWith`
+  with Cols, MaskKey, ReuseVals and Scratch, and the get path passing the
+  mask and the join step's slot). Lent get rows reuse rec's existing
+  `lent` flag: a get given a slot is flagged lent like a scan row.
+  Original entry:
+  **A point get decodes every column into a fresh row, whatever the
+  plan's mask.** `scanPlanOne`'s get path calls `tx.Get`, which decodes
+  the whole row (`decodeRow`, no mask) into a new slice. The plan's
+  `cols` mask is documented as ignored by point gets, and NP-39's row
+  lending cannot reach them. That is the inner side of every primary-key
+  nested-loop join and of every correlated subquery on a key, once per
+  outer row. `BenchmarkDLIndexNLJoin` (`... JOIN cust c ON c.id =
+  o.cust`) is ~7.9 allocations per outer row after NP-39. Each `cust` get
+  pays its row slice and the boxed `name` string (two allocations) for a
+  count that reads only `c.id`: an estimated ~2–3 of those 7.9, not yet
+  measured. Fix: add a `Txn.GetWith(table, opts, pk...)` taking `Cols`,
+  `MaskKey`, `ReuseVals` and `Scratch` as `ScanWith` does, and have the
+  get path pass the plan's mask and the join step's slot. Lent rows then
+  need the same `lent` flag at the yield as scans (`rec`). New public
+  API, so it belongs in the release notes.
+
+- **N-146** · raised `2026-1215-1908-neon-np47-streaming-fk` · closed
+  2026-12-16, `SESSDOC`. **Fixed: new `Txn.GetWith(table, GetOptions{Cols,
+  MaskKey, ReuseVals, Scratch}, pk...)`. A point get past a join's first
+  step takes the step's column mask and decodes into the step's slot.**
+  This is new public API, so the next release's notes must mention it.
+  `Txn.Get` now calls `GetWith` with zero options. In the SQL layer:
+  `scanPlanOne`'s get path passes `p.cols` and the slot. `joinRun.rec`
+  gives a get the slot when it is past the first step or its consumer only
+  reads rows (`j.lend`), and gives it the mask, computed once per step,
+  past the first step. A first-step get (a lone point select) keeps
+  decoding the whole row into a fresh slice, because computing the mask
+  per statement made `DLPointSelect` 6.5% slower for 2 fewer allocations.
+  Measured on the M1 Pro (x6): `DLIndexNLJoin` -12.6% allocations (794.7k
+  -> 694.7k), -18.8% bytes, -3.7% time; point selects unchanged. That
+  benchmark's mask is still off, because `orders.cust` shares the `cust`
+  table's name (N-117's collision), so its saving is the reused slot
+  alone. Checked by `TestTxnGetWith` (root) and 7 get-shaped queries added
+  to `TestColumnMasksDoNotChangeAnswers`. N-118 is merged into this item.
+  Original entry:
+  **A point get decodes every column, even ones the query never reads.**
+  `SELECT amount FROM orders WHERE id = $1` decodes `cust`, `status` and
+  `note` too: 5 of the prepared point select's 39 allocations after
+  NP-47. Scans take a column mask (`ScanOptions.Cols`, NP-38), but
+  `Txn.Get` has none, and `joinStep.rowPlan` skips the mask for a get
+  ("not worth computing"). Fix: an engine API for a masked get (for
+  example `Txn.GetWith(table, GetOptions{Cols}, pk...)`), with
+  `scanPlanOne` passing `p.cols` and the step computing the mask once per
+  plan. That is new public API, so it waits for a release note.
 
 - **N-138** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
   2026-12-16, `SESSDOC`. **Fixed: RETURNING resolves against the joined

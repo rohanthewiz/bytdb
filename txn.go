@@ -806,6 +806,42 @@ func (t *Txn) Delete(table string, pkVals ...any) (bool, error) {
 // Get returns the row with the given primary-key values in the
 // transaction's view, including its own uncommitted writes.
 func (t *Txn) Get(table string, pkVals ...any) (Row, bool, error) {
+	return t.GetWith(table, GetOptions{}, pkVals...)
+}
+
+// GetOptions selects the columns a Txn.GetWith decodes and whether it
+// lends its row. The zero value is Txn.Get: every column, a fresh row.
+// The fields mean what ScanOptions' fields of the same names mean, for
+// the one row a point get reads.
+type GetOptions struct {
+	// Cols, when non-nil, lists by ordinal the non-key columns to decode;
+	// a column with Cols[ord] false reads as nil, whatever is stored. The
+	// row is then partial: never write it back, and never treat a nil
+	// from a skipped column as NULL. A mask whose length is not the
+	// table's column count (built for another version of the table) is
+	// ignored and every column is decoded.
+	Cols []bool
+	// MaskKey applies Cols to the primary-key columns too, which are
+	// otherwise always decoded. Ignored when Cols is nil.
+	MaskKey bool
+	// ReuseVals decodes the row into *Scratch (when its length is the
+	// table's column count; otherwise into a new slice stored there)
+	// instead of a fresh slice: the returned Row's Vals is lent, valid
+	// until the next read through the same Scratch. The values in it are
+	// fresh, as with ScanOptions.ReuseVals. Ignored without a Scratch,
+	// since a get with nowhere to keep the slice has nothing to reuse.
+	ReuseVals bool
+	Scratch   *[]any
+}
+
+// GetWith is Get with options: decode only the columns a caller reads,
+// and decode into a reused slice (NP-38 and NP-39's scan options, for a
+// point get). A point get is the inner side of every primary-key
+// nested-loop join and of a correlated subquery on a key, once per
+// outer row, and SELECT amount FROM orders WHERE id = $1 used to decode
+// every column of the row into a new slice for the one it reads
+// (N-146). A miss returns ok false and touches no Scratch.
+func (t *Txn) GetWith(table string, o GetOptions, pkVals ...any) (Row, bool, error) {
 	desc, err := t.desc(table)
 	if err != nil {
 		return Row{}, false, err
@@ -821,7 +857,18 @@ func (t *Txn) Get(table string, pkVals ...any) (Row, bool, error) {
 	if !ok {
 		return Row{}, false, nil
 	}
-	row, err := decodeRow(desc, key, val)
+	need := o.Cols
+	if need != nil && len(need) != len(desc.Columns) {
+		need = nil
+	}
+	if need != nil && !o.MaskKey {
+		need = withKeyCols(desc, need)
+	}
+	var dst []any
+	if o.ReuseVals && o.Scratch != nil {
+		dst = scanScratch(o.Scratch, len(desc.Columns))
+	}
+	row, err := decodeRowInto(desc, key, val, need, dst)
 	return row, err == nil, err
 }
 

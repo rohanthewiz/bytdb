@@ -1224,14 +1224,18 @@ func (j *joinRun) rec(k int, partial []any, lent bool) {
 			// scratch slice, which stepNext either copies into a fresh
 			// combined row or passes through flagged lent, so a row the
 			// WHERE rejects costs no slice and an inner step reuses one
-			// across all of its scans. A point get has nothing to reuse —
-			// it returns a fresh row of its own, which is not lent, and
-			// copying it at the yield would only add an allocation — so a
-			// get plan is not given the slot, and a run whose steps are
-			// all gets (a correlated scalar subquery on a primary key, per
-			// outer row) allocates none. A plan is a get for all of its
-			// probes or for none (rebind keeps get), so the check holds
-			// for an IN-list too.
+			// across all of its scans. A point get decodes into the slot
+			// too (Txn.GetWith, N-146) where its row is not kept as is:
+			// past the first step, where stepNext copies it into the
+			// combined row anyway, and for a consumer that only reads
+			// rows (j.lend, such as a correlated scalar subquery on a
+			// primary key, per outer row). The inner side of a primary-key
+			// nested-loop join then reuses one slice for every probe. A
+			// first-step get whose row a consumer keeps is not given the
+			// slot: lent, it would only be copied at the yield, one
+			// allocation plus a clear and a copy. A plan is a get for all
+			// of its probes or for none (rebind keeps get), so the check
+			// holds for an IN-list too.
 			//
 			// Nor is a scan whose every row goes, as is, to a consumer
 			// that keeps rows: a step with nothing before it (its row
@@ -1243,10 +1247,21 @@ func (j *joinRun) rec(k int, partial []any, lent bool) {
 			keepsAll := !j.lend && len(partial) == 0 && k == len(j.fp.steps)-1 &&
 				j.fp.where == nil && step.it.On == nil && pl.filter == nil
 			var slot *[]any
-			if pl.get == nil && lendRows && !keepsAll {
+			if lendRows && !keepsAll && (pl.get == nil || k > 0 || j.lend) {
 				slot = j.scratchFor(k)
 			}
 			lent := slot != nil
+			// A point get past the first step runs once per outer row with
+			// the plan rowPlan keeps, so its column mask, computed once per
+			// step, pays for itself: the inner side of a primary-key
+			// nested-loop join decodes only the columns the statement reads
+			// (N-146; BenchmarkDLIndexNLJoin -12.6% allocations). A
+			// first-step get reads one row per statement, where computing
+			// the mask cost more than it saved (a point select ran 6%
+			// slower with it), so it decodes the whole row as before.
+			if pl.get != nil && k > 0 && pl.cols == nil {
+				pl.cols = step.needCols()
+			}
 			// The pushed conjuncts are all plain Preds, so no
 			// environment is needed for this scan's residual filter.
 			err := scanPlan(j.ctx, j.tx, step.it.Table, pl, nil, slot, func(r bytdb.Row) bool {
@@ -1377,7 +1392,7 @@ func (step *joinStep) rowPlan(partial []any) (*plan, error) {
 		if err != nil {
 			return nil, err
 		}
-		if pl.get == nil { // a point get decodes one row; the mask is not worth computing
+		if pl.get == nil { // a get's mask is decided where it runs (rec, N-146)
 			pl.cols = step.needCols()
 		}
 		step.tmplPlan = pl
@@ -1405,7 +1420,7 @@ func (step *joinStep) rowPlan(partial []any) (*plan, error) {
 		if err != nil {
 			return nil, err
 		}
-		if pl.get == nil { // a point get decodes one row; the mask is not worth computing
+		if pl.get == nil { // a get's mask is decided where it runs (rec, N-146)
 			pl.cols = step.needCols()
 		}
 		step.tmplPlan = pl

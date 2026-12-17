@@ -71,6 +71,15 @@ func TestColumnMasksDoNotChangeAnswers(t *testing.T) {
 		`select cust from o where amount > 30 union all select region from c order by 1`,
 		`select doc->>'k' from o where cust = 1 order by 1`,
 		`select name, region from c order by name`,
+		// N-146: the inner side of these is a primary-key get, which
+		// now takes the step's mask and decodes into the step's slot.
+		`select o.id, c.region from o join c on c.id = o.cust order by o.id`,
+		`select sum(c.region), count(*) from o join c on c.id = o.cust where o.amount > 5`,
+		`select o.id, c.name from o left join c on c.id = o.cust + 3 order by o.id`,
+		`select o.note, x.status from o join o x on x.id = o.id + 1 where o.id < 6 order by o.note`,
+		`select id, (select region from c where c.id = o.cust) from o order by id limit 7`,
+		`select c.name, o.amount from o join c on c.id = o.cust where c.id in (1, 2) order by 1, 2`,
+		`select o.id, c.* from o join c on c.id = o.cust where o.id < 4 order by o.id`,
 	}
 	run := func(masks bool) []string {
 		useColumnMasks = masks

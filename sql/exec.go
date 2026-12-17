@@ -111,7 +111,15 @@ func scanPlanOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env 
 		}
 	}
 	if p.get != nil {
-		row, ok, err := tx.Get(table, p.get...)
+		// A point get takes the plan's mask and the caller's slot as a
+		// scan does (N-146): it decodes only the columns the statement
+		// reads, and with a slot it decodes into it, so its row is lent
+		// like a scan's.
+		gopts := bytdb.GetOptions{Cols: p.cols, MaskKey: p.cols != nil}
+		if scratch != nil {
+			gopts.ReuseVals, gopts.Scratch = true, scratch
+		}
+		row, ok, err := tx.GetWith(table, gopts, p.get...)
 		if err != nil {
 			return err
 		}
@@ -1135,6 +1143,10 @@ func orderedScan(fp *fromPlan, s *Select, keys []sortKey) (*plan, bool, error) {
 		}
 	}
 	p, elim, err := chooseOrderedPlan(step.st.desc, step.st.name, combineStatic(step.static), keys, s.Limit >= 0, step.probes)
+	// A point get here reads one row once per statement, so its mask
+	// would cost more to compute (a walk of the statement's names) than
+	// skipping a few columns of one row saves; see the inner-step case
+	// in joinRun.rec, which does mask gets (N-146).
 	if err == nil && p.get == nil {
 		p.cols = step.needCols()
 	}
