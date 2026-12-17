@@ -257,6 +257,22 @@ and N-049 are closed.
   to change their answers. A fix would run these subqueries against a
   snapshot taken at statement start (btypedb's shared read snapshots,
   N-046), as UPDATE's pass 1 does by evaluating before writing (D-29).
+  **Needs the user (2026-12-16, `SESSDOC`):** btypedb has no way to read
+  a write transaction's state as of an earlier point. `Savepoint` copies
+  that state in O(1), but only `RollbackTo` can use the copy, and N-046's
+  snapshots are read transactions over the committed head, which would
+  miss the transaction's earlier statements. The fix would add
+  `Tx.ReadView()` to btypedb: a read-only `Tx` over a COW copy of the
+  writer's current state, released by Rollback, built the way `Savepoint`
+  copies its state. bytdb would add a matching `Txn` (the same catalog,
+  reads forwarded to the parent's read set under SERIALIZABLE), and DO
+  UPDATE and RETURNING would evaluate with it. bytdb's go.mod pins
+  btypedb v0.11.1 and CI builds without the sibling checkout, so this
+  only lands after a btypedb release. **Question: add `Tx.ReadView` to
+  btypedb and cut a btypedb release (v0.11.2) for it?** Or rewrite the
+  upsert as two passes in bytdb alone: find every conflict, evaluate DO
+  UPDATE and RETURNING, then write. That is larger, and riskier for
+  ON CONFLICT's per-row semantics.
 
 - **N-128** · raised `2026-1214-2319-neon-np44-planner-joins` · value low
   **A secondary-index scan costs about 4.6x a full scan per row.**
