@@ -573,7 +573,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-143** · raised `2026-1215-1705-neon-np46-caches-catalog` · closed
-  2026-12-16, `SESSDOC`. **Fixed.** `settingName` (`sql/vars.go`) gives
+  2026-12-16, `2026-1216-1911-n114-n141-n142-n143-interval-indexdef-settings`. **Fixed.** `settingName` (`sql/vars.go`) gives
   Postgres's spelling of the three mixed-case parameters (`DateStyle`,
   `IntervalStyle`, `TimeZone`, the full list from PG17's pg_settings). It
   is used for pg_settings' name column, SHOW ALL's rows, and SHOW's column
@@ -590,7 +590,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   lookup.
 
 - **N-142** · raised `2026-1215-1705-neon-np46-caches-catalog` · closed
-  2026-12-16, `SESSDOC`. **Fixed.** `funcTypes` now types every catalog
+  2026-12-16, `2026-1216-1911-n114-n141-n142-n143-interval-indexdef-settings`. **Fixed.** `funcTypes` now types every catalog
   function that `evalFunc`'s legacy switch serves as text. That covers
   `pg_get_indexdef`, `_constraintdef`, `_viewdef`, `_expr`, `_partkeydef`,
   `_triggerdef`, `_ruledef` and `_statisticsobjdef_columns`, plus
@@ -613,7 +613,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   list for others missing.
 
 - **N-141** · raised `2026-1215-1705-neon-np46-caches-catalog` · closed
-  2026-12-16, `SESSDOC`. **Fixed.** `indexdef`'s per-column branch now
+  2026-12-16, `2026-1216-1911-n114-n141-n142-n143-interval-indexdef-settings`. **Fixed.** `indexdef`'s per-column branch now
   returns `quoteIdent` of the key column, as `pg_get_indexdef_worker`
   prints a column key. `TestNP46PgIndexesMatchesIndexdef` now expects
   `"Odd Col"`. The corpus `@todo N-141` line is removed, so the line is
@@ -630,7 +630,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   that psql's `\d` index listing still reads right.
 
 - **N-114** · raised `2026-1213-1429-neon-phase3-correctness` · closed
-  2026-12-16, `SESSDOC`. **Checked: parity confirmed.** PG17 17.11 prints
+  2026-12-16, `2026-1216-1911-n114-n141-n142-n143-interval-indexdef-settings`. **Checked: parity confirmed.** PG17 17.11 prints
   `'PT010203.5'::interval` as `01:02:03` too, and the same for `.25` and
   the basic date-time form `P00010203T040506.5`. Postgres's
   `AdjustFractMicroseconds(fval, 1, ...)` drops the fraction just as the
