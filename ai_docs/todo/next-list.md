@@ -66,7 +66,7 @@ and N-049 are closed.
   has been sent yet, or have DDL wait for statements described under an
   older version. Low value, because it takes a DDL storm under load to
   show, but an online migration under traffic is exactly that.
-  **Investigated, and the gap fixed (2026-12-16, `@@STEM@@`).** A
+  **Investigated, and the gap fixed (2026-12-16, `2026-1216-2354-n152-n120-n128-unnamed-subqueries-ddl-memo-gap-index-profile`).** A
   scratch bytdbd tagged each refusal site, and a pgx stress ran: 4 readers
   doing `SELECT * FROM hot WHERE id = $1` in `QueryExecModeExec`, a writer
   doing 30 rounds of 4 DDLs (one an ADD COLUMN on `hot`), M3. Results:
@@ -218,6 +218,25 @@ and N-049 are closed.
   a `[]byte` get in btypedb (no string), skipping the mark outside
   serializable mode, and fetching rows in key order (sorted pk batches)
   for long index ranges.
+  **Profiled (2026-12-16, `2026-1216-2354-n152-n120-n128-unnamed-subqueries-ddl-memo-gap-index-profile`), and the big parts are in btypedb.**
+  `BenchmarkDLIndexScan/by_k` (M3): 2.5 ms, 39.7k allocs for 40k entries.
+  `rowFromIndexEntry` is 55% of CPU. Within it:
+  - btypedb's `Tx.Get`: 63%. Of that, the B-tree search
+    (`dbState.get`, `strSearch`/`cmpbody`) is 1.13 s, and a `time.Now()`
+    on every `Get`, for its TTL check, is 0.39 s: about 9% of all CPU.
+  - `decodeRowInto`: 28%.
+  - The row-key string (`slicebytetostring`): 4%, plus its share of GC.
+  - `markRead`: under 1% (btypedb records nothing unless `TrackReads`).
+  So the item's bytdb-only part, a reused key buffer read through an
+  unsafe string outside serializable mode (btypedb has no
+  `TracksReads()` accessor, so bytdb would plumb its own flag), buys about
+  4-5%. The larger levers need btypedb changes:
+  - skip `time.Now()` in `Get` while the tx has no TTL entries;
+  - a `[]byte`-keyed get;
+  - batched gets in key order, for long ranges.
+  They reach bytdb only through a btypedb release, the same question as
+  N-127's `Tx.ReadView`. **Question:** bundle these btypedb changes into
+  that release, or keep N-128 low and do only the bytdb-side key buffer?
 
 - **N-149** · raised `2026-1216-1519-neon-np48-50-wire-streaming` · value low
   **A suspended portal that fails mid-scan sends no rows before the
@@ -464,7 +483,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-152** · raised `2026-1216-2256-n110-n113-n115-lateral-subquery-names-bc-dates` · closed
-  2026-12-16, `@@STEM@@`. **Fixed: a subquery in FROM may go without an
+  2026-12-16, `2026-1216-2354-n152-n120-n128-unnamed-subqueries-ddl-memo-gap-index-profile`. **Fixed: a subquery in FROM may go without an
   alias, as since Postgres 16.** `tableRef` and `lateralRef` no longer
   refuse it. The item keeps its synthetic name (`*derived*N`, and now
   `*lateral*N` for every LATERAL item, so two unnamed ones do not
