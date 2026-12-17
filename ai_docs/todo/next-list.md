@@ -430,7 +430,7 @@ and N-049 are closed.
   `EXISTS`-style generators and `SELECT FROM ... WHERE` probes emit it.
   Same on `18b8b33`. Found by NP-48..50's wire check.
 
-- **N-151** · raised `SESSDOC` · value low
+- **N-151** · raised `2026-1216-1844-n134-n135-n129-regex-classes-zones` · value low
   **tzdata zone names are case-sensitive on Linux.** Postgres's
   `pg_tzset` finds a tzdata file case-insensitively, so `AT TIME ZONE
   'america/new_york'` works there. bytdb resolves names through Go's
@@ -637,7 +637,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-129** · raised `2026-1215-1253-neon-np45-expr-funcs` · closed
-  2026-12-16, `SESSDOC`. **Fixed with N-135.** `splitZoneName` resolves
+  2026-12-16, `2026-1216-1844-n134-n135-n129-regex-classes-zones`. **Fixed with N-135.** `splitZoneName` resolves
   the word through `tz.ForInput`, whose tzdata names go through
   `tz.Lookup`'s two-generation cache (the design of `sql/boundcache.go`;
   the sql `zoneCache` moved there, shared with AT TIME ZONE).
@@ -657,7 +657,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `zoneLocation` does.
 
 - **N-135** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
-  2026-12-16, `SESSDOC`. **Fixed.** The new `internal/tz` package resolves
+  2026-12-16, `2026-1216-1844-n134-n135-n129-regex-classes-zones`. **Fixed.** The new `internal/tz` package resolves
   a zone name in Postgres's order. First come its 195 `Default`
   abbreviations (generated table, `abbrevs.go`): 145 fixed, so `CET` is
   +01 all year, and 50 dynamic, read in the zone's history as
@@ -698,7 +698,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   Related: N-129 (a zone loaded per value on input).
 
 - **N-134** · raised `2026-1215-1407-n130-np45-pg17-checks` · closed
-  2026-12-16, `SESSDOC`. **Fixed: classes (1) and escapes (2); case
+  2026-12-16, `2026-1216-1844-n134-n135-n129-regex-classes-zones`. **Fixed: classes (1) and escapes (2); case
   folding (3) documented.** `translateARE` (`sql/regex_classes.go`)
   rewrites `\w \W \s \S`, `[\w]`, `[\s]` and every POSIX class into
   explicit RE2 classes before a `~` or `regexp_*` pattern compiles.
