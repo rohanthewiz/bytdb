@@ -250,8 +250,8 @@ func (d *DB) execSelectWindow(s *Select) (*Result, error) {
 		if err != nil {
 			return err
 		}
-		fp.flip = true      // base rows are partitioned and sorted, whatever their order (NP-44)
-		fp.readColumnsOf(s) // scans decode only what s can read (D-39)
+		fp.flip = true             // base rows are partitioned and sorted, whatever their order (NP-44)
+		fp.readColumnsOf(s, d, tx) // scans decode only what s can read (D-39, N-117)
 		sc := fp.sc
 		env := &exEnv{d: d, tx: tx, sc: sc, subs: newSubMemo(), outer: d.outer}
 
@@ -448,7 +448,7 @@ func (d *DB) execSelectAggWindow(s *Select) (*Result, error) {
 		if s, err = expandAggStars(fp.sc, s); err != nil { // N-107
 			return err
 		}
-		fp.readColumnsOf(s) // scans decode only what s can read (D-39)
+		fp.readColumnsOf(s, d, tx) // scans decode only what s can read (D-39, N-117)
 		sc := fp.sc
 		// As execSelectAgg: a correlated subquery's outer references
 		// pass the rewriter and key, rather than failing to resolve.

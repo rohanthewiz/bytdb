@@ -439,6 +439,10 @@ type fromPlan struct {
 	// (corrsub.go) keeps its right table's build across outer rows,
 	// which a left build would rebuild per row.
 	flip bool
+	// use is the SELECT's column-reference analysis its steps' masks
+	// read (colneed.go, N-117), held here so setting it allocates
+	// nothing; readColumnsOf points every step at it.
+	use colUse
 }
 
 // joinStep scans one table once per combination of the tables before
@@ -452,10 +456,11 @@ type joinStep struct {
 	st     scopeTable
 	static []BoolExpr
 	tmpls  []predTmpl
-	// colSel is the SELECT whose column references bound what this
-	// step's scans decode (colneed.go); nil outside a SELECT. cols caches
-	// the mask, computed on first use (colsDone).
-	colSel   *Select
+	// colUse is the analysis of the SELECT whose column references bound
+	// what this step's scans decode (colneed.go), shared by the plan's
+	// steps; nil outside a SELECT. cols caches the mask, computed on
+	// first use (colsDone).
+	colUse   *colUse
 	cols     []bool
 	colsDone bool
 	// hashInts keys the hash table by int64 (joinTable's int-key mode):

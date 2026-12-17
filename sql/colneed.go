@@ -14,18 +14,21 @@ package sql
 // SELECT reads row values only through the columns it names. The places
 // that look at a key without naming it — UPDATE/DELETE collecting the
 // keys of matched rows, FK and CHECK validation, upsert — never get a
-// mask (colSel is set only by the SELECT executors), and a scan's own
+// mask (colUse is set only by the SELECT executors), and a scan's own
 // stop checks test the key columns its WHERE or ON pushed down, which
 // are named there.
 //
-// The set is deliberately an over-approximation: every column NAME the
-// statement mentions anywhere — select list, WHERE, ON, GROUP BY,
-// HAVING, ORDER BY, window specs, CTE bodies, and every subquery
-// (a correlated subquery reads the outer row by name) — whatever table
-// it is qualified with. A name this walk over-collects costs a decode;
-// one it missed would read a stored value as NULL, so anything it does
-// not understand (a star, a whole-row reference, an unknown node) turns
-// the mask off for the statement.
+// The set is deliberately an over-approximation. A name the walk
+// over-collects costs a decode; one it missed would read a stored value
+// as NULL, so anything it does not understand (a star, a whole-row
+// reference, an unknown node) turns the mask off for the statement.
+// Until N-117 it was every column NAME the statement mentions anywhere,
+// whatever it was qualified with, so c.id = o.cust decoded orders.id as
+// well as cust.id. Now each reference is resolved the way evaluation
+// resolves it (colUse, below): at the innermost query level whose FROM
+// claims it, and only a reference that can land on the statement's own
+// FROM marks a column of a step there, and only of the step its
+// qualifier names. Every doubt still resolves toward marking.
 //
 // Only the SELECT executors set it, on their join steps, and only once a
 // step plans a real scan (a point get decodes one row; the mask is not
@@ -33,6 +36,8 @@ package sql
 // read whole rows as before.
 
 import (
+	"strings"
+
 	"github.com/rohanthewiz/bytdb"
 )
 
@@ -40,11 +45,10 @@ import (
 // query's answer does not depend on them.
 var useColumnMasks = true
 
-// nameSet is the column names a statement mentions; all is set when the
-// statement may read columns it does not name.
+// nameSet is a set of column names (colUse keeps one per qualifier and
+// one for unqualified names).
 type nameSet struct {
 	names map[string]struct{}
-	all   bool
 }
 
 func (ns *nameSet) add(name string) {
@@ -67,102 +71,348 @@ func (ns *nameSet) hasStored(name string) bool {
 	return ns.has(name) || (len(name) > bytdb.MaxIdentLen && ns.has(bytdb.TruncateIdent(name)))
 }
 
-func (ns *nameSet) selectNames(sel *Select) {
-	if sel == nil || ns.all {
+// --- per-statement analysis (N-117) ---
+//
+// A reference names a column of one of the statement's own FROM items
+// (the "top" level, whose tables are the join steps being masked) only
+// if no query level nested between it and the top claims it first:
+//
+//	SELECT count(*) FROM orders WHERE cust IN (SELECT id FROM cust WHERE id < 500)
+//	                    top: {orders}                  └ level 1: {cust}
+//	  cust  (top)  -> no level below claims it, orders has it: marks orders.cust
+//	  id    (lvl1) -> cust claims it at level 1: marks nothing on the top
+//
+//	SELECT count(*) FROM orders o JOIN cust c ON c.id = o.cust
+//	  c.id   -> qualifier c is the top's: marks cust.id only (step c)
+//	  o.cust -> marks orders.cust only (step o)
+//
+// That is evaluation's own rule (exEnv.lookupIn): the innermost scope
+// that claims a name decides it, by qualifier for a qualified name and
+// by column for a bare one. Where the walk cannot be sure, it marks:
+//   - a level whose FROM item's shape is unknown (a deferred CTE, a broken
+//     view) claims no bare name, so the name goes on outward;
+//   - a FROM function's arguments, and a LATERAL body, skip their own
+//     level's claims: a non-lateral function's arguments see only the
+//     enclosing queries, so a name its own level has may still be the
+//     top's;
+//   - a WITH body (written, derived, or hoisted from a subquery, N-103)
+//     is walked as nested in the level that holds it, though most of
+//     them see less;
+//   - a name no level claims (an outer query's column when the statement
+//     is itself a subquery body, a whole-row reference, an output alias,
+//     a typo) is kept as if the top could claim it.
+
+// colUse is a SELECT's column references, resolved against the levels
+// of the query, as far as they can land on the SELECT's own FROM. It is
+// computed once per FROM plan, on the first step that asks (needCols),
+// and shared by every step of that plan.
+//
+// It lives inside its fromPlan (fromPlan.use) and builds its lookup only
+// when a nested level needs one, so a plan that never asks for a mask
+// (a point select, whose first-step get decodes the whole row) pays no
+// allocation for it: built eagerly, it cost a point select 4 allocations
+// and 5%.
+type colUse struct {
+	sel *Select
+	top *scope // the FROM plan's scope: the steps' tables
+	// d and tx make lk, the shapes for the FROM items of nested levels
+	// (DB.shapeLookup: no rows, since a catalog table's rows cost a
+	// build), on first use.
+	d    *DB
+	tx   *bytdb.Txn
+	lk   tableLookup
+	done bool
+	all  bool
+	// topLevel is the walk's top level, kept here so it is not one more
+	// allocation.
+	topLevel useLevel
+	// bare holds the unqualified names that may bind on the top level;
+	// qual, per qualifier, the names qualified with it there. qualAll
+	// holds the qualifiers of a q.* on the top level.
+	bare    nameSet
+	qual    map[string]*nameSet
+	qualAll map[string]bool
+}
+
+// useLevel is one query level of the walk: the FROM items whose
+// qualifiers and columns claim a reference there. The top level reads
+// the plan's own scope (sc); a nested level holds its items, with a nil
+// descriptor where the shape is unknown. A level with neither claims
+// nothing. Claims go through the descriptors' name indexes (ColIndex,
+// which also matches a pre-N-063 name by its truncation), so a level
+// costs no map.
+type useLevel struct {
+	sc    *scope
+	items []levelItem
+	top   bool
+	outer *useLevel
+}
+
+// levelItem is one FROM item of a nested level: the name a qualifier
+// matches and its shape (nil when unknown).
+type levelItem struct {
+	name string
+	desc *bytdb.TableDesc
+}
+
+// claims reports whether c resolves at this level: by its qualifier
+// when it has one, else by a column some known item has.
+func (l *useLevel) claims(c ColRef) bool {
+	if c.Table != "" {
+		return l.claimsQualifier(c.Table)
+	}
+	if l.sc != nil {
+		for _, st := range l.sc.tables {
+			if st.desc.ColIndex(c.Name) >= 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for _, it := range l.items {
+		if it.desc != nil && it.desc.ColIndex(c.Name) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// claimsQualifier reports whether a FROM item of this level answers to q.
+func (l *useLevel) claimsQualifier(q string) bool {
+	if l.sc != nil {
+		for _, st := range l.sc.tables {
+			if st.name == q {
+				return true
+			}
+		}
+		return false
+	}
+	for _, it := range l.items {
+		if it.name == q {
+			return true
+		}
+	}
+	return false
+}
+
+// analyze runs the walk once.
+func (u *colUse) analyze() {
+	if u.done {
+		return
+	}
+	u.done = true
+	u.topLevel = useLevel{sc: u.top, top: true}
+	u.walkSelect(u.sel, &u.topLevel)
+}
+
+// level builds the level a nested SELECT's own FROM makes. An item whose
+// shape cannot be had here keeps a nil shape (claims none of its
+// columns); its qualifier still claims, which needs no shape.
+func (u *colUse) level(sel *Select, outer *useLevel) *useLevel {
+	l := &useLevel{outer: outer}
+	if len(sel.From) > 0 {
+		l.items = make([]levelItem, 0, len(sel.From))
+	}
+	for _, it := range sel.From {
+		name := it.Alias
+		if name == "" {
+			name = it.Table
+			if _, bare, ok := strings.Cut(name, "."); ok {
+				name = bare
+			}
+		}
+		var desc *bytdb.TableDesc
+		if it.FuncArgs != nil {
+			if d, _, err := fromFuncTable(it, name); err == nil {
+				desc = d
+			}
+		} else if u.lookup() != nil {
+			desc, _ = u.lk(it.Table)
+		}
+		l.items = append(l.items, levelItem{name: name, desc: desc})
+	}
+	return l
+}
+
+// lookup returns the shape lookup for nested levels, making it on first
+// use; nil without a database (an item's columns then stay unknown).
+func (u *colUse) lookup() tableLookup {
+	if u.lk == nil && u.d != nil && u.tx != nil {
+		u.lk = u.d.shapeLookup(u.tx.TableShared)
+	}
+	return u.lk
+}
+
+// ref resolves one column reference made at level lvl.
+func (u *colUse) ref(c ColRef, lvl *useLevel) {
+	for l := lvl; l != nil; l = l.outer {
+		if !l.claims(c) {
+			continue
+		}
+		if l.top {
+			u.mark(c)
+		}
+		return // claimed below the top: a nested level's own column
+	}
+	u.mark(c) // claimed nowhere: keep it, as if the top could
+}
+
+// mark records a reference that may land on the top level.
+func (u *colUse) mark(c ColRef) {
+	if c.Table == "" {
+		u.bare.add(c.Name)
+		return
+	}
+	if u.qual == nil {
+		u.qual = map[string]*nameSet{}
+	}
+	ns := u.qual[c.Table]
+	if ns == nil {
+		ns = &nameSet{}
+		u.qual[c.Table] = ns
+	}
+	ns.add(c.Name)
+}
+
+// star records q.* or * at level lvl: a bare * reads the level's own FROM
+// (the top's: every column), a qualified one the item its qualifier
+// names, wherever that resolves.
+func (u *colUse) star(q string, lvl *useLevel) {
+	if q == "" {
+		if lvl.top {
+			u.all = true
+		}
+		return
+	}
+	for l := lvl; l != nil; l = l.outer {
+		if l.claimsQualifier(q) {
+			if l.top {
+				if u.qualAll == nil {
+					u.qualAll = map[string]bool{}
+				}
+				u.qualAll[q] = true
+			}
+			return
+		}
+	}
+	u.all = true // a qualifier nothing claims: read it as everything
+}
+
+// walkSelect walks sel, whose own level is lvl (built by the caller).
+func (u *colUse) walkSelect(sel *Select, lvl *useLevel) {
+	if sel == nil || u.all {
 		return
 	}
 	if sel.Star {
-		ns.all = true
-		return
+		u.star("", lvl)
 	}
 	for _, c := range sel.With {
-		ns.selectNames(c.Sel)
+		u.walkSelect(c.Sel, u.level(c.Sel, lvl))
 	}
+	// A FROM function's arguments (and a LATERAL body) resolve past
+	// their own level's claims: see the section comment. Past the top
+	// nothing claims, so there every name they hold marks.
+	var fnLvl *useLevel
 	for _, f := range sel.From {
-		ns.boolNames(f.On)
+		u.boolRefs(f.On, lvl)
 		for _, c := range f.Using {
-			ns.add(c)
+			u.ref(ColRef{Name: c}, lvl)
+		}
+		if f.FuncArgs != nil && fnLvl == nil {
+			fnLvl = &useLevel{} // claims nothing
+			if !lvl.top {
+				fnLvl.outer = lvl.outer
+			}
 		}
 		for _, a := range f.FuncArgs {
-			ns.exprNames(a)
+			u.exprRefs(a, fnLvl)
 		}
 	}
 	for _, it := range sel.Items {
-		ns.itemNames(it)
+		u.itemRefs(it, lvl)
 	}
-	ns.boolNames(sel.Where)
+	u.boolRefs(sel.Where, lvl)
 	for _, g := range sel.GroupBy {
-		ns.add(g.Col.Name)
-		ns.exprNames(g.Ex)
+		if g.Ex == nil && g.Pos == 0 {
+			u.ref(g.Col, lvl)
+		}
+		u.exprRefs(g.Ex, lvl)
 	}
-	ns.boolNames(sel.Having)
+	u.boolRefs(sel.Having, lvl)
 	for _, o := range sel.OrderBy {
-		ns.itemNames(o.SelectItem)
+		u.itemRefs(o.SelectItem, lvl)
 	}
-	for _, u := range sel.Union {
-		ns.selectNames(u.Sel)
+	for _, arm := range sel.Union {
+		// An arm is a sibling of this core, not nested in it: it sees
+		// what this core's enclosing levels see.
+		var outer *useLevel
+		if !lvl.top {
+			outer = lvl.outer
+		}
+		u.walkSelect(arm.Sel, u.level(arm.Sel, outer))
 	}
 }
 
-func (ns *nameSet) itemNames(it SelectItem) {
+func (u *colUse) itemRefs(it SelectItem, lvl *useLevel) {
 	switch {
 	case it.Star && it.Agg == AggNone:
-		ns.all = true // SELECT * or t.*: every column
+		u.star(it.Col.Table, lvl) // SELECT * or t.*
 	case it.Ex != nil:
-		ns.exprNames(it.Ex)
-	case !it.IsLit && !it.Star:
-		ns.add(it.Col.Name) // a column, or an aggregate's argument column
+		u.exprRefs(it.Ex, lvl)
+	case !it.IsLit && !it.Star && it.Col.Name != "":
+		u.ref(it.Col, lvl) // a column, or an aggregate's argument column
 	}
 }
 
-func (ns *nameSet) boolNames(b BoolExpr) {
+func (u *colUse) boolRefs(b BoolExpr, lvl *useLevel) {
 	switch n := b.(type) {
 	case nil:
 	case *Pred:
-		ns.itemNames(n.Item)
+		u.itemRefs(n.Item, lvl)
 		if n.RItem != nil {
-			ns.itemNames(*n.RItem)
+			u.itemRefs(*n.RItem, lvl)
 		}
 	case *Cond:
-		ns.exprNames(n.Ex)
+		u.exprRefs(n.Ex, lvl)
 	case *Not:
-		ns.boolNames(n.Expr)
+		u.boolRefs(n.Expr, lvl)
 	case *And:
 		for _, sub := range n.Exprs {
-			ns.boolNames(sub)
+			u.boolRefs(sub, lvl)
 		}
 	case *Or:
 		for _, sub := range n.Exprs {
-			ns.boolNames(sub)
+			u.boolRefs(sub, lvl)
 		}
 	default:
-		ns.all = true
+		u.all = true
 	}
 }
 
-func (ns *nameSet) exprNames(e Expr) {
+func (u *colUse) exprRefs(e Expr, lvl *useLevel) {
 	walkExpr(e, func(x Expr) bool {
 		switch n := x.(type) {
 		case *ExCol:
-			ns.add(n.Col.Name)
+			u.ref(n.Col, lvl)
 		case *ExAgg:
 			if !n.Star {
-				ns.add(n.Col.Name)
+				u.ref(n.Col, lvl)
 			}
 		case *ExSub:
-			ns.selectNames(n.Sel)
+			u.walkSelect(n.Sel, u.level(n.Sel, lvl))
+			return false
 		case *ExWindow:
 			// walkExpr visits a window's ORDER BY expressions but not its
 			// column-shaped items.
 			for _, o := range n.OrderBy {
-				ns.itemNames(o.SelectItem)
+				u.itemRefs(o.SelectItem, lvl)
 			}
 		case *ExLit, *ExAnd, *ExOr, *ExNot, *ExCmp, *ExAny, *ExIsNull, *ExIn, *ExBetween, *ExDistinct,
 			*ExCase, *ExFunc, *ExCast, *ExIndex, *ExArray, *ExArith:
 		default:
-			ns.all = true // a node this walk does not know may hide references
+			u.all = true // a node this walk does not know may hide references
 		}
-		return !ns.all
+		return !u.all
 	})
 }
 
@@ -175,21 +425,23 @@ func (step *joinStep) needCols() []bool {
 		return step.cols
 	}
 	step.colsDone = true
-	if !useColumnMasks || step.colSel == nil || step.st.rows != nil || step.st.desc == nil {
+	if !useColumnMasks || step.colUse == nil || step.st.rows != nil || step.st.desc == nil {
 		return nil
 	}
-	var ns nameSet
-	ns.selectNames(step.colSel)
+	u := step.colUse
+	u.analyze()
 	desc := step.st.desc
-	// A name equal to the table's own name or alias may be a whole-row
-	// reference (SELECT t FROM t): keep every column.
-	if ns.all || ns.has(step.st.name) || ns.hasStored(desc.Name) {
+	// A bare name equal to the table's own name or alias may be a
+	// whole-row reference (SELECT t FROM t): keep every column. So does
+	// t.* on this step.
+	if u.all || u.qualAll[step.st.name] || u.bare.has(step.st.name) || u.bare.hasStored(desc.Name) {
 		return nil
 	}
+	qual := u.qual[step.st.name]
 	need := make([]bool, len(desc.Columns))
 	skips := false
 	for i, c := range desc.Columns {
-		if ns.hasStored(c.Name) {
+		if u.bare.hasStored(c.Name) || (qual != nil && qual.hasStored(c.Name)) {
 			need[i] = true
 		} else {
 			// Key columns count too: scanPlanOne sets MaskKey, so an
@@ -205,9 +457,12 @@ func (step *joinStep) needCols() []bool {
 }
 
 // readColumnsOf marks every step of a SELECT's FROM plan with the
-// statement whose column references bound what its scans decode.
-func (fp *fromPlan) readColumnsOf(sel *Select) {
+// statement whose column references bound what its scans decode. d and
+// tx give the analysis its shape lookup for nested levels, made only if
+// a step asks for its mask (colUse).
+func (fp *fromPlan) readColumnsOf(sel *Select, d *DB, tx *bytdb.Txn) {
+	fp.use = colUse{sel: sel, top: fp.sc, d: d, tx: tx}
 	for i := range fp.steps {
-		fp.steps[i].colSel = sel
+		fp.steps[i].colUse = &fp.use
 	}
 }

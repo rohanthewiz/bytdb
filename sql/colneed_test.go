@@ -6,7 +6,10 @@ package sql
 
 import (
 	"fmt"
+	"slices"
 	"testing"
+
+	"github.com/rohanthewiz/bytdb"
 )
 
 func TestColumnMasksDoNotChangeAnswers(t *testing.T) {
@@ -80,6 +83,33 @@ func TestColumnMasksDoNotChangeAnswers(t *testing.T) {
 		`select id, (select region from c where c.id = o.cust) from o order by id limit 7`,
 		`select c.name, o.amount from o join c on c.id = o.cust where c.id in (1, 2) order by 1, 2`,
 		`select o.id, c.* from o join c on c.id = o.cust where o.id < 4 order by o.id`,
+		// N-117: references resolve by level and qualifier, so these
+		// collide on names on purpose. Self-joins and aliases that
+		// shadow table names:
+		`select count(*) from o join c on c.id = o.cust`,
+		`select o.id, x.note from o join o x on x.cust = o.cust where o.id < 3 order by 1, 2`,
+		`select c.id, o.name from o c join c o on o.id = c.cust order by 1`,
+		`select x.note from o x where x.cust = (select max(o.cust) from o where o.id = x.id) order by 1`,
+		// Correlated subqueries reading an outer column, qualified or bare,
+		// and an inner level that claims the name first:
+		`select id from o where exists (select 1 from c where c.id = o.id) order by 1`,
+		`select note from o where exists (select 1 from c o where o.id = 3) order by 1`,
+		`select id from o where exists (select 1 from c where c.id = cust and region = 1) order by 1`,
+		`select note from o where exists (select 1 from c where id = 2) order by 1`,
+		`select note from o where cust in (select id from c where id < 3) order by 1`,
+		`select note from o where cust in (select id from (select id from c) d where d.id > 3) order by 1`,
+		`select note, (select count(*) from c where c.region = o.id % 2) from o order by 1`,
+		// A FROM function's arguments see only the enclosing queries:
+		// id here is o.id, though c (the subquery's own) has an id too.
+		`select count(*) from o where exists (select 1 from generate_series(1, id) g, c where c.id = g and c.region = 0)`,
+		`select o.note, s.n from o, lateral (select c.name n from c where c.id = o.cust) s order by 1, 2`,
+		`select o.note, s.n from o, lateral (select name n from c where id = o.cust) s order by 1, 2`,
+		// Union arms, windows and grouping by qualified names:
+		`select o.cust from o where o.id < 4 union select c.id from c order by 1`,
+		`select o.note, rank() over (partition by o.cust order by o.amount) from o join c on c.id = o.cust order by 1`,
+		`select o.cust, count(c.name) from o join c on c.id = o.cust group by o.cust order by 1`,
+		`select note from o join c using (id) order by 1`,
+		`with w as (select id, region from c) select o.note from o join w on w.id = o.cust order by 1`,
 	}
 	run := func(masks bool) []string {
 		useColumnMasks = masks
@@ -98,31 +128,66 @@ func TestColumnMasksDoNotChangeAnswers(t *testing.T) {
 	}
 	// And the masks do engage: an aggregate over one column decodes
 	// nothing else.
-	fp, err := prepareFrom(d.lookup(d.e.TableShared), []FromItem{{Table: "o"}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, err := Parse(`select sum(amount) from o`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fp.readColumnsOf(st.(*Select))
-	if need := fp.steps[0].needCols(); fmt.Sprint(need) != "[false false true false false false]" {
-		t.Fatalf("mask for sum(amount) = %v", need)
+	if got := masksOf(t, d, `select sum(amount) from o`, FromItem{Table: "o"}); got[0] != "[false false true false false false]" {
+		t.Fatalf("mask for sum(amount) = %v", got)
 	}
 	// A statement that names every column but the key still gets a mask
 	// (NP-38): skipping only the key is worth it now that the engine
 	// honors it. Before, the mask was dropped as skipping nothing.
-	fp, err = prepareFrom(d.lookup(d.e.TableShared), []FromItem{{Table: "c"}}, nil)
+	if got := masksOf(t, d, `select name, region from c`, FromItem{Table: "c"}); got[0] != "[false true true]" {
+		t.Fatalf("mask for name, region = %v", got)
+	}
+
+	// N-117: a qualified name marks only its own step, and a bare name a
+	// subquery's own table claims marks nothing outside it. o's columns
+	// are id, cust, amount, status, note, doc; c's are id, name, region.
+	for _, c := range []struct {
+		q     string
+		items []FromItem
+		want  []string // per step
+	}{
+		{`select count(*) from o join c on c.id = o.cust`,
+			[]FromItem{{Table: "o"}, {Table: "c", Join: JoinInner}},
+			[]string{"[false true false false false false]", "[true false false]"}},
+		{`select count(*) from o where cust in (select id from c where id < 500)`,
+			[]FromItem{{Table: "o"}},
+			[]string{"[false true false false false false]"}},
+		{`select count(*) from o x join o y on y.id = x.cust`,
+			[]FromItem{{Table: "o", Alias: "x"}, {Table: "o", Alias: "y", Join: JoinInner}},
+			[]string{"[false true false false false false]", "[true false false false false false]"}},
+		// generate_series's id is o.id: the function cannot see c.
+		{`select count(*) from o where exists (select 1 from generate_series(1, id) g, c where c.id = g)`,
+			[]FromItem{{Table: "o"}},
+			[]string{"[true false false false false false]"}},
+	} {
+		got := masksOf(t, d, c.q, c.items...)
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: masks %v, want %v", c.q, got, c.want)
+		}
+	}
+}
+
+// masksOf plans items as a FROM, marks it with q (readColumnsOf, inside
+// a read transaction as the executors do) and returns each step's mask.
+func masksOf(t *testing.T, d *DB, q string, items ...FromItem) []string {
+	t.Helper()
+	fp, err := prepareFrom(d.lookup(d.e.TableShared), items, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err = Parse(`select name, region from c`)
+	st, err := Parse(q)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fp.readColumnsOf(st.(*Select))
-	if need := fp.steps[0].needCols(); fmt.Sprint(need) != "[false true true]" {
-		t.Fatalf("mask for name, region = %v", need)
+	var out []string
+	if err := d.read(func(tx *bytdb.Txn) error {
+		fp.readColumnsOf(st.(*Select), d, tx)
+		for i := range fp.steps {
+			out = append(out, fmt.Sprint(fp.steps[i].needCols()))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
+	return out
 }

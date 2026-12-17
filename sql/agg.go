@@ -2170,7 +2170,7 @@ func (d *DB) execSelectAgg(s *Select) (*Result, error) {
 		if s, err = expandAggStars(fp.sc, s); err != nil { // N-107
 			return err
 		}
-		fp.readColumnsOf(s) // scans decode only what s can read (D-39)
+		fp.readColumnsOf(s, d, tx) // scans decode only what s can read (D-39, N-117)
 		fp.sc.setOuter(d.outer)
 		q, err := resolveAgg(fp.sc, s, false)
 		if err != nil {

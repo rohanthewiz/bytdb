@@ -44,28 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-117** · raised `2026-1214-0917-n116-np38-measured` · value low
-  **Column masks match names whatever their qualifier, so a join on
-  `x.id` decodes every scanned table's `id`.** `nameSet.selectNames`
-  (`sql/colneed.go`) collects bare column names from the whole
-  statement, so `c.id = o.cust` marks `orders.id` needed as well as
-  `cust.id`. N-116's measurement showed the cost: `BenchmarkDLInSubquery`
-  (`... FROM orders WHERE cust IN (SELECT id FROM cust ...)`) kept all
-  of its 501.1k allocations under NP-38's key masking, and
-  `BenchmarkDLIndexNLJoin` (`... JOIN cust c ON c.id = o.cust`) still
-  boxes each of 100k `orders.id` values it never reads. Confirmed with a
-  throwaway probe: the same two queries against a copy of `cust` whose
-  key is `k` (so nothing names `id`) allocate 99.7k less each (501.1k ->
-  401.4k, 894.8k -> 795.0k). Fix: record a qualified reference against its
-  qualifier, and let a bare name (or one whose qualifier is not a FROM
-  item of this level, such as a correlated subquery's outer reference)
-  keep marking every table, as now. Keep the walk's rule that anything
-  it does not understand turns the mask off, and extend
-  `TestColumnMasksDoNotChangeAnswers` with qualified-name collisions
-  (self-joins, aliases that shadow table names, correlated subqueries
-  reading an outer `t.id`). Not part of the neon plan, but it moves the
-  plan's IndexNLJoin target (40–60% fewer allocs).
-
 - **N-119** · raised `2026-1214-1043-neon-np40-desc-cache` · value low
   **`Engine.TableShared`'s memo still takes an RWMutex per call.** NP-40
   made the descriptor parse cache lock-free (`atomic.Pointer` to a
@@ -473,6 +451,58 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `2026-1114-1640-n052-exact-numeric-math` (`94be4da`).
 
 ## Closed
+
+- **N-117** · raised `2026-1214-0917-n116-np38-measured` · closed
+  2026-12-16, `@@STEM@@`. **Fixed: column references resolve by level and
+  qualifier, as evaluation resolves them.** `colUse` (`sql/colneed.go`)
+  replaces the name-only walk. Each reference binds at the innermost query
+  level that claims it: by qualifier when it has one, by column when bare
+  (`exEnv.lookupIn`'s rule). Only one that can land on the statement's own
+  FROM marks a step, and only the step its qualifier names. That goes
+  further than the item asked: a bare `id` inside `IN (SELECT id FROM
+  cust)` binds to cust and no longer decodes `orders.id`. Doubt marks
+  every time:
+  - unknown shapes claim nothing;
+  - FROM-function arguments and LATERAL bodies skip their own level (a
+    non-lateral function sees only outer levels);
+  - WITH bodies count as nested;
+  - unclaimed names and stars keep marking.
+  The analysis lives in `fromPlan.use`, and its shape lookup
+  (`DB.shapeLookup`) is made only when a nested level needs it, so plans
+  that never ask for a mask pay nothing. Measured on the M3 (8 alternated
+  rounds against `14b146d`):
+  - `DLIndexNLJoin`: 694.7k -> 395.0k allocs (-43%), -8.5% time;
+  - `DLInSubquery`: 199.6k -> 99.9k (-50%), -9.9%;
+  - `DLExprJoinQualified`: -33.5% allocs, -7.1%;
+  - point selects 40 allocs as before (+64 B, the larger plan);
+  - `DLViewPointSelect` +1.0% time;
+  - everything else flat.
+  `TestColumnMasksDoNotChangeAnswers` gained 19 collision queries
+  (self-joins, aliases that shadow table names, correlated outer names,
+  a function argument named like an inner column, lateral, union arms,
+  windows, USING, a CTE) and mask assertions (`masksOf`). Two mutants
+  (function arguments at their own level; no marking on the top) are
+  caught. The whole PG17 corpus passes. Original entry:
+  **Column masks match names whatever their qualifier, so a join on
+  `x.id` decodes every scanned table's `id`.** `nameSet.selectNames`
+  (`sql/colneed.go`) collects bare column names from the whole
+  statement, so `c.id = o.cust` marks `orders.id` needed as well as
+  `cust.id`. N-116's measurement showed the cost: `BenchmarkDLInSubquery`
+  (`... FROM orders WHERE cust IN (SELECT id FROM cust ...)`) kept all
+  of its 501.1k allocations under NP-38's key masking, and
+  `BenchmarkDLIndexNLJoin` (`... JOIN cust c ON c.id = o.cust`) still
+  boxes each of 100k `orders.id` values it never reads. Confirmed with a
+  throwaway probe: the same two queries against a copy of `cust` whose
+  key is `k` (so nothing names `id`) allocate 99.7k less each (501.1k ->
+  401.4k, 894.8k -> 795.0k). Fix: record a qualified reference against its
+  qualifier, and let a bare name (or one whose qualifier is not a FROM
+  item of this level, such as a correlated subquery's outer reference)
+  keep marking every table, as now. Keep the walk's rule that anything
+  it does not understand turns the mask off, and extend
+  `TestColumnMasksDoNotChangeAnswers` with qualified-name collisions
+  (self-joins, aliases that shadow table names, correlated subqueries
+  reading an outer `t.id`). Not part of the neon plan, but it moves the
+  plan's IndexNLJoin target (40–60% fewer allocs).
 
 - **N-115** · raised `2026-1213-2241-neon-phase4-hardening` · closed
   2026-12-16, `2026-1216-2256-n110-n113-n115-lateral-subquery-names-bc-dates`. **Fixed in both directions.** Output:

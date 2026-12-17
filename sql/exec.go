@@ -734,8 +734,8 @@ func (d *DB) execSelectMode(s *Select, mode selectMode) (*Result, error) {
 		if err != nil {
 			return err
 		}
-		fp.flip = true      // rows are unordered until sorted: either hash build will do (NP-44)
-		fp.readColumnsOf(s) // scans decode only what s can read (D-39)
+		fp.flip = true             // rows are unordered until sorted: either hash build will do (NP-44)
+		fp.readColumnsOf(s, d, tx) // scans decode only what s can read (D-39, N-117)
 		sc := fp.sc
 		var exprs []Expr
 		if r.proj, exprs, err = projectSelect(sc, s, res); err != nil {
