@@ -11,8 +11,12 @@
     way;
   - `475ff36`: the docs (`docs/features.md`, `docs/gotchas.md`, the
     bytdb skill);
-  - `f48b569`: this doc, with the next-list update, then the commit
-    that filled in these hashes.
+  - `f48b569`: this doc, with the next-list update, then `bb7f691`,
+    which filled in these hashes;
+  - `05c5167`: N-156, regexp_replace sizes its output before building
+    it (the macOS `-race` timeout);
+  - `73c5e85`: this doc and the next-list for N-156, then the commit
+    that added these two hashes.
 - **CI note:** `pgwire-released-pin` (allowed to fail) will fail until
   the next release: pgwire now uses new root API (`TTimestampNTZ`,
   `IsTimestamp`, `AppendTimestampNTZ`, `ParseTimestampNTZ`).
