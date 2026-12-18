@@ -391,6 +391,28 @@ Only one such conjunct drives probes; others, and `NOT IN`, stay filters,
 and a constant list in a filter is checked through a hash set built once per
 statement rather than walked per row.
 
+**An aggregate reads a long index range in primary-key batches** (N-153).
+An index scan fetches each entry's row with a lookup from the primary tree's
+root, which made a range holding most of a table 3-7x slower than a full
+scan. When nothing downstream needs the index's order, the scan
+(`Txn.ScanAnyOrder`) fetches its first 64 entries in index order, then
+gathers up to 65,536 entries' primary keys, sorts them, and reads their rows
+in one ascending walk of the primary tree, as Postgres's bitmap heap scan
+reads the heap in page order. The walk gives up on a sparse batch (more than
+16 rows passed for each one fetched, after a slack of 64) and fetches the
+rest with lookups; an unsorted batch is sorted only when a walk over a
+32-key sample of it pays. Only an aggregate whose every call ignores its
+input's order takes this, for the first table of its `FROM`, a scalar
+subquery's included: `count`, `sum`, `avg`, `min`, `max`, and the boolean
+and bitwise aggregates, with `DISTINCT`, `FILTER` or `GROUP BY` (groups come
+out sorted by key). `string_agg` and `array_agg` keep the index's order. On
+100k rows, `count(*)` over an equality holding 99% of them went from 26.6 ms
+to 10.9 ms (a full scan: 7.9 ms), and 10% from 3.8 to 2.9 ms. A range of
+1% runs about 4% slower, the batch's own cost, which a walk over so sparse a
+span cannot win back. Rows arrive in no particular order, so, as across Postgres
+plans, a float `sum` can differ in its last digits from an ordered read, and
+of two equal values (numeric `1.0` and `1.00`) `min` may return the other.
+
 Collection stops as soon as the answer is known (NP-47). `SELECT DISTINCT`
 over a plain select list drops repeats as rows arrive, so it holds only the
 distinct rows (the row cap applies to those), and with a LIMIT and no ORDER

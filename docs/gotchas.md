@@ -318,6 +318,15 @@ Five semantic notes that surprise people (all Postgres-faithful):
   hash key: when the join has another equality that can, the join hashes on
   that one and checks the odd one per bucket row (NP-44); when it has none,
   it falls back to a nested loop, as non-equality joins do.
+- **A condition that matches most of a table still takes the index.** With
+  no statistics the planner uses an index whenever a condition can bound it,
+  and an index scan fetches each row by a primary-key lookup: over a range
+  holding 99% of 100k rows it costs about 3.4x a full scan. An aggregate
+  that ignores row order (`count`, `sum`, `min`, `max`, … but not
+  `string_agg` or `array_agg`) reads such a range in primary-key batches
+  instead, at about 1.4x (N-153). Where a condition is known to be
+  non-selective, writing it on an expression (`status || '' = 'active'`,
+  `a + 0 = 0`) keeps it a filter on a full scan.
 
 ## Schema-change edges
 
