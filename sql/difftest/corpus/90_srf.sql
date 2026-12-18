@@ -99,6 +99,17 @@ select regexp_split_to_table(null, ',');
 select regexp_matches('ABab'::citext, 'a', 'g');
 select regexp_matches('ABab'::citext, 'a', 'gc');
 select regexp_split_to_table('aXbxc'::citext, 'x');
+-- pg_typeof over a set function keeps the call, so the row still
+-- expands (N-155). The types are ones both sides name alike: Postgres
+-- types generate_series(1, 3) integer, bytdb bigint (int widths); and
+-- as text, since Postgres's pg_typeof returns regtype and bytdb's text.
+select pg_typeof(unnest(array['a', 'b']))::text;
+select pg_typeof(generate_series(1::bigint, 3))::text, 'k';
+select pg_typeof(generate_series(1::bigint, 2))::text, generate_series(1, 3);
+select count(*) from (select pg_typeof(generate_series(1, 3))) s;
+select x, pg_typeof(generate_series(1::bigint, x))::text from (values (1::bigint), (2)) v(x);
+-- @error 0A000
+select 1 where pg_typeof(generate_series(1, 2))::text = 'integer';
 -- Errors.
 -- @error 22023
 select generate_series(1, 3, 0);

@@ -2899,10 +2899,16 @@ func (t *typer) funcExprTyped(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error
 			if concrete(argTypes[0]) {
 				name = pgTypeName(argTypes[0])
 			}
-			if findAgg(args[0]) != AggNone || hasWindowExpr(args[0]) {
+			if findAgg(args[0]) != AggNone || hasWindowExpr(args[0]) || exprHasSRF(args[0]) {
 				// The argument has to stay: it is what makes the query
 				// aggregate (or windowed), so pg_typeof(sum(x)) returns
-				// one row, not one per input row.
+				// one row, not one per input row. A set-returning call
+				// is the same in reverse (N-155): it is what expands the
+				// row, so pg_typeof(generate_series(1, 3)) returns three
+				// rows; folded to a literal, the call vanished and one
+				// row came back. The select-list SRF rewrite (srfSet)
+				// finds the call inside pg_typeof~static as it would
+				// inside any other function and steps it.
 				return &ExFunc{Name: "pg_typeof" + staticSuffix, Args: []Expr{&ExLit{Val: name}, args[0]}}, bytdb.TString, nil
 			}
 			return &ExLit{Val: name, Name: "pg_typeof"}, bytdb.TString, nil
@@ -3086,9 +3092,10 @@ const ciSuffix = "~ci"
 // (funcs.go), which the typing pass resolves a call over a bit to.
 const bitSuffix = "~bit"
 
-// staticSuffix marks pg_typeof's internal version over an aggregate or
-// window argument (pg_typeof~static, sessinfo.go): the name is known
-// statically, and the argument stays only to keep the query's shape.
+// staticSuffix marks pg_typeof's internal version over an aggregate,
+// window or set-returning argument (pg_typeof~static, sessinfo.go): the
+// name is known statically, and the argument stays only to keep the
+// query's shape.
 const staticSuffix = "~static"
 
 // byteaOperand types an untyped operand beside a bytea in || as bytea

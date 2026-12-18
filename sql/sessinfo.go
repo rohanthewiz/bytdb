@@ -534,12 +534,13 @@ func registerSessionFuncs() {
 		"pg_typeof": {min: 1, max: 1, ret: bytdb.TString, nullSafe: true, eval: func(a []any) (any, error) {
 			return goTypeName(a[0]), nil
 		}},
-		// pg_typeof~static is pg_typeof over an aggregate or a window
-		// call: the typing pass resolves the name (its first argument)
-		// but keeps the call (its second) in the tree, which is what
-		// makes the query aggregate or windowed at all. Folding it to a
-		// bare literal turned select pg_typeof(sum(x)) from t into one
-		// row per input row.
+		// pg_typeof~static is pg_typeof over an aggregate, a window or a
+		// set-returning call: the typing pass resolves the name (its
+		// first argument) but keeps the call (its second) in the tree,
+		// which is what makes the query aggregate, windowed or expanded
+		// at all. Folding it to a bare literal turned select
+		// pg_typeof(sum(x)) from t into one row per input row, and
+		// select pg_typeof(generate_series(1, 3)) into one row (N-155).
 		"pg_typeof" + staticSuffix: {min: 2, max: 2, ret: bytdb.TString, nullSafe: true, eval: func(a []any) (any, error) {
 			return a[0], nil
 		}},

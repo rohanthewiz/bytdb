@@ -44,14 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-155** · raised `2026-1217-1736-n124-timestamp-without-time-zone` · value low
-  **`pg_typeof` over a set-returning function returns one row.**
-  `select pg_typeof(generate_series(1, 3))` gives one row (`bigint`),
-  where PG17 gives three (`integer`). It is N-094's shape: the typing pass
-  folds the call to a literal and the SRF vanishes. `pg_typeof~static`
-  keeps an aggregate or window call; an SRF needs the same. (bigint vs
-  integer is the documented int-width gap.) Found writing N-124's corpus.
-
 - **N-157** · raised `2026-1217-1926-n125-range-frame-monotone` · value low
   **`aggregate ORDER BY is not implemented for window functions` goes
   out as XX000.** `string_agg(x, ',' order by id) over (...)` is refused
@@ -308,6 +300,29 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-155** · raised `2026-1217-1736-n124-timestamp-without-time-zone` · closed
+  2026-12-18, `@@STEM@@`. **Fixed: `pg_typeof` over a set-returning
+  call keeps the call.** The typing pass's `pg_typeof` case now takes the
+  `pg_typeof~static` form when the argument holds a set-returning call
+  (`exprHasSRF`), as it did for aggregate and window calls, so the
+  select-list SRF rewrite finds and steps it:
+  `pg_typeof(generate_series(1, 3))` gives three rows, an empty set none,
+  lock-step and stacked levels work, and a padded row still names the
+  type (pg_typeof is not strict; PG 17 agrees). A side effect, also as
+  in Postgres: `where pg_typeof(generate_series(…))::text = …` and the
+  same inside COALESCE are now refused (0A000) instead of running as a
+  constant. Tests: `sql/n155_test.go`; six corpus lines in
+  `90_srf.sql` (cast to text: Postgres's pg_typeof is regtype), which
+  pass against PG 17 (throwaway container); five fail without the fix,
+  and the sixth pins the padded row.
+  Original entry:
+  **`pg_typeof` over a set-returning function returns one row.**
+  `select pg_typeof(generate_series(1, 3))` gives one row (`bigint`),
+  where PG17 gives three (`integer`). It is N-094's shape: the typing pass
+  folds the call to a literal and the SRF vanishes. `pg_typeof~static`
+  keeps an aggregate or window call; an SRF needs the same. (bigint vs
+  integer is the documented int-width gap.) Found writing N-124's corpus.
 
 - **N-154** · raised `2026-1217-1736-n124-timestamp-without-time-zone` · closed
   2026-12-18, `2026-1218-1717-n154-typed-literal-modifiers`. **Fixed: a
