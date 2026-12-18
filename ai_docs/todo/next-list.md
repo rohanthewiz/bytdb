@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-157
+**Next ID:** N-158
 
 ## Open
 
@@ -43,26 +43,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
-
-- **N-125** · raised `2026-1214-2127-neon-np43-window-frames` · value medium
-  **Under a calendar-month RANGE offset, Postgres's frame head never
-  moves back, and bytdb's does.** `sum(x) over (order by ts range between
-  '1 mon' preceding and current row)`: `ts - 1 mon` clamps to the shorter
-  month, so `03-29 22:00` gives `02-29 22:00` but the next key,
-  `03-30 00:00`, gives `02-29 00:00`. bytdb binary-searches each row's
-  exact edge (rangeEdge) and takes the rows from `02-29 00:00`, which is
-  the SQL definition. Postgres's update_frameheadpos resumes from the
-  previous row's head and only advances, so it keeps `02-29 22:00`.
-  Found by the NP-43 wire check over 20k rows (id 153: bytdb -6075,
-  PG17 -6821). Postgres's own plain `sum(x) where ts between '2024-02-29
-  06:00' and '2024-03-30 06:00'` is -6075, and -6821 is exactly the sum
-  from `max(ts - 1 mon)` over the rows sorted up to it. This predates
-  NP-43: the recompute path gives -6075 too. Decide whether bytdb
-  follows its reference here: start edges as `max(edge, previous edge)`
-  (and end edges likewise, if update_frametailpos also only advances,
-  which NP-24's "start over when hi < done" would then contradict). Or
-  keep the definition and list the difference in `docs/gotchas.md`.
-  Either way, pin it in the corpus with month-end data.
 
 - **N-153** · raised `2026-1217-1421-n128-n127-n149-btypedb-readview-cursors` · value low
   **Fetch a long index range's rows in key order, in batches, where the
@@ -97,6 +77,17 @@ and N-049 are closed.
   folds the call to a literal and the SRF vanishes. `pg_typeof~static`
   keeps an aggregate or window call; an SRF needs the same. (bigint vs
   integer is the documented int-width gap.) Found writing N-124's corpus.
+
+- **N-157** · raised `2026-1217-1926-n125-range-frame-monotone` · value low
+  **`aggregate ORDER BY is not implemented for window functions` goes
+  out as XX000.** `string_agg(x, ',' order by id) over (...)` is refused
+  by both engines with the same message, but PG17 sends 0A000
+  (feature_not_supported) and bytdb's pgwire sends XX000: the message
+  (`sql/parser.go`, the window-call parse) matches none of
+  `pgwire/errors.go`'s classifications. Likely one more case beside
+  "an aggregate whose arguments are all outer-query columns is not
+  supported", plus an `@error 0A000` corpus line. Found by N-125's wire
+  check.
 
 ## Validate
 
@@ -311,6 +302,37 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-125** · raised `2026-1214-2127-neon-np43-window-frames` · closed
+  2026-12-17, `2026-1217-1926-n125-range-frame-monotone`. **Fixed: a RANGE offset frame's head and tail never move
+  back, as in Postgres.** The user chose to follow Postgres rather than
+  keep the exact per-row edges and list a gotcha. Checked on PG 17.11
+  first: both edges are running maxima of the exact ones, for PRECEDING
+  and FOLLOWING, ASC and DESC, EXCLUDE, sum / max / string_agg and
+  first / last / nth_value (`update_frametailpos` also only advances, and
+  master's `eval_windowaggregates` still says "the frame head should
+  never move backwards"). So NP-24's "start over when hi < done" had
+  made bytdb's tail differ from Postgres too: its pinned row 3 is 1 in
+  PG17, not NULL. `newFramer` now resolves each partition's RANGE offset
+  edges once (`framer.rangeEdges`), walking each row's edge forward from
+  the previous row's as nodeWindowAgg does. That replaces the per-row
+  binary search (`rangeEdge`) and makes the edges O(rows); `bounds` reads
+  `heads` / `tails`. `BenchmarkWindowRangeFrame` (50k rows, M1 Pro, n=6
+  against `2ea3727`): int -42.5% time, float -42.8%, allocations equal,
+  bytes +3.5% (the two edge slices). The anchored path's restart stays,
+  as a guard that no longer fires. In bytdb only month offsets at month ends with a time
+  of day step back: timestamptz is computed in UTC, so the DST case
+  Postgres has with `'1 day'` across fall-back cannot arise. Tests:
+  `sql/n125_test.go` keeps the binary search as an oracle and checks the
+  walk against its running maximum over 600 random partitions (int keys
+  with ties, month-end timestamps, both orders, NULLs at either end,
+  every offset-bound pair; it asserts the timestamp partitions stepped
+  back and the int ones never did), and pins PG17's values for eight
+  frames. New corpus file `9z_range_frame_monotone.sql` (13 queries; all
+  differed before the fix) and the whole corpus match PG17. The value
+  functions there return `ts`, not `id`, because the tied NULL keys sort
+  in each engine's own order. Docs: a fifth Postgres-faithful note in
+  `docs/gotchas.md`, and a sentence in `docs/features.md`.
 
 - **N-156** · raised `2026-1217-1736-n124-timestamp-without-time-zone` · closed
   2026-12-17, `2026-1217-1736-n124-timestamp-without-time-zone`. **Fixed: regexp_replace sizes its output before
