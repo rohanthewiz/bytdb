@@ -44,5 +44,9 @@ select id, string_agg(s, s) over (order by id) from wda;
 select id, string_agg(s, ',') over (order by id rows between unbounded preceding and current row exclude current row) from wda;
 -- @error 42883
 select string_agg(x, ',') over () from wda;
--- @error
+-- An ORDER BY inside a window aggregate's call is refused by both, as
+-- feature_not_supported (N-157: bytdb's pgwire sent XX000).
+-- @error 0A000
 select array_agg(x order by id) over () from wda;
+-- @error 0A000
+select string_agg(s, ',' order by id) over (partition by g) from wda;

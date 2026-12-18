@@ -393,7 +393,11 @@ func sqlstate(msg string, hasPos bool) string {
 		// An aggregate that Postgres hands to the enclosing query
 		// ((select sum(t.n)) in an aggregate query, N-105): bytdb
 		// cannot, and refuses it rather than fold a constant.
-		msg == "an aggregate whose arguments are all outer-query columns is not supported":
+		msg == "an aggregate whose arguments are all outer-query columns is not supported",
+		// An ORDER BY inside a window aggregate's call
+		// (string_agg(x, ',' order by id) over (...)): Postgres's own
+		// refusal and wording, which fell through to XX000 (N-157).
+		msg == "aggregate ORDER BY is not implemented for window functions":
 		return "0A000" // feature_not_supported
 	case msg == "step size cannot equal zero",
 		msg == "step size cannot be infinite",

@@ -44,17 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-157** · raised `2026-1217-1926-n125-range-frame-monotone` · value low
-  **`aggregate ORDER BY is not implemented for window functions` goes
-  out as XX000.** `string_agg(x, ',' order by id) over (...)` is refused
-  by both engines with the same message, but PG17 sends 0A000
-  (feature_not_supported) and bytdb's pgwire sends XX000: the message
-  (`sql/parser.go`, the window-call parse) matches none of
-  `pgwire/errors.go`'s classifications. Likely one more case beside
-  "an aggregate whose arguments are all outer-query columns is not
-  supported", plus an `@error 0A000` corpus line. Found by N-125's wire
-  check.
-
 - **N-158** · raised `2026-1218-1339-n153-any-order-index-scan` · value low
   **Answer a query from its index entries alone (an index-only scan).**
   An index entry holds the indexed values and the pk, so a query that
@@ -300,6 +289,30 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-157** · raised `2026-1217-1926-n125-range-frame-monotone` · closed
+  2026-12-18, `@@STEM@@`. **Fixed: the refusal goes out as 0A000.**
+  `pgwire/errors.go` classifies the message as feature_not_supported,
+  beside "an aggregate whose arguments are all outer-query columns is
+  not supported", as the item guessed; `TestSQLStateMapping` pins it.
+  `9n_window_distribution.sql` already had this refusal as a bare
+  `@error` (any code); it is now `@error 0A000`, with the item's
+  `string_agg(s, ',' order by id) over (partition by g)` beside it. Both
+  pass against PG 17 (throwaway container) and fail without the mapping
+  (XX000); the whole corpus passes. It was the only `not implemented`
+  message in `sql/` without a code. The sibling Postgres refusal,
+  DISTINCT in a window aggregate, does not apply: bytdb runs it, a
+  documented extension.
+  Original entry:
+  **`aggregate ORDER BY is not implemented for window functions` goes
+  out as XX000.** `string_agg(x, ',' order by id) over (...)` is refused
+  by both engines with the same message, but PG17 sends 0A000
+  (feature_not_supported) and bytdb's pgwire sends XX000: the message
+  (`sql/parser.go`, the window-call parse) matches none of
+  `pgwire/errors.go`'s classifications. Likely one more case beside
+  "an aggregate whose arguments are all outer-query columns is not
+  supported", plus an `@error 0A000` corpus line. Found by N-125's wire
+  check.
 
 - **N-155** · raised `2026-1217-1736-n124-timestamp-without-time-zone` · closed
   2026-12-18, `@@STEM@@`. **Fixed: `pg_typeof` over a set-returning
