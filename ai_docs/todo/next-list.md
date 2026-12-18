@@ -278,7 +278,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-159** · raised `2026-1218-1717-n154-typed-literal-modifiers` · closed
-  2026-12-18, `@@STEM@@`. **Fixed: the rest of the cast's type names
+  2026-12-18, `2026-1218-1739-n155-n157-n159-srf-typeof-window-sqlstate-typed-literals`. **Fixed: the rest of the cast's type names
   are typed literals.** `typedLitCastTypes` (`sql/parser.go`) adds
   int2/int4/int8, dec, float, double precision, char, character, bpchar,
   name, bit, varbit, oid and the reg* types; `castType` always reads
@@ -316,7 +316,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   castType reads them. Found closing N-154.
 
 - **N-157** · raised `2026-1217-1926-n125-range-frame-monotone` · closed
-  2026-12-18, `@@STEM@@`. **Fixed: the refusal goes out as 0A000.**
+  2026-12-18, `2026-1218-1739-n155-n157-n159-srf-typeof-window-sqlstate-typed-literals`. **Fixed: the refusal goes out as 0A000.**
   `pgwire/errors.go` classifies the message as feature_not_supported,
   beside "an aggregate whose arguments are all outer-query columns is
   not supported", as the item guessed; `TestSQLStateMapping` pins it.
@@ -340,7 +340,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   check.
 
 - **N-155** · raised `2026-1217-1736-n124-timestamp-without-time-zone` · closed
-  2026-12-18, `@@STEM@@`. **Fixed: `pg_typeof` over a set-returning
+  2026-12-18, `2026-1218-1739-n155-n157-n159-srf-typeof-window-sqlstate-typed-literals`. **Fixed: `pg_typeof` over a set-returning
   call keeps the call.** The typing pass's `pg_typeof` case now takes the
   `pg_typeof~static` form when the argument holds a set-returning call
   (`exprHasSRF`), as it did for aggregate and window calls, so the
