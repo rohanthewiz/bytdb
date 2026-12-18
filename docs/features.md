@@ -750,7 +750,9 @@ date counts from its midnight, so `'36 hours'` reaches a day and a
 half), flips direction under `DESC`, and treats a NULL sort key as
 within any distance of NULL only — a NULL row's offset frame is its
 peer group, and non-NULL rows never reach the NULLs through an offset
-bound. A numeric key's distances are exact, and numeric and float8
+bound. As in Postgres, a frame's start and end never move back from the
+previous row's, which matters only where a month offset clamps at a
+month end (see [Gotchas](gotchas.md#sql-that-is-deliberately-not-there)). A numeric key's distances are exact, and numeric and float8
 keys follow Postgres's rules for their special values: a NaN key is
 within any distance of NaN only, `'Infinity' PRECEDING` from
 `Infinity` takes in every other key, and a quoted offset reads as the

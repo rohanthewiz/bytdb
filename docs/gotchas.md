@@ -258,7 +258,7 @@ Deliberate Postgres *divergences* to know about:
   (`SELECT x, sum(t.n) FROM t GROUP BY x`). An aggregate that also reads
   the subquery's own columns (`sum(u.y * t.k)`) works.
 
-Four semantic notes that surprise people (all Postgres-faithful):
+Five semantic notes that surprise people (all Postgres-faithful):
 
 - **`NaN` is a value, and it sorts last.** A float column stores `'NaN'`, in
   a key too; every NaN equals every other, and NaN sorts above every number,
@@ -289,6 +289,18 @@ Four semantic notes that surprise people (all Postgres-faithful):
   peer group, exactly as in Postgres. The fix is Postgres' usual one, an
   explicit frame: `OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND
   UNBOUNDED FOLLOWING)`. `NTH_VALUE` is frame-limited the same way.
+- **A month `RANGE` offset never moves a frame back at a month end.**
+  `ts - interval '1 mon'` clamps the day to the shorter month, so a later
+  row can reach back further than the one before it: `2024-03-29 22:00`
+  reaches `02-29 22:00`, but `03-30 00:00` reaches `02-29 00:00`.
+  Postgres starts each row's frame where the previous row's started or
+  later, and bytdb does the same (N-125), so `03-30 00:00`'s frame starts
+  at `02-29 22:00`: it leaves out the rows from `02-29 00:00` to
+  `02-29 22:00` that the offset itself names. Frame ends behave the same
+  way, so an end can take in rows past its own threshold. Month
+  offsets over `date` keys, or over timestamps at midnight, never step
+  back. For the exact window, use a correlated subquery or a self-join
+  on `u.ts BETWEEN t.ts - interval '1 mon' AND t.ts`.
 
 ## Performance edges
 
