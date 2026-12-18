@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-159
+**Next ID:** N-160
 
 ## Open
 
@@ -43,15 +43,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
-
-- **N-154** · raised `2026-1217-1736-n124-timestamp-without-time-zone` · value low
-  **A typed literal with a type modifier doesn't parse.** `timestamp(3)
-  '2024-01-01 12:00:00.1234'` and `timestamp(3) without time zone '…'`
-  are syntax errors in bytdb; Postgres reads them, as it reads
-  `varchar(2) 'abc'`. The cast spelling (`'…'::timestamp(3)`) and column
-  DDL work. The modifier itself would still be ignored, as for every
-  cast but numeric's (docs/gotchas.md, "Type modifiers on casts").
-  Found writing N-124's corpus.
 
 - **N-155** · raised `2026-1217-1736-n124-timestamp-without-time-zone` · value low
   **`pg_typeof` over a set-returning function returns one row.**
@@ -90,6 +81,19 @@ and N-049 are closed.
   changes a covered value changes the entry, and one that doesn't
   changes nothing the query read. No visibility map is needed, unlike
   Postgres: the snapshot is consistent. Nobody has asked for it.
+
+- **N-159** · raised `2026-1218-1717-n154-typed-literal-modifiers` · value low
+  **More type names should read as typed literals.** `typedLitTypes`
+  (`sql/parser.go`) is a fixed list, so `int4 '5'`, `int8 '5'`, `dec
+  '1.5'`, `float '1.5'`, `double precision '1.5'`, `char 'x'`, `char(1)
+  'x'`, `character varying(2) 'ab'`, `bpchar 'x'`, `name 'x'` and `bit
+  '101'` are syntax errors in bytdb (checked); their casts work.
+  Postgres's grammar reads them all: the keyword types through
+  ConstTypename, any other type name through `func_name Sconst` (not run
+  against PG17). Two need care: a bare `bit 'x'` constant takes the
+  string's length in Postgres (`::bit` is `bit(1)`), and the
+  multi-word spellings need N-154's lookahead to cover them before
+  castType reads them. Found closing N-154.
 
 ## Validate
 
@@ -304,6 +308,29 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-154** · raised `2026-1217-1736-n124-timestamp-without-time-zone` · closed
+  2026-12-18, `2026-1218-1717-n154-typed-literal-modifiers`. **Fixed: a
+  typed literal may carry a type modifier, as in Postgres.**
+  `typedLiteral` looks ahead for `name ( number [, number]… ) [WITH|WITHOUT
+  TIME ZONE] 'string'` and, on a match, reads the type with `castType`,
+  so the literal is exactly its `'…'::type(n)` cast: numeric's modifier
+  rounds and range-checks, the others parse and are ignored. The types
+  are those Postgres gives a modifier, of the typed-literal names:
+  timestamp, timestamptz, varchar, numeric, decimal. Checked on PG 17
+  (throwaway container): every form reads, and the numeric results
+  match. Tests: `sql/n154_test.go`; corpus lines in
+  `97_output_names.sql`, whose stale pre-N-124 comment on plain timestamp
+  was corrected; difftest passes. Wire check (`/verify`, both protocols)
+  clean. Raised N-159.
+  Original entry:
+  **A typed literal with a type modifier doesn't parse.** `timestamp(3)
+  '2024-01-01 12:00:00.1234'` and `timestamp(3) without time zone '…'`
+  are syntax errors in bytdb; Postgres reads them, as it reads
+  `varchar(2) 'abc'`. The cast spelling (`'…'::timestamp(3)`) and column
+  DDL work. The modifier itself would still be ignored, as for every
+  cast but numeric's (docs/gotchas.md, "Type modifiers on casts").
+  Found writing N-124's corpus.
 
 - **N-153** · raised `2026-1217-1421-n128-n127-n149-btypedb-readview-cursors` · closed
   2026-12-18, `2026-1218-1339-n153-any-order-index-scan`. **Done for aggregates, in bytdb alone (no
