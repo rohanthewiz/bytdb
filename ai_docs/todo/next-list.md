@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-158
+**Next ID:** N-159
 
 ## Open
 
@@ -43,23 +43,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
-
-- **N-153** · raised `2026-1217-1421-n128-n127-n149-btypedb-readview-cursors` · value low
-  **Fetch a long index range's rows in key order, in batches, where the
-  order doesn't matter.** N-128's third lever. A long, non-selective
-  index range (`count(*)` over `status = 'active'` where most rows are
-  active) fetches each row with a B-tree search from the root, about
-  135 ns in order and more when the index order scatters the pks.
-  Sorting a batch of entries' pks and walking the primary tree once
-  would cut that. It could merge, or use btype's `IndexOf` to choose
-  between a merge and point gets by how many keys the span holds. But it
-  yields rows in pk order, not index order. Only a consumer that doesn't
-  need the index's order may use it: an aggregate, a count, a hash
-  join's build side, or an unordered SELECT whose plan picked the index
-  for its filter. The planner has to say so, and btypedb needs a
-  batch-get API (another release), shaped by that consumer. Measure
-  against a full scan first: NP-44 measured an index scan at 4.6x a
-  full scan per row, and N-128 took about a sixth off that.
 
 - **N-154** · raised `2026-1217-1736-n124-timestamp-without-time-zone` · value low
   **A typed literal with a type modifier doesn't parse.** `timestamp(3)
@@ -88,6 +71,25 @@ and N-049 are closed.
   "an aggregate whose arguments are all outer-query columns is not
   supported", plus an `@error 0A000` corpus line. Found by N-125's wire
   check.
+
+- **N-158** · raised `2026-1218-1339-n153-any-order-index-scan` · value low
+  **Answer a query from its index entries alone (an index-only scan).**
+  An index entry holds the indexed values and the pk, so a query that
+  reads nothing else (`count(*) where status = 'active'`, `min(k)`,
+  `select k from t where k between …`) needs no row. Every entry still
+  fetches its row today, by a lookup or (N-153) a batched walk. Measured
+  for N-153 on 100k rows, `count(*)` over an equality holding 99%:
+  walking the index range alone took 1.6 ms, a full scan 7.9 ms, the
+  ordered index scan 26.6 ms, the any-order one 10.9 ms. It would make
+  a non-selective count cheaper than a full scan, which N-153 cannot.
+  It needs the plan to know the columns it reads are covered (colneed's
+  mask against the index's columns and the pk), the scan to decode those
+  values from the entry (descending columns are stored inverted; a
+  unique-form entry keeps the pk in its value), and serializable mode to
+  mark only the index range. That last should be sound: a write that
+  changes a covered value changes the entry, and one that doesn't
+  changes nothing the query read. No visibility map is needed, unlike
+  Postgres: the snapshot is consistent. Nobody has asked for it.
 
 ## Validate
 
@@ -302,6 +304,114 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-153** · raised `2026-1217-1421-n128-n127-n149-btypedb-readview-cursors` · closed
+  2026-12-18, `2026-1218-1339-n153-any-order-index-scan`. **Done for aggregates, in bytdb alone (no
+  btypedb release).** An aggregate whose every call ignores its input's
+  order reads its first table's index range in primary-key batches.
+  Measured against a full scan first, as the item asked
+  (`BenchmarkN153AnyOrder`, 100k rows, one column read, M1 Pro, n=6;
+  `eq` is an equality, whose pks come in order, `rng` a range over a
+  column uncorrelated with the pk):
+
+  | rows in range | ordered index | any order | full scan |
+  |---|---|---|---|
+  | eq 99% | 26.6 ms | 10.9 ms | 7.9 ms |
+  | eq 50% | 14.3 ms | 7.2 ms | 8.3 ms |
+  | eq 10% | 3.8 ms | 2.9 ms | 7.9 ms |
+  | eq 1% | 329 µs | 343 µs | 7.6 ms |
+  | rng 99% | 53.0 ms | 27.1 ms | 7.8 ms |
+  | rng 50% | 28.9 ms | 13.7 ms | 8.4 ms |
+  | rng 10% | 5.1 ms | 3.8 ms | 8.2 ms |
+  | rng 1% | 356 µs | 369 µs | 8.0 ms |
+
+  The 1% and rng 10% rows are n=10 in one process, ordered and any-order
+  interleaved, at low load: a sparse range pays about 4% (14 ns an
+  entry) for a batch the walk can't win back. Telling a sparse span
+  apart up front would need the primary tree's rank of a key (btype's
+  `IndexOf`, not exposed by btypedb); not worth a release for 4% on a
+  short query. A full scan still wins over a range holding most of a
+  table: without statistics the planner can't tell. Reading the index
+  alone would win by far (1.6 ms at eq 99%): raised as N-158.
+  - **Engine**: `Txn.ScanAnyOrder(table, ScanOptions)`, a new method
+    (`index_anyorder.go`; the release notes must list it). It fetches
+    the first 64 entries in index order, so a short range (an IN-list
+    probe, a nested loop's inner side) costs what it did. Then it
+    gathers up to 65,536 entries' pks (or 4 MiB of unique-form pks),
+    sorts them, and reads their rows with one `Ascend` of the primary
+    tree, as Postgres's bitmap heap scan reads the heap. The walk gives
+    up past 16 rows skipped per row matched (after a slack of 64), and
+    lookups fetch the rest; an unsorted batch is sorted only when a
+    32-pk sample walked across two gaps says the walk pays. So no
+    btypedb batch-get API, nor `IndexOf`, was needed: the walk's skip
+    budget chooses between merging and lookups as it goes. The
+    serializable reads are the ordered scan's (the index range, then
+    each row key). A pk-suffixed entry's pk is held as a substring of
+    its key, not copied, and the batch grows by doubling (append's
+    1.25x growth copied it about five times over: 6.3 MB down to 2.9 MB
+    per 90k-row scan).
+  - **SQL**: `aggQuery.anyOrder` holds when every call is order-free
+    (`AggFunc.orderFree`, an allowlist: all but `string_agg` and
+    `array_agg`, which stay out even with their own ORDER BY, since
+    rows that tie keep arrival order; `TestN153OrderFreeAggregates`
+    makes a new aggregate take a side). GROUP BY qualifies: groups come
+    out sorted by key. The aggregate then runs `runJoinAnyOrder`, whose
+    first step, when it is a forward secondary-index scan (IN-list
+    probes included), runs `scanPlanAnyOrder`; later steps keep their
+    order. A scalar subquery's lone aggregate (`runScalarSub`) too. The
+    differences no order promises, as across Postgres plans: a float
+    sum's last digits, and which of two equal values `min`/`max`
+    returns (numeric `1.0` and `1.00`).
+  - **Why separate functions, not a flag**: escape analysis. A
+    `ScanOptions.AnyOrder` field pushed `ScanWith`'s iterator over the
+    inlining budget, and even within it, the any-order call made every
+    caller's range-loop body escape, since escape analysis ignores
+    which branch runs: `BenchmarkDLIndexNLJoin` +12-15%, +4 allocations
+    per outer row. So `ScanAnyOrder` is its own method,
+    `scanPlanAnyOrder` its own function, and `runJoinAnyOrder` runs the
+    first step itself (`firstAnyOrder`, one heap `joinRun` per run).
+    `ScanWith`, `scanIndexRows`, `runJoinWith` and `rec` are as they
+    were; `scanPlanOne` gained only a nil test-hook check.
+    `joinRun.prepare` copies `runJoinWith`'s setup rather than being
+    called from it: the call cost `BenchmarkDLPointSelect` 1.2%.
+
+  SQL, benchstat n=8 alternating against `6d0f93a`:
+  `DLAnyOrderSumDense` -48.8%, `CountDense` -51.7%, `SumScattered`
+  -43.4%, `GroupScatter` -44.2%, and the existing `DLTightBounds`
+  (`count(*) … k > 99000`, a sorted 1000-row batch) -60.5%;
+  `SumSelective` +2.5% (p=0.04, ±12%), `SumFull` even. Unchanged in
+  time and allocations: `DLIndexNLJoin`, `DLHashJoin`, `DLCountSum100k`,
+  `DLGroupBy100k`, `DLStringAgg100k`, `DLInSubquery`, `DLInList10PK`,
+  `DLCorrSubHashJoin`, `DLIsNullIndex`, `DLPointSelect`. Tests:
+  `index_anyorder_test.go` (the ordered scan's rows under small and
+  default batch caps, the walk and its give-up, `walkPays`, missing and
+  corrupt entries, serializable conflicts through the walk and the
+  lookups, stop, allocations), `sql/n153_test.go` (which scans take any
+  order, and answers against full scans). Docs: `docs/architecture.md`
+  (the planner section), `docs/gotchas.md` (performance edges: a
+  non-selective condition still takes the index, and writing it on an
+  expression keeps a full scan).
+
+  Not done: the item's other consumers, an unordered SELECT and a hash
+  join's build side. Both would change an order users see (a SELECT's
+  rows without ORDER BY, a probe row's matches), which Postgres doesn't
+  promise but which applications and the difftest corpus read. Left for
+  a consumer that asks. Original entry:
+  **Fetch a long index range's rows in key order, in batches, where the
+  order doesn't matter.** N-128's third lever. A long, non-selective
+  index range (`count(*)` over `status = 'active'` where most rows are
+  active) fetches each row with a B-tree search from the root, about
+  135 ns in order and more when the index order scatters the pks.
+  Sorting a batch of entries' pks and walking the primary tree once
+  would cut that. It could merge, or use btype's `IndexOf` to choose
+  between a merge and point gets by how many keys the span holds. But it
+  yields rows in pk order, not index order. Only a consumer that doesn't
+  need the index's order may use it: an aggregate, a count, a hash
+  join's build side, or an unordered SELECT whose plan picked the index
+  for its filter. The planner has to say so, and btypedb needs a
+  batch-get API (another release), shaped by that consumer. Measure
+  against a full scan first: NP-44 measured an index scan at 4.6x a
+  full scan per row, and N-128 took about a sixth off that.
 
 - **N-125** · raised `2026-1214-2127-neon-np43-window-frames` · closed
   2026-12-17, `2026-1217-1926-n125-range-frame-monotone`. **Fixed: a RANGE offset frame's head and tail never move
