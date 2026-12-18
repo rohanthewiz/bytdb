@@ -221,8 +221,10 @@ func TestNP43MovingValues(t *testing.T) {
 }
 
 // TestNP43CalendarRangeMovesBack: under RANGE ... '1 mon' PRECEDING over
-// timestamps the frame start can move back a row (NP-24); the mover and
-// the deque rebuild then instead of keeping rows the frame lost.
+// timestamps the exact frame start can move back a row (NP-24). Since
+// N-125 the start stays put there, as Postgres's does, so the frames no
+// longer move back; the strategies must still agree with recomputing on
+// that data (the mover's and the deque's rebuilds remain as guards).
 func TestNP43CalendarRangeMovesBack(t *testing.T) {
 	d := openDB(t)
 	exec(t, d, `create table c (id int primary key, ts timestamp, x int)`)

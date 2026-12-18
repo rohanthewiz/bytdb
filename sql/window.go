@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/rohanthewiz/bytdb"
@@ -1247,6 +1246,11 @@ type framer struct {
 	keys       []any
 	desc       bool
 	nnLo, nnHi int
+	// heads[k] / tails[k] are row k's RANGE offset start and end
+	// positions, resolved for the whole partition up front by
+	// rangeEdges (N-125). Each is set only when that bound is a RANGE
+	// offset; bounds reads them in place of a per-row search.
+	heads, tails []int
 }
 
 // newFramer builds a partition's framer in wx's reused one, taking the
@@ -1256,7 +1260,8 @@ type framer struct {
 func (wx *winExec) newFramer(keys [][]any, groups []peerGroup, groupOf []int) *framer {
 	fs, size := wx.fs, len(groupOf)
 	fr := &wx.fr
-	*fr = framer{fs: fs, size: size, groups: groups, groupOf: groupOf, keys: fr.keys[:0]}
+	*fr = framer{fs: fs, size: size, groups: groups, groupOf: groupOf,
+		keys: fr.keys[:0], heads: fr.heads[:0], tails: fr.tails[:0]}
 	if !fs.hasRangeOffsets() {
 		return fr
 	}
@@ -1285,6 +1290,15 @@ func (wx *winExec) newFramer(keys [][]any, groups []peerGroup, groupOf []int) *f
 	for fr.nnLo < fr.nnHi && fr.keys[fr.nnLo] == nil {
 		fr.nnLo++
 	}
+	// hasRangeOffsets put the frame in RANGE mode, so an offset bound
+	// here is a RANGE offset; the other side may be UNBOUNDED or
+	// CURRENT ROW and needs no edges.
+	if fs.start == BoundOffsetPreceding || fs.start == BoundOffsetFollowing {
+		fr.heads = fr.rangeEdges(fr.heads, fs.startNum, fs.start == BoundOffsetPreceding, false)
+	}
+	if fs.end == BoundOffsetPreceding || fs.end == BoundOffsetFollowing {
+		fr.tails = fr.rangeEdges(fr.tails, fs.endNum, fs.end == BoundOffsetPreceding, true)
+	}
 	return fr
 }
 
@@ -1293,7 +1307,8 @@ func (wx *winExec) newFramer(keys [][]any, groups []peerGroup, groupOf []int) *f
 // ROWS bounds are plain position arithmetic; GROUPS bounds (and every
 // mode's CURRENT ROW) resolve through peer groups — CURRENT ROW means
 // the current row's whole peer group, and a GROUPS offset steps whole
-// groups; RANGE offset bounds are searches on the sort key:
+// groups; RANGE offset bounds are distances on the sort key, which
+// newFramer resolved for every row (rangeEdges):
 //
 //	positions: 0 1 | 2 3 4 | 5      (| = peer-group boundary)
 //	ROWS   BETWEEN 1 PRECEDING AND 1 FOLLOWING  at n=3 -> [2,5)
@@ -1312,7 +1327,7 @@ func (fr *framer) bounds(n int) (lo, hi int) {
 	// lands past an edge regardless, and clamping keeps the arithmetic
 	// below far from int overflow even for absurd literal offsets.
 	// (RANGE offsets never enter position arithmetic, so they are not
-	// clamped — rangeEdge saturates its key arithmetic instead.)
+	// clamped — rangeEdges saturates its key arithmetic instead.)
 	so := int(min(fs.startOff, int64(size)))
 	eo := int(min(fs.endOff, int64(size)))
 	switch fs.start {
@@ -1323,7 +1338,7 @@ func (fr *framer) bounds(n int) (lo, hi int) {
 		case fs.mode == FrameRows:
 			lo = n - so
 		case fs.mode == FrameRange:
-			lo = fr.rangeEdge(n, fs.startNum, true, false)
+			lo = fr.heads[n]
 		default:
 			if pg := g - so; pg < 0 {
 				lo = 0 // group before the partition: frame starts at its head
@@ -1342,7 +1357,7 @@ func (fr *framer) bounds(n int) (lo, hi int) {
 		case fs.mode == FrameRows:
 			lo = n + so
 		case fs.mode == FrameRange:
-			lo = fr.rangeEdge(n, fs.startNum, false, false)
+			lo = fr.heads[n]
 		default:
 			if pg := g + so; pg >= len(fr.groups) {
 				lo = size // group after the partition: empty frame
@@ -1357,7 +1372,7 @@ func (fr *framer) bounds(n int) (lo, hi int) {
 		case fs.mode == FrameRows:
 			hi = n - eo + 1
 		case fs.mode == FrameRange:
-			hi = fr.rangeEdge(n, fs.endNum, true, true)
+			hi = fr.tails[n]
 		default:
 			if pg := g - eo; pg < 0 {
 				hi = 0 // group before the partition: empty frame
@@ -1376,7 +1391,7 @@ func (fr *framer) bounds(n int) (lo, hi int) {
 		case fs.mode == FrameRows:
 			hi = n + eo + 1
 		case fs.mode == FrameRange:
-			hi = fr.rangeEdge(n, fs.endNum, false, true)
+			hi = fr.tails[n]
 		default:
 			if pg := g + eo; pg >= len(fr.groups) {
 				hi = size // group after the partition: frame ends at its tail
@@ -1392,14 +1407,42 @@ func (fr *framer) bounds(n int) (lo, hi int) {
 	return lo, hi
 }
 
-// rangeEdge resolves one RANGE offset bound for the row at partition
-// position n: the boundary position where the sort key crosses
-// key(n) ± off. Since the partition is sorted, that is a binary
-// search over the non-NULL key run — end marks an end bound, whose
-// edge is one past the last in-frame key (first key strictly beyond
-// the threshold) rather than the first in-frame key.
+// rangeEdges resolves one RANGE offset bound for every row of the
+// partition, into buf (reused): buf[n] is the boundary position where
+// the sort key crosses key(n) ± off — the first in-frame row for a
+// start bound, one past the last in-frame row for an end bound (end).
 //
-// Confining the search to [nnLo, nnHi) is what implements Postgres'
+// Each row's walk resumes at the previous row's edge and only moves
+// forward, as Postgres's update_frameheadpos / update_frametailpos
+// walk theirs (N-125). Over sorted keys that is the same edge an exact
+// search finds, as long as key(n) ± off grows with key(n). Calendar
+// arithmetic breaks that: a month offset clamps the day to the shorter
+// month, so a later key can reach back further than an earlier one.
+// Postgres then keeps the previous edge, and so does bytdb, since
+// Postgres is its reference here:
+//
+//	row  ts (sorted)    ts - 1 mon     exact head    head
+//	#4   02-29 00:00
+//	#5   02-29 06:00
+//	#6   02-29 22:00
+//	#8   03-29 22:00    02-29 22:00    #6            #6
+//	#9   03-30 00:00    02-29 00:00    #4  (back)    #6  (stays)
+//	#10  03-31 12:00    02-29 12:00    #6            #6
+//
+// Every edge is therefore the running maximum of the exact ones, for
+// either bound, either direction and either sort order (head and tail
+// alike: Postgres's tail never moves back either), which makes every
+// frame's head and tail non-decreasing in the row position. The exact
+// definition would take rows #4 and #5 into #9's frame; Postgres's
+// executor assumes no edge ever moves back ("the frame head should
+// never move backwards", in eval_windowaggregates), and its walks are
+// written so that none can.
+//
+// The walk also makes the whole partition O(rows): the edge only
+// advances, so the in_range tests across all rows number about two per
+// row, against a binary search's log2(rows) a row.
+//
+// Confining the walk to [nnLo, nnHi) is what implements Postgres'
 // NULL semantics for a non-NULL current row: NULL keys sort to one
 // end and act as infinitely preceding/following there, so an offset
 // bound never reaches them — yet an UNBOUNDED or over-the-edge bound
@@ -1407,16 +1450,12 @@ func (fr *framer) bounds(n int) (lo, hi int) {
 // only ever clamp the NULL side of the partition off via nnLo/nnHi.
 // A NULL current row is within any distance of NULL and of nothing
 // else (Postgres' in_range), so its offset bounds are just its peer
-// group's edges.
-func (fr *framer) rangeEdge(n int, off any, preceding, end bool) int {
-	v := fr.keys[n]
-	if v == nil {
-		g := fr.groupOf[n]
-		if end {
-			return fr.groups[g].hi
-		}
-		return fr.groups[g].lo
-	}
+// group's edges. Those never fall below the running edge: with NULLs
+// last, the NULL group starts at nnHi, which no non-NULL row's walk
+// passes; with NULLs first, the NULL rows come first and their edges
+// (0 and nnLo) are where the walk starts.
+func (fr *framer) rangeEdges(buf []int, off any, preceding, end bool) []int {
+	buf = slices.Grow(buf, fr.size)[:fr.size]
 	// The bound is an in_range test, set up as Postgres's
 	// nodeWindowAgg sets it up (update_frameheadpos / tailpos):
 	//
@@ -1430,16 +1469,32 @@ func (fr *framer) rangeEdge(n int, off any, preceding, end bool) int {
 	// smaller keys. Over the sorted non-NULL run, a start bound's test
 	// is false and then true (the edge is the first row that passes)
 	// and an end bound's true and then false (the edge is the first row
-	// that fails), so one binary search finds either. Postgres walks
-	// the same monotone test row by row.
+	// that fails): either way the walk advances while in() == end.
 	sub, less := preceding, end
 	if fr.desc {
 		sub, less = !sub, !less
 	}
-	rt := newRangeTest(v, off, sub, less)
-	return fr.nnLo + sort.Search(fr.nnHi-fr.nnLo, func(i int) bool {
-		return rt.in(fr.keys[fr.nnLo+i]) != end
-	})
+	p := 0 // the previous row's edge, where this row's walk resumes
+	for n := range fr.size {
+		v := fr.keys[n]
+		if v == nil {
+			g := fr.groups[fr.groupOf[n]]
+			if end {
+				p = max(p, g.hi)
+			} else {
+				p = max(p, g.lo)
+			}
+			buf[n] = p
+			continue
+		}
+		p = max(p, fr.nnLo)
+		rt := newRangeTest(v, off, sub, less)
+		for p < fr.nnHi && rt.in(fr.keys[p]) == end {
+			p++
+		}
+		buf[n] = p
+	}
+	return buf
 }
 
 // rangeTest is in_range(·, base, off, sub, less) for one current row's

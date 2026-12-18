@@ -267,10 +267,12 @@ func TestNP24SilentWrongResults(t *testing.T) {
 
 	exec(t, d, `create table w (id int primary key, ts timestamp, v int)`)
 	exec(t, d, `insert into w values (1, '2024-02-29 06:00', 1), (2, '2024-03-30 12:00', 10), (3, '2024-03-31 00:00', 100)`)
-	// Row 2's frame ends at 02-29 12:00 (includes row 1); row 3's at
-	// 02-29 00:00 (includes nothing).
+	// Row 2's frame ends at 02-29 12:00 (includes row 1). Row 3's exact
+	// end, 02-29 00:00, would include nothing, and NP-24 restarted the
+	// accumulator to get that. Since N-125 a frame end never moves back,
+	// as in Postgres (17.11 gives 1 here), so row 3 keeps row 2's end.
 	wantRows(t, d, `select id, sum(v) over (order by ts range between unbounded preceding and interval '1 mon' preceding) from w order by id`,
-		[][]any{{int64(1), nil}, {int64(2), int64(1)}, {int64(3), nil}})
+		[][]any{{int64(1), nil}, {int64(2), int64(1)}, {int64(3), int64(1)}})
 }
 
 // TestNP25TypingCastsOverflows: IN/ANY/CASE compared a date with a

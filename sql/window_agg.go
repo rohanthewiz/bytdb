@@ -287,22 +287,25 @@ func (af *aggFrame) fresh(segs ...seg) (any, error) {
 
 // anchored assigns a frame anchored at the partition start (UNBOUNDED
 // PRECEDING), which only ever grows — every end-bound type is
-// nondecreasing in the row position (RANGE offset ends included: sorted
-// keys make the thresholds, and so the searched edges, monotone) — so
-// one accumulator extends forward and the common default frame stays
+// nondecreasing in the row position (RANGE offset ends included:
+// rangeEdges keeps them as running maxima, as Postgres does) — so one
+// accumulator extends forward and the common default frame stays
 // O(rows).
 func (af *aggFrame) anchored() error {
 	acc := af.start()
 	done := 0 // rows accumulated so far: the frame is positions [0, done)
 	for n := range af.idxs {
 		_, hi := af.fr.bounds(n)
-		// hi is non-decreasing for nearly every frame, which makes
-		// this loop O(rows) overall. Calendar arithmetic breaks that:
-		// under RANGE ... 1 mon PRECEDING over timestamps,
-		// 2024-03-30 12:00 - 1 mon = 02-29 12:00 but the next row's
-		// 2024-03-31 00:00 - 1 mon = 02-29 00:00, so the frame end
-		// moves back. Aggregates cannot remove rows, so start over
-		// (NP-24): kept as-is, rows past the new end leaked in.
+		// hi is non-decreasing, which makes this loop O(rows) overall.
+		// Calendar arithmetic once broke that: under RANGE ... 1 mon
+		// PRECEDING over timestamps, 2024-03-30 12:00 - 1 mon =
+		// 02-29 12:00 but the next row's 2024-03-31 00:00 - 1 mon =
+		// 02-29 00:00, so the exact frame end moves back, and NP-24
+		// started over here to drop the rows past it. Since N-125 the
+		// end stays put instead, as Postgres's does (rangeEdges), so
+		// this never fires. It stays as a guard: should a bound ever
+		// move back, aggregates cannot remove rows, and starting over
+		// keeps the value the exact frame's rather than leaking rows.
 		if hi < done {
 			acc, done = af.start(), 0
 		}
