@@ -1062,6 +1062,121 @@ func runJoinWith(tx *bytdb.Txn, fp *fromPlan, env *exEnv, lend bool, yield func(
 	return j.err
 }
 
+// runJoinAnyOrder is runJoinLent for a consumer whose result is the same
+// whatever order the combined rows arrive in, and that reads them all:
+// an aggregate whose every call is order-insensitive (aggQuery.anyOrder,
+// AggFunc.orderFree). When the first step is a forward scan of a
+// secondary index, that scan may then fetch a long range's rows in
+// primary-key batches (scanPlanAnyOrder, N-153), up to twice as fast
+// over a range holding most of a table, and its rows come in no
+// particular order. Every later step runs as in runJoinLent, once per
+// row of the first: its scans keep their order, and their ranges, one
+// per outer row, are usually short. Any other first step (a function,
+// a virtual table, a point get, a primary-key or reverse scan, a LEFT
+// join, the flipped two-step shape) is runJoinLent's.
+//
+// The first step runs here (firstAnyOrder) rather than in rec, and the
+// run's joinRun is on the heap. The any-order scan makes the closure it
+// calls per row escape (see scanPlanAnyOrder), and with it everything
+// the closure reaches: in rec that would be the run itself and rec's
+// per-step state, which today stay on the stack. Escape analysis does
+// not look at which branch runs, so the cost would land on every join
+// step of every query, once per outer row; here it is one allocation
+// per run.
+func runJoinAnyOrder(tx *bytdb.Txn, fp *fromPlan, env *exEnv, yield func([]any) bool) error {
+	if len(fp.steps) == 0 || fp.flipShape() {
+		return runJoinLent(tx, fp, env, yield)
+	}
+	first := &fp.steps[0]
+	if first.st.fn != nil || first.st.rows != nil || len(first.hashEq) > 0 || len(first.tmpls) > 0 ||
+		first.it.Join == JoinLeft {
+		return runJoinLent(tx, fp, env, yield)
+	}
+	// The first step's plan, as rec finds it: a step with no templates
+	// (the first never has any: nothing before it binds them) is planned
+	// once from its static conjuncts and kept in the step, so the
+	// fallback below plans nothing again.
+	pl := first.plan
+	if pl == nil {
+		var err error
+		if pl, err = first.rowPlan(nil); err != nil {
+			return err
+		}
+	}
+	if !anyOrderPlan(pl) {
+		return runJoinLent(tx, fp, env, yield)
+	}
+	j := &joinRun{tx: tx, fp: fp, env: env, yield: yield, lend: lendRows}
+	if err := j.prepare(); err != nil {
+		return err
+	}
+	j.firstAnyOrder(pl)
+	return j.err
+}
+
+// firstAnyOrder runs the first step of runJoinAnyOrder's join: its plan's
+// scan in any order, each row offered to stepNext, which runs the later
+// steps for it, as rec's scan branch does for step 0.
+func (j *joinRun) firstAnyOrder(pl *plan) {
+	// rec's slot choice for a lending consumer's scan: the step's
+	// scratch slice, unless lending is off.
+	var slot *[]any
+	if j.lend {
+		slot = j.scratchFor(0)
+	}
+	lent := slot != nil
+	// matched only matters to a LEFT step's NULL extension, which
+	// runJoinAnyOrder leaves to rec.
+	var matched bool
+	err := scanPlanAnyOrder(j.ctx, j.tx, j.fp.steps[0].it.Table, pl, nil, slot, func(r bytdb.Row) bool {
+		return j.stepNext(0, nil, r.Vals, lent, &matched)
+	})
+	if err != nil && j.err == nil {
+		j.err = err
+	}
+}
+
+// prepare readies runJoinAnyOrder's run before its first step: the rows
+// of the later steps' functions, whether the lone step's rows are
+// borrowed, and the statement's cancellation scope. It is runJoinWith's
+// setup, which keeps its own copy inline: called from there, it cost a
+// point select 1.2% (BenchmarkDLPointSelect, n=10, against a copy with
+// the lines inline, which ran even with the code before it). A change to
+// either copy belongs in both.
+func (j *joinRun) prepare() error {
+	fp, env := j.fp, j.env
+	// Functions in FROM after the first step produce their rows now,
+	// once for this run: the nested loop reads a later step once per
+	// outer row, so its rows are held. Their arguments read only
+	// constants and the enclosing query's row, which is fixed for the
+	// run (a correlated subquery starts a new run per outer row). A
+	// function in the first step is read exactly once, so rec streams
+	// it instead and never holds the series: SELECT count(*) FROM
+	// generate_series(1, 1e9) costs time, not memory. See srf.go.
+	for k := range fp.steps {
+		fn := fp.steps[k].st.fn
+		if fn == nil || k == 0 || fn.lateral {
+			continue // a lateral function runs per combined row, in rec (N-083)
+		}
+		rows, err := fn.rows(env)
+		if err != nil {
+			return err
+		}
+		if j.fnRows == nil {
+			j.fnRows = make([][][]any, len(fp.steps))
+		}
+		j.fnRows[k] = rows
+	}
+	// A lone virtual table's rows reach the WHERE uncopied (see
+	// stepNext), so the ones that pass are copied on their way out —
+	// for a consumer that keeps them; see rec's lent.
+	j.borrowed = len(fp.steps) == 1 && fp.steps[0].st.rows != nil
+	if env != nil && env.d != nil {
+		j.ctx = env.d.ctx // the statement's cancellation scope, polled by each step's scan
+	}
+	return nil
+}
+
 type joinRun struct {
 	tx    *bytdb.Txn
 	fp    *fromPlan

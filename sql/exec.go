@@ -158,6 +158,9 @@ func scanPlanOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env 
 	if p.reverse || len(p.stops) > 0 {
 		opts.To, opts.ToIncl = p.revEnd()
 	}
+	if testScanHook != nil {
+		testScanHook(table, p.index, false)
+	}
 	seq := tx.ScanWith(table, opts)
 	n := 0
 	for row, err := range seq {
@@ -185,6 +188,113 @@ func scanPlanOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env 
 	}
 	return nil
 }
+
+// scanPlanAnyOrder is scanPlan for a consumer that takes the rows in any
+// order and reads them all: an order-insensitive aggregate over the
+// first step of its join (runJoinAnyOrder). A secondary-index scan then
+// fetches a long range's rows in primary-key batches, in whatever order
+// that gives (bytdb.Txn.ScanAnyOrder, N-153): about half the time over a
+// range holding most of a table. The rows no longer come in the path's
+// key order, and nothing reads them in it: the plan has no stop checks
+// to run (see scanAnyOrderOne). An IN-list's probes each read their
+// region so.
+//
+// The caller only passes a forward secondary-index plan that is not a
+// point get (anyOrderPlan); every other plan reads in key order anyway.
+//
+// It is a function of its own, not a flag of scanPlan's: the any-order
+// scan's loop body escapes to the heap (the engine's batch fetch is too
+// large to inline, and it calls the loop body), and so does any yield
+// it captures. A flag would make scanPlan's yield escape too, for every
+// scan: escape analysis does not look at which branch runs. Kept apart,
+// only the any-order scan's callers pay, once per scan.
+func scanPlanAnyOrder(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *exEnv, scratch *[]any, yield func(bytdb.Row) bool) error {
+	if p.in == nil {
+		return scanAnyOrderOne(ctx, tx, table, p, env, scratch, yield)
+	}
+	// The probes of an IN-list, one region each, as scanProbes runs
+	// them; their order does not matter here either.
+	stopped := false
+	each := func(r bytdb.Row) bool {
+		if !yield(r) {
+			stopped = true
+			return false
+		}
+		return true
+	}
+	for _, k := range p.in.keys {
+		p.in.pred.Val = k
+		p.rebind()
+		if err := scanAnyOrderOne(ctx, tx, table, p, env, scratch, each); err != nil {
+			return err
+		}
+		if stopped {
+			return nil
+		}
+	}
+	return nil
+}
+
+// scanAnyOrderOne is scanPlanOne for scanPlanAnyOrder: the same scan
+// options, cancellation polls, filter and yield, over
+// bytdb.Txn.ScanAnyOrder.
+//
+// It runs no stop checks. They assume key order: the first row past the
+// region ends the scan. They are not needed either: a plan with stops
+// gets the key bound To (as in scanPlanOne), so the engine yields only
+// rows of the region, and the stops would never fire.
+func scanAnyOrderOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *exEnv, scratch *[]any, yield func(bytdb.Row) bool) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return serr.Wrap(err, "state", "statement canceled")
+		}
+	}
+	// scanPlanOne's options for a forward scan; see there.
+	opts := bytdb.ScanOptions{Index: p.index, From: p.from, Cols: p.cols, MaskKey: p.cols != nil}
+	if scratch != nil {
+		opts.ReuseVals, opts.Scratch = true, scratch
+	}
+	if len(p.stops) > 0 {
+		opts.To, opts.ToIncl = p.revEnd()
+	}
+	if testScanHook != nil {
+		testScanHook(table, p.index, true)
+	}
+	n := 0
+	for row, err := range tx.ScanAnyOrder(table, opts) {
+		if err != nil {
+			return err
+		}
+		if n++; ctx != nil && n%cancelEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return serr.Wrap(err, "state", "statement canceled")
+			}
+		}
+		hit, err := p.matches(env, row)
+		if err != nil {
+			return err
+		}
+		if hit && !yield(row) {
+			return nil
+		}
+	}
+	return nil
+}
+
+// anyOrderPlan reports whether scanPlanAnyOrder may run p: a forward
+// scan of a secondary index, not a point get. A primary-key scan walks
+// its rows in key order already, and a reverse plan was chosen for an
+// order.
+func anyOrderPlan(p *plan) bool {
+	return p != nil && p.get == nil && p.index != "" && !p.reverse
+}
+
+// testScanHook, when set (tests only), is told of every scan scanPlanOne
+// and scanAnyOrderOne start: the table, the index ("" for the primary
+// key) and whether it reads in any order. nil in production, one nil
+// check per scan. It takes strings only, so that nothing a scan holds
+// on the stack escapes through it.
+var testScanHook func(table, index string, anyOrder bool)
 
 // stopped reports whether the scan has left the pushed-down region.
 // Checks run in key-column order, so a range check on column k is only

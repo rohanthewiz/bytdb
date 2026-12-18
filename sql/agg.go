@@ -1742,8 +1742,11 @@ func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*gro
 	// The joined rows are lent (NP-39): add reads each one — key values,
 	// accumulator inputs, both copied out as values — and keeps nothing
 	// of the slice, so a single-table aggregate decodes every row into
-	// one reused slice instead of allocating one per row.
-	err := runJoinLent(tx, fp, env, func(vals []any) bool {
+	// one reused slice instead of allocating one per row. The groups
+	// come out sorted by key (gr.sorted), so their order does not depend
+	// on the rows' either: with order-insensitive calls the scan may
+	// fetch the rows in any order (N-153).
+	err := q.runJoin(tx, fp, env, func(vals []any) bool {
 		env.row = vals
 		if keySet == nil {
 			return add(vals)
@@ -1774,6 +1777,57 @@ func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*gro
 	return gr.sorted(), nil
 }
 
+// anyOrder reports whether the query's result is the same whatever
+// order its input rows arrive in, so its scan may fetch them in any
+// order (N-153). It holds unless a call keeps its inputs in arrival
+// order: array_agg, and string_agg. Both are out even with an ORDER BY
+// of their own, since rows that tie on it keep their arrival order.
+//
+// The rest only fold their inputs: count, sum, avg, min, max, the
+// boolean and bitwise aggregates, with DISTINCT or FILTER or not. Two
+// results can still differ in what no order promises, as in Postgres,
+// where a parallel or a different plan changes the order too: a float
+// sum's last digits (addition rounds in arrival order), which of two
+// equal values min or max returns (numeric 1.0 and 1.00), and which
+// row's error a failing argument reports first.
+//
+// Groups do not need it: aggScanGroups emits them sorted by key, and a
+// dependent key (N-106) is the same on every row of its group.
+func (q *aggQuery) anyOrder() bool {
+	for i := range q.accums {
+		if !q.accums[i].fn.orderFree() {
+			return false
+		}
+	}
+	return true
+}
+
+// orderFree reports whether the aggregate's result is the same for
+// every order of its inputs: all but array_agg and string_agg, which
+// keep theirs. See aggQuery.anyOrder, and runScalarSub, which folds a
+// lone aggregate itself.
+//
+// It lists the order-free calls rather than the others, so that an
+// aggregate added later (json_agg keeps its order too) reads its rows
+// in order until it is added here.
+func (f AggFunc) orderFree() bool {
+	switch f {
+	case AggCount, AggSum, AggAvg, AggMin, AggMax,
+		AggBoolAnd, AggBoolOr, AggEvery, AggBitAnd, AggBitOr, AggBitXor:
+		return true
+	}
+	return false
+}
+
+// runJoin runs the aggregate's input join with rows lent, and in any
+// order when the calls allow it (anyOrder).
+func (q *aggQuery) runJoin(tx *bytdb.Txn, fp *fromPlan, env *exEnv, yield func([]any) bool) error {
+	if q.anyOrder() {
+		return runJoinAnyOrder(tx, fp, env, yield)
+	}
+	return runJoinLent(tx, fp, env, yield)
+}
+
 // aggScanOneGroup is aggScanGroups for a query without GROUP BY: the
 // whole input is one group, present even over zero rows. Every row
 // feeds the same accumulators, so there is no key to build and no map
@@ -1783,8 +1837,9 @@ func aggScanOneGroup(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*g
 	g := q.newGroup(nil)
 	var scanErr error
 	// The joined rows are lent, as in aggScanGroups: the accumulators
-	// read each one and keep only values read out of it.
-	err := runJoinLent(tx, fp, env, func(vals []any) bool {
+	// read each one and keep only values read out of it. With
+	// order-insensitive calls the scan may fetch them in any order.
+	err := q.runJoin(tx, fp, env, func(vals []any) bool {
 		env.row = vals
 		for i := range g.accs {
 			if scanErr = g.accs[i].add(env, vals); scanErr != nil {

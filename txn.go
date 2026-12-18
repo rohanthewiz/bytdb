@@ -1107,6 +1107,68 @@ func (t *Txn) ScanWith(table string, o ScanOptions) iter.Seq2[Row, error] {
 	}
 }
 
+// ScanAnyOrder is ScanWith for a consumer that takes the rows in any
+// order: a count, an aggregate. A forward secondary-index scan (o.Index
+// set, o.Reverse not) then fetches a long range's rows in batches sorted
+// by primary key, each read with one walk of the primary tree instead of
+// a lookup from its root per entry (N-153, index_anyorder.go): about
+// half the time over a range holding most of a table, a fifth off one
+// holding a tenth, the same over a short one (under 64 rows: no batch),
+// and about 4% more over a selective one, whose batch the walk cannot
+// pay back (see index_anyorder.go). The range,
+// the rows and the reads recorded (serializable mode) are ScanWith's,
+// and each row comes exactly once; only the order differs, and it is
+// no particular order: neither the index's nor the primary key's
+// throughout. The first rows of a range still come in index order, so
+// a short range costs what it did. Every other scan, which reads in key
+// order anyway (o.Index empty) or asks for an order (o.Reverse), is
+// ScanWith's.
+//
+// It is a method of its own rather than a ScanOptions field because of
+// what the compiler can see through. ScanWith's iterator, and the
+// ordered index scan inside it, are inlined into a caller's range loop
+// and devirtualized, so the caller's loop body never escapes: a scan
+// allocates nothing for the loop itself. The any-order scan passes its
+// consumer to functions too large to inline, which makes it escape, and
+// escape analysis does not care whether a branch runs: inside ScanWith,
+// it made every caller's loop escape, ordered scans and point gets
+// included (+4 allocations and +15% per outer row of a nested-loop
+// join). Kept apart, only an any-order loop pays its few allocations,
+// once per scan.
+func (t *Txn) ScanAnyOrder(table string, o ScanOptions) iter.Seq2[Row, error] {
+	if o.Index == "" || o.Reverse {
+		return t.ScanWith(table, o)
+	}
+	return func(yield func(Row, error) bool) {
+		desc, err := t.desc(table)
+		if err != nil {
+			yield(Row{}, err)
+			return
+		}
+		// The mask and the reused slice, exactly as ScanWith takes them
+		// (see there); ScanWith keeps its own copy of these few lines
+		// inline, since a call would cost its iterator the inlining
+		// above.
+		need := o.Cols
+		if need != nil && len(need) != len(desc.Columns) {
+			need = nil
+		}
+		if need != nil && !o.MaskKey {
+			need = withKeyCols(desc, need)
+		}
+		var buf []any
+		if o.ReuseVals {
+			buf = scanScratch(o.Scratch, len(desc.Columns))
+		}
+		idx := desc.Index(o.Index)
+		if idx == nil {
+			yield(Row{}, serr.New("no such index", "table", table, "index", o.Index))
+			return
+		}
+		scanIndexRowsAnyOrder(t.tx, desc, idx, o.From, o.To, o.ToIncl, need, buf)(yield)
+	}
+}
+
 // withKeyCols returns need with every primary-key column set. The
 // caller's slice is never written: if a key column is unset the mask is
 // copied first, one small allocation per scan (not per row). The usual

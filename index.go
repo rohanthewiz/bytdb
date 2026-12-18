@@ -330,24 +330,10 @@ func (e *Engine) ScanIndexRev(table, index string, from, to []any, toIncl bool) 
 // toIncl's prefix-group upper bound). need and buf are scanRows's.
 func scanIndexRowsRev(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, toIncl bool, need []bool, buf []any) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
-		prefix := indexPrefix(desc.ID, idx.ID)
-		start := string(prefix)
-		end := string(tuple.PrefixEnd(prefix))
-		var err error
-		if from != nil {
-			if start, err = indexBound(desc, idx, prefix, from); err != nil {
-				yield(Row{}, err)
-				return
-			}
-		}
-		if to != nil {
-			if end, err = indexBound(desc, idx, prefix, to); err != nil {
-				yield(Row{}, err)
-				return
-			}
-			if toIncl {
-				end = string(tuple.PrefixEnd([]byte(end)))
-			}
+		start, end, err := indexScanRange(desc, idx, from, to, toIncl)
+		if err != nil {
+			yield(Row{}, err)
+			return
 		}
 		// See scanRows on why the full claim is marked (serializable).
 		markReadRange(v, start, end)
@@ -375,24 +361,10 @@ func scanIndexRowsRev(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any,
 // resolve to (ScanOptions.ReuseVals).
 func scanIndexRows(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, toIncl bool, need []bool, buf []any) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
-		prefix := indexPrefix(desc.ID, idx.ID)
-		start := string(prefix)
-		end := string(tuple.PrefixEnd(prefix))
-		var err error
-		if from != nil {
-			if start, err = indexBound(desc, idx, prefix, from); err != nil {
-				yield(Row{}, err)
-				return
-			}
-		}
-		if to != nil {
-			if end, err = indexBound(desc, idx, prefix, to); err != nil {
-				yield(Row{}, err)
-				return
-			}
-			if toIncl { // include to's whole prefix group (NP-27)
-				end = string(tuple.PrefixEnd([]byte(end)))
-			}
+		start, end, err := indexScanRange(desc, idx, from, to, toIncl)
+		if err != nil {
+			yield(Row{}, err)
+			return
 		}
 		// See scanRows on why the full claim is marked (serializable).
 		markReadRange(v, start, end)
@@ -407,6 +379,32 @@ func scanIndexRows(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, to
 			}
 		}
 	}
+}
+
+// indexScanRange is the key range [start, end) an index scan reads:
+// the whole index, narrowed by from and to (partial prefixes of the
+// indexed columns; nil is unbounded). toIncl extends end over to's
+// whole prefix group (NP-27), so rows whose leading indexed columns
+// equal to are included. Every index scan, in either direction and in
+// any order, reads exactly this range.
+func indexScanRange(desc *TableDesc, idx *IndexDesc, from, to []any, toIncl bool) (start, end string, err error) {
+	prefix := indexPrefix(desc.ID, idx.ID)
+	start = string(prefix)
+	end = string(tuple.PrefixEnd(prefix))
+	if from != nil {
+		if start, err = indexBound(desc, idx, prefix, from); err != nil {
+			return "", "", err
+		}
+	}
+	if to != nil {
+		if end, err = indexBound(desc, idx, prefix, to); err != nil {
+			return "", "", err
+		}
+		if toIncl { // include to's whole prefix group (NP-27)
+			end = string(tuple.PrefixEnd([]byte(end)))
+		}
+	}
+	return start, end, nil
 }
 
 // appendDirected appends vals to buf, each with its key column's
@@ -543,41 +541,9 @@ func rowFromIndexEntry(v kvView, desc *TableDesc, idx *IndexDesc, key string, va
 	// index's value as well as the header and pk.
 	var entryBuf [2 * keyBufCap]byte
 	data := append(entryBuf[:0], key...)
-	// Skip the (tableID, indexID) header by length: the scan found this
-	// key inside indexPrefix(desc.ID, idx.ID)'s range, so those are its
-	// first indexPrefixLen bytes. The check only guards against a
-	// caller handing over a key from somewhere else.
-	if len(data) < indexPrefixLen {
-		return Row{}, serr.New("index entry key is shorter than its prefix", "table", desc.Name, "index", idx.Name)
-	}
-	data = data[indexPrefixLen:]
-	var err error
-	// Skip the indexed values, each in its column's direction.
-	for i := range idx.Cols {
-		if data, err = tuple.SkipOne(data, idx.DescAt(i)); err != nil {
-			return Row{}, serr.Wrap(err, "op", "decode index entry", "index", idx.Name)
-		}
-	}
-	pkBytes, op := data, "decode index entry"
-	if len(pkBytes) == 0 { // unique form: pk in the value
-		pkBytes, op = val, "decode index entry value"
-	}
-	// Validate the pk by walking it: exactly one well-formed element per
-	// primary-key column, and nothing after. The previous decode checked
-	// the same (a malformed element was a decode error, a short or long
-	// pk an arity error), so corrupt entries still fail here rather than
-	// becoming a lookup of a key that cannot exist.
-	rest := pkBytes
-	for range desc.PKCols {
-		if len(rest) == 0 {
-			return Row{}, serr.New("index entry primary key has wrong arity", "table", desc.Name, "index", idx.Name)
-		}
-		if rest, err = tuple.Skip(rest); err != nil {
-			return Row{}, serr.Wrap(err, "op", op, "index", idx.Name)
-		}
-	}
-	if len(rest) != 0 {
-		return Row{}, serr.New("index entry primary key has wrong arity", "table", desc.Name, "index", idx.Name)
+	pkBytes, _, err := indexEntryPK(desc, idx, data, val)
+	if err != nil {
+		return Row{}, err
 	}
 	// Row key = primary-index prefix + the pk bytes verbatim, assembled
 	// in the scan's reused buffer. getMarked fetches the row without
@@ -597,4 +563,51 @@ func rowFromIndexEntry(v kvView, desc *TableDesc, idx *IndexDesc, key string, va
 		return Row{}, serr.New("index entry points at a missing row", "table", desc.Name, "index", idx.Name)
 	}
 	return decodeRowPKInto(desc, (*rk)[indexPrefixLen:], rv, need, buf)
+}
+
+// indexEntryPK returns the primary-key bytes an index entry points at,
+// validated: data is the entry's key as bytes, val its value. The
+// result is a sub-slice of data (a pk-suffixed entry: the pk ends the
+// key) or of val (a unique-form entry: inVal), never a copy, so it is
+// valid as long as they are.
+//
+// rowFromIndexEntry and the any-order scan's batches (index_anyorder.go)
+// share it, so a corrupt entry fails the same way on either path.
+func indexEntryPK(desc *TableDesc, idx *IndexDesc, data, val []byte) (pk []byte, inVal bool, err error) {
+	// Skip the (tableID, indexID) header by length: the scan found this
+	// key inside indexPrefix(desc.ID, idx.ID)'s range, so those are its
+	// first indexPrefixLen bytes. The check only guards against a
+	// caller handing over a key from somewhere else.
+	if len(data) < indexPrefixLen {
+		return nil, false, serr.New("index entry key is shorter than its prefix", "table", desc.Name, "index", idx.Name)
+	}
+	data = data[indexPrefixLen:]
+	// Skip the indexed values, each in its column's direction.
+	for i := range idx.Cols {
+		if data, err = tuple.SkipOne(data, idx.DescAt(i)); err != nil {
+			return nil, false, serr.Wrap(err, "op", "decode index entry", "index", idx.Name)
+		}
+	}
+	pkBytes, op := data, "decode index entry"
+	if len(pkBytes) == 0 { // unique form: pk in the value
+		pkBytes, op, inVal = val, "decode index entry value", true
+	}
+	// Validate the pk by walking it: exactly one well-formed element per
+	// primary-key column, and nothing after. The previous decode checked
+	// the same (a malformed element was a decode error, a short or long
+	// pk an arity error), so corrupt entries still fail here rather than
+	// becoming a lookup of a key that cannot exist.
+	rest := pkBytes
+	for range desc.PKCols {
+		if len(rest) == 0 {
+			return nil, false, serr.New("index entry primary key has wrong arity", "table", desc.Name, "index", idx.Name)
+		}
+		if rest, err = tuple.Skip(rest); err != nil {
+			return nil, false, serr.Wrap(err, "op", op, "index", idx.Name)
+		}
+	}
+	if len(rest) != 0 {
+		return nil, false, serr.New("index entry primary key has wrong arity", "table", desc.Name, "index", idx.Name)
+	}
+	return pkBytes, inVal, nil
 }

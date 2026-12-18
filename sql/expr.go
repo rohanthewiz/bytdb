@@ -2686,7 +2686,14 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 		sub := &exEnv{d: env.d, tx: env.tx, sc: fp.sc, outer: env}
 		var addErr error
 		if !empty {
-			err = runJoinLent(env.tx, fp, sub, func(vals []any) bool {
+			// The one call folds every row, so an order-free one lets
+			// the scan fetch them in any order (N-153), as an
+			// aggregate query's calls do (aggQuery.anyOrder).
+			run := runJoinLent
+			if it.Agg.orderFree() {
+				run = runJoinAnyOrder
+			}
+			err = run(env.tx, fp, sub, func(vals []any) bool {
 				sub.row = vals
 				addErr = acc.add(sub, vals)
 				return addErr == nil
