@@ -63,19 +63,6 @@ and N-049 are closed.
   changes nothing the query read. No visibility map is needed, unlike
   Postgres: the snapshot is consistent. Nobody has asked for it.
 
-- **N-159** · raised `2026-1218-1717-n154-typed-literal-modifiers` · value low
-  **More type names should read as typed literals.** `typedLitTypes`
-  (`sql/parser.go`) is a fixed list, so `int4 '5'`, `int8 '5'`, `dec
-  '1.5'`, `float '1.5'`, `double precision '1.5'`, `char 'x'`, `char(1)
-  'x'`, `character varying(2) 'ab'`, `bpchar 'x'`, `name 'x'` and `bit
-  '101'` are syntax errors in bytdb (checked); their casts work.
-  Postgres's grammar reads them all: the keyword types through
-  ConstTypename, any other type name through `func_name Sconst` (not run
-  against PG17). Two need care: a bare `bit 'x'` constant takes the
-  string's length in Postgres (`::bit` is `bit(1)`), and the
-  multi-word spellings need N-154's lookahead to cover them before
-  castType reads them. Found closing N-154.
-
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -289,6 +276,44 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-159** · raised `2026-1218-1717-n154-typed-literal-modifiers` · closed
+  2026-12-18, `@@STEM@@`. **Fixed: the rest of the cast's type names
+  are typed literals.** `typedLitCastTypes` (`sql/parser.go`) adds
+  int2/int4/int8, dec, float, double precision, char, character, bpchar,
+  name, bit, varbit, oid and the reg* types; `castType` always reads
+  their spelling, so the literal is exactly its cast. The lookahead
+  takes two-word names (`double precision`, `character varying`, `char
+  varying`, `bit varying`, the modifier after the second word); `double`
+  alone stays a syntax error, as Postgres has no such type. A bare `bit
+  '101'` is the constant `B'101'` named bit (its own length; a bad digit
+  is 22P02), where `'101'::bit` is bit(1). A fixed list rather than
+  Postgres's "any type name, then a string": bytdb keeps no reserved-word
+  list to tell a type from `case`, and an unknown type would say
+  "unsupported cast". Two cast fixes came with it, both as in Postgres:
+  `char varying` is varchar (it read as char with `varying` an alias),
+  and `float(p)` is float4 to 24 bits, float8 to 53, refused outside
+  (22023; it was any p, always float8). Not done: qualified names
+  (`pg_catalog.int4 '5'`), `time '…'` (no time type), `national
+  character`. Checked on PG 17 (throwaway container): values and column
+  names match; `character(2) 'x'` pads there, the documented unapplied
+  modifier. Tests: `sql/n159_test.go`; seven corpus entries in
+  `97_output_names.sql`, all failing with the old parser; the whole
+  corpus passes. `/verify` over both protocols (binary results, bound
+  parameters, 22023 and 22P02) clean. Docs: `features.md`'s cast
+  bullet; the gotcha row now names bit's length as applied.
+  Original entry:
+  **More type names should read as typed literals.** `typedLitTypes`
+  (`sql/parser.go`) is a fixed list, so `int4 '5'`, `int8 '5'`, `dec
+  '1.5'`, `float '1.5'`, `double precision '1.5'`, `char 'x'`, `char(1)
+  'x'`, `character varying(2) 'ab'`, `bpchar 'x'`, `name 'x'` and `bit
+  '101'` are syntax errors in bytdb (checked); their casts work.
+  Postgres's grammar reads them all: the keyword types through
+  ConstTypename, any other type name through `func_name Sconst` (not run
+  against PG17). Two need care: a bare `bit 'x'` constant takes the
+  string's length in Postgres (`::bit` is `bit(1)`), and the
+  multi-word spellings need N-154's lookahead to cover them before
+  castType reads them. Found closing N-154.
 
 - **N-157** · raised `2026-1217-1926-n125-range-frame-monotone` · closed
   2026-12-18, `@@STEM@@`. **Fixed: the refusal goes out as 0A000.**

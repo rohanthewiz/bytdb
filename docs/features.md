@@ -943,15 +943,24 @@ intervals the comparison is the element type's: `array_remove(ARRAY[1.50,
   literals
 - `::` casts and `CAST(x AS t)` (int family, text family, bool,
   float, numeric, money, timestamp/date, interval, uuid, jsonb, reg* types;
-  `character varying`, `timestamp with time zone` and modifiers such as
-  `varchar(10)` parse, the modifiers unapplied except `numeric(p, s)`,
-  which rounds and range-checks as in Postgres, and interval's fields and
-  precision, which truncate and round), and typed literals `date '…'`,
-  `timestamp '…'`, `uuid '…'`, `interval '…'` with an optional field
-  (`interval '90' minute`), with a modifier on the types that take one
-  (`timestamp(3) '…'`, `timestamp(3) without time zone '…'`,
-  `varchar(2) '…'`, `numeric(10, 2) '…'`), each the cast of its string,
-  …
+  `character varying`, `char varying`, `double precision`, `timestamp
+  with time zone` and modifiers such as `varchar(10)` parse, the
+  modifiers unapplied except `numeric(p, s)`, which rounds and
+  range-checks as in Postgres, interval's fields and precision, which
+  truncate and round, and bit's length; `float(p)` is `float4` for p up
+  to 24 and `float8` to 53, other p refused, as in Postgres), and typed
+  literals `date '…'`, `timestamp '…'`, `uuid '…'`, `int4 '5'`,
+  `double precision '1.5'`, `name '…'`, `regclass '…'`, `interval '…'`
+  with an optional field (`interval '90' minute`), with a modifier on the
+  types that take one (`timestamp(3) '…'`, `timestamp(3) without time
+  zone '…'`, `varchar(2) '…'`, `character varying(2) '…'`, `char(1)
+  '…'`, `numeric(10, 2) '…'`, `float(24) '…'`, `bit(3) '…'`), each the
+  cast of its string. A bare `bit '101'` keeps the string's length, as
+  in Postgres (the constant `B'101'`, where the cast `'101'::bit` is
+  `bit(1)`). The names are the type names of the cast list above (the
+  int widths, `dec`, `float`, `char`, `character`, `bpchar`, `name`,
+  `bit`, `varbit`, `oid` and the reg* types beside the earlier ones);
+  `time '…'` is not one (bytdb has no time-of-day type).
 - Function-style casts, as in Postgres: a one-argument call named after a
   type is a cast to it, and its column takes the call's name:
   `date(created_at)`, `int8(x)`, `text(true)`, `"numeric"(5)` (a type

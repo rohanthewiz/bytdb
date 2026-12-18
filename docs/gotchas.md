@@ -143,7 +143,7 @@ Parse-time rejections with pointed errors:
 | `SELECT *` over `JOIN … USING` listing the USING column once | Both tables' copies are listed; name the columns you want (an unqualified USING column is the merged one) |
 | `CREATE TABLE ... AS SELECT` | `CREATE TABLE` with a primary key, then `INSERT ... SELECT` |
 | `LOCK TABLE` as mutual exclusion under `WithConcurrentWrites` | It parses and does nothing; in the default mode writes serialize anyway, but under concurrent writes use a row both sessions update, or `SERIALIZABLE` |
-| Type modifiers on casts (`'abc'::varchar(2)`, `timestamp(3)`) and typed literals (`varchar(2) 'abc'`) | They parse and are not applied: the cast converts to the base type, without truncating. `numeric(p, s)` is the exception: it rounds and range-checks as in Postgres |
+| Type modifiers on casts (`'abc'::varchar(2)`, `timestamp(3)`) and typed literals (`varchar(2) 'abc'`, `char(1) 'xy'`) | They parse and are not applied: the cast converts to the base type, without truncating. `numeric(p, s)` is the exception: it rounds and range-checks as in Postgres; so is a bit length (`bit(2) '101'` is `10`), and interval's fields and precision |
 | `WITH RECURSIVE`; `WITH` on INSERT/UPDATE/DELETE; data-modifying CTEs | CTEs are SELECT-only and non-recursive |
 | Writable or materialized views; `WITH CHECK OPTION` | Views are read-only, materialized per statement |
 | FK `MATCH FULL/PARTIAL`, `ON UPDATE CASCADE`, `ON DELETE/UPDATE SET NULL/DEFAULT` | `MATCH SIMPLE` with `NO ACTION`/`RESTRICT`/`ON DELETE CASCADE` only — rejected rather than silently weakened |

@@ -5186,6 +5186,39 @@ func (p *parser) castType() (string, error) {
 		} else {
 			name = "char"
 		}
+	case "char":
+		// char varying is varchar too, as in Postgres (N-159). It read
+		// as char, leaving "varying" to be taken for a column alias.
+		if p.acceptKw("varying") {
+			name = "varchar"
+		}
+	}
+	// float(p) is real for 1-24 bits of precision and double precision
+	// for 25-53, Postgres's rule (also regtypes.go's, for regtype
+	// input), and anything else is refused with Postgres's wording.
+	// bytdb has one float type, so p only decides the name a column
+	// takes, float4 or float8; it used to parse as an ignored modifier,
+	// any p, always float8 (N-159).
+	if name == "float" && p.acceptOp("(") {
+		t := p.cur()
+		prec, err := strconv.Atoi(t.text)
+		if t.kind != tNumber || err != nil {
+			return "", p.unexpected("a precision")
+		}
+		p.advance()
+		if err := p.expectOp(")"); err != nil {
+			return "", err
+		}
+		switch {
+		case prec < 1:
+			return "", serr.New("precision for type float must be at least 1 bit")
+		case prec > 53:
+			return "", serr.New("precision for type float must be less than 54 bits")
+		case prec <= 24:
+			name = "float4"
+		default:
+			name = "float8"
+		}
 	}
 	// interval's modifiers (N-053) apply too: '1 day 02:30'::interval
 	// hour is 1 day 02:00:00. They ride in the type string the same way,
@@ -6348,14 +6381,45 @@ var typedLitTypes = map[string]bool{
 	"json": true, "jsonb": true, "bytea": true, "money": true, "citext": true,
 }
 
+// typedLitCastTypes are further type names that prefix a string constant
+// as a typed literal (N-159): int4 '5', double precision '1.5', char(1)
+// 'x', name 'x', regclass 't'. Postgres reads its keyword types through
+// ConstTypename and any other type name through func_name Sconst; these
+// are the rest of the names bytdb's cast reads. Unlike typedLitTypes,
+// castType always reads their spelling, since it may be two words
+// (double precision, character varying, char varying, bit varying) and
+// needs normalizing (dec is numeric, float(24) float4, char varying
+// varchar); the literal is then exactly the '...'::type cast.
+//
+// A fixed list, rather than Postgres's "any type name, then a string",
+// because bytdb keeps no list of reserved words to tell a type name from
+// a keyword such as CASE ('x' may follow it), and an unknown type would
+// fail as "unsupported cast", where Postgres says the type does not
+// exist. time and timetz are not here: bytdb has no time-of-day type.
+var typedLitCastTypes = map[string]bool{
+	"int2": true, "int4": true, "int8": true, "dec": true,
+	"float": true, "double": true,
+	"char": true, "character": true, "bpchar": true, "name": true,
+	"bit": true, "varbit": true,
+	"oid": true, "regclass": true, "regtype": true, "regnamespace": true,
+	"regproc": true, "regprocedure": true, "regoper": true, "regoperator": true,
+	"regrole": true,
+}
+
 // typedLitModTypes are the typed-literal type names that take a type
 // modifier, varchar(2) 'abc' or timestamp(3) '2024-01-01 12:00:00.1234':
-// the ones Postgres gives a modifier, of those in typedLitTypes. date(3)
-// 'x' stays a syntax error, where Postgres says a modifier is not
-// allowed for type date (N-154).
+// the ones Postgres gives a modifier, of those in typedLitTypes and
+// typedLitCastTypes. date(3) 'x' stays a syntax error, where Postgres
+// says a modifier is not allowed for type date (N-154); so do int4(5)
+// 'x' and name(2) 'x'. A two-word name is keyed by its first word, the
+// modifier following the second: character varying(2) 'ab'.
 var typedLitModTypes = map[string]bool{
 	"timestamp": true, "timestamptz": true, "varchar": true,
 	"numeric": true, "decimal": true,
+	// N-159's: precision for float, a length for the character and bit
+	// types, precision and scale for dec.
+	"dec": true, "float": true, "char": true, "character": true, "bpchar": true,
+	"bit": true, "varbit": true,
 }
 
 // typedLiteral parses type 'string' (including timestamp WITH[OUT] TIME
@@ -6374,23 +6438,43 @@ var typedLitModTypes = map[string]bool{
 //
 // n = 4 is the first token past the modifier, tz = 3 counts WITH|WITHOUT
 // TIME ZONE, and the string sits at n+tz = 7.
+//
+// A two-word name (N-159) moves the modifier one token on, words = 2:
+//
+//	character varying ( 2 ) 'ab'
+//	0         1       2 3 4 5        n = 5, tz = 0
 func (p *parser) typedLiteral() (Expr, bool, error) {
 	t := p.cur()
 	if t.kind == tIdent && t.text == "interval" {
 		return p.intervalLiteral()
 	}
-	if t.kind != tIdent || !typedLitTypes[t.text] {
+	if t.kind != tIdent || !typedLitTypes[t.text] && !typedLitCastTypes[t.text] {
 		return nil, false, nil
 	}
-	n := 1
+	// words counts the tokens of the type's name. double is a type only
+	// with precision after it (Postgres: type "double" does not exist);
+	// char, character and bit may take varying.
+	words := 1
+	if w := p.tokAt(1); w.kind == tIdent {
+		switch {
+		case t.text == "double" && w.text == "precision":
+			words = 2
+		case (t.text == "char" || t.text == "character" || t.text == "bit") && w.text == "varying":
+			words = 2
+		}
+	}
+	if t.text == "double" && words == 1 {
+		return nil, false, nil
+	}
+	n := words
 	mods := false
-	if typedLitModTypes[t.text] && p.peekOpAt(1, "(") {
+	if typedLitModTypes[t.text] && p.peekOpAt(n, "(") {
 		// ( number [, number]... ): numeric constants only, as Postgres's
 		// modifiers are, so a call's argument list, numeric(x) or
 		// numeric('1'), is never taken for one. castType then reads them
 		// as it reads a cast's (it does not insist on integers either).
 		// A miss returns without consuming.
-		k := 2
+		k := n + 1
 		for {
 			if p.tokAt(k).kind != tNumber {
 				return nil, false, nil
@@ -6417,14 +6501,31 @@ func (p *parser) typedLiteral() (Expr, bool, error) {
 	if p.tokAt(n+tz).kind != tString {
 		return nil, false, nil
 	}
+	if t.text == "bit" && words == 1 && !mods {
+		// A bare bit constant is the string's own length, B'101' named
+		// bit: Postgres types the constant bit without a length, so the
+		// input keeps every bit, where the cast '101'::bit is bit(1) and
+		// truncates to '1'. Read now, as the B'...' token is (primary):
+		// a bad digit is the same 22P02, raised for the statement.
+		s := p.tokAt(1).text
+		bits, err := bytdb.ParseBits(s)
+		if err != nil {
+			return nil, true, err
+		}
+		p.i += 2
+		return &ExLit{Val: bits, Typ: bytdb.TBit, Name: "bit"}, true, nil
+	}
 	var typ string
-	if mods {
+	if mods || typedLitCastTypes[t.text] {
 		// With a modifier the type is spelled as a cast's would be, so
 		// castType reads it, and the literal is exactly '...'::type(n):
 		// numeric(p, s) rounds and range-checks, the other modifiers
 		// parse and are not applied (docs/gotchas.md, "Type modifiers
 		// on casts"), and WITH TIME ZONE names timestamptz. The
-		// lookahead has shown castType will stop at the string.
+		// lookahead has shown castType will stop at the string. N-159's
+		// names always come this way, modifier or not: castType joins
+		// their two-word spellings and normalizes them, so dec '1.5' is
+		// numeric and char varying 'x' varchar, as their casts are.
 		var err error
 		if typ, err = p.castType(); err != nil {
 			return nil, true, err
