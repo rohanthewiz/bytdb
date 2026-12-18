@@ -948,7 +948,10 @@ intervals the comparison is the element type's: `array_remove(ARRAY[1.50,
   which rounds and range-checks as in Postgres, and interval's fields and
   precision, which truncate and round), and typed literals `date '…'`,
   `timestamp '…'`, `uuid '…'`, `interval '…'` with an optional field
-  (`interval '90' minute`), …
+  (`interval '90' minute`), with a modifier on the types that take one
+  (`timestamp(3) '…'`, `timestamp(3) without time zone '…'`,
+  `varchar(2) '…'`, `numeric(10, 2) '…'`), each the cast of its string,
+  …
 - Function-style casts, as in Postgres: a one-argument call named after a
   type is a cast to it, and its column takes the call's name:
   `date(created_at)`, `int8(x)`, `text(true)`, `"numeric"(5)` (a type
