@@ -6348,9 +6348,32 @@ var typedLitTypes = map[string]bool{
 	"json": true, "jsonb": true, "bytea": true, "money": true, "citext": true,
 }
 
+// typedLitModTypes are the typed-literal type names that take a type
+// modifier, varchar(2) 'abc' or timestamp(3) '2024-01-01 12:00:00.1234':
+// the ones Postgres gives a modifier, of those in typedLitTypes. date(3)
+// 'x' stays a syntax error, where Postgres says a modifier is not
+// allowed for type date (N-154).
+var typedLitModTypes = map[string]bool{
+	"timestamp": true, "timestamptz": true, "varchar": true,
+	"numeric": true, "decimal": true,
+}
+
 // typedLiteral parses type 'string' (including timestamp WITH[OUT] TIME
-// ZONE 'string') as a cast of the string. ok is false, consuming
-// nothing, when the tokens are not that shape.
+// ZONE 'string', and a type modifier, timestamp(3) 'string') as a cast
+// of the string. ok is false, consuming nothing, when the tokens are not
+// that shape.
+//
+// The shape is decided by lookahead before anything is consumed, since
+// the same leading tokens are often something else: numeric(3) is a
+// function-style cast, varchar on its own a column. Only a string
+// constant right after the whole type spelling makes it a literal. The
+// token offsets the lookahead walks, for the longest spelling:
+//
+//	timestamp ( 3 ) without time zone '2024-01-01 12:00:00.1234'
+//	0         1 2 3 4       5    6    7
+//
+// n = 4 is the first token past the modifier, tz = 3 counts WITH|WITHOUT
+// TIME ZONE, and the string sits at n+tz = 7.
 func (p *parser) typedLiteral() (Expr, bool, error) {
 	t := p.cur()
 	if t.kind == tIdent && t.text == "interval" {
@@ -6360,21 +6383,59 @@ func (p *parser) typedLiteral() (Expr, bool, error) {
 		return nil, false, nil
 	}
 	n := 1
+	mods := false
+	if typedLitModTypes[t.text] && p.peekOpAt(1, "(") {
+		// ( number [, number]... ): numeric constants only, as Postgres's
+		// modifiers are, so a call's argument list, numeric(x) or
+		// numeric('1'), is never taken for one. castType then reads them
+		// as it reads a cast's (it does not insist on integers either).
+		// A miss returns without consuming.
+		k := 2
+		for {
+			if p.tokAt(k).kind != tNumber {
+				return nil, false, nil
+			}
+			k++
+			if !p.peekOpAt(k, ",") {
+				break
+			}
+			k++
+		}
+		if !p.peekOpAt(k, ")") {
+			return nil, false, nil
+		}
+		n, mods = k+1, true
+	}
+	tz := 0 // tokens of WITH|WITHOUT TIME ZONE, after any modifier
 	if t.text == "timestamp" {
-		if w := p.tokAt(1); w.kind == tIdent && (w.text == "with" || w.text == "without") &&
-			p.tokAt(2).kind == tIdent && p.tokAt(2).text == "time" &&
-			p.tokAt(3).kind == tIdent && p.tokAt(3).text == "zone" {
-			n = 4
+		if w := p.tokAt(n); w.kind == tIdent && (w.text == "with" || w.text == "without") &&
+			p.tokAt(n+1).kind == tIdent && p.tokAt(n+1).text == "time" &&
+			p.tokAt(n+2).kind == tIdent && p.tokAt(n+2).text == "zone" {
+			tz = 3
 		}
 	}
-	if p.tokAt(n).kind != tString {
+	if p.tokAt(n+tz).kind != tString {
 		return nil, false, nil
 	}
-	typ := t.text
-	if n == 4 && p.tokAt(1).text == "with" {
-		typ = "timestamptz" // timestamp with time zone 'x' names its column timestamptz (N-087)
+	var typ string
+	if mods {
+		// With a modifier the type is spelled as a cast's would be, so
+		// castType reads it, and the literal is exactly '...'::type(n):
+		// numeric(p, s) rounds and range-checks, the other modifiers
+		// parse and are not applied (docs/gotchas.md, "Type modifiers
+		// on casts"), and WITH TIME ZONE names timestamptz. The
+		// lookahead has shown castType will stop at the string.
+		var err error
+		if typ, err = p.castType(); err != nil {
+			return nil, true, err
+		}
+	} else {
+		typ = t.text
+		if tz > 0 && p.tokAt(1).text == "with" {
+			typ = "timestamptz" // timestamp with time zone 'x' names its column timestamptz (N-087)
+		}
+		p.i += n + tz
 	}
-	p.i += n
 	s := p.cur().text
 	p.advance()
 	return &ExCast{E: &ExLit{Val: s}, Type: typ}, true, nil

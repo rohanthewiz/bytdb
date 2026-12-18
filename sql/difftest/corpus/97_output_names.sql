@@ -14,10 +14,17 @@ select n::text, s::varchar, b::int, ts::date, d::timestamptz from nm order by id
 select 1::int, 1::integer, 1::bigint, 1::smallint, 1::int2, 1::int4, 1::int8;
 select 1::real, 1::float4, 1::float8, 1::double precision, 1::float, 1::numeric, 1::decimal, 1::numeric(5,2);
 select true::text, 'x'::text, 'x'::varchar, 'x'::character varying, 'x'::varchar(3), 't'::boolean, 't'::bool;
--- (Plain timestamp is timestamptz here, docs/gotchas.md, so its values
--- differ; sql/colnames_test.go checks its name.)
+-- (Plain timestamp was timestamptz here until N-124 made it its own
+-- type; 9y_timestamp_kinds.sql checks its values, and the modified
+-- literals below its name.)
 select '2024-01-01'::date, '2024-01-01'::timestamptz, '2024-01-01'::timestamp with time zone;
 select date '2024-01-01', timestamptz '2024-01-01', timestamp with time zone '2024-01-01';
+-- A typed literal may carry a type modifier (N-154). Only numeric's is
+-- applied here (docs/gotchas.md), so the other values are ones their
+-- modifier leaves alone.
+select varchar(3) 'x', numeric(5,2) '12.345', decimal(3) '12.5', decimal( 10 , 2 ) '1.235';
+select timestamp(3) '2024-01-01 12:00:00.125', timestamp(0) without time zone '2024-01-01',
+  timestamp(3) with time zone '2024-01-01 12:00:00.5+05', timestamptz(6) '2024-01-01 12:00+00';
 select '{a}'::text[], cast('1 day' as interval), cast(5 as text), '1'::interval hour, interval '1' hour;
 select '0101'::bit(4), '01'::varbit, '01'::bit varying, '{}'::jsonb, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid;
 select 1::bool::int, (1::int)::text, 'x'::text::varchar;
