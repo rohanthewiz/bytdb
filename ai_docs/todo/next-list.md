@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-163
+**Next ID:** N-164
 
 ## Open
 
@@ -44,19 +44,21 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-161** · raised `2026-1218-2005-n160-covered-selects` · value low
-  **EXPLAIN says "Index Only Scan", and the shapes that still fetch.**
-  Postgres labels a covered scan `Index Only Scan using idx on t`;
-  bytdb's EXPLAIN says `Index Scan` for every index plan, though since
-  N-160 the SQL layer knows for a SELECT's first step (`coveredFirst`),
-  and `TableDesc.CoversScan` would say the same of an aggregate's
-  any-order scan, which the engine decides. EXPLAIN would need the
-  plan's column mask (`needCols`) and the `uniqueLookup` rule. Also
-  still fetching, by choice: a join's later steps (per outer row, where
-  the covered path's dozen allocations per scan cost more than a
-  one-row probe saves; a long inner range would win) and the `EXISTS`,
-  `IN` and non-aggregate scalar subquery runners (no column analysis;
-  usually one row). Nobody has asked.
+- **N-163** · raised `2026-1218-2048-n161-explain-index-only` · value low
+  **An `IN`/`ANY` subquery reads its whole value set fetching every row.**
+  `x IN (SELECT id FROM cust WHERE region = 'w')` runs `runSubColumn`
+  (via `collectSubColumn`), once per statement when uncorrelated (the
+  subquery memo keeps the set), over `runJoinLent` with no column
+  analysis, so even when an index on `region` holds `id` it fetches each
+  row. N-161's note grouped it with `EXISTS` and the scalar runners as
+  "usually one row"; it is the one of them that reads a whole range.
+  The likely fix is N-160's for `runScalarSub`: set
+  `fp.readColumnsOf(sel, …)` on the plan's first run, guarded by
+  `fp.use.sel == nil`, so `coveredFirst` can take it (the run reads row
+  values only through the one item and the WHERE/ON, the same argument
+  N-160 made). Needs the N-160 shape of evidence: scan modes, answers
+  against a no-mask twin (correlated too), and a benchmark of a long
+  uncorrelated set and a correlated one-row set. Nobody has asked.
 
 ## Validate
 
@@ -271,6 +273,34 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-161** · raised `2026-1218-2005-n160-covered-selects` · closed
+  2026-12-18, `2026-1218-2048-n161-explain-index-only`. **Done: EXPLAIN
+  says `Index Only Scan [Backward]` where the run reads its first scan
+  from index entries alone.** The label asks the
+  executors' own checks: `fromPlan.firstCovered(anyOrder)` is
+  `coveredFirst` for the SELECT executors (with its `uniqueLookup`, FOR
+  UPDATE and `coverSelects` rules), and for an order-free aggregate
+  (`aggQuery.anyOrder`) the any-order path's new `anyOrderFirst` (factored
+  out of `runJoinAnyOrder`, same decisions) plus `planCovers` (the
+  `CoversScan` call `coveredPlan` made, now shared), since the engine
+  covers an aggregate's one-row unique lookup too. EXPLAIN now sets the
+  column analysis (`readColumnsOf`) as `execSelectMode`, the window paths
+  and `execSelectAgg` do, keeps an order-eliminating plan in step 0 as
+  execution does, and resolves an aggregate (and its windows' accumulators)
+  before its FROM node, which also puts a grouping error ahead of a scan's,
+  as the run meets them. Only step 0 can be labelled; writes and later join
+  steps keep `Index Scan`. Eleven older tests' plans changed to the new
+  label, in five files (order_test, inlist_test, rowoverhead_test,
+  semantic_gaps_test, update_expr_test): each reads only indexed columns
+  and was already covered at run time. `-gcflags=-m` before/after: `runJoinAnyOrder`
+  unchanged; additions in the new functions and EXPLAIN only. Tests:
+  `sql/n161_test.go` (plans; EXPLAIN vs. `scanModes` on 32 statements);
+  wire check over pgx, simple and extended. The other half of the item
+  stays as was, by choice: a join's later steps fetch (per-outer-row
+  setup), as do `EXISTS` and the non-aggregate scalar runner (one row);
+  the `IN`/`ANY` runner, which reads a whole set, is raised as N-163.
+  Docs: architecture.md, features.md, gotchas.md.
 
 - **N-162** · raised `2026-1218-2005-n160-covered-selects` · closed
   2026-12-18, `2026-1218-2023-n162-locking-shapes`. **Done: a locking
