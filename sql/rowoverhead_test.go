@@ -44,7 +44,7 @@ func TestLikePrefixPushdown(t *testing.T) {
 	}
 	q := `select name from w where name like 'app%' order by name`
 	plan := explainText(t, d, q)
-	if !strings.Contains(plan, "Index Scan using w_name") || !strings.Contains(plan, "(name >= 'app')") ||
+	if !strings.Contains(plan, "Index Only Scan using w_name") || !strings.Contains(plan, "(name >= 'app')") ||
 		!strings.Contains(plan, "(name < 'apq')") || !strings.Contains(plan, "Filter: (name ~~ 'app%')") {
 		t.Errorf("LIKE prefix not pushed:\n%s", plan)
 	}

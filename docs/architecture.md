@@ -461,6 +461,13 @@ aggregate now decodes only the columns it reads, so
 per outer row when correlated: that count over 1000 rows went from 337 to
 67 µs, and a one-row count per outer row over 1000 outer rows from 2.98 to
 2.49 ms. The nested-loop join and point-select benchmarks did not move.
+`EXPLAIN` labels a covered first scan `Index Only Scan [Backward]`, as
+Postgres does (N-161). It asks the run's own checks (`fromPlan.firstCovered`:
+`coveredFirst` for the `SELECT` executors, `anyOrderFirst` and `planCovers`
+for an order-free aggregate, whose one-row lookup the engine covers too)
+over a FROM plan set up as execution sets it, column analysis included, so
+the label and the run cannot disagree; a later join step, a write and
+`FOR UPDATE` keep `Index Scan`.
 
 Collection stops as soon as the answer is known (NP-47). `SELECT DISTINCT`
 over a plain select list drops repeats as rows arrive, so it holds only the
@@ -481,7 +488,7 @@ streamed through it (NP-44). The sizes come from capped key counts
 costs about 1% of the join and records no serializable read. A correlated
 subquery keeps a hash step's table across outer rows when the build reads
 nothing of the outer row. `EXPLAIN` prints the
-Postgres-shaped plan tree (`Point Get`, `Index Scan [Backward]`, `Seq Scan`,
+Postgres-shaped plan tree (`Point Get`, `Index [Only] Scan [Backward]`, `Seq Scan`,
 `Nested Loop`, `Hash Join`, `HashAggregate`, `WindowAgg`, `Sort`, `Unique`,
 `Limit`, `Append`) without invented costs.
 

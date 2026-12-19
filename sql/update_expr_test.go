@@ -107,7 +107,7 @@ func TestUpdateSetExpressionViaIndex(t *testing.T) {
 		t.Fatalf("exactly one increment per row: %v", res.Rows)
 	}
 	// The index agrees with the table: no stale pre-move entries.
-	explainsAs(t, d, `select id from t where age >= 0`, "Index Scan")
+	explainsAs(t, d, `select id from t where age >= 0`, "Index Only Scan")
 	if res := exec(t, d, `select count(*) from t where age >= 0`); res.Rows[0][0] != int64(6) {
 		t.Fatalf("index disagrees with table: %v", res.Rows)
 	}

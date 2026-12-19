@@ -485,7 +485,9 @@ DROP INDEX orders_age ON orders;
   columns last) and is not independently controllable.
 - The planner uses indexes for equality and range predicates and can exploit
   index order to satisfy `ORDER BY` without sorting — forward or backward
-  (`Index Scan Backward`); `EXPLAIN` shows the plan.
+  (`Index Scan Backward`); `EXPLAIN` shows the plan. A first scan that
+  reads only the index's columns and the primary key is answered from the
+  index entries and shows as `Index Only Scan` (N-158, N-160, N-161).
 - When two paths tie on predicate score — redundant indexes like `(a)` and
   `(a, b)` under `WHERE a = 1` — the one whose scan order also serves
   `ORDER BY` wins the tie, eliding the sort. A strictly better-scoring path

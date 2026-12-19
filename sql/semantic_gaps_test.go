@@ -63,7 +63,7 @@ func TestUpdateViaIndexItMutates(t *testing.T) {
 	}
 	// The index must agree with the table afterward: every row scanned
 	// through the index exactly once, no stale 99 entries.
-	explainsAs(t, d, `select id from t where age >= 0`, "Index Scan")
+	explainsAs(t, d, `select id from t where age >= 0`, "Index Only Scan")
 	res = exec(t, d, `select count(*) from t where age >= 0`)
 	if !reflect.DeepEqual(res.Rows, [][]any{{int64(6)}}) {
 		t.Fatalf("index disagrees with table: %v", res.Rows)
@@ -126,7 +126,7 @@ func TestBulkDMLViaIndexRange(t *testing.T) {
 
 	// Count through the index and through the primary key: a stale
 	// index entry (delete that missed the index) breaks the agreement.
-	explainsAs(t, d, `select id from t where age >= 0`, "Index Scan")
+	explainsAs(t, d, `select id from t where age >= 0`, "Index Only Scan")
 	viaIndex := exec(t, d, `select count(*) from t where age >= 0`).Rows[0][0]
 	viaPK := exec(t, d, `select count(*) from t`).Rows[0][0]
 	if viaIndex != int64(7) || viaPK != int64(7) {
@@ -328,7 +328,7 @@ func TestAddColumnWithExistingIndex(t *testing.T) {
 	exec(t, d, `alter table t add column note text`)
 	exec(t, d, `insert into t values (3, 35, 'new-shape')`)
 
-	explainsAs(t, d, `select id from t where age >= 30`, "Index Scan")
+	explainsAs(t, d, `select id from t where age >= 30`, "Index Only Scan")
 	res := exec(t, d, `select id, note from t where age >= 30 order by id`)
 	want := [][]any{{int64(1), nil}, {int64(2), nil}, {int64(3), "new-shape"}}
 	if !reflect.DeepEqual(res.Rows, want) {

@@ -329,7 +329,8 @@ Five semantic notes that surprise people (all Postgres-faithful):
   from the index entries alone, at about half a full scan (N-158; not for a
   numeric, interval, citext, jsonb or float column). So does a `SELECT` of
   just those columns (`SELECT k FROM t WHERE k > 10`, N-160), unless it is
-  `FOR UPDATE`, which fetches the rows it locks. Where a condition is
+  `FOR UPDATE`, which fetches the rows it locks. `EXPLAIN` shows a scan
+  answered from the entries as `Index Only Scan` (N-161). Where a condition is
   known to be non-selective, writing it on an expression (`status || '' =
   'active'`, `a + 0 = 0`) keeps it a filter on a full scan.
 

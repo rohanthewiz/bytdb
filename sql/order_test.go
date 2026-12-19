@@ -86,10 +86,10 @@ func TestOrderIndexScan(t *testing.T) {
 
 	wantPlan(t, d, `explain select id from t order by a limit 3`,
 		`Limit`,
-		`  ->  Index Scan using by_a on t`)
+		`  ->  Index Only Scan using by_a on t`)
 	wantPlan(t, d, `explain select id from t order by a desc limit 3`,
 		`Limit`,
-		`  ->  Index Scan Backward using by_a on t`)
+		`  ->  Index Only Scan Backward using by_a on t`)
 
 	// a: id5=5,id2=10,id1=20,id3=30,id4=40.
 	wantIDs(t, d, `select id from t order by a limit 3`, 5, 2, 1)
@@ -116,7 +116,7 @@ func TestOrderCompositeIndex(t *testing.T) {
 
 	wantPlan(t, d, `explain select id from t where a = 2 order by b limit 5`,
 		`Limit`,
-		`  ->  Index Scan using by_ab on t`,
+		`  ->  Index Only Scan using by_ab on t`,
 		`        Index Cond: (a = 2)`)
 	wantIDs(t, d, `select id from t where a = 2 order by b`, 3, 5, 1)    // b: 20,25,30
 	wantIDs(t, d, `select id from t where a = 2 order by a, b`, 3, 5, 1) // leading eq col ignored
@@ -125,7 +125,7 @@ func TestOrderCompositeIndex(t *testing.T) {
 	// equality region is the bound) and stops leaving it.
 	wantPlan(t, d, `explain select id from t where a = 2 order by b desc limit 2`,
 		`Limit`,
-		`  ->  Index Scan Backward using by_ab on t`,
+		`  ->  Index Only Scan Backward using by_ab on t`,
 		`        Index Cond: (a = 2)`)
 	wantIDs(t, d, `select id from t where a = 2 order by b desc`, 1, 5, 3) // b: 30,25,20
 	wantIDs(t, d, `select id from t where a = 2 order by b desc limit 2`, 1, 5)
@@ -141,18 +141,18 @@ func TestOrderDescIndex(t *testing.T) {
 
 	wantPlan(t, d, `explain select id from t order by a desc limit 3`,
 		`Limit`,
-		`  ->  Index Scan using by_a_desc on t`)
+		`  ->  Index Only Scan using by_a_desc on t`)
 	wantIDs(t, d, `select id from t order by a desc limit 3`, 3, 5, 1) // 30,25,20
 	// ORDER BY a ASC over a DESC index needs the walk reversed.
 	wantPlan(t, d, `explain select id from t order by a limit 3`,
 		`Limit`,
-		`  ->  Index Scan Backward using by_a_desc on t`)
+		`  ->  Index Only Scan Backward using by_a_desc on t`)
 	wantIDs(t, d, `select id from t order by a limit 3`, 4, 2, 1) // 5,10,20
 
 	// A range on the DESC column reverses too: forward pushes a > 10 as
 	// an early-stop, which reverse turns into its entry bound.
 	wantPlan(t, d, `explain select id from t where a > 10 order by a`,
-		`Index Scan Backward using by_a_desc on t`,
+		`Index Only Scan Backward using by_a_desc on t`,
 		`  Index Cond: (a > 10)`)
 	wantIDs(t, d, `select id from t where a > 10 order by a`, 1, 5, 3)     // 20,25,30
 	wantIDs(t, d, `select id from t where a >= 10 order by a`, 2, 1, 5, 3) // closed bound keeps a = 10
@@ -171,7 +171,7 @@ func TestOrderBoundedReverse(t *testing.T) {
 
 	wantPlan(t, d, `explain select id from ev where cat = 2 order by pri desc limit 2`,
 		`Limit`,
-		`  ->  Index Scan Backward using by_cat_pri on ev`,
+		`  ->  Index Only Scan Backward using by_cat_pri on ev`,
 		`        Index Cond: (cat = 2)`)
 	wantIDs(t, d, `select id from ev where cat = 2 order by pri desc limit 2`, 2, 4) // pri: 40,30
 	wantIDs(t, d, `select id from ev where cat = 2 order by pri desc`, 2, 4, 6, 3)
@@ -198,17 +198,17 @@ func TestOrderRedundantIndexTieBreak(t *testing.T) {
 
 	// Without an ORDER BY the earlier index keeps the tie.
 	wantPlan(t, d, `explain select id from t where a = 2`,
-		`Index Scan using by_a on t`,
+		`Index Only Scan using by_a on t`,
 		`  Index Cond: (a = 2)`)
 
 	// ORDER BY b breaks the tie toward by_ab and elides the sort —
 	// LIMIT or not (both paths visit the same rows).
 	wantPlan(t, d, `explain select id from t where a = 2 order by b`,
-		`Index Scan using by_ab on t`,
+		`Index Only Scan using by_ab on t`,
 		`  Index Cond: (a = 2)`)
 	wantPlan(t, d, `explain select id from t where a = 2 order by b desc limit 2`,
 		`Limit`,
-		`  ->  Index Scan Backward using by_ab on t`,
+		`  ->  Index Only Scan Backward using by_ab on t`,
 		`        Index Cond: (a = 2)`)
 	wantIDs(t, d, `select id from t where a = 2 order by b`, 3, 5, 1)           // b: 20,25,30
 	wantIDs(t, d, `select id from t where a = 2 order by b desc limit 2`, 1, 5) // b: 30,25
@@ -217,7 +217,7 @@ func TestOrderRedundantIndexTieBreak(t *testing.T) {
 	// A strictly better score still wins: bounding b scores by_ab above
 	// by_a regardless of order, and the order rides along anyway.
 	wantPlan(t, d, `explain select id from t where a = 2 and b > 20 order by b`,
-		`Index Scan using by_ab on t`,
+		`Index Only Scan using by_ab on t`,
 		`  Index Cond: ((a = 2) AND (b > 20))`)
 	wantIDs(t, d, `select id from t where a = 2 and b > 20 order by b`, 5, 1)
 

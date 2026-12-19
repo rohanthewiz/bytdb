@@ -138,8 +138,12 @@ func (x *explainer) writeNode(verb, table, alias string, more []FromItem, where 
 	}
 	var scan *planNode
 	var err error
+	// A write's scans fetch whole rows, never index entries alone: the
+	// write needs every column of the rows it changes, and its FROM has
+	// no SELECT's column analysis, so runJoinWith's coveredFirst never
+	// takes it (N-161). Hence false below.
 	if len(more) == 0 {
-		scan, err = x.scanNode(desc, name, display, where, nil, nil)
+		scan, err = x.scanNode(desc, name, display, where, nil, nil, false)
 	} else {
 		items := append([]FromItem{{Table: table, Alias: alias}}, more...)
 		var fp *fromPlan
@@ -147,7 +151,7 @@ func (x *explainer) writeNode(verb, table, alias string, more []FromItem, where 
 			return nil, err
 		}
 		x.step0Plan, x.orderElim = nil, false
-		scan, err = x.fromNode(fp)
+		scan, err = x.fromNode(fp, false)
 	}
 	if err != nil {
 		return nil, err
@@ -292,15 +296,38 @@ func (x *explainer) coreNodeInner(s *Select) (*planNode, int, error) {
 	fp.flip = true                        // as execSelect, execSelectAgg and the window paths set it
 	x.step0Plan, x.orderElim = nil, false // reset per core (UNION reuses the explainer)
 	if s.isAggregate() {
-		n, err := x.fromNode(fp)
-		if err != nil {
-			return nil, 0, err
-		}
 		es, err := expandAggStars(fp.sc, s) // N-107, as execution expands
 		if err != nil {
 			return nil, 0, err
 		}
+		// The columns the statement reads bound what its scans decode,
+		// and so whether its first scan's index covers it (N-161): set
+		// as execSelectAgg sets them, from the expanded statement.
+		fp.readColumnsOf(es, x.d, x.tx)
 		q, err := resolveAgg(fp.sc, es, false) // validate as execution would
+		if err != nil {
+			return nil, 0, err
+		}
+		// A window's definition may hold aggregates of its own, which
+		// its rewrite registers as accumulators (execSelectAggWindow
+		// does so before the scan), and one that keeps its input order
+		// takes the any-order scan away; so it runs before the FROM node
+		// asks q.anyOrder. It touches only q's outputs and sort keys,
+		// which nothing reads until srfLevels at the end.
+		win := hasWindow(es)
+		winBelow := 0
+		if win {
+			if in := q.windowSRFs(es); in != nil {
+				winBelow = in.levels()
+				q.matchWindowInputs(in)
+			}
+		}
+		// The FROM after the query resolves, as execution meets them:
+		// a grouping error is reported before a scan's. The first step
+		// reads index entries alone when the run would (firstCovered):
+		// an order-free aggregate's any-order scan, else the SELECT
+		// executors' covered one.
+		n, err := x.fromNode(fp, fp.firstCovered(q.anyOrder()))
 		if err != nil {
 			return nil, 0, err
 		}
@@ -330,17 +357,17 @@ func (x *explainer) coreNodeInner(s *Select) (*planNode, int, error) {
 		// above the aggregation, as in Postgres. A set function in a
 		// window's definition expands the group rows between the two
 		// (N-101), and the select list's calls that read its columns
-		// no longer expand above.
-		if hasWindow(es) {
-			below := 0
-			if in := q.windowSRFs(es); in != nil {
-				below = in.levels()
-				q.matchWindowInputs(in)
-			}
-			return windowNode(es, projectSetNodes(agg, below)), q.srfLevels(), nil
+		// no longer expand above (winBelow, from above).
+		if win {
+			return windowNode(es, projectSetNodes(agg, winBelow)), q.srfLevels(), nil
 		}
 		return agg, q.srfLevels(), nil
 	}
+	// The columns the statement reads, as execSelectMode and
+	// execSelectWindow set them: they decide whether the first scan's
+	// index covers it (N-161), and the ordered plan below takes its mask
+	// from them.
+	fp.readColumnsOf(s, x.d, x.tx)
 	// Validate the select list as execution would; pres keeps the
 	// output names ORDER BY resolves bare names against (buildSortKeys).
 	pres := &Result{}
@@ -359,9 +386,14 @@ func (x *explainer) coreNodeInner(s *Select) (*planNode, int, error) {
 			return nil, 0, err
 		} else if elim {
 			x.step0Plan, x.orderElim = p, true
+			// Kept in the step as execSelectMode keeps it, where
+			// coveredFirst finds the plan the run would read.
+			fp.steps[0].plan = p
 		}
 	}
-	n, err := x.fromNode(fp)
+	// No aggregate: the run is runJoinWith's, which reads the first
+	// step from its index entries when coveredFirst says so.
+	n, err := x.fromNode(fp, fp.firstCovered(false))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -440,7 +472,14 @@ func windowNode(s *Select, n *planNode) *planNode {
 // nested loops runJoin executes, replaying each step's conjunct
 // assignment so every scan shows the access path it gets per outer
 // row.
-func (x *explainer) fromNode(fp *fromPlan) (*planNode, error) {
+//
+// coverFirst says the run reads the first step's rows from its index's
+// entries alone (fromPlan.firstCovered, decided by the caller, which
+// knows how the rows are consumed), so that scan renders as Postgres's
+// Index Only Scan (N-161). A later step's scans always fetch their rows
+// (one short range per outer row, where the covered path's setup costs
+// more than the fetches it saves), so only step 0 can be one.
+func (x *explainer) fromNode(fp *fromPlan, coverFirst bool) (*planNode, error) {
 	// Conjuncts a step consumed (pushed or per-scan filter); whatever
 	// remains of the WHERE applies at the top of the join.
 	claimed := map[BoolExpr]bool{}
@@ -459,7 +498,7 @@ func (x *explainer) fromNode(fp *fromPlan) (*planNode, error) {
 	var n *planNode
 	for k := range fp.steps {
 		step := &fp.steps[k]
-		scan, err := x.stepScan(fp, step, claimed)
+		scan, err := x.stepScan(fp, step, claimed, k == 0 && coverFirst)
 		if err != nil {
 			return nil, err
 		}
@@ -516,8 +555,9 @@ func (x *explainer) fromNode(fp *fromPlan) (*planNode, error) {
 // stepScan explains one join step's table access, synthesizing the
 // per-outer-row template predicates with placeholder values of the
 // source column's type — the chosen path depends only on the shape,
-// so the plan matches what each outer row will get.
-func (x *explainer) stepScan(fp *fromPlan, step *joinStep, claimed map[BoolExpr]bool) (*planNode, error) {
+// so the plan matches what each outer row will get. indexOnly is
+// scanNode's.
+func (x *explainer) stepScan(fp *fromPlan, step *joinStep, claimed map[BoolExpr]bool, indexOnly bool) (*planNode, error) {
 	display := step.it.Table
 	if alias := step.st.name; alias != display {
 		display += " " + alias
@@ -568,7 +608,7 @@ func (x *explainer) stepScan(fp *fromPlan, step *joinStep, claimed map[BoolExpr]
 	case len(exprs) > 1:
 		where = &And{Exprs: exprs}
 	}
-	return x.scanNode(step.st.desc, step.st.name, display, where, step.probes, claimed)
+	return x.scanNode(step.st.desc, step.st.name, display, where, step.probes, claimed, indexOnly)
 }
 
 // scanNode explains one table read: planScan picks the path exactly
@@ -578,7 +618,13 @@ func (x *explainer) stepScan(fp *fromPlan, step *joinStep, claimed map[BoolExpr]
 // probes are the step's IN-list conjuncts (see joinStep.probes); the one
 // that drives key probes, if any, is the Index Cond and is added to
 // claimed (when non-nil) so the WHERE's Filter line does not repeat it.
-func (x *explainer) scanNode(desc *bytdb.TableDesc, alias, display string, where BoolExpr, probes []BoolExpr, claimed map[BoolExpr]bool) (*planNode, error) {
+//
+// indexOnly says the run reads this scan's rows from its index's entries
+// and fetches none (fromNode's coverFirst): Postgres's Index Only Scan,
+// [Backward] and Index Cond as for an Index Scan. Only a secondary
+// index's scan can be one (an IN-list's probes over one included): the
+// primary key's entries are the rows, and a point get reads one.
+func (x *explainer) scanNode(desc *bytdb.TableDesc, alias, display string, where BoolExpr, probes []BoolExpr, claimed map[BoolExpr]bool, indexOnly bool) (*planNode, error) {
 	pl := x.step0Plan // the order-aware plan, when this is the sorted single-table scan
 	if pl == nil {
 		var err error
@@ -629,7 +675,11 @@ func (x *explainer) scanNode(desc *bytdb.TableDesc, alias, display string, where
 	case pl.get != nil: // one point get per IN key: an index scan in Postgres's terms
 		n.title = "Index Scan using " + desc.Name + "_pkey on " + display
 	case pl.index != "":
-		n.title = "Index Scan" + backward + " using " + pl.index + " on " + display
+		scan := "Index Scan"
+		if indexOnly { // the cases above took every point get
+			scan = "Index Only Scan"
+		}
+		n.title = scan + backward + " using " + pl.index + " on " + display
 	case len(pl.from) > 0 || len(pl.stops) > 0 || ordered:
 		n.title = "Index Scan" + backward + " using " + desc.Name + "_pkey on " + display
 	default:

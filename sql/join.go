@@ -1094,26 +1094,11 @@ func runJoinWith(tx *bytdb.Txn, fp *fromPlan, env *exEnv, lend bool, yield func(
 // step of every query, once per outer row; here it is one allocation
 // per run.
 func runJoinAnyOrder(tx *bytdb.Txn, fp *fromPlan, env *exEnv, yield func([]any) bool) error {
-	if len(fp.steps) == 0 || fp.flipShape() {
-		return runJoinLent(tx, fp, env, yield)
+	pl, err := fp.anyOrderFirst()
+	if err != nil {
+		return err
 	}
-	first := &fp.steps[0]
-	if first.st.fn != nil || first.st.rows != nil || len(first.hashEq) > 0 || len(first.tmpls) > 0 ||
-		first.it.Join == JoinLeft {
-		return runJoinLent(tx, fp, env, yield)
-	}
-	// The first step's plan, as rec finds it: a step with no templates
-	// (the first never has any: nothing before it binds them) is planned
-	// once from its static conjuncts and kept in the step, so the
-	// fallback below plans nothing again.
-	pl := first.plan
 	if pl == nil {
-		var err error
-		if pl, err = first.rowPlan(nil); err != nil {
-			return err
-		}
-	}
-	if !anyOrderPlan(pl) {
 		return runJoinLent(tx, fp, env, yield)
 	}
 	j := &joinRun{tx: tx, fp: fp, env: env, yield: yield, lend: lendRows}
@@ -1122,6 +1107,75 @@ func runJoinAnyOrder(tx *bytdb.Txn, fp *fromPlan, env *exEnv, yield func([]any) 
 	}
 	j.firstApart(pl, scanPlanAnyOrder)
 	return j.err
+}
+
+// anyOrderFirst returns the first step's plan when runJoinAnyOrder runs
+// it in any order, and nil when that FROM goes to runJoinLent instead:
+// no steps, the flipped two-step shape, a first step that is a function,
+// a virtual table, a hash build, LEFT, or has join templates, or a plan
+// anyOrderPlan refuses. It is apart from runJoinAnyOrder so that EXPLAIN
+// asks the same question (fromPlan.firstCovered, N-161); a run calls it
+// once, and it allocates nothing the inline code did not.
+//
+// The plan is rec's: a step with no templates (the first never has any:
+// nothing before it binds them) is planned once from its static
+// conjuncts and kept in the step, so runJoinLent's fallback plans
+// nothing again. A planning error is returned, as rec would report it.
+func (fp *fromPlan) anyOrderFirst() (*plan, error) {
+	if len(fp.steps) == 0 || fp.flipShape() {
+		return nil, nil
+	}
+	first := &fp.steps[0]
+	if first.st.fn != nil || first.st.rows != nil || len(first.hashEq) > 0 || len(first.tmpls) > 0 ||
+		first.it.Join == JoinLeft {
+		return nil, nil
+	}
+	pl := first.plan
+	if pl == nil {
+		var err error
+		if pl, err = first.rowPlan(nil); err != nil {
+			return nil, err
+		}
+	}
+	if !anyOrderPlan(pl) {
+		return nil, nil
+	}
+	return pl, nil
+}
+
+// firstCovered reports whether a run of fp reads its first step's rows
+// from index entries alone, fetching none: what EXPLAIN labels "Index
+// Only Scan" (N-161). anyOrder says how the consumer takes the rows: an
+// aggregate whose calls are all order-free (aggQuery.anyOrder) runs the
+// FROM through runJoinAnyOrder, everything else through runJoinWith.
+//
+// It asks the executors' own questions, in their order, so the label
+// cannot drift from the run:
+//
+//	anyOrder && anyOrderFirst != nil -> the engine's any-order scan, which
+//	                                    covers whenever planCovers does
+//	                                    (bytdb.Txn.ScanAnyOrder re-checks
+//	                                    the same way, per scan)
+//	otherwise                        -> runJoinWith: coveredFirst
+//
+// The any-order arm has no uniqueLookup exception: the engine decides
+// it, and an aggregate's one-row lookup is answered from the entry too.
+// fp must be set up as the executor sets it: its column analysis
+// (readColumnsOf) for a SELECT, and an order-eliminating plan in its
+// first step (orderedScan); without the analysis nothing is covered,
+// as for UPDATE and DELETE. A planning error reads as not covered:
+// EXPLAIN meets it again where it renders the scan.
+func (fp *fromPlan) firstCovered(anyOrder bool) bool {
+	if anyOrder {
+		pl, err := fp.anyOrderFirst()
+		if err != nil {
+			return false
+		}
+		if pl != nil {
+			return planCovers(pl)
+		}
+	}
+	return fp.coveredFirst() != nil
 }
 
 // runJoinCovered is runJoinWith for a FROM whose first step a SELECT's

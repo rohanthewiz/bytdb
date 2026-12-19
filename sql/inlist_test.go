@@ -28,7 +28,7 @@ func TestInListProbes(t *testing.T) {
 		{`select id from o where id = 5 or id = 1 order by id`,
 			"Index Cond: (id = ANY (ARRAY[1, 5]))", "[[1] [5]]"},
 		{`select id from o where uid in (6, 5) and id < 20 order by id`,
-			"Index Scan using o_uid on o", "[[5] [6] [12] [13] [19]]"},
+			"Index Only Scan using o_uid on o", "[[5] [6] [12] [13] [19]]"},
 		{`select id from o where id in (null)`, "Index Scan using o_pkey on o", "[]"},
 		{`select id from o where id = any('{}')`, "Index Scan using o_pkey on o", "[]"},
 		// NOT IN never probes.

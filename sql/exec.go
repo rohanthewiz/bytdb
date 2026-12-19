@@ -349,11 +349,19 @@ func anyOrderPlan(p *plan) bool {
 // secondary index (either direction, an IN-list's probes too, not a
 // point get) whose entries hold every column it decodes, p.cols or
 // every column (bytdb.TableDesc.CoversScan), and that may read more
-// than one row (uniqueLookup). Its options are those scanApartOne
-// passes, minus the bounds, which coverage does not depend on.
+// than one row (uniqueLookup).
 func coveredPlan(p *plan) bool {
-	return p != nil && p.get == nil && p.index != "" && !uniqueLookup(p) &&
-		p.desc.CoversScan(bytdb.ScanOptions{Index: p.index, Cols: p.cols, MaskKey: p.cols != nil})
+	return p != nil && p.get == nil && p.index != "" && !uniqueLookup(p) && planCovers(p)
+}
+
+// planCovers reports whether p's index entries hold every column its
+// scan decodes (bytdb.TableDesc.CoversScan): the question
+// bytdb.Txn.ScanCovered and ScanAnyOrder ask per scan, from the options
+// scanApartOne passes them, minus the bounds, which coverage does not
+// depend on. False for a primary-key plan, which has no entries apart
+// from its rows.
+func planCovers(p *plan) bool {
+	return p.desc.CoversScan(bytdb.ScanOptions{Index: p.index, Cols: p.cols, MaskKey: p.cols != nil})
 }
 
 // uniqueLookup reports whether p reads one row at most: an equality on
