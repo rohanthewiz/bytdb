@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-161
+**Next ID:** N-163
 
 ## Open
 
@@ -44,26 +44,31 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-160** · raised `2026-1218-1802-n158-index-only-scans` · value low
-  **More consumers for index-only scans.** N-158 answers an aggregate's
-  first scan from the index entries when the entries hold every column it
-  reads; two shapes that could be covered still fetch their rows:
-  - A plain SELECT of indexed columns (`select k from t where k between
-    …`, the item's own example). Its scan is the ordered one,
-    `Txn.ScanWith` through `scanPlanOne`, and N-153 found that path
-    sensitive: `ScanWith`'s iterator inlines at cost 792 of 800, and any
-    branch to a call that leaks the consumer (as `scanIndexOnly` would)
-    makes every caller's loop body escape, +12-15% on
-    `BenchmarkDLIndexNLJoin`. It would need its own method (a
-    `ScanIndexOnly`) chosen in SQL from the plan's mask, and a check
-    with `-gcflags=-m` and the NLJoin/PointSelect benchmarks that the
-    ordered path did not move.
-  - A scalar subquery's lone aggregate (`(select count(*) from c where
-    a = 0)`): `runScalarSub` takes the any-order scan but passes no
-    column mask, since colneed's masks are set only for the SELECT
-    executors ("the reduced subquery runners read whole rows"), so
-    nothing is covered.
-  Nobody has asked; the aggregate case was the measured one.
+- **N-161** · raised `2026-1218-2005-n160-covered-selects` · value low
+  **EXPLAIN says "Index Only Scan", and the shapes that still fetch.**
+  Postgres labels a covered scan `Index Only Scan using idx on t`;
+  bytdb's EXPLAIN says `Index Scan` for every index plan, though since
+  N-160 the SQL layer knows for a SELECT's first step (`coveredFirst`),
+  and `TableDesc.CoversScan` would say the same of an aggregate's
+  any-order scan, which the engine decides. EXPLAIN would need the
+  plan's column mask (`needCols`) and the `uniqueLookup` rule. Also
+  still fetching, by choice: a join's later steps (per outer row, where
+  the covered path's dozen allocations per scan cost more than a
+  one-row probe saves; a long inner range would win) and the `EXISTS`,
+  `IN` and non-aggregate scalar subquery runners (no column analysis;
+  usually one row). Nobody has asked.
+
+- **N-162** · raised `2026-1218-2005-n160-covered-selects` · value low
+  **`FOR UPDATE` with an aggregate, `GROUP BY`, `DISTINCT` or a set
+  operation runs; Postgres refuses it.** PG 17 (checked on `bytdb-pg17`):
+  `0A000 FOR UPDATE is not allowed with aggregate functions` (and `with
+  GROUP BY clause`, `with DISTINCT clause`, `with UNION/INTERSECT/EXCEPT`,
+  from `CheckSelectLocking`). bytdb runs all four, upgrading the block's
+  reads; an order-free aggregate's covered scan (N-158) then claims only
+  its index range, so the "lock" holds less than the rows counted. Found
+  while checking N-160's `FOR UPDATE` handling. Fix: refuse them with
+  0A000 and PG's wording (window functions too, per PG), difftest
+  against PG 17.
 
 ## Validate
 
@@ -278,6 +283,74 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-160** · raised `2026-1218-1802-n158-index-only-scans` · closed
+  2026-12-18, `2026-1218-2005-n160-covered-selects`. **Done: a plain SELECT and a scalar subquery's
+  aggregate read a covering index's entries alone.** Engine
+  (`index_only.go`, `txn.go`): `TableDesc.CoversScan(o)`, the coverage
+  check with no allocation, and `Txn.ScanCovered(table, o)`: ScanWith's
+  rows in ScanWith's order, either direction, decoded from the entries
+  when covered (`scanIndexOnly`, new `scanIndexOnlyRev`), else ScanWith's
+  index scans; it re-checks per scan, so a stale answer costs speed, not
+  a row. `ScanWith` untouched (iterator still cost 792). SQL:
+  `runJoinWith` asks `fp.coveredFirst()` before it builds its joinRun
+  and hands a covered first step to `runJoinCovered` (heap joinRun;
+  `firstApart` now shared with `runJoinAnyOrder`, and
+  `scanPlanApart`/`scanApartOne` with the any-order scan; a covered
+  forward scan keeps the stop backstop). It needs a column analysis (the
+  SELECT executors: plain, aggregate, window, derived table, view), no
+  `FOR UPDATE` (the statement's own, or `DB.lockRows`, stamped by
+  dispatch so a FOR UPDATE's derived tables and views fetch too), a
+  stored-table first step rec would scan as is, `coveredPlan` (CoversScan
+  of the plan's mask) and not a `uniqueLookup` (equality on every column
+  of a unique index: one row at most, below the measured break-even of
+  two). `runScalarSub`'s aggregate branch sets `readColumnsOf` on its
+  memoized plan once. `testScanHook` reports a `scanMode`
+  (`ord`/`any`/`only`). `-gcflags=-m` before/after: lines added only in
+  the new functions, none changed in `scanPlanOne`, `rec` or
+  `runJoinWith` (whose joinRun still does not escape). Measured (n153's
+  100k rows, base vs head, n=10, rerun head-first): `SELECT k` over 1000
+  rows 390 → 147 µs, backward 452 → 202 µs, one row 2.16 → 2.28 µs
+  (+5.6%, +12 allocs), a subquery count over 1000 rows 337 → 67 µs, a
+  one-row correlated count × 1000 outer rows 2.98 → 2.49 ms; NLJoin,
+  PointSelect, PointSelectPrepared even (p = 0.39 / 0.59 / 0.33, allocs
+  equal). By range size (one binary, toggle): 1 row +3.7%, 2 −4%, 5
+  −16%, 10 −27%. A first run's +23% on two N-158 benchmarks was ordering
+  (head always second): head-first they were even. Tests:
+  `index_covered_test.go`; `sql/n160_test.go` (scan mode per shape,
+  answers in order against the row-fetching twin and a full scan, the
+  scalar subqueries against no masks, SERIALIZABLE: a covered SELECT
+  and a subquery count commit past an update of an unindexed column,
+  the row-fetching SELECT and FOR UPDATE, its own FROM or a derived
+  table's, conflict); dropping the subquery's mask fails two of them.
+  Race (root, sql), vet, staticcheck v0.8.2, gofmt, pgwire's tests
+  clean. `/verify` (bytdbd `-concurrent-writes`, pgx): seven covered
+  shapes equal their full-scan twins in simple, extended and prepared
+  modes; a SERIALIZABLE covered SELECT and subquery count commit past an
+  update of an unindexed column, FOR UPDATE (own FROM, derived table) and
+  an update of the indexed column get 40001. Docs: `architecture.md`, `gotchas.md`. Not done, raised as
+  N-161 (EXPLAIN's label, later join steps, the EXISTS/IN runners);
+  raised N-162 (FOR UPDATE with aggregates, PG's 0A000).
+  Original entry:
+  **More consumers for index-only scans.** N-158 answers an aggregate's
+  first scan from the index entries when the entries hold every column it
+  reads; two shapes that could be covered still fetch their rows:
+  - A plain SELECT of indexed columns (`select k from t where k between
+    …`, the item's own example). Its scan is the ordered one,
+    `Txn.ScanWith` through `scanPlanOne`, and N-153 found that path
+    sensitive: `ScanWith`'s iterator inlines at cost 792 of 800, and any
+    branch to a call that leaks the consumer (as `scanIndexOnly` would)
+    makes every caller's loop body escape, +12-15% on
+    `BenchmarkDLIndexNLJoin`. It would need its own method (a
+    `ScanIndexOnly`) chosen in SQL from the plan's mask, and a check
+    with `-gcflags=-m` and the NLJoin/PointSelect benchmarks that the
+    ordered path did not move.
+  - A scalar subquery's lone aggregate (`(select count(*) from c where
+    a = 0)`): `runScalarSub` takes the any-order scan but passes no
+    column mask, since colneed's masks are set only for the SELECT
+    executors ("the reduced subquery runners read whole rows"), so
+    nothing is covered.
+  Nobody has asked; the aggregate case was the measured one.
 
 - **N-158** · raised `2026-1218-1339-n153-any-order-index-scan` · closed
   2026-12-18, `2026-1218-1802-n158-index-only-scans`. **Done for aggregates: a covered scan reads
