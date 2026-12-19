@@ -44,22 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-163** · raised `2026-1218-2048-n161-explain-index-only` · value low
-  **An `IN`/`ANY` subquery reads its whole value set fetching every row.**
-  `x IN (SELECT id FROM cust WHERE region = 'w')` runs `runSubColumn`
-  (via `collectSubColumn`), once per statement when uncorrelated (the
-  subquery memo keeps the set), over `runJoinLent` with no column
-  analysis, so even when an index on `region` holds `id` it fetches each
-  row. N-161's note grouped it with `EXISTS` and the scalar runners as
-  "usually one row"; it is the one of them that reads a whole range.
-  The likely fix is N-160's for `runScalarSub`: set
-  `fp.readColumnsOf(sel, …)` on the plan's first run, guarded by
-  `fp.use.sel == nil`, so `coveredFirst` can take it (the run reads row
-  values only through the one item and the WHERE/ON, the same argument
-  N-160 made). Needs the N-160 shape of evidence: scan modes, answers
-  against a no-mask twin (correlated too), and a benchmark of a long
-  uncorrelated set and a correlated one-row set. Nobody has asked.
-
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -273,6 +257,28 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-163** · raised `2026-1218-2048-n161-explain-index-only` · closed
+  2026-12-18, `2026-1218-2105-n163-subquery-set-covered`. **Done: an `IN`
+  / `ANY` / `ALL` or `ARRAY(SELECT ...)` value set its index covers is
+  read from the entries alone.** New
+  `fromPlan.readSubColumnsOf(sel, env)` (colneed.go) sets the column
+  analysis once per kept plan, as N-160 did inline in `runScalarSub`
+  (which now calls it too, same behaviour); `runSubColumn` and
+  `runArraySub` call it, so `runJoinLent` → `coveredFirst` takes a
+  covered first scan, correlated sets included (their outer references
+  are bound into the step's static Preds, not join templates). EXISTS and
+  the non-aggregate scalar runner still read whole rows (one row). FOR
+  UPDATE, the subquery's own or its statement's (`DB.lockRows`), still
+  fetches; the latter is conservative, since PG locks no subquery row.
+  Bench (100k rows, base vs head, 6 alternating rounds): a 1000-value IN
+  set 428 -> 169 us, as ARRAY 477 -> 219 us; a one-value set per outer row
+  x 1000 -4% (IN) / -2.8% (ARRAY) in time, +10 allocs and ~+30% bytes per
+  run; N-160's scalar and correlated counts even. `-gcflags=-m`: additions
+  only. Tests: `sql/n163_test.go` (scan modes, answers vs no-mask and
+  covered-off twins incl. NULLs, correlated sets and a DELETE, SERIALIZABLE
+  range-only claim), `sql/bench_n163_test.go`; wire check over pgx, simple
+  and extended. Docs: architecture.md, gotchas.md, colneed.go header.
 
 - **N-161** · raised `2026-1218-2005-n160-covered-selects` · closed
   2026-12-18, `2026-1218-2048-n161-explain-index-only`. **Done: EXPLAIN
