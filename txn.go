@@ -1124,6 +1124,14 @@ func (t *Txn) ScanWith(table string, o ScanOptions) iter.Seq2[Row, error] {
 // order anyway (o.Index empty) or asks for an order (o.Reverse), is
 // ScanWith's.
 //
+// A scan whose columns (o.Cols, with the key unless o.MaskKey) the
+// index's entries hold in full is answered from the entries alone, with
+// no row fetched (N-158, index_only.go): the rows come in index order,
+// and serializable mode records only the index range, since no column
+// outside the entries was read. Which columns qualify: the index's and
+// the primary key's, of every type but numeric, interval, citext, jsonb
+// and float, whose index keys do not read back as the stored value.
+//
 // It is a method of its own rather than a ScanOptions field because of
 // what the compiler can see through. ScanWith's iterator, and the
 // ordered index scan inside it, are inlined into a caller's range loop
@@ -1163,6 +1171,12 @@ func (t *Txn) ScanAnyOrder(table string, o ScanOptions) iter.Seq2[Row, error] {
 		idx := desc.Index(o.Index)
 		if idx == nil {
 			yield(Row{}, serr.New("no such index", "table", table, "index", o.Index))
+			return
+		}
+		// A scan the index's entries cover fetches no rows at all
+		// (N-158, index_only.go); the rest fetch theirs in pk batches.
+		if indexCovers(desc, idx, need) {
+			scanIndexOnly(t.tx, desc, idx, o.From, o.To, o.ToIncl, need, buf)(yield)
 			return
 		}
 		scanIndexRowsAnyOrder(t.tx, desc, idx, o.From, o.To, o.ToIncl, need, buf)(yield)

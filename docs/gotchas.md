@@ -324,9 +324,12 @@ Five semantic notes that surprise people (all Postgres-faithful):
   holding 99% of 100k rows it costs about 3.4x a full scan. An aggregate
   that ignores row order (`count`, `sum`, `min`, `max`, … but not
   `string_agg` or `array_agg`) reads such a range in primary-key batches
-  instead, at about 1.4x (N-153). Where a condition is known to be
-  non-selective, writing it on an expression (`status || '' = 'active'`,
-  `a + 0 = 0`) keeps it a filter on a full scan.
+  instead, at about 1.4x (N-153), and one that reads only the index's
+  columns and the primary key (`count(*)`, `sum(k)` over an index on `k`)
+  from the index entries alone, at about half a full scan (N-158; not for a
+  numeric, interval, citext, jsonb or float column). Where a condition is
+  known to be non-selective, writing it on an expression (`status || '' =
+  'active'`, `a + 0 = 0`) keeps it a filter on a full scan.
 
 ## Schema-change edges
 

@@ -18,6 +18,14 @@ import (
 // one test, so a few thousand rows exercise many batches, a batch that
 // ends mid-range, and a range shorter than the lead. Root tests do not
 // run in parallel, so the package variables are safe to change.
+// setIndexOnly turns index-only scans (N-158) on or off for one test.
+func setIndexOnly(t *testing.T, on bool) {
+	t.Helper()
+	was := indexOnlyScans
+	indexOnlyScans = on
+	t.Cleanup(func() { indexOnlyScans = was })
+}
+
 func setAnyOrderCaps(t *testing.T, lead, rows, bytes int) {
 	t.Helper()
 	l, r, b := anyOrderLead, anyOrderBatchRows, anyOrderBatchBytes
@@ -537,6 +545,9 @@ func TestN153AnyOrderStop(t *testing.T) {
 // iterator closures: a few dozen for the scan, against ~4.5k rows.
 func TestN153AnyOrderAllocs(t *testing.T) {
 	e := openAnyOrderTable(t, 5000)
+	// by_a covers this mask, which would make the scan index-only
+	// (N-158): turned off, so the batch is what is measured.
+	setIndexOnly(t, false)
 	need := []bool{false, true, false, false, false, false} // a, a small int: no boxing
 	run := func(anyOrder bool) float64 {
 		o := ScanOptions{Index: "by_a", From: []any{0}, To: []any{0}, ToIncl: true, Cols: need, MaskKey: true, ReuseVals: true}

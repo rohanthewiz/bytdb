@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-160
+**Next ID:** N-161
 
 ## Open
 
@@ -44,24 +44,26 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-158** · raised `2026-1218-1339-n153-any-order-index-scan` · value low
-  **Answer a query from its index entries alone (an index-only scan).**
-  An index entry holds the indexed values and the pk, so a query that
-  reads nothing else (`count(*) where status = 'active'`, `min(k)`,
-  `select k from t where k between …`) needs no row. Every entry still
-  fetches its row today, by a lookup or (N-153) a batched walk. Measured
-  for N-153 on 100k rows, `count(*)` over an equality holding 99%:
-  walking the index range alone took 1.6 ms, a full scan 7.9 ms, the
-  ordered index scan 26.6 ms, the any-order one 10.9 ms. It would make
-  a non-selective count cheaper than a full scan, which N-153 cannot.
-  It needs the plan to know the columns it reads are covered (colneed's
-  mask against the index's columns and the pk), the scan to decode those
-  values from the entry (descending columns are stored inverted; a
-  unique-form entry keeps the pk in its value), and serializable mode to
-  mark only the index range. That last should be sound: a write that
-  changes a covered value changes the entry, and one that doesn't
-  changes nothing the query read. No visibility map is needed, unlike
-  Postgres: the snapshot is consistent. Nobody has asked for it.
+- **N-160** · raised `@@STEM@@` · value low
+  **More consumers for index-only scans.** N-158 answers an aggregate's
+  first scan from the index entries when the entries hold every column it
+  reads; two shapes that could be covered still fetch their rows:
+  - A plain SELECT of indexed columns (`select k from t where k between
+    …`, the item's own example). Its scan is the ordered one,
+    `Txn.ScanWith` through `scanPlanOne`, and N-153 found that path
+    sensitive: `ScanWith`'s iterator inlines at cost 792 of 800, and any
+    branch to a call that leaks the consumer (as `scanIndexOnly` would)
+    makes every caller's loop body escape, +12-15% on
+    `BenchmarkDLIndexNLJoin`. It would need its own method (a
+    `ScanIndexOnly`) chosen in SQL from the plan's mask, and a check
+    with `-gcflags=-m` and the NLJoin/PointSelect benchmarks that the
+    ordered path did not move.
+  - A scalar subquery's lone aggregate (`(select count(*) from c where
+    a = 0)`): `runScalarSub` takes the any-order scan but passes no
+    column mask, since colneed's masks are set only for the SELECT
+    executors ("the reduced subquery runners read whole rows"), so
+    nothing is covered.
+  Nobody has asked; the aggregate case was the measured one.
 
 ## Validate
 
@@ -276,6 +278,62 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-158** · raised `2026-1218-1339-n153-any-order-index-scan` · closed
+  2026-12-18, `@@STEM@@`. **Done for aggregates: a covered scan reads
+  no rows.** `index_only.go`: `Txn.ScanAnyOrder` checks per scan
+  whether the index's columns and the pk hold every column the scan
+  decodes (`indexCovers`, over the final mask), each of a type whose key
+  reads back as the stored value (`keyLossless`, an allowlist: numeric,
+  interval, citext, jsonb and float are lossy, as their key forms are).
+  If so, `scanIndexOnly` walks the range and decodes the row from each
+  entry (`rowFromIndexOnly`: descending columns, both entry forms, a pk
+  column that is also indexed decoded once, the pk always walked for
+  arity), and serializable mode marks only the index range. The choice
+  is the engine's, from the mask the SQL plan already passes
+  (`p.cols`), so SQL needed no change: every order-free aggregate's
+  first index scan gets it. `ScanWith` is untouched (its iterator still
+  inlines at cost 792). Measured (SQL, 100k rows, n=6, index-only off
+  vs on in one build): `count(*)` over 90% 12.4 → 6.5 ms (a full scan
+  there 11.5 ms), `sum(k)` over a scattered 50% 18.2 → 4.7 ms, a 1%
+  count 432 → 84 µs, `GROUP BY a` 20.1 → 8.2 ms; uncovered shapes even
+  (`SumDense` p=0.39 at n=9). Tests: `index_only_test.go` (same rows as
+  the ordered scan per entry shape and mask; a missing row fails every
+  fetching scan and not a covered one; each lossy type reads back as
+  stored, which fails with the allowlist opened; serializable: an
+  update outside the index, or of a row outside the range, does not
+  conflict, and the four writes into what it read (an indexed value, a
+  row joining, an insert, a delete) do; corrupt entries; stop; 22
+  allocations for 4.5k
+  rows), `sql/n158_test.go` (answers against full scans, lossy columns
+  as stored). `TestN153AnyOrderAllocs` now turns index-only off
+  (`setIndexOnly`) so it still measures the batch. Race, vet,
+  staticcheck, all modules' tests clean. `/verify` over the wire
+  (bytdbd `-concurrent-writes`): covered answers equal their full-scan
+  twins in three protocol modes, and a SERIALIZABLE covered count
+  commits past an update to a non-indexed column (it used to conflict)
+  and gets 40001 for one to the indexed column. Docs: `architecture.md`,
+  `gotchas.md`. Not done, raised as N-160: a plain SELECT (the ordered
+  path) and a scalar subquery (no mask). EXPLAIN does not say
+  "Index Only Scan": the engine decides at run time.
+  Original entry:
+  **Answer a query from its index entries alone (an index-only scan).**
+  An index entry holds the indexed values and the pk, so a query that
+  reads nothing else (`count(*) where status = 'active'`, `min(k)`,
+  `select k from t where k between …`) needs no row. Every entry still
+  fetches its row today, by a lookup or (N-153) a batched walk. Measured
+  for N-153 on 100k rows, `count(*)` over an equality holding 99%:
+  walking the index range alone took 1.6 ms, a full scan 7.9 ms, the
+  ordered index scan 26.6 ms, the any-order one 10.9 ms. It would make
+  a non-selective count cheaper than a full scan, which N-153 cannot.
+  It needs the plan to know the columns it reads are covered (colneed's
+  mask against the index's columns and the pk), the scan to decode those
+  values from the entry (descending columns are stored inverted; a
+  unique-form entry keeps the pk in its value), and serializable mode to
+  mark only the index range. That last should be sound: a write that
+  changes a covered value changes the entry, and one that doesn't
+  changes nothing the query read. No visibility map is needed, unlike
+  Postgres: the snapshot is consistent. Nobody has asked for it.
 
 - **N-159** · raised `2026-1218-1717-n154-typed-literal-modifiers` · closed
   2026-12-18, `2026-1218-1739-n155-n157-n159-srf-typeof-window-sqlstate-typed-literals`. **Fixed: the rest of the cast's type names

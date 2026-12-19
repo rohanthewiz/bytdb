@@ -413,6 +413,29 @@ span cannot win back. Rows arrive in no particular order, so, as across Postgres
 plans, a float `sum` can differ in its last digits from an ordered read, and
 of two equal values (numeric `1.0` and `1.00`) `min` may return the other.
 
+**An aggregate that reads only indexed columns fetches no rows** (N-158).
+An index entry holds its indexed values and the row's primary key, so when
+such an aggregate's first scan reads nothing else (`count(*) WHERE a = 0`
+over an index on `a`, `sum(k) WHERE k < 50000` over one on `k`, `GROUP BY a`
+over one on `a`), the scan decodes those columns from the entries and never
+looks a row up: an index-only scan, chosen per scan by `Txn.ScanAnyOrder`
+from the columns the statement reads. On the 100k-row benchmark table, the
+count over 90% of it went from 12.4 ms to 6.5 ms (a full scan there: about
+11.5 ms), `sum(k)` over a scattered half from 18.2 to 4.7 ms, and a 1% count
+from 432 to 84 µs. It does not apply when the scan reads a column outside the
+index and the key, or one of the five types whose index key does not read
+back as the stored value: numeric (the key drops the display scale),
+interval (the span), citext (lowercased), jsonb (numbers in one spelling)
+and float (-0 as 0). Those fetch their rows as before. Under `SERIALIZABLE`
+it records only the index range it read, not each row: an update of a
+column outside the index changes nothing it read and no longer conflicts
+with it, while any write to an indexed value, the key, or the range's
+membership writes an entry inside that range. No visibility check is needed,
+unlike Postgres's visibility map, since entries and rows are written by the
+same transaction. A plain `SELECT` of indexed columns still fetches its
+rows (its scan is the ordered one, kept free of the extra branch for
+speed), as does a scalar subquery, which reads whole rows.
+
 Collection stops as soon as the answer is known (NP-47). `SELECT DISTINCT`
 over a plain select list drops repeats as rows arrive, so it holds only the
 distinct rows (the row cap applies to those), and with a LIMIT and no ORDER
