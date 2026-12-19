@@ -863,6 +863,9 @@ func runSubColumn(env *exEnv, sel *Select) ([]any, error) {
 	}
 	itemEx := itemToExpr(it)
 	sub := &exEnv{d: env.d, tx: env.tx, sc: fp.sc, outer: env}
+	// The whole value set is read, so a first scan its index covers
+	// collects it from the entries alone (readSubColumnsOf, N-163).
+	fp.readSubColumnsOf(sel, env)
 	var vals []any
 	var evalErr error
 	// The subquery's value set is held in memory while the outer query
@@ -2695,9 +2698,7 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 		// outer row when correlated. The plan is kept across outer rows
 		// (prepareSubFrom), so the analysis is set once, on the plan's
 		// first run, and its masks are computed once too (needCols).
-		if fp.use.sel == nil {
-			fp.readColumnsOf(sel, env.d, env.tx)
-		}
+		fp.readSubColumnsOf(sel, env)
 		var addErr error
 		if !empty {
 			// The one call folds every row, so an order-free one lets
@@ -2881,6 +2882,9 @@ func runArraySub(env *exEnv, sel *Select, typ bytdb.ColType) (any, error) {
 	}
 	itemEx := itemToExpr(it)
 	sub := &exEnv{d: env.d, tx: env.tx, sc: fp.sc, outer: env}
+	// The whole value set is read, so a first scan its index covers
+	// collects it from the entries alone (readSubColumnsOf, N-163).
+	fp.readSubColumnsOf(sel, env)
 	var vals []any
 	var evalErr error
 	// The subquery's value set is held in memory while the outer query

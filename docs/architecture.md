@@ -452,8 +452,8 @@ range: about 0.1 µs, 4-6%; from two rows on it wins, 5 rows -16%, 10 rows
 -27%). So an equality on every column of a unique index, which reads one row
 at most, keeps fetching it. It covers the first step of a `SELECT`, a window's or
 an order-sensitive aggregate's input, a derived table and a view; a later
-join step's scans still fetch, as do the `EXISTS` and `IN` subquery runners,
-which read whole rows. `SELECT ... FOR UPDATE` always fetches the rows it
+join step's scans still fetch, as do `EXISTS` and a non-aggregate scalar
+subquery, which read one row. `SELECT ... FOR UPDATE` always fetches the rows it
 locks, a derived table's or a view's included: its promise is the rows',
 and a covered read claims only the index range. A scalar subquery's lone
 aggregate now decodes only the columns it reads, so
@@ -461,6 +461,14 @@ aggregate now decodes only the columns it reads, so
 per outer row when correlated: that count over 1000 rows went from 337 to
 67 µs, and a one-row count per outer row over 1000 outer rows from 2.98 to
 2.49 ms. The nested-loop join and point-select benchmarks did not move.
+The subqueries that collect a whole value set, `x IN (SELECT ...)` (and
+`= ANY`, `< ALL`) and `ARRAY(SELECT ...)`, decode only the columns they
+read too (N-163), so `x IN (SELECT id FROM cust WHERE region = 3)` over an
+index on `region` collects its set from the entries: a 1000-value set went
+from 428 to 169 µs, as an `ARRAY` from 477 to 219 µs, and a one-value set
+per outer row over 1000 outer rows ran 3-4% faster, with ten allocations
+more per run. Inside a `FOR UPDATE` statement they still fetch, as all its
+reads do (`DB.lockRows`), though Postgres locks no subquery row there.
 `EXPLAIN` labels a covered first scan `Index Only Scan [Backward]`, as
 Postgres does (N-161). It asks the run's own checks (`fromPlan.firstCovered`:
 `coveredFirst` for the `SELECT` executors, `anyOrderFirst` and `planCovers`

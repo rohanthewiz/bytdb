@@ -32,8 +32,11 @@ package sql
 //
 // Only the SELECT executors set it, on their join steps, and only once a
 // step plans a real scan (a point get decodes one row; the mask is not
-// worth its walk). Writes, FK checks and the reduced subquery runners
-// read whole rows as before.
+// worth its walk). Writes and FK checks read whole rows as before. Of
+// the reduced subquery runners, those that read many rows (a lone
+// aggregate, an IN / ANY / ALL or ARRAY value set) set it too
+// (readSubColumnsOf, N-160, N-163); EXISTS and a non-aggregate scalar
+// subquery read whole rows.
 
 import (
 	"strings"
@@ -464,5 +467,38 @@ func (fp *fromPlan) readColumnsOf(sel *Select, d *DB, tx *bytdb.Txn) {
 	fp.use = colUse{sel: sel, top: fp.sc, d: d, tx: tx}
 	for i := range fp.steps {
 		fp.steps[i].colUse = &fp.use
+	}
+}
+
+// readSubColumnsOf is readColumnsOf for the plan of a reduced subquery
+// runner (one that runs sel's FROM itself, not through runSubSelect):
+// runScalarSub's lone aggregate (N-160), and the runners that collect a
+// whole value set, runSubColumn for IN / ANY / ALL and runArraySub for
+// ARRAY(SELECT ...) (N-163).
+//
+// Each reads row values only through names sel holds: its one select
+// item, the WHERE and the ON conditions, correlated or not (a correlated
+// conjunct's template Pred names the inner column too). A name that
+// belongs to an enclosing query counts as this level's when a table here
+// has such a column, so the mask can only hold too much. With the
+// analysis set the scans decode only those columns, and a first scan
+// its index covers reads index entries alone: coveredFirst, through
+// runJoinLent, or the engine's any-order scan for the aggregate. So x IN
+// (SELECT id FROM cust WHERE region = 3), over an index on region,
+// collects its set without fetching a row.
+//
+// prepareSubFrom keeps the plan across outer rows, so the analysis is
+// set once, on the plan's first run, and its masks are computed once
+// too (needCols); a plan rebuilt per run (no memo, or the unbound
+// fallback) sets it per run, a struct assignment, and walks sel only if
+// a scan asks for its mask.
+//
+// EXISTS and a non-aggregate scalar subquery keep reading whole rows:
+// they read one row (two at most, to report a second), and the covered
+// path costs a run a dozen allocations that one row's fetch does not
+// repay (see uniqueLookup).
+func (fp *fromPlan) readSubColumnsOf(sel *Select, env *exEnv) {
+	if fp.use.sel == nil {
+		fp.readColumnsOf(sel, env.d, env.tx)
 	}
 }
