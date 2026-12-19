@@ -84,8 +84,18 @@ func sqlstate(msg string, hasPos bool) string {
 		msg == "bad Describe kind", msg == "bad Close kind":
 		return "08P01" // protocol_violation
 	case strings.Contains(msg, "no such table"),
-		strings.HasPrefix(msg, `relation "`) && strings.HasSuffix(msg, `" does not exist`):
+		strings.HasPrefix(msg, `relation "`) && strings.HasSuffix(msg, `" does not exist`),
+		// A locking clause's OF naming no FROM item (N-162).
+		strings.HasPrefix(msg, `relation "`) && strings.Contains(msg, `" in FOR `) &&
+			strings.HasSuffix(msg, ` clause not found in FROM clause`):
 		return "42P01" // undefined_table
+	// A locking clause on a query whose rows are not table rows, or on
+	// a VALUES list, WITH query or function (N-162): Postgres's
+	// CheckSelectLocking and transformLockingClause refusals. Ahead of
+	// every other case, since the shape is named at the end ("... is not
+	// allowed with window functions") where looser matches could claim it.
+	case lockingRefusal(msg):
+		return "0A000" // feature_not_supported
 	// The text form of bytdb.ErrRelationExists, for an error that lost
 	// its sentinel on the way (re-raised from text, or an embedder's own
 	// wording). Postgres uses 42P07 for every relation kind: table,
@@ -841,4 +851,16 @@ func errorBody(err error, query string, base int) wbuf {
 	obj.write(&b)
 	b.byte(0)
 	return b
+}
+
+// lockingRefusal reports whether msg is one of Postgres's refusals of a
+// locking clause (bytdb's sql/locking.go): "FOR <strength> is not
+// allowed with ..." or "FOR <strength> cannot be applied to ...".
+func lockingRefusal(msg string) bool {
+	for _, st := range [...]string{"FOR UPDATE ", "FOR NO KEY UPDATE ", "FOR SHARE ", "FOR KEY SHARE "} {
+		if rest, ok := strings.CutPrefix(msg, st); ok {
+			return strings.HasPrefix(rest, "is not allowed with ") || strings.HasPrefix(rest, "cannot be applied to ")
+		}
+	}
+	return false
 }

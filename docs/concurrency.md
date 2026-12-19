@@ -168,6 +168,17 @@ they do depends on the write mode, because bytdb has no row locks:
   40001 instead of both proceeding on stale data; re-run the block. Reads
   without the clause stay snapshot reads.
 
+As in Postgres, a locking clause is refused (SQLSTATE 0A000) on a query whose
+rows are not table rows: one with an aggregate, `GROUP BY`, `HAVING`,
+`DISTINCT`, a set operation (`UNION`/`INTERSECT`/`EXCEPT`), a window
+function or a set-returning function in the select list. The rule reaches
+the derived tables, `LATERAL` subqueries and views in the block's `FROM`
+(only those `OF` names, when it has an `OF` list), so
+`SELECT * FROM (SELECT count(*) FROM t) s FOR UPDATE` is refused too; `WITH`
+queries and subqueries in expressions are not reached. A view whose body
+locks such a view is accepted at `CREATE VIEW` and refused when read, as in
+Postgres.
+
 `NOWAIT` and `SKIP LOCKED` change nothing: there is no lock to wait for or
 skip. A worker queue that relies on `SKIP LOCKED` to hand different rows to
 different workers needs another way to claim rows under concurrent writes

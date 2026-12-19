@@ -175,6 +175,15 @@ func (dw *DB) materializeView(name string, depth int) error {
 	if !ok {
 		return serr.New("stored view query is not a SELECT", "view", name)
 	}
+	// A locking clause in the body that reaches another view is checked
+	// against that view's body now, as Postgres does when it expands the
+	// view (it accepts such a view at CREATE VIEW). The error is
+	// returned as is: it is Postgres's, word for word (N-162).
+	if refs := sel.lockViews; len(refs) > 0 {
+		if err := dw.lockedViews(refs, depth+1); err != nil {
+			return err
+		}
+	}
 	inner := map[string]bool{}
 	collectSelTables(sel, inner)
 	for n := range inner {

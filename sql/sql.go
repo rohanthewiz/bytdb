@@ -1020,6 +1020,14 @@ func (d *DB) dispatch(st Statement, args []any) (*Result, error) {
 	if err := sysWriteGuard(writeTarget(st)); err != nil {
 		return nil, err
 	}
+	// A locking clause that reached views at parse: their bodies must
+	// be lockable too (N-162). Only the catalog knows which names are
+	// views, so this half of the check waits until now.
+	if refs := lockViewsOf(st); len(refs) > 0 && d.e.HasViews() {
+		if err := d.lockedViews(refs, 0); err != nil {
+			return nil, err
+		}
+	}
 	switch s := st.(type) {
 	case *CreateTable:
 		// IF NOT EXISTS is a name check only, as in Postgres: a

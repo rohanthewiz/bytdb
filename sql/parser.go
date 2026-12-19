@@ -53,6 +53,14 @@ func parseNoticed(src string) (Statement, []string, error) {
 	if err := attachCTEs(st, p.ctes); err != nil {
 		return nil, nil, err
 	}
+	// Locking clauses are checked once the whole statement is known:
+	// one reaches into the derived tables of its FROM, whose bodies are
+	// the WITH entries just attached (N-162).
+	if p.locks > 0 {
+		if err := checkStmtLocking(st); err != nil {
+			return nil, nil, err
+		}
+	}
 	return st, notices, nil
 }
 
@@ -230,6 +238,11 @@ type parser struct {
 	// (subSelect): a CTE hoisted while it is positive is marked
 	// CTE.InSub, since its body may read an enclosing query's row.
 	subDepth int
+
+	// locks counts the locking clauses parsed (lockingClause). The
+	// shape check (checkLocking) runs only when it is positive, so a
+	// statement without one pays nothing for it.
+	locks int
 
 	// windows holds the named windows (WINDOW w AS (...)) of the SELECT
 	// core being parsed, for OVER w and OVER (w ...) to resolve
@@ -904,15 +917,33 @@ func (p *parser) createView(orReplace bool) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := body.(*Select); !ok {
+	sel, ok := body.(*Select)
+	if !ok {
 		return nil, p.unexpected("SELECT")
 	}
-	p.ctes = p.ctes[:preCTE]
-	return &CreateView{
+	cv := &CreateView{
 		Name:      name,
 		Query:     strings.TrimSpace(p.src[start:p.cur().pos]),
 		OrReplace: orReplace,
-	}, nil
+	}
+	// A body with a locking clause is checked here, as Postgres refuses
+	// it at CREATE VIEW (N-162). Its WITH entries are still in p.ctes
+	// (trimmed below), and are roots of their own since nothing attached
+	// them to the body. The views the clause reaches are not checked:
+	// Postgres accepts such a view, and refuses it when it is read, which
+	// materializeView does from the reparsed body.
+	if p.locks > 0 {
+		body := p.ctes[preCTE:]
+		roots := []*Select{sel}
+		for i := range body {
+			roots = append(roots, body[i].Sel)
+		}
+		if _, err := checkLocking(roots, cteIndex(body)); err != nil {
+			return nil, err
+		}
+	}
+	p.ctes = p.ctes[:preCTE]
+	return cv, nil
 }
 
 // truncateStmt parses TRUNCATE [TABLE] name [, ...] [RESTART IDENTITY
@@ -2993,6 +3024,9 @@ func (p *parser) valuesQuery() (*Select, error) {
 		} else {
 			head.Union = append(head.Union, UnionArm{Op: SetUnion, All: true, Sel: core})
 		}
+		// Counted on the head so a locking clause can tell the lowered
+		// rows from a set operation written after them (isValuesList).
+		head.valuesRows++
 		if !p.acceptOp(",") {
 			return head, nil
 		}
@@ -3141,10 +3175,17 @@ tail:
 // concurrent writes the executor turns it into serializable reads of
 // the rows it selects (Select.ForUpdate). NOWAIT and SKIP LOCKED then
 // change nothing, as nothing is ever locked.
+//
+// The clause is kept as written (Select.Locks) for the shape check,
+// which refuses it on a query whose rows are not table rows, as
+// Postgres does (checkLocking, N-162).
 func (p *parser) lockingClause(s *Select) error {
+	lc := LockClause{}
 	switch {
 	case p.acceptKw("update"):
+		lc.Strength = "FOR UPDATE"
 	case p.acceptKw("share"):
+		lc.Strength = "FOR SHARE"
 	case p.acceptKw("no"):
 		if err := p.expectKw("key"); err != nil {
 			return err
@@ -3152,18 +3193,22 @@ func (p *parser) lockingClause(s *Select) error {
 		if err := p.expectKw("update"); err != nil {
 			return err
 		}
+		lc.Strength = "FOR NO KEY UPDATE"
 	case p.acceptKw("key"):
 		if err := p.expectKw("share"); err != nil {
 			return err
 		}
+		lc.Strength = "FOR KEY SHARE"
 	default:
 		return p.unexpected("UPDATE, NO KEY UPDATE, SHARE or KEY SHARE after FOR")
 	}
 	if p.acceptKw("of") {
 		for {
-			if _, err := p.tableName(); err != nil {
+			name, err := p.tableName()
+			if err != nil {
 				return err
 			}
+			lc.Of = append(lc.Of, name)
 			if !p.acceptOp(",") {
 				break
 			}
@@ -3175,6 +3220,8 @@ func (p *parser) lockingClause(s *Select) error {
 		}
 	}
 	s.ForUpdate = true
+	s.Locks = append(s.Locks, lc)
+	p.locks++
 	return nil
 }
 

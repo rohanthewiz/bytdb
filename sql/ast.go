@@ -1243,6 +1243,7 @@ type Insert struct {
 	Query    *Select
 	Conflict *OnConflict // nil: a collision is an error, as ever
 	Returning
+	lockViews []lockRef // see Select.lockViews
 }
 
 // OnConflict is INSERT's ON CONFLICT clause: what to do instead of
@@ -1425,6 +1426,20 @@ type Select struct {
 	// ForUpdate is a FOR UPDATE / FOR SHARE locking clause (any
 	// strength). See parser.lockingClause for what it means in bytdb.
 	ForUpdate bool
+	// Locks are the locking clauses as written, in order (ForUpdate is
+	// set when there is any). Only the shape check reads them
+	// (checkLocking, N-162): the strength names the clause in its
+	// errors, and an OF list limits which FROM items it reaches.
+	Locks []LockClause
+	// valuesRows is the row count when this SELECT is the head of a
+	// lowered VALUES list (valuesQuery), else 0. A locking clause
+	// cannot be applied to VALUES, and the lowering's UNION ALL chain
+	// must not read as a set operation (Select.isValuesList).
+	valuesRows int
+	// lockViews are the FROM names locking clauses reached that may be
+	// views, for dispatch to check (checkLocking); set on the
+	// statement's top-level node only.
+	lockViews []lockRef
 }
 
 // UnionArm is one set-operation continuation — UNION, INTERSECT or
@@ -1479,6 +1494,7 @@ type Update struct {
 	From  []FromItem
 	Where BoolExpr
 	Returning
+	lockViews []lockRef // see Select.lockViews
 }
 
 // targetName is the qualifier an UPDATE or DELETE's clauses use for its
@@ -1499,6 +1515,7 @@ type Delete struct {
 	Using []FromItem
 	Where BoolExpr
 	Returning
+	lockViews []lockRef // see Select.lockViews
 }
 
 // TxnKind distinguishes the transaction-control statements.

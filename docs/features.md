@@ -1170,7 +1170,10 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
   writes, inside a transaction block, it makes the block SERIALIZABLE from
   that point, so a concurrent writer of the rows it read fails one side with
   40001 rather than letting both proceed on stale data. NOWAIT and SKIP
-  LOCKED change nothing: no row is ever locked
+  LOCKED change nothing: no row is ever locked. A query with an aggregate,
+  `GROUP BY`, `HAVING`, `DISTINCT`, a set operation, a window function or a
+  set-returning select item refuses the clause (0A000), on itself or on a
+  derived table, `LATERAL` subquery or view it reaches, as in Postgres
 - `INSERT ... SELECT` (or a parenthesized query): the query runs inside the
   insert's transaction, so it reads the starting state, never the rows being
   inserted; without a column list, rows shorter than the table fill its
