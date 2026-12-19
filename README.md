@@ -133,30 +133,32 @@ the sizing details.
 ## Benchmarks
 
 Head-to-head against other embedded (and near-embedded) stores: same
-machine, same date (2026-12-03, Apple M3), durability off everywhere —
+machine, same date (2026-12-18, Apple M3), durability off everywhere —
 so this compares transaction machinery, not disks. SQLite and DuckDB
 run through `database/sql` with prepared statements, Redis over
 localhost TCP with persistence off; medians of 3, 8 parallel writers.
 
 | engine                              | single-row insert | 400 point reads + insert |
 |-------------------------------------|-------------------|--------------------------|
-| Badger (LSM, SSI txns)              | 2.5µs             | 126µs                    |
-| SQLite, mattn/cgo (WAL, sync OFF)   | 4.9µs             | 628µs                    |
-| SQLite, modernc pure-Go             | 6.2µs             | 1,460µs                  |
-| **bytdb OCC**                       | 8.2µs             | **32µs**                 |
-| **bytdb single-writer**             | 12.1µs            | 108µs                    |
-| BoltDB (NoSync)                     | 26.6µs            | 82µs                     |
-| Redis (localhost, no persistence)   | 37.1µs            | 148µs                    |
-| DuckDB (file, PK index)             | 57.1µs            | 7,868µs                  |
+| Badger (LSM, SSI txns)              | 2.5µs             | 123µs                    |
+| SQLite, mattn/cgo (WAL, sync OFF)   | 4.6µs             | 769µs                    |
+| SQLite, modernc pure-Go             | 5.8µs             | 1,473µs                  |
+| **bytdb OCC**                       | 7.8µs             | **26µs**                 |
+| **bytdb single-writer**             | 11.5µs            | **81µs**                 |
+| BoltDB (NoSync)                     | 26.1µs            | 84µs                     |
+| Redis (localhost, no persistence)   | 36.8µs            | 144µs                    |
+| DuckDB (file, PK index)             | 54.8µs            | 7,558µs                  |
 
-Badger's batched commit pipeline owns cheap inserts; bytdb's OCC mode
-wins the read-heavy transaction shape outright — ahead of Bolt's
-zero-copy mmap reads and Badger's SSI, and 20× ahead of the fastest
-SQLite. (SQLite serializes writers while paying per-statement driver
-overhead 400 times under the lock; Redis's heavy row is one MULTI/EXEC
-pipeline round trip — atomic, but not an isolated read-then-write
-transaction; DuckDB's per-point-lookup cost is the OLAP niche
-mismatch, not a defect.)
+Badger's batched commit pipeline owns cheap inserts; bytdb takes the
+top two places on the read-heavy transaction shape. OCC wins it
+outright, and even the default single-writer mode now edges out Bolt's
+zero-copy mmap reads and Badger's SSI. OCC runs 25–30× ahead of the
+fastest SQLite, whose heavy row is the noisiest in the table
+(670–835µs per sample across two passes). (SQLite serializes writers
+while paying per-statement driver overhead 400 times under the lock;
+Redis's heavy row is one MULTI/EXEC pipeline round trip — atomic, but
+not an isolated read-then-write transaction; DuckDB's per-point-lookup
+cost is the OLAP niche mismatch, not a defect.)
 
 The harness is committed in this repo — `bench/head2head_test.go`
 documents each engine's exact mapping, raw output is at
@@ -178,16 +180,22 @@ And bytdb against itself — what opting into concurrent writes buys
 
 | workload (per txn)                        | single-writer | OCC snapshot isolation | OCC serializable |
 |-------------------------------------------|---------------|------------------------|------------------|
-| single-row identity insert                | 12.0µs        | 8.0µs (**1.5×**)       | —                |
-| 400 reads + identity insert (SQL engine)  | 107µs         | 35µs (**3.0×**)        | 44µs (2.4×)      |
-| 2000 reads + 5 writes (btypedb storage)   | 497µs         | 112µs (**4.4×**)¹      | —                |
-| 20 reads + 5 writes (btypedb storage)     | 17.5µs        | 24.9µs (0.7×)          | —                |
+| single-row identity insert                | 11.5µs        | 7.7µs (**1.5×**)       | —                |
+| 400 reads + identity insert (SQL engine)  | 80µs          | 28µs (**2.8×**)        | 36µs (2.2×)      |
+| 2000 reads + 5 writes (btypedb storage)   | 430µs         | 107µs (**4.0×**)¹      | —                |
+| 20 reads + 5 writes (btypedb storage)     | 16.7µs        | 23.4µs (0.7×)          | —                |
 
 ¹ This row writes 5 *random* keys per transaction over a 100k keyspace,
 so real conflicts and retries occur and the OCC ratio is
-conflict-dependent run to run (all three samples landed 111–117µs
+conflict-dependent run to run (all three samples landed 105–107µs
 here; conflict-heavier sessions have measured as low as ~2×). The
 other rows write fresh keys and are stable within a few percent.
+
+Against the previous run (2026-12-03, same machine), both modes got
+faster — read-heavy transactions by 20–25% — and the ratios dip a
+little only because single-writer gained the most. The 2026-12-03 code,
+re-measured alongside, reproduced its old numbers within 2%, so the
+gain is the code's, not the machine's.
 
 Long transactions are where OCC pays: read work that used to sit under
 the writer lock overlaps instead. Short transactions bound the win,

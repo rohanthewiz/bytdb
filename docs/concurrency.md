@@ -212,15 +212,15 @@ to a brief exclusive stall that cannot lose. Two consequences:
 
 Stay with the default when writes are occasional or naturally serial: it is
 simpler, gapless, and already serializable. Reach for `WithConcurrentWrites`
-when independent writers contend — the benchmarks (re-run 2026-12-03, Apple
-M3, 8 writers) measure ~2.4–3.0× on a heavy SQL transaction of 400 reads
-plus an identity insert (snapshot isolation 35µs/txn, serializable 44µs,
-single-writer 107µs), ~4× at the storage layer for read-dominated
+when independent writers contend — the benchmarks (re-run 2026-12-18, Apple
+M3, 8 writers) measure ~2.2–2.8× on a heavy SQL transaction of 400 reads
+plus an identity insert (snapshot isolation 28µs/txn, serializable 36µs,
+single-writer 80µs), ~4× at the storage layer for read-dominated
 transactions with contended random writes (conflict-dependent run to run
-as retries land), and ~1.5× on single-row autocommit inserts (8.0µs vs
-12.0µs) — while OCC's per-commit overhead can lose to the writer lock
-outright on light lock-free workloads (btypedb's 20-read bench: 24.9µs vs
-17.5µs). The
+as retries land), and ~1.5× on single-row autocommit inserts (7.7µs vs
+11.5µs) — while OCC's per-commit overhead can lose to the writer lock
+outright on light lock-free workloads (btypedb's 20-read bench: 23.4µs vs
+16.7µs). The
 cross-database comparison in the README's Concurrent writes section is
 reproducible with `bench/head2head.sh`. Hot single rows are the worst
 case for optimism:
