@@ -44,7 +44,7 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-160** · raised `@@STEM@@` · value low
+- **N-160** · raised `2026-1218-1802-n158-index-only-scans` · value low
   **More consumers for index-only scans.** N-158 answers an aggregate's
   first scan from the index entries when the entries hold every column it
   reads; two shapes that could be covered still fetch their rows:
@@ -280,7 +280,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-158** · raised `2026-1218-1339-n153-any-order-index-scan` · closed
-  2026-12-18, `@@STEM@@`. **Done for aggregates: a covered scan reads
+  2026-12-18, `2026-1218-1802-n158-index-only-scans`. **Done for aggregates: a covered scan reads
   no rows.** `index_only.go`: `Txn.ScanAnyOrder` checks per scan
   whether the index's columns and the pk hold every column the scan
   decodes (`indexCovers`, over the final mask), each of a type whose key
