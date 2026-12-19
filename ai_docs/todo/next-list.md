@@ -58,18 +58,6 @@ and N-049 are closed.
   `IN` and non-aggregate scalar subquery runners (no column analysis;
   usually one row). Nobody has asked.
 
-- **N-162** · raised `2026-1218-2005-n160-covered-selects` · value low
-  **`FOR UPDATE` with an aggregate, `GROUP BY`, `DISTINCT` or a set
-  operation runs; Postgres refuses it.** PG 17 (checked on `bytdb-pg17`):
-  `0A000 FOR UPDATE is not allowed with aggregate functions` (and `with
-  GROUP BY clause`, `with DISTINCT clause`, `with UNION/INTERSECT/EXCEPT`,
-  from `CheckSelectLocking`). bytdb runs all four, upgrading the block's
-  reads; an order-free aggregate's covered scan (N-158) then claims only
-  its index range, so the "lock" holds less than the rows counted. Found
-  while checking N-160's `FOR UPDATE` handling. Fix: refuse them with
-  0A000 and PG's wording (window functions too, per PG), difftest
-  against PG 17.
-
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -283,6 +271,31 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-162** · raised `2026-1218-2005-n160-covered-selects` · closed
+  2026-12-18, `2026-1218-2023-n162-locking-shapes`. **Done: a locking
+  clause on a query whose rows are not table rows is refused, in PG 17's
+  words, 0A000.** New `sql/locking.go`: `checkLocking` runs at the end of
+  a parse only when `parser.locks > 0` (no cost otherwise) and applies
+  `CheckSelectLocking`'s order (set op, DISTINCT, GROUP BY, HAVING,
+  aggregate, window, target-list SRF) to every block with its own clause,
+  then follows each clause (each in order; its OF list by reference name)
+  into derived tables and LATERAL bodies. WITH queries, VALUES lists,
+  functions and expression subqueries are skipped unless OF names them
+  (`cannot be applied to a WITH query / VALUES / a function`); an
+  unmatched OF name is 42P01 `relation "x" in FOR UPDATE clause not found
+  in FROM clause` (bytdb used to ignore OF). A set operand with its own
+  clause (asArm's `*set*` wrapper) is refused. Names that may be views
+  ride on the statement (`lockViews`) and `dispatch` checks them via
+  `DB.lockedViews`; a view body's own refs are checked in
+  `materializeView`, since PG accepts `CREATE VIEW v AS SELECT * FROM
+  vagg FOR UPDATE` and refuses it when read. AST: `Select.Locks
+  []LockClause{Strength, Of}` (ForUpdate kept), `valuesRows` on a
+  lowered VALUES head. pgwire maps the refusals (`lockingRefusal`) to
+  0A000 and the OF miss to 42P01. Tests: `sql/locking_test.go` (55
+  cases, each checked against bytdb-pg17), difftest
+  `9za_locking_shapes.sql` (SQLSTATEs pinned), wire check over pgx
+  (simple, extended, in a block). Docs: concurrency.md, features.md.
 
 - **N-160** · raised `2026-1218-1802-n158-index-only-scans` · closed
   2026-12-18, `2026-1218-2005-n160-covered-selects`. **Done: a plain SELECT and a scalar subquery's
