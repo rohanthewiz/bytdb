@@ -8,3 +8,7 @@ bench/bench
 .claude/settings.local.json
 .cats-todo/
 .ced/
+
+# go test -c / -cpuprofile artifacts (sql.test was committed by accident in 8041100)
+*.test
+*.prof
