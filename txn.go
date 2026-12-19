@@ -1157,13 +1157,7 @@ func (t *Txn) ScanAnyOrder(table string, o ScanOptions) iter.Seq2[Row, error] {
 		// (see there); ScanWith keeps its own copy of these few lines
 		// inline, since a call would cost its iterator the inlining
 		// above.
-		need := o.Cols
-		if need != nil && len(need) != len(desc.Columns) {
-			need = nil
-		}
-		if need != nil && !o.MaskKey {
-			need = withKeyCols(desc, need)
-		}
+		need := scanNeed(desc, o.Cols, o.MaskKey)
 		var buf []any
 		if o.ReuseVals {
 			buf = scanScratch(o.Scratch, len(desc.Columns))
@@ -1180,6 +1174,68 @@ func (t *Txn) ScanAnyOrder(table string, o ScanOptions) iter.Seq2[Row, error] {
 			return
 		}
 		scanIndexRowsAnyOrder(t.tx, desc, idx, o.From, o.To, o.ToIncl, need, buf)(yield)
+	}
+}
+
+// ScanCovered is ScanWith for a scan its index's entries may answer
+// alone (TableDesc.CoversScan, N-160): the same rows, in the same order,
+// in either direction. When the index's columns and the primary key hold
+// every column the scan decodes, each row is decoded from its entry and
+// none is fetched (index_only.go), and serializable mode records only
+// the index range: an update of a column outside the index changed
+// nothing the scan read. Any other scan, of the primary key or one the
+// entries do not cover, is ScanWith's.
+//
+// It is ScanAnyOrder's ordered sibling, kept apart from ScanWith for the
+// same reason (see ScanAnyOrder): the index-only scan is too large to
+// inline, so a loop over ScanCovered escapes to the heap, a few
+// allocations per scan, where ScanWith's stays on the stack. A branch
+// inside ScanWith would make every caller's loop escape, the ordered
+// scans and point gets of a nested-loop join's inner side included. So
+// the caller chooses: CoversScan once at plan time, then ScanCovered
+// only for a scan it covers, where fetching no row repays the
+// allocations from two rows on (in SQL, a 1000-row range of 100k rows
+// ran 2.7x faster, a one-row one about 5% slower; N-160).
+//
+// Rows from the entries are as partial as ScanWith's under the same
+// Cols (MaskKey, ReuseVals and Scratch work as there), and like any
+// masked row must never be written back. A caller that must claim the
+// whole row in serializable mode (SELECT ... FOR UPDATE, whose promise
+// is the row's) should not take it: it records the index range only.
+func (t *Txn) ScanCovered(table string, o ScanOptions) iter.Seq2[Row, error] {
+	if o.Index == "" {
+		return t.ScanWith(table, o)
+	}
+	return func(yield func(Row, error) bool) {
+		desc, err := t.desc(table)
+		if err != nil {
+			yield(Row{}, err)
+			return
+		}
+		need := scanNeed(desc, o.Cols, o.MaskKey)
+		var buf []any
+		if o.ReuseVals {
+			buf = scanScratch(o.Scratch, len(desc.Columns))
+		}
+		idx := desc.Index(o.Index)
+		if idx == nil {
+			yield(Row{}, serr.New("no such index", "table", table, "index", o.Index))
+			return
+		}
+		// The coverage is checked here again, against this transaction's
+		// descriptor, so a caller's stale CoversScan (a table altered
+		// since it planned) costs it the row fetches, never a row.
+		covered := indexCovers(desc, idx, need)
+		switch {
+		case covered && o.Reverse:
+			scanIndexOnlyRev(t.tx, desc, idx, o.From, o.To, o.ToIncl, need, buf)(yield)
+		case covered:
+			scanIndexOnly(t.tx, desc, idx, o.From, o.To, o.ToIncl, need, buf)(yield)
+		case o.Reverse:
+			scanIndexRowsRev(t.tx, desc, idx, o.From, o.To, o.ToIncl, need, buf)(yield)
+		default:
+			scanIndexRows(t.tx, desc, idx, o.From, o.To, o.ToIncl, need, buf)(yield)
+		}
 	}
 }
 

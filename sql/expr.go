@@ -2684,6 +2684,20 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 			return nil, serr.New("only COUNT takes *", "function", it.Agg.name())
 		}
 		sub := &exEnv{d: env.d, tx: env.tx, sc: fp.sc, outer: env}
+		// The scans decode only the columns sel can read (colneed.go),
+		// as the SELECT executors' do (N-160): the run reads row values
+		// only through names sel holds (the aggregate's argument, the
+		// WHERE and ON, correlated or not), and a name that belongs to
+		// an enclosing query counts as this level's when a table here
+		// has such a column, so the mask can only hold too much. With a
+		// mask, a scan its index covers fetches no row: (select
+		// count(*) from c where a = 0) reads index entries alone, per
+		// outer row when correlated. The plan is kept across outer rows
+		// (prepareSubFrom), so the analysis is set once, on the plan's
+		// first run, and its masks are computed once too (needCols).
+		if fp.use.sel == nil {
+			fp.readColumnsOf(sel, env.d, env.tx)
+		}
 		var addErr error
 		if !empty {
 			// The one call folds every row, so an order-free one lets

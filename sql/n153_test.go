@@ -52,20 +52,17 @@ func n153DB(t *testing.T) *DB {
 }
 
 // scanModes runs q and returns each scan's "table/index/mode", in the
-// order the scans started: mode is "any" for an any-order scan and "ord"
+// order the scans started: mode is "any" for an any-order scan, "only"
+// for an ordered one answered from its index entries (N-160) and "ord"
 // otherwise, and index is "pk" for a primary-key scan.
 func scanModes(t *testing.T, d *DB, q string) []string {
 	t.Helper()
 	var got []string
-	testScanHook = func(table, index string, anyOrder bool) {
-		mode := "ord"
+	testScanHook = func(table, index string, mode scanMode) {
 		if index == "" {
 			index = "pk"
 		}
-		if anyOrder {
-			mode = "any"
-		}
-		got = append(got, table+"/"+index+"/"+mode)
+		got = append(got, table+"/"+index+"/"+string(mode))
 	}
 	defer func() { testScanHook = nil }()
 	exec(t, d, q)

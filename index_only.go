@@ -35,13 +35,17 @@ import (
 // before. The same goes for a scan that decodes every column (no mask)
 // unless the index and the key hold them all.
 //
-// Only Txn.ScanAnyOrder takes this path, so in SQL only an aggregate's
-// first scan does (N-153's consumer). The rows come in index order,
-// which is one of the orders ScanAnyOrder may give. ScanWith, the
-// ordered scans the planner runs for everything else, is unchanged: its
+// Two Txn scans take this path. Txn.ScanAnyOrder takes it by itself,
+// so in SQL an order-free aggregate's first scan does (N-153's
+// consumer); its rows come in index order, which is one of the orders
+// ScanAnyOrder may give. Txn.ScanCovered (N-160) is the ordered form,
+// in either direction, for a caller that has asked TableDesc.CoversScan
+// first: in SQL, a plain SELECT's first scan. ScanWith, the ordered
+// scans the planner runs for everything else, is unchanged: its
 // iterator sits just under the compiler's inlining budget, and a branch
 // to a scan this size would also make every caller's loop body escape
-// (see ScanAnyOrder on both).
+// (see ScanAnyOrder on both), so the caller chooses ScanCovered before
+// it builds its loop, not inside ScanWith.
 //
 // Serializable mode marks only the index range. The ordered and batched
 // scans also mark each row key they fetch, since an update to a
@@ -93,6 +97,50 @@ func indexCovers(desc *TableDesc, idx *IndexDesc, need []bool) bool {
 	return true
 }
 
+// CoversScan reports whether a scan of the table with o is answered
+// from its index's entries alone: o names a secondary index, and that
+// index's columns and the primary key hold every column the scan
+// decodes (o.Cols, with the key unless o.MaskKey; every column when
+// o.Cols is nil), each of a type whose key reads back as the stored
+// value (not numeric, interval, citext, jsonb or float). Txn.ScanCovered
+// and Txn.ScanAnyOrder then fetch no row.
+//
+// It is the check those scans make, offered on its own because taking
+// the covered scan has a price the caller pays whether or not the scan
+// turns out covered: ScanCovered's loop body escapes to the heap, where
+// ScanWith's is inlined and stays on the stack (see ScanAnyOrder). A
+// caller asks CoversScan once, at plan time, and calls ScanCovered only
+// when it says yes. It costs a pass over the table's columns and no
+// allocation, unless o.Cols leaves a key column out without o.MaskKey
+// (one copy of the mask). The answer holds for this descriptor; a
+// scan through a transaction that sees another version of the table
+// checks again, so a stale answer costs speed, never a wrong row.
+func (d *TableDesc) CoversScan(o ScanOptions) bool {
+	if o.Index == "" {
+		return false
+	}
+	idx := d.Index(o.Index)
+	return idx != nil && indexCovers(d, idx, scanNeed(d, o.Cols, o.MaskKey))
+}
+
+// scanNeed is the mask a scan decodes desc's rows with, from
+// ScanOptions.Cols and MaskKey: nil (every column) when cols is nil or
+// was built for another version of the table, with columns added or
+// dropped since (it cannot be trusted); else cols with the primary-key
+// columns set unless maskKey (Cols promises the key is decoded, and
+// the scans apply the mask to key columns too). ScanWith keeps its own
+// copy of these lines inline: a call would cost its iterator the
+// inlining ScanAnyOrder describes.
+func scanNeed(desc *TableDesc, cols []bool, maskKey bool) []bool {
+	if cols != nil && len(cols) != len(desc.Columns) {
+		return nil
+	}
+	if cols != nil && !maskKey {
+		return withKeyCols(desc, cols)
+	}
+	return cols
+}
+
 // holdsCol reports whether ords lists ord.
 func holdsCol(ords []int, ord int) bool {
 	for _, o := range ords {
@@ -105,7 +153,8 @@ func holdsCol(ords []int, ord int) bool {
 
 // scanIndexOnly is scanIndexRows for a covered scan (indexCovers): the
 // same range, entries and order, with each row decoded from its entry
-// instead of fetched. need and buf are scanRows's.
+// instead of fetched. need and buf are scanRows's. Txn.ScanAnyOrder and
+// Txn.ScanCovered run it for a covered forward scan.
 func scanIndexOnly(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, toIncl bool, need []bool, buf []any) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
 		start, end, err := indexScanRange(desc, idx, from, to, toIncl)
@@ -116,14 +165,7 @@ func scanIndexOnly(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, to
 		// The entries' range, as every index scan claims; and nothing
 		// else (see the file comment).
 		markReadRange(v, start, end)
-		// pkNeed marks the pk columns to decode from the entry's pk: the
-		// needed ones the indexed values have not given already (a pk
-		// column may be indexed too, and decoding it twice would only
-		// allocate twice). One small slice per scan, not per entry.
-		pkNeed := make([]bool, len(desc.PKCols))
-		for i, ord := range desc.PKCols {
-			pkNeed[i] = (need == nil || need[ord]) && !holdsCol(idx.Cols, ord)
-		}
+		pkNeed := indexOnlyPKNeed(desc, idx, need)
 		for k, val := range v.Ascend(start) {
 			if k >= end {
 				return
@@ -134,6 +176,50 @@ func scanIndexOnly(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, to
 			}
 		}
 	}
+}
+
+// scanIndexOnlyRev is scanIndexOnly read backward (N-160): the range
+// scanIndexRowsRev reads, entries last to first, each row decoded from
+// its entry. Txn.ScanCovered runs it for a covered reverse scan (in
+// SQL, an ORDER BY ... DESC the index answers).
+func scanIndexOnlyRev(v kvView, desc *TableDesc, idx *IndexDesc, from, to []any, toIncl bool, need []bool, buf []any) iter.Seq2[Row, error] {
+	return func(yield func(Row, error) bool) {
+		start, end, err := indexScanRange(desc, idx, from, to, toIncl)
+		if err != nil {
+			yield(Row{}, err)
+			return
+		}
+		// The range alone, as scanIndexOnly marks it.
+		markReadRange(v, start, end)
+		pkNeed := indexOnlyPKNeed(desc, idx, need)
+		// Descend starts at its bound inclusive, and end is exclusive,
+		// so an entry equal to end is skipped (as scanIndexRowsRev does).
+		for k, val := range v.Descend(end) {
+			if k >= end {
+				continue
+			}
+			if k < start {
+				return
+			}
+			row, err := rowFromIndexOnly(desc, idx, k, val, need, pkNeed, buf)
+			if !yield(row, err) || err != nil {
+				return
+			}
+		}
+	}
+}
+
+// indexOnlyPKNeed marks, per primary-key column, whether a covered scan
+// decodes it from the entry's pk: the needed ones the indexed values
+// have not given already (a pk column may be indexed too, and decoding
+// it twice would only allocate twice). One small slice per scan, not
+// per entry.
+func indexOnlyPKNeed(desc *TableDesc, idx *IndexDesc, need []bool) []bool {
+	pkNeed := make([]bool, len(desc.PKCols))
+	for i, ord := range desc.PKCols {
+		pkNeed[i] = (need == nil || need[ord]) && !holdsCol(idx.Cols, ord)
+	}
+	return pkNeed
 }
 
 // rowFromIndexOnly decodes a covered scan's row from one index entry:

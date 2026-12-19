@@ -543,6 +543,18 @@ type DB struct {
 	// dispatch on a copy, per the copy-the-DB convention.
 	freeing bool
 
+	// lockRows marks a SELECT ... FOR UPDATE/SHARE: the FROM it locks,
+	// its own and its derived tables' and views' (whose rows Postgres
+	// locks too), fetches the rows it reads, never answering from an
+	// index's entries alone (coveredFirst, N-160). FOR UPDATE's promise
+	// is the rows', so in a block it upgrades (dispatch) a concurrent
+	// write to any column of one must conflict; a covered scan claims
+	// only its index range. A subquery in its WHERE or select list locks
+	// nothing in Postgres, so an order-free aggregate there may still be
+	// answered from its index (the engine's choice, N-158). Set by
+	// dispatch on a copy, per the copy-the-DB convention.
+	lockRows bool
+
 	// sink, when set, receives a streamable top-level SELECT's rows as
 	// they are produced (stream.go, NP-49). Stamped by runCtxSink on the
 	// statement's copy; dispatch hands it to that statement alone and
@@ -1306,6 +1318,14 @@ func (d *DB) dispatch(st Statement, args []any) (*Result, error) {
 		// is nothing to do: one writer runs at a time.
 		if s.ForUpdate && d.tx != nil && d.e.ConcurrentWrites() {
 			d.tx.TrackReads()
+		}
+		// The rows it locks must then be read, not answered from an
+		// index's entries, a derived table's or a view's included
+		// (DB.lockRows, N-160).
+		if s.ForUpdate {
+			dl := *d
+			dl.lockRows = true
+			d = &dl
 		}
 		// The plain shape streams to a caller's sink (NP-49): its path
 		// below is runIt(d) with nothing for withViews or execSelectWith

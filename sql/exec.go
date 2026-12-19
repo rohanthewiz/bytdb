@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"iter"
 	"math"
 	"reflect"
 	"slices"
@@ -159,7 +160,7 @@ func scanPlanOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env 
 		opts.To, opts.ToIncl = p.revEnd()
 	}
 	if testScanHook != nil {
-		testScanHook(table, p.index, false)
+		testScanHook(table, p.index, scanOrdered)
 	}
 	seq := tx.ScanWith(table, opts)
 	n := 0
@@ -196,7 +197,7 @@ func scanPlanOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env 
 // that gives (bytdb.Txn.ScanAnyOrder, N-153): about half the time over a
 // range holding most of a table. The rows no longer come in the path's
 // key order, and nothing reads them in it: the plan has no stop checks
-// to run (see scanAnyOrderOne). An IN-list's probes each read their
+// to run (see scanApartOne). An IN-list's probes each read their
 // region so.
 //
 // The caller only passes a forward secondary-index plan that is not a
@@ -209,11 +210,45 @@ func scanPlanOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env 
 // scan: escape analysis does not look at which branch runs. Kept apart,
 // only the any-order scan's callers pay, once per scan.
 func scanPlanAnyOrder(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *exEnv, scratch *[]any, yield func(bytdb.Row) bool) error {
+	return scanPlanApart(ctx, tx, table, p, env, scratch, scanAnyOrder, yield)
+}
+
+// scanPlanCovered is scanPlan for a plan whose index's entries hold
+// every column its scan decodes (coveredPlan; N-160): the same rows, in
+// the same order, each decoded from its index entry and none fetched
+// (bytdb.Txn.ScanCovered). A first step of a SELECT runs it
+// (runJoinCovered), forward or reverse, an IN-list's probes included.
+//
+// It is apart from scanPlan for scanPlanAnyOrder's reason: the engine's
+// index-only scan is too large to inline and calls the loop body, which
+// therefore escapes, and so would scanPlan's yield for every scan, the
+// inner side of every nested-loop join included, if scanPlan held the
+// branch. The caller chooses before it builds its loop instead.
+func scanPlanCovered(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *exEnv, scratch *[]any, yield func(bytdb.Row) bool) error {
+	return scanPlanApart(ctx, tx, table, p, env, scratch, scanIndexOnly, yield)
+}
+
+// scanMode names the scans testScanHook reports, and picks the engine
+// scan scanPlanApart runs.
+type scanMode string
+
+const (
+	scanOrdered   scanMode = "ord"  // scanPlanOne: bytdb.Txn.ScanWith, the plan's key order
+	scanAnyOrder  scanMode = "any"  // scanPlanAnyOrder: bytdb.Txn.ScanAnyOrder, any order
+	scanIndexOnly scanMode = "only" // scanPlanCovered: bytdb.Txn.ScanCovered, key order, no row fetched
+)
+
+// scanPlanApart runs the scans kept apart from scanPlan because their
+// loop body escapes (scanPlanAnyOrder, scanPlanCovered): mode is which.
+// Both escape anyway, so sharing this code costs neither anything.
+func scanPlanApart(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *exEnv, scratch *[]any, mode scanMode, yield func(bytdb.Row) bool) error {
 	if p.in == nil {
-		return scanAnyOrderOne(ctx, tx, table, p, env, scratch, yield)
+		return scanApartOne(ctx, tx, table, p, env, scratch, mode, yield)
 	}
 	// The probes of an IN-list, one region each, as scanProbes runs
-	// them; their order does not matter here either.
+	// them: backward for a reverse plan, so that a covered scan's rows
+	// keep the plan's order. An any-order plan is never reverse
+	// (anyOrderPlan), and its order would not matter anyway.
 	stopped := false
 	each := func(r bytdb.Row) bool {
 		if !yield(r) {
@@ -222,10 +257,15 @@ func scanPlanAnyOrder(ctx context.Context, tx *bytdb.Txn, table string, p *plan,
 		}
 		return true
 	}
-	for _, k := range p.in.keys {
+	keys := p.in.keys
+	for i := range keys {
+		k := keys[i]
+		if p.reverse {
+			k = keys[len(keys)-1-i]
+		}
 		p.in.pred.Val = k
 		p.rebind()
-		if err := scanAnyOrderOne(ctx, tx, table, p, env, scratch, each); err != nil {
+		if err := scanApartOne(ctx, tx, table, p, env, scratch, mode, each); err != nil {
 			return err
 		}
 		if stopped {
@@ -235,33 +275,46 @@ func scanPlanAnyOrder(ctx context.Context, tx *bytdb.Txn, table string, p *plan,
 	return nil
 }
 
-// scanAnyOrderOne is scanPlanOne for scanPlanAnyOrder: the same scan
-// options, cancellation polls, filter and yield, over
-// bytdb.Txn.ScanAnyOrder.
+// scanApartOne is scanPlanOne for scanPlanApart: the same scan options,
+// cancellation polls, filter and yield, over bytdb.Txn.ScanAnyOrder or
+// bytdb.Txn.ScanCovered as mode says.
 //
-// It runs no stop checks. They assume key order: the first row past the
-// region ends the scan. They are not needed either: a plan with stops
-// gets the key bound To (as in scanPlanOne), so the engine yields only
-// rows of the region, and the stops would never fire.
-func scanAnyOrderOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *exEnv, scratch *[]any, yield func(bytdb.Row) bool) error {
+// An any-order scan runs no stop checks. They assume key order: the
+// first row past the region ends the scan. They are not needed either:
+// a plan with stops gets the key bound To (as in scanPlanOne), so the
+// engine yields only rows of the region, and the stops would never
+// fire. A covered scan reads in key order and keeps them, as scanPlanOne
+// does, a backstop that costs a comparison or two per row; every
+// column they test is one the plan's WHERE names, so the mask decodes
+// it.
+func scanApartOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, env *exEnv, scratch *[]any, mode scanMode, yield func(bytdb.Row) bool) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return serr.Wrap(err, "state", "statement canceled")
 		}
 	}
-	// scanPlanOne's options for a forward scan; see there.
-	opts := bytdb.ScanOptions{Index: p.index, From: p.from, Cols: p.cols, MaskKey: p.cols != nil}
+	// scanPlanOne's options; see there. An any-order plan is forward
+	// (anyOrderPlan), so Reverse and its To bound apply to covered
+	// scans only.
+	opts := bytdb.ScanOptions{Index: p.index, From: p.from, Reverse: p.reverse, Cols: p.cols, MaskKey: p.cols != nil}
 	if scratch != nil {
 		opts.ReuseVals, opts.Scratch = true, scratch
 	}
-	if len(p.stops) > 0 {
+	if p.reverse || len(p.stops) > 0 {
 		opts.To, opts.ToIncl = p.revEnd()
 	}
 	if testScanHook != nil {
-		testScanHook(table, p.index, true)
+		testScanHook(table, p.index, mode)
 	}
+	var seq iter.Seq2[bytdb.Row, error]
+	if mode == scanIndexOnly {
+		seq = tx.ScanCovered(table, opts)
+	} else {
+		seq = tx.ScanAnyOrder(table, opts)
+	}
+	stops := mode == scanIndexOnly && !p.reverse
 	n := 0
-	for row, err := range tx.ScanAnyOrder(table, opts) {
+	for row, err := range seq {
 		if err != nil {
 			return err
 		}
@@ -269,6 +322,9 @@ func scanAnyOrderOne(ctx context.Context, tx *bytdb.Txn, table string, p *plan, 
 			if err := ctx.Err(); err != nil {
 				return serr.Wrap(err, "state", "statement canceled")
 			}
+		}
+		if stops && stopped(p.stops, row) {
+			return nil
 		}
 		hit, err := p.matches(env, row)
 		if err != nil {
@@ -289,12 +345,57 @@ func anyOrderPlan(p *plan) bool {
 	return p != nil && p.get == nil && p.index != "" && !p.reverse
 }
 
+// coveredPlan reports whether scanPlanCovered should run p: a scan of a
+// secondary index (either direction, an IN-list's probes too, not a
+// point get) whose entries hold every column it decodes, p.cols or
+// every column (bytdb.TableDesc.CoversScan), and that may read more
+// than one row (uniqueLookup). Its options are those scanApartOne
+// passes, minus the bounds, which coverage does not depend on.
+func coveredPlan(p *plan) bool {
+	return p != nil && p.get == nil && p.index != "" && !uniqueLookup(p) &&
+		p.desc.CoversScan(bytdb.ScanOptions{Index: p.index, Cols: p.cols, MaskKey: p.cols != nil})
+}
+
+// uniqueLookup reports whether p reads one row at most: an equality on
+// every column of a unique index, none of them IS NULL (NULLs are not
+// unique), with no IN-list (whose probes read one row each, but many
+// in all). select id from users where email = $1 is the common case.
+//
+// Such a scan stays on the ordered path though its index covers it. The
+// covered path costs a run a dozen allocations the inlined ordered scan
+// does not make (its own joinRun, the escaping loop bodies, the
+// engine's iterators), and one row fetched is all it saves: a one-row
+// covered range measured 4-6% slower (BenchmarkDLIndexOnlySelectOne,
+// 2.16 -> 2.28 us). From two rows on the covered path wins (select k
+// over 100k rows, k a permutation of the ids: 2 rows -4%, 5 rows
+// -16%, 10 rows -27%). A non-unique index's equality may hold one row
+// or a million, so it is covered.
+func uniqueLookup(p *plan) bool {
+	if p.in != nil {
+		return false
+	}
+	idx := p.desc.Index(p.index)
+	if idx == nil || !idx.Unique {
+		return false
+	}
+	// The equality prefix's stops come first, one per leading key
+	// column (stopNE; a nil val is IS NULL), as rebind reads them.
+	n := 0
+	for n < len(p.stops) && p.stops[n].kind == stopNE {
+		if p.stops[n].val == nil {
+			return false
+		}
+		n++
+	}
+	return n >= len(idx.Cols)
+}
+
 // testScanHook, when set (tests only), is told of every scan scanPlanOne
-// and scanAnyOrderOne start: the table, the index ("" for the primary
-// key) and whether it reads in any order. nil in production, one nil
+// and scanApartOne start: the table, the index ("" for the primary
+// key) and which scan it is (scanMode). nil in production, one nil
 // check per scan. It takes strings only, so that nothing a scan holds
 // on the stack escapes through it.
-var testScanHook func(table, index string, anyOrder bool)
+var testScanHook func(table, index string, mode scanMode)
 
 // stopped reports whether the scan has left the pushed-down region.
 // Checks run in key-column order, so a range check on column k is only

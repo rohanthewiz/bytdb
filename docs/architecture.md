@@ -432,9 +432,35 @@ column outside the index changes nothing it read and no longer conflicts
 with it, while any write to an indexed value, the key, or the range's
 membership writes an entry inside that range. No visibility check is needed,
 unlike Postgres's visibility map, since entries and rows are written by the
-same transaction. A plain `SELECT` of indexed columns still fetches its
-rows (its scan is the ordered one, kept free of the extra branch for
-speed), as does a scalar subquery, which reads whole rows.
+same transaction.
+
+**So does a `SELECT` of indexed columns** (N-160). `SELECT k FROM t WHERE k
+BETWEEN 1000 AND 1999` over an index on `k` reads the entries in index order,
+forward or backward, and decodes each row from its entry
+(`Txn.ScanCovered`), so the order the plan promised (an `ORDER BY` it
+skipped, a `LIMIT`) holds; that range of 1000 rows went from 390 to 147 µs, and
+the same range read backward from 452 to 202 µs. `SELECT *` qualifies when the index and the key
+hold every column. The SQL layer makes the choice, not the engine: the
+ordered scan everything else runs is inlined into its caller's loop, and a
+branch inside it to a scan this size would make every caller's loop body
+escape to the heap, the inner side of each nested-loop join included
+(+12-15% per outer row, measured for N-153). So the check
+(`TableDesc.CoversScan`, from the statement's column mask) runs once per
+run, before the join builds its state, and only a covered first step takes
+the separate path, which costs it a few allocations per run (a one-row
+range: about 0.1 µs, 4-6%; from two rows on it wins, 5 rows -16%, 10 rows
+-27%). So an equality on every column of a unique index, which reads one row
+at most, keeps fetching it. It covers the first step of a `SELECT`, a window's or
+an order-sensitive aggregate's input, a derived table and a view; a later
+join step's scans still fetch, as do the `EXISTS` and `IN` subquery runners,
+which read whole rows. `SELECT ... FOR UPDATE` always fetches the rows it
+locks, a derived table's or a view's included: its promise is the rows',
+and a covered read claims only the index range. A scalar subquery's lone
+aggregate now decodes only the columns it reads, so
+`(SELECT count(*) FROM c WHERE a = 0)` is answered from the entries too,
+per outer row when correlated: that count over 1000 rows went from 337 to
+67 µs, and a one-row count per outer row over 1000 outer rows from 2.98 to
+2.49 ms. The nested-loop join and point-select benchmarks did not move.
 
 Collection stops as soon as the answer is known (NP-47). `SELECT DISTINCT`
 over a plain select list drops repeats as rows arrive, so it holds only the

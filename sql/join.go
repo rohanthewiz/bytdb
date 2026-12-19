@@ -1017,7 +1017,17 @@ func runJoinLent(tx *bytdb.Txn, fp *fromPlan, env *exEnv, yield func([]any) bool
 var lendRows = true
 
 // runJoinWith is runJoin and runJoinLent; lend says which.
+//
+// A SELECT whose first step's scan its index's entries cover runs in
+// runJoinCovered instead (N-160): see there, and coveredFirst. The
+// check comes before this run's joinRun exists, so that the covered
+// run's escaping closure cannot reach it: j here stays on the stack.
+// yield already leaks here (the go build -m output says so), so
+// handing it to runJoinCovered costs no caller anything.
 func runJoinWith(tx *bytdb.Txn, fp *fromPlan, env *exEnv, lend bool, yield func([]any) bool) error {
+	if pl := fp.coveredFirst(); pl != nil {
+		return runJoinCovered(tx, fp, env, lend, pl, yield)
+	}
 	j := &joinRun{tx: tx, fp: fp, env: env, yield: yield, lend: lend && lendRows}
 	// Functions in FROM after the first step produce their rows now,
 	// once for this run: the nested loop reads a later step once per
@@ -1075,7 +1085,7 @@ func runJoinWith(tx *bytdb.Txn, fp *fromPlan, env *exEnv, lend bool, yield func(
 // a virtual table, a point get, a primary-key or reverse scan, a LEFT
 // join, the flipped two-step shape) is runJoinLent's.
 //
-// The first step runs here (firstAnyOrder) rather than in rec, and the
+// The first step runs here (firstApart) rather than in rec, and the
 // run's joinRun is on the heap. The any-order scan makes the closure it
 // calls per row escape (see scanPlanAnyOrder), and with it everything
 // the closure reaches: in rec that would be the run itself and rec's
@@ -1110,25 +1120,110 @@ func runJoinAnyOrder(tx *bytdb.Txn, fp *fromPlan, env *exEnv, yield func([]any) 
 	if err := j.prepare(); err != nil {
 		return err
 	}
-	j.firstAnyOrder(pl)
+	j.firstApart(pl, scanPlanAnyOrder)
 	return j.err
 }
 
-// firstAnyOrder runs the first step of runJoinAnyOrder's join: its plan's
-// scan in any order, each row offered to stepNext, which runs the later
-// steps for it, as rec's scan branch does for step 0.
-func (j *joinRun) firstAnyOrder(pl *plan) {
-	// rec's slot choice for a lending consumer's scan: the step's
-	// scratch slice, unless lending is off.
+// runJoinCovered is runJoinWith for a FROM whose first step a SELECT's
+// index answers alone (coveredFirst, N-160): select k from t where k
+// between 10 and 20, over an index on k. That step's scan decodes each
+// row from its index entry and fetches none (scanPlanCovered), in the
+// plan's order, so a sort the plan skipped, a LIMIT, or a later step
+// sees what it would have; every later step runs as in runJoinWith,
+// once per row of the first. A SELECT of a thousand-row range ran 2.7x
+// faster (BenchmarkDLIndexOnlySelectRange, 390 -> 147 us), read
+// backward 2.2x; one of a single row pays about 5%, the allocations
+// below (see uniqueLookup).
+//
+// It is runJoinAnyOrder's sibling, built the same way and for the same
+// reason: the covered scan calls a closure that escapes, so the first
+// step runs here (firstApart), not in rec, and the run's joinRun is on
+// the heap, one allocation per run; inside rec every query would pay
+// it, once per outer row of each nested-loop join.
+func runJoinCovered(tx *bytdb.Txn, fp *fromPlan, env *exEnv, lend bool, pl *plan, yield func([]any) bool) error {
+	j := &joinRun{tx: tx, fp: fp, env: env, yield: yield, lend: lend && lendRows}
+	if err := j.prepare(); err != nil {
+		return err
+	}
+	j.firstApart(pl, scanPlanCovered)
+	return j.err
+}
+
+// coveredFirst returns the first step's plan when runJoinCovered may run
+// this FROM: nil when it may not.
+//
+// It may when the FROM is a SELECT's (readColumnsOf set its column
+// analysis: the statement declared every column it reads), neither FOR
+// UPDATE/SHARE nor run for one (a derived table or view of one:
+// DB.lockRows), and its first step is a stored table's scan that rec
+// would run as is, in a shape runJoinWith does not hand elsewhere: not a
+// function or virtual table, no hash build or join templates (the first
+// step has none anyway), not LEFT, not the flipped two-step shape; and
+// that scan reads only columns its index's entries hold (coveredPlan).
+//
+// FOR UPDATE is out because its promise is the rows': a concurrent
+// write to any of them must conflict with the block (sql.go upgrades its
+// reads), and a covered scan claims the index range alone, as is right
+// for a plain read (see bytdb.Txn.ScanCovered). Writes (UPDATE ... FROM
+// is runJoin's too) and the reduced subquery runners set no analysis,
+// so they never get here. A scalar subquery's lone aggregate does
+// (runScalarSub), when its order matters (runJoinAnyOrder has the rest).
+//
+// The plan is rec's: the step's ordered plan, else rowPlan's, which
+// keeps what it plans for the next call. A statement whose scan is not
+// covered pays one rowPlan call more (a rebind of a few bounds, the
+// planning itself is done once either way). Its error is left for rec
+// to meet and report in its usual turn.
+func (fp *fromPlan) coveredFirst() *plan {
+	if !coverSelects || fp.use.sel == nil || fp.use.sel.ForUpdate || (fp.use.d != nil && fp.use.d.lockRows) || len(fp.steps) == 0 {
+		return nil
+	}
+	first := &fp.steps[0]
+	if first.st.fn != nil || first.st.rows != nil || first.st.desc == nil || len(first.st.desc.Indexes) == 0 ||
+		len(first.hashEq) > 0 || len(first.tmpls) > 0 || first.it.Join == JoinLeft || fp.flipShape() {
+		return nil
+	}
+	pl := first.plan
+	if pl == nil {
+		var err error
+		if pl, err = first.rowPlan(nil); err != nil {
+			return nil
+		}
+	}
+	if !coveredPlan(pl) {
+		return nil
+	}
+	return pl
+}
+
+// coverSelects switches runJoinCovered on. Tests turn it off to check a
+// covered SELECT answers as its row-fetching twin does.
+var coverSelects = true
+
+// firstApart runs the first step of a join whose first scan is kept
+// apart from rec (runJoinAnyOrder, runJoinCovered): its plan's scan,
+// through scan (scanPlanAnyOrder or scanPlanCovered), each row offered
+// to stepNext, which runs the later steps for it, as rec's scan branch
+// does for step 0. scan is a top-level function, so passing it costs
+// no allocation.
+func (j *joinRun) firstApart(pl *plan, scan func(context.Context, *bytdb.Txn, string, *plan, *exEnv, *[]any, func(bytdb.Row) bool) error) {
+	step := &j.fp.steps[0]
+	// rec's slot choice for step 0's scan (see there): the step's
+	// scratch slice, unless lending is off, or the consumer keeps every
+	// row exactly as the scan yields it (a lone step with no condition
+	// left to drop one), where a lent row would only be copied back out.
+	// An any-order run always lends (runJoinAnyOrder), so it always
+	// takes the slot.
+	keepsAll := !j.lend && len(j.fp.steps) == 1 && j.fp.where == nil && step.it.On == nil && pl.filter == nil
 	var slot *[]any
-	if j.lend {
+	if lendRows && !keepsAll {
 		slot = j.scratchFor(0)
 	}
 	lent := slot != nil
-	// matched only matters to a LEFT step's NULL extension, which
-	// runJoinAnyOrder leaves to rec.
+	// matched only matters to a LEFT step's NULL extension, which both
+	// callers leave to rec.
 	var matched bool
-	err := scanPlanAnyOrder(j.ctx, j.tx, j.fp.steps[0].it.Table, pl, nil, slot, func(r bytdb.Row) bool {
+	err := scan(j.ctx, j.tx, step.it.Table, pl, nil, slot, func(r bytdb.Row) bool {
 		return j.stepNext(0, nil, r.Vals, lent, &matched)
 	})
 	if err != nil && j.err == nil {

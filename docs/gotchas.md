@@ -327,7 +327,9 @@ Five semantic notes that surprise people (all Postgres-faithful):
   instead, at about 1.4x (N-153), and one that reads only the index's
   columns and the primary key (`count(*)`, `sum(k)` over an index on `k`)
   from the index entries alone, at about half a full scan (N-158; not for a
-  numeric, interval, citext, jsonb or float column). Where a condition is
+  numeric, interval, citext, jsonb or float column). So does a `SELECT` of
+  just those columns (`SELECT k FROM t WHERE k > 10`, N-160), unless it is
+  `FOR UPDATE`, which fetches the rows it locks. Where a condition is
   known to be non-selective, writing it on an expression (`status || '' =
   'active'`, `a + 0 = 0`) keeps it a filter on a full scan.
 
