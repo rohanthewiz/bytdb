@@ -19,8 +19,8 @@ github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZb
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/rohanthewiz/btypedb v0.12.0 h1:hgfIX0+wC/Itg9zGjv5AbAZjtO3fIFfecoRa+p2G0rg=
 github.com/rohanthewiz/btypedb v0.12.0/go.mod h1:K+7M8clbmaVh33X9QYm1sA5A7DWDKOE1+O9WFQflMI0=
-github.com/rohanthewiz/bytdb v0.26.0 h1:K3d6pXdxG1PTOxGE2xbY75/8Iwc4c+HEcym3RQ4+HKw=
-github.com/rohanthewiz/bytdb v0.26.0/go.mod h1:yVNOk009fxdYe/wKSDICcxUYioGTWLHnD7Y5xZ5EbmY=
+github.com/rohanthewiz/bytdb v0.27.0 h1:Vj4ppz4jjXqh0RKdNSCbPYKKrNhA4utuLnpVvCZUqpg=
+github.com/rohanthewiz/bytdb v0.27.0/go.mod h1:7SbdE8HL7pFtrXyVxj/YNqE5vLf1ngzlw/2y0SjDAoU=
 github.com/rohanthewiz/serr v1.4.0 h1:twQnnRRB3+orPJBrdVBaxaYScNE+Dk9MxSLtEabvoGA=
 github.com/rohanthewiz/serr v1.4.0/go.mod h1:l01AbjXw1zP0kxe5tX5s/sADHiBbl0Rwfo/igde4b88=
 github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=
