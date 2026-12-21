@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-165
+**Next ID:** N-167
 
 ## Open
 
@@ -44,23 +44,33 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-164** · raised `2026-1221-0012-n105-outer-level-aggregates` · value low
-  **An outer query's aggregate that the N-105 move does not reach is
-  still refused (0A000), where Postgres runs it.** Two shapes, pinned
-  `@todo N-164` in `sql/difftest/corpus/9zb_outer_level_aggregates.sql`
-  and listed in `docs/gotchas.md`: (1) the call inside a derived table
-  within the subquery (`(select s from (select sum(t.n) s) d)`, Postgres
-  30 per group), or inside the subquery's FROM function or LATERAL body:
-  the parser lifts a derived table to a WITH entry that runs as a query
-  of its own (deferred, N-103), and `aggHoist.sel` does not enter
-  `FromItem.fn`; (2) a call whose argument holds a subquery
-  (`(select sum(t.n + (select 0)))`, Postgres 30): Postgres counts the
-  columns the inner subquery reads toward the call's level (adjusted by
-  its depth), and `aggLevel` does not follow them, so `take` keeps the
-  call in place. (1) needs a way to hand a deferred CTE's call to its
-  owner's group; (2) needs the typer to report, per typed subquery, the
-  outermost level any column inside it reaches. Nobody has asked for
-  either; both fail loudly rather than answer wrong.
+- **N-165** · raised `2026-1221-0945-n164-outer-aggs-derived-and-subquery-args` · value low
+  **A call that holds a call of a level further out than its own is
+  still refused (0A000), where Postgres runs it.** In `select x, (select
+  (select sum(t2.y + max(t.n))) from t2 limit 1) from t group by x`,
+  `sum` belongs to the middle query (`t2.y`) and `max` to the top one;
+  Postgres gives 106 | 146 | NULL. The same with the held call inside a
+  subquery (`sum(t2.y + (select max(t.n)))`). Pinned `@todo N-165` in
+  `sql/difftest/corpus/9zb_outer_level_aggregates.sql` and listed in
+  `docs/gotchas.md`. Moving `sum` to the middle query's `OuterAggs`
+  would carry `max` with a level counted from where it was written: it
+  needs the moved call's held calls re-levelled (by the distance moved),
+  the outer hoist to walk each query's `OuterAggs`, and the moved call
+  rewritten in place so its `exUpAgg` keeps pointing at it. Nobody has
+  asked; it fails loudly (`take` leaves it in place, `ExAgg.pinned`).
+
+- **N-166** · raised `2026-1221-0945-n164-outer-aggs-derived-and-subquery-args` · value low
+  **A subquery inside a FROM function's argument cannot read the FROM
+  items to the function's left.** `select k, g from t, generate_series(1,
+  (select t.k)) g` fails (`function generate_series(bigint, ) does not
+  exist`), where Postgres reads it as an implicit LATERAL (1 1 | 2 1 |
+  2 2 | ...). A column written directly in the argument works (N-083):
+  `refIn` looks for a left item's column only outside subqueries, so a
+  function whose only such reference sits in a subquery is typed with
+  the enclosing queries alone as its scope. Listed in `docs/gotchas.md`.
+  Found under N-164 while probing `generate_series(1, (select
+  sum(t.n)::int))` at the outer query's own level, which Postgres refuses
+  with 42803 and bytdb with this error.
 
 ## Validate
 
@@ -243,6 +253,56 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-164** · raised `2026-1221-0012-n105-outer-level-aggregates` · closed
+  2026-12-21, `2026-1221-0945-n164-outer-aggs-derived-and-subquery-args`. **Done: the N-105 move reaches into
+  the subquery's FROM, and a call whose parts hold a subquery counts what
+  that subquery reads toward its level, as in Postgres 17.** (1) A
+  derived table inside the subquery (nested, under EXISTS, a UNION arm,
+  a star body), a FROM function's argument and a LATERAL body:
+  `aggHoist.sel` walks `FromItem.fn` (`fromFunc`) and the derived table's
+  body (`derivedBody`), which `typePending` now keeps as typed against its
+  real scopes (`CTE.scoped`, `typer.derived`). The hoist rewrites it on the
+  CTE, which is the typed statement's own With element, and marks it
+  `hoisted`. A hoisted entry is always deferred (`execSelectWith`) and
+  runs its rewritten body (`deferredBody`) instead of typing the bound
+  one again. `(select s from (select sum(t.n) s) d)` is 30 per group.
+  `typer.inWith` holds pending entries back while the With pass types the
+  entries (a derived table in a derived table was typed there with no
+  scope and spent); `starPending` types a `select *` body in place and
+  describes its shape. A body holding an aggregate that reads an outer
+  column only inside a nested subquery describes fine, so the With pass
+  probes it (`probeOuter`/`readsOuter`, `anyAggIn`) and makes it pending.
+  HEAD answered `select (select s from (select sum((select t.n)) s) d)
+  from t` per row (10 | 20 | 30 | NULL, Postgres 60), and a no-row body
+  1 instead of 0. (2) `typer.aggCall` (the ExAgg case, moved to a method)
+  opens a `levelFrame` while typing the parts of a call that holds a
+  subquery. Every column (`colRef`, `noteKeyCol` for legacy GROUP BY /
+  ORDER BY names) and call (`noteAgg`) typed inside is noted by its level
+  counted from the call, so `sum(t.n + (select t.k))` is the outer
+  query's (33 per group) and `sum(t.n + (select t2.y)) from t2` the
+  subquery's own. A part left untyped marks the frame unsure, and a call
+  whose level then came out above 0 is pinned (`ExAgg.pinned`, still
+  0A000), as is one holding a further-out call (raised as N-165).
+  `ExAgg.deepLevel` stops `outerOnly` from overruling the level. Found
+  and fixed along the way: a subquery's `ORDER BY <its own AS alias>`
+  failed with `column "w" does not exist` (decorrelation took the alias
+  for an outer column). Raised N-166 (a subquery in a FROM function's
+  argument cannot see the items to its left). No new exported API
+  (unexported `CTE.scoped/hoisted`, `ExAgg.deepLevel/pinned`). Allocations
+  (`AllocsPerRun`, `git archive HEAD` base vs head): prepared point read
+  33 / 33, point 28 / 28, GROUP BY 132 / 132, join 89 / 89, correlated
+  subquery 416 / 416, expression aggregates 112 / 112, N-105 outer call
+  132 / 131, derived table in a subquery 1009 / 1011, a call over a
+  subquery argument 80 / 82. Tests: `TestOuterAggsInSubqueryFrom`,
+  `TestOuterAggsOverSubqueryArgs`, `TestOuterLevelAggregatesStillRefused`
+  (now the N-165 shapes), `TestDerivedInDerivedShapes`,
+  `TestSubqueryOrderByAlias`, three FuzzExec seeds; corpus 9zb (the two
+  `@todo N-164` lines now plain, 42 new entries, 2 of them `@todo
+  N-165`) and 9m
+  (8 new); full corpus passes against PG17; root, sql and pgwire suites,
+  race, vet, staticcheck v0.8.2, gofmt clean; FuzzExec 90 s (3.36M
+  execs); `/verify` over pgx, three protocol modes, 66/66.
 
 - **N-105** · raised `2026-1202-1857-n102-grouped-subquery` · closed
   2026-12-21, `2026-1221-0012-n105-outer-level-aggregates`. **Done: an aggregate in a subquery that reads
