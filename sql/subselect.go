@@ -31,6 +31,7 @@ package sql
 
 import (
 	"maps"
+	"slices"
 
 	"github.com/rohanthewiz/serr"
 )
@@ -189,9 +190,19 @@ func deferredBody(env *exEnv, run *DB, cte *CTE) (*Select, error) {
 			return b, nil
 		}
 	}
-	typed, _, err := run.newTyper(nil).sel(src, typerScopes(env))
-	if err != nil {
-		return nil, err
+	var typed *Select
+	if cte.hoisted {
+		// An enclosing query took calls out of the body (N-164): the
+		// statement's pass typed it against these same scopes
+		// (typePending) and left exUpAgg stand-ins for the calls, which
+		// read the enclosing group's results. Typing the bound body
+		// again would bring the calls back, to be refused here.
+		typed = cte.scoped
+	} else {
+		var err error
+		if typed, _, err = run.newTyper(nil).sel(src, typerScopes(env)); err != nil {
+			return nil, err
+		}
 	}
 	body := decorrelateSelect(env, run, typed)
 	if m != nil {
@@ -272,8 +283,17 @@ func decorrelateSelect(env *exEnv, d *DB, sel *Select) *Select {
 			c.Items[i].Ex = &ExCol{Col: it.Col}
 		}
 	}
+	// A bare ORDER BY name that one of the subquery's own items is
+	// aliased to is that output column, as Postgres reads ORDER BY
+	// (output names first), never an enclosing query's: (select t3.z
+	// as w from t3 order by w limit 1) failed with column "w" does not
+	// exist (found under N-164). Only an AS alias counts here: a name
+	// that is an outer column's own output name keeps its outer reading.
+	aliased := func(c ColRef) bool {
+		return c.Table == "" && slices.ContainsFunc(sel.Items, func(it SelectItem) bool { return it.As == c.Name })
+	}
 	for i, o := range sel.OrderBy {
-		if outerCol(o.SelectItem) {
+		if outerCol(o.SelectItem) && !aliased(o.Col) {
 			if &c.OrderBy[0] == &sel.OrderBy[0] {
 				c.OrderBy = append([]OrderItem(nil), sel.OrderBy...)
 			}

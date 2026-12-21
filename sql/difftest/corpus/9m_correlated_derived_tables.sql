@@ -28,3 +28,18 @@ select k, (select count(*) from (select 1 from cdt3) s) from cdt;
 select k, (select count(*) from (select cdt3.y / 0 from cdt3 where cdt3.y > cdt.n) s) from cdt where k = 4;
 -- @error 42703
 select k, (select count(*) from (select nope from cdt3 where cdt3.y > cdt.n) s) from cdt;
+
+-- A derived table in a derived table, typed from the FROM inside the
+-- subquery against its real scopes; a star over it described from the
+-- typed body (N-164).
+-- @queries
+select (select max(five) from (select * from (select cdt.n, 5 as five) d1) d2) from cdt;
+select (select n from (select * from (select cdt.n, 5 as five) d1) d2) from cdt;
+select (select count(*) from (select * from (select cdt.n) d1) d2) from cdt;
+select (select s from (select s from (select cdt.n * 2 as s) d1) d2) from cdt;
+-- A bare ORDER BY name a subquery's item is aliased to is that output
+-- column, even where the enclosing query has a column of that name.
+select (select cdt3.y as w from cdt3 order by w desc limit 1) from cdt;
+select (select cdt3.y as k from cdt3 order by k desc limit 1) from cdt;
+select (select cdt.k as kk from cdt3 order by kk limit 1) from cdt;
+select (select cdt.k from cdt3 order by k limit 1) from cdt;

@@ -1003,15 +1003,23 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
   level among the columns it reads). It is computed per group of that
   query, and the subquery reads the result as a constant, wherever in
   the subquery it sits: its select list, `WHERE`, `FILTER`, `GROUP BY`,
-  `HAVING`, `ORDER BY`, or another aggregate's argument. It makes an
-  ungrouped query an aggregate query, so its other columns must then be
-  grouped:
+  `HAVING`, `ORDER BY`, another aggregate's argument, a derived table in
+  its `FROM` (nested ones too), a `FROM` function's argument or a
+  `LATERAL` body. It makes an ungrouped query an aggregate query, so its
+  other columns must then be grouped:
 
 ```sql
 SELECT x, (SELECT sum(t.n)) FROM t GROUP BY x                       -- per x
 SELECT (SELECT sum(t.n)) FROM t                                      -- one row
 SELECT x, (SELECT count(*) FROM u WHERE u.y < avg(t.n)) FROM t GROUP BY x
+SELECT x, (SELECT s FROM (SELECT sum(t.n) s) d) FROM t GROUP BY x   -- per x
 ```
+
+  A subquery inside the call's argument, `FILTER` or `ORDER BY` counts
+  too: the columns it reads decide the call's level, each by how far out
+  of the call it reaches. `sum(t.n + (SELECT t.k))` written in a subquery
+  over `t` is `t`'s aggregate; `sum(t.n + (SELECT u.y))` in a subquery
+  `FROM u` is that subquery's own, with `t.n` a constant per run.
 
   Where the enclosing query may not aggregate, the call is refused with
   Postgres's 42803: its `WHERE`, `GROUP BY`, `JOIN` conditions or `FROM`
@@ -1019,7 +1027,7 @@ SELECT x, (SELECT count(*) FROM u WHERE u.y < avg(t.n)) FROM t GROUP BY x
   under `UPDATE`, `DELETE`, `RETURNING` or `ON CONFLICT DO UPDATE`.
   *(verified in `sql/outer_agg_test.go` and
   `sql/difftest/corpus/9zb_outer_level_aggregates.sql` against Postgres
-  17; two shapes still refused are in [Gotchas](gotchas.md))*
+  17; the shape still refused is in [Gotchas](gotchas.md))*
 
   A name inside a subquery that no enclosing scope has, or that is
   ambiguous where it resolves, fails when the statement starts (42703,

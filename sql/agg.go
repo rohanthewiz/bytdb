@@ -1285,8 +1285,11 @@ func (q *aggQuery) accumFor(n *ExAgg) (int, error) {
 	// checked against this scope for a tree the pass did not type. A
 	// call the pass moved to its owner (OuterAggs) arrives with
 	// LevelsUp 0; one that reaches here with more stayed where the move
-	// does not reach (outer_agg.go).
-	if n.LevelsUp > 0 || q.outerOnly(n) {
+	// does not reach (outer_agg.go). outerOnly does not look inside the
+	// subqueries of the call's parts, which the pass counted for a
+	// deepLevel call: sum(t.n + (select t2.y)) in a subquery from t2
+	// is that subquery's (N-164).
+	if n.LevelsUp > 0 || (!n.deepLevel && q.outerOnly(n)) {
 		// Postgres gives such a call to the enclosing query, which
 		// computes it per group (N-105); bytdb has no way to hand it
 		// there, and folding it here would aggregate a constant over

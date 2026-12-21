@@ -124,3 +124,66 @@ func TestCorrelatedDerivedTables(t *testing.T) {
 		t.Error("explain: no plan")
 	}
 }
+
+// A derived table in a derived table inside a subquery is typed from the
+// FROM that names it, against the scopes it runs with, the inner one
+// first (N-164: the With pass no longer types the inner one with no
+// scope on the outer one's behalf). A star over it takes its shape from
+// a description of the typed body, so the subquery reading it types as
+// Postgres types it: max(five) is an integer, not text. Postgres 17
+// gives integer, integer and bigint for the first three.
+func TestDerivedInDerivedShapes(t *testing.T) {
+	d := gsDB(t)
+	for _, c := range []struct {
+		q, want string
+		typ     bytdb.ColType
+	}{
+		{`select (select max(five) from (select * from (select gs.n, 5 as five) d1) d2) from gs order by 1 limit 1`, "5", bytdb.TInt},
+		{`select (select n from (select * from (select gs.n, 5 as five) d1) d2) from gs order by 1`, "10 | 20 | 30 | <nil>", bytdb.TInt},
+		{`select (select count(*) from (select * from (select gs.n) d1) d2) from gs limit 1`, "1", bytdb.TInt},
+		{`select (select s from (select s from (select gs.n * 2 as s) d1) d2) from gs order by 1`, "20 | 40 | 60 | <nil>", bytdb.TInt},
+		{`select (select y from (select * from (select gs2.y from gs2 where gs2.x = gs.x) d1) d2 order by y limit 1) from gs order by 1`,
+			"5 | 5 | 7 | 8", bytdb.TInt},
+	} {
+		res, err := d.Exec(c.q)
+		if err != nil {
+			t.Errorf("%s: %v", c.q, err)
+			continue
+		}
+		if got := srfText(res); got != c.want {
+			t.Errorf("%s:\n got %s\nwant %s", c.q, got, c.want)
+		}
+		if res.Types[0] != c.typ {
+			t.Errorf("%s: type %q, want %q", c.q, res.Types[0], c.typ)
+		}
+	}
+}
+
+// A bare ORDER BY name a subquery's own item is aliased to is that
+// output column, as Postgres reads ORDER BY (output names first); the
+// subquery's decorrelation took it for an enclosing query's column,
+// which failed with column "w" does not exist (found under N-164).
+// Expectations are Postgres 17's.
+func TestSubqueryOrderByAlias(t *testing.T) {
+	d := gsDB(t)
+	exec(t, d, `create table gs3 (z int primary key)`)
+	exec(t, d, `insert into gs3 values (100), (200)`)
+	for _, c := range []struct{ q, want string }{
+		{`select (select gs3.z as w from gs3 order by w desc limit 1) from gs limit 1`, "200"},
+		// The alias shadows the enclosing query's column of that name.
+		{`select (select gs3.z as k from gs3 order by k desc limit 1) from gs limit 1`, "200"},
+		// An enclosing query's column, aliased or under its own name.
+		{`select (select gs.k as kk from gs3 order by kk limit 1) from gs order by 1`, "1 | 2 | 3 | 4"},
+		{`select (select gs.k from gs3 order by k limit 1) from gs order by 1`, "1 | 2 | 3 | 4"},
+		{`select (select gs3.z from gs3 order by gs.k, z desc limit 1) from gs limit 1`, "200"},
+	} {
+		res, err := d.Exec(c.q)
+		if err != nil {
+			t.Errorf("%s: %v", c.q, err)
+			continue
+		}
+		if got := srfText(res); got != c.want {
+			t.Errorf("%s:\n got %s\nwant %s", c.q, got, c.want)
+		}
+	}
+}

@@ -170,15 +170,179 @@ func TestOuterLevelAggregateErrors(t *testing.T) {
 	}
 }
 
-// The shapes the move does not reach stay refused (0A000), never folded
-// over the subquery's rows: a call in a derived table inside the
-// subquery, and a call whose argument holds a subquery. Postgres runs
-// both (30 per group); docs/gotchas.md lists them.
+// N-164: the move reaches into the subquery's FROM, its derived tables
+// (lifted to deferred WITH entries), FROM functions and LATERAL bodies.
+// Every expectation is Postgres 17's (probed 2026-12-21 on gsDB's rows).
+func TestOuterAggsInSubqueryFrom(t *testing.T) {
+	d := gsDB(t)
+	for _, c := range []struct{ q, want string }{
+		// The item's derived-table shape: per group, and making an
+		// ungrouped query an aggregate one (one row).
+		{`select x, (select s from (select sum(gs.n) s) dt) from gs group by x order by 1`, "1 30 | 2 30 | 3 <nil>"},
+		{`select (select s from (select sum(gs.n) s) dt) from gs`, "60"},
+		{`select x, (select s + 1 from (select sum(gs.n) s, 1 z) dt) from gs group by x order by 1`,
+			"1 31 | 2 31 | 3 <nil>"},
+		// The derived table's own WHERE, GROUP BY and UNION arms.
+		{`select x, (select s from (select sum(gs.n) s) dt where s > 25) from gs group by x order by 1`,
+			"1 30 | 2 30 | 3 <nil>"},
+		{`select x, (select count(*) from (select gs2.x, sum(gs.n) s from gs2 group by gs2.x) dt) from gs group by x order by 1`,
+			"1 3 | 2 3 | 3 3"},
+		{`select x, (select s from (select sum(gs.n) s union all select 0) dt order by 1 desc limit 1) from gs group by x order by 1`,
+			"1 30 | 2 30 | 3 <nil>"},
+		// A derived table in a derived table, one two levels down, and
+		// one under EXISTS.
+		{`select x, (select s from (select s from (select sum(gs.n) s) d1) d2) from gs group by x order by 1`,
+			"1 30 | 2 30 | 3 <nil>"},
+		{`select x, (select (select s from (select sum(gs.n) s) d2)) from gs group by x order by 1`,
+			"1 30 | 2 30 | 3 <nil>"},
+		{`select x, exists (select 1 from (select sum(gs.n) s) d where s > 25) from gs group by x order by 1`,
+			"1 t | 2 t | 3 f"},
+		// From the owner's HAVING and ORDER BY, and the subquery's WHERE.
+		{`select x from gs group by x having (select s from (select sum(gs.n) s) d) > 15 order by 1`, "1 | 2"},
+		{`select x from gs group by x order by (select s from (select sum(gs.n) s) d) desc nulls last, 1`, "1 | 2 | 3"},
+		{`select x, (select count(*) from gs2 where gs2.y < (select s from (select sum(gs.n) s) d)) from gs group by x order by 1`,
+			"1 4 | 2 4 | 3 0"},
+		// The derived table is no aggregate query once its call has moved
+		// out: no row stays no row. It runs per run of its subquery, never
+		// once at statement start, where the body as written could
+		// succeed when its outer column sits in a subquery no row reaches.
+		{`select x, (select count(*) from (select sum(gs.n) s where false) d) from gs group by x order by 1`,
+			"1 0 | 2 0 | 3 0"},
+		{`select x, (select count(*) from (select sum((select gs.n)) s where false) d) from gs group by x order by 1`,
+			"1 0 | 2 0 | 3 0"},
+		{`select (select s from (select sum((select gs.n)) s) d) from gs`, "60"},
+		{`select x, (select count(*) from (select sum(gs.n) s having false) d) from gs group by x order by 1`,
+			"1 0 | 2 0 | 3 0"},
+		// A star body.
+		{`select x, (select max(s) from (select gs2.*, sum(gs.n) s from gs2) d) from gs group by x order by 1`,
+			"1 30 | 2 30 | 3 <nil>"},
+		// count(*) reads no column: the derived table's own, one row.
+		{`select x, (select c from (select count(*) c) d) from gs group by x order by 1`, "1 1 | 2 1 | 3 1"},
+		// A FROM function's argument and a LATERAL body in the subquery.
+		{`select x, (select g from generate_series(1, sum(gs.n)::int) g order by g desc limit 1) from gs group by x order by 1`,
+			"1 30 | 2 30 | 3 <nil>"},
+		{`select x, (select l.s from gs2, lateral (select sum(gs.n) s) l limit 1) from gs group by x order by 1`,
+			"1 30 | 2 30 | 3 <nil>"},
+	} {
+		res, err := d.Exec(c.q)
+		if err != nil {
+			t.Errorf("%s: %v", c.q, err)
+			continue
+		}
+		if got := srfText(res); got != c.want {
+			t.Errorf("%s:\n got %s\nwant %s", c.q, got, c.want)
+		}
+	}
+	// Where the owner may not aggregate, with Postgres's words.
+	for _, c := range []struct{ q, want string }{
+		{`select x from gs where (select s from (select sum(gs.n) s) d) > 0`, "aggregate functions are not allowed in WHERE"},
+		{`select count(*) from gs group by (select s from (select sum(gs.n) s) d)`,
+			"aggregate functions are not allowed in GROUP BY"},
+		{`select sum((select s from (select sum(gs.n) s) d)) from gs`, "aggregate function calls cannot be nested"},
+		{`select * from gs, lateral (select s from (select sum(gs.n) s) d) l`,
+			"aggregate functions are not allowed in FROM clause of their own query level"},
+		// One row per row of gs2 once the call has moved out.
+		{`select x, (select s from (select sum(gs.n) s from gs2) dt) from gs group by x`, "more than one row returned"},
+	} {
+		_, err := d.Exec(c.q)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: got %v, want %q", c.q, err, c.want)
+		}
+	}
+}
+
+// N-164: a call whose argument, FILTER or ORDER BY holds a subquery
+// counts the columns that subquery reads toward its level, each by how
+// far out of the call it reaches (Postgres's check_agg_arguments).
+// Expectations are Postgres 17's (probed 2026-12-21).
+func TestOuterAggsOverSubqueryArgs(t *testing.T) {
+	d := gsDB(t)
+	exec(t, d, `create table gs3 (z int primary key)`)
+	exec(t, d, `insert into gs3 values (100), (200)`)
+	for _, c := range []struct{ q, want string }{
+		// The subquery reads nothing, or the owner's columns: the call is
+		// the owner's.
+		{`select x, (select sum(gs.n + (select 0))) from gs group by x order by 1`, "1 30 | 2 30 | 3 <nil>"},
+		{`select x, (select sum(gs.n + (select gs.k))) from gs group by x order by 1`, "1 33 | 2 33 | 3 <nil>"},
+		{`select x, (select sum((select gs.n))) from gs group by x order by 1`, "1 30 | 2 30 | 3 <nil>"},
+		{`select (select sum(gs.n + (select 1))) from gs`, "63"},
+		{`select x, (select (select sum(gs.n + (select 0)))) from gs group by x order by 1`, "1 30 | 2 30 | 3 <nil>"},
+		// A subquery with an aggregate or a correlated WHERE of its own.
+		{`select x, (select sum(gs.n + (select max(gs3.z) from gs3))) from gs group by x order by 1`,
+			"1 430 | 2 230 | 3 <nil>"},
+		{`select x, (select sum(gs.n * (select count(*) from gs2 where gs2.x = gs.x))) from gs group by x order by 1`,
+			"1 60 | 2 30 | 3 <nil>"},
+		// In the call's FILTER and ORDER BY.
+		{`select x, (select count(*) filter (where gs.n > (select 15))) from gs group by x order by 1`, "1 1 | 2 1 | 3 0"},
+		{`select x, (select count(*) filter (where exists (select 1 from gs3 where gs3.z > gs.n * 9))) from gs group by x order by 1`,
+			"1 2 | 2 0 | 3 0"},
+		{`select x, (select string_agg(gs.n::text, ',' order by (select -gs.n))) from gs group by x order by 1`,
+			"1 20,10 | 2 30 | 3 <nil>"},
+		// In the subquery's WHERE; a derived table and an ORDER BY alias
+		// inside the argument's subquery.
+		{`select x, (select count(*) from gs2 where gs2.y * 3 < sum(gs.n + (select 0))) from gs group by x order by 1`,
+			"1 4 | 2 4 | 3 0"},
+		{`select x, (select sum(gs.n + (select v from (select 1 as v) d))) from gs group by x order by 1`,
+			"1 32 | 2 31 | 3 <nil>"},
+		{`select x, (select sum(gs.n + (select gs3.z as w from gs3 order by w limit 1))) from gs group by x order by 1`,
+			"1 230 | 2 130 | 3 <nil>"},
+		// The subquery reads the call's own level: the call stays there,
+		// over that level's rows (an ungrouped owner, so gs.n is a
+		// constant per row).
+		{`select k, (select sum(gs.n + (select gs2.y)) from gs2) from gs order by 1`, "1 66 | 2 106 | 3 146 | 4 <nil>"},
+		{`select k, (select sum(gs.n + (select 1 from gs3 where gs3.z > gs2.y limit 1)) from gs2) from gs order by 1`,
+			"1 44 | 2 84 | 3 124 | 4 <nil>"},
+		// The top level is unchanged.
+		{`select sum(n + (select 1)) from gs`, "63"},
+	} {
+		res, err := d.Exec(c.q)
+		if err != nil {
+			t.Errorf("%s: %v", c.q, err)
+			continue
+		}
+		if got := srfText(res); got != c.want {
+			t.Errorf("%s:\n got %s\nwant %s", c.q, got, c.want)
+		}
+	}
+	for _, c := range []struct{ q, want string }{
+		// The call stays the subquery's, over a grouped owner's column.
+		{`select x, (select sum(gs.n + (select gs2.y)) from gs2) from gs group by x`,
+			`subquery uses ungrouped column "gs.n" from outer query`},
+		// The subquery holds a call of the outer call's own level.
+		{`select (select sum(gs.n + (select max(gs.k)))) from gs`, "aggregate function calls cannot be nested"},
+		{`select x from gs where (select sum(gs.n + (select 0))) > 0`, "aggregate functions are not allowed in WHERE"},
+	} {
+		_, err := d.Exec(c.q)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: got %v, want %q", c.q, err, c.want)
+		}
+	}
+	// Names and types, as Postgres gives them.
+	res, err := d.Exec(`select (select s from (select sum(gs.n) s) dt), (select sum(gs.n + (select 0))), ` +
+		`(select avg(gs.n + (select 0))), (select g from generate_series(1, sum(gs.n)::int) g order by g desc limit 1) from gs`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(res.Cols, ","); got != "s,sum,avg,g" {
+		t.Errorf("names: got %s", got)
+	}
+	if got := srfText(res); got != "60 60 20.0000000000000000 60" {
+		t.Errorf("rows: got %s", got)
+	}
+	if res.Types[0] != "int" || res.Types[1] != "int" || res.Types[2] != "numeric" {
+		t.Errorf("types: got %v", res.Types)
+	}
+}
+
+// What the move still does not reach stays refused (0A000), never folded
+// over the subquery's rows: a call that holds, directly or through a
+// subquery, a call of a level further out than its own. Postgres runs
+// both (106 | 146 | NULL); docs/gotchas.md lists them.
 func TestOuterLevelAggregatesStillRefused(t *testing.T) {
 	d := gsDB(t)
 	for _, q := range []string{
-		`select x, (select s from (select sum(gs.n) s) dt) from gs group by x`,
-		`select x, (select sum(gs.n + (select 0))) from gs group by x`,
+		`select x, (select (select sum(gs2.y + max(gs.n))) from gs2 limit 1) from gs group by x`,
+		`select x, (select (select sum(gs2.y + (select max(gs.n)))) from gs2 limit 1) from gs group by x`,
 	} {
 		_, err := d.Exec(q)
 		if err == nil || !strings.Contains(err.Error(), "all outer-query columns is not supported") {

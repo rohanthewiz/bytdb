@@ -149,6 +149,16 @@ type ExAgg struct {
 	// by it, since the subquery it sits in cannot resolve the owner's
 	// columns to type the call again.
 	upTyp bytdb.ColType
+	// deepLevel is set when the typing pass counted toward LevelsUp what
+	// the subqueries in the call's parts read (N-164, levelFrame): the
+	// executor's outerOnly check looks at the call's own columns only,
+	// so it must not overrule LevelsUp then (accumFor).
+	deepLevel bool
+	// pinned keeps the call where it is written: its level is in doubt
+	// (part of a subquery in its parts went untyped), or it holds a call
+	// of a level further out than its own. The hoist leaves it in place,
+	// and one with LevelsUp > 0 is refused when it runs (N-164).
+	pinned bool
 }
 
 // plainAgg reports whether a call is the legacy shape a SelectItem can
@@ -1400,6 +1410,17 @@ type CTE struct {
 	// resolve). A deferred entry is typed again from this, against the
 	// real enclosing scopes, when it materializes. nil when not InSub.
 	Untyped *Select
+	// scoped is an InSub entry's body as the typing pass typed it with
+	// the enclosing scopes of the FROM that names it (typer.typePending),
+	// kept so that an enclosing query's hoist can move out of it the
+	// aggregate calls that belong to that query (N-164, outer_agg.go).
+	// nil when the pass never typed it so.
+	scoped *Select
+	// hoisted is set once a hoist moved a call out of scoped (and left an
+	// exUpAgg in its place). The deferred entry then runs scoped as it
+	// stands instead of typing Untyped again per run, which would bring
+	// the moved call back (deferredBody).
+	hoisted bool
 }
 
 // Select is SELECT over one table or a chain of joins. A query with

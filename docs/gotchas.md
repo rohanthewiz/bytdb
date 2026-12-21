@@ -252,14 +252,23 @@ Deliberate Postgres *divergences* to know about:
   refuses the query.
 - An aggregate inside a subquery that reads **only the enclosing query's
   columns** belongs to the enclosing query, as in Postgres
-  ([Subqueries](features.md)). Two shapes the move does not reach are
+  ([Subqueries](features.md)). One shape the move does not reach is
   refused with 0A000, `an aggregate whose arguments are all outer-query
-  columns is not supported`, where Postgres runs them: the call inside a
-  derived table within the subquery
-  (`(SELECT s FROM (SELECT sum(t.n) s) d)`), or inside the subquery's
-  `LATERAL` body or `FROM` function; and a call whose own argument holds a
-  subquery (`(SELECT sum(t.n + (SELECT 0)))`). Write the aggregate
-  directly in the subquery's select list, or in the outer query.
+  columns is not supported`, where Postgres runs it: a call that belongs
+  to a query between the two and holds a call of a level further out,
+  directly or through a subquery. In `SELECT x, (SELECT (SELECT
+  sum(u.y + max(t.n))) FROM u LIMIT 1) FROM t GROUP BY x`, `sum` is the
+  middle query's (`u.y`) and `max` the top one's. Compute the inner call
+  in the query it belongs to, for example as a column of a derived table
+  there.
+- A subquery reading a derived table whose body selects `u.*` beside an
+  enclosing query's aggregate (`(SELECT max(s) FROM (SELECT u.*,
+  sum(t.n) s FROM u) d)`) answers right, but its result is described as
+  `text` where Postgres gives the column's type (`bigint` here).
+- A subquery inside a `FROM` function's argument cannot read the `FROM`
+  items to the function's left: `FROM t, generate_series(1, (SELECT t.k))`
+  fails, where Postgres reads it as an implicit `LATERAL`. A column
+  written directly in the argument can (`generate_series(1, t.k)`).
 
 Five semantic notes that surprise people (all Postgres-faithful):
 

@@ -11,6 +11,8 @@ create table oa (x int, n int, k int primary key);
 insert into oa values (1, 10, 1), (1, 20, 2), (2, 30, 3), (3, null, 4);
 create table oa2 (id int primary key, x int, y int);
 insert into oa2 values (1, 1, 5), (2, 1, 6), (3, 2, 7), (4, 3, 8);
+create table oa3 (z int primary key);
+insert into oa3 values (100), (200);
 
 -- @queries
 select x, (select sum(oa.n)) from oa group by x;
@@ -91,9 +93,71 @@ select count(*) filter (where sum(n) > 1) from oa;
 -- @error
 select x, (select sum(oa.n) from oa2) from oa group by x;
 
--- Where bytdb's move does not reach, the call stays refused (0A000),
--- never folded over the subquery's rows (docs/gotchas.md).
--- @todo N-164: a call in a derived table inside the subquery, or one whose argument holds a subquery
+-- N-164: the move reaches into the subquery's FROM: a derived table
+-- (nested, under EXISTS, a UNION arm, a star body, one with no row), a
+-- FROM function's argument and a LATERAL body.
+-- @queries
 select x, (select s from (select sum(oa.n) s) dt) from oa group by x;
--- @todo N-164: a call in a derived table inside the subquery, or one whose argument holds a subquery
+select (select s from (select sum(oa.n) s) dt) from oa;
+select x, (select s + 1 from (select sum(oa.n) s, 1 z) dt) from oa group by x;
+select x, (select s from (select sum(oa.n) s) dt where s > 25) from oa group by x;
+select x, (select count(*) from (select oa2.x, sum(oa.n) s from oa2 group by oa2.x) dt) from oa group by x;
+select x, (select s from (select sum(oa.n) s union all select 0) dt order by 1 desc limit 1) from oa group by x;
+select x, (select s from (select s from (select sum(oa.n) s) d1) d2) from oa group by x;
+select x, (select (select s from (select sum(oa.n) s) d2)) from oa group by x;
+select x, exists (select 1 from (select sum(oa.n) s) d where s > 25) from oa group by x;
+select x from oa group by x having (select s from (select sum(oa.n) s) d) > 15;
+-- @ordered
+select x from oa group by x order by (select s from (select sum(oa.n) s) d) desc nulls last, 1;
+select x, (select count(*) from oa2 where oa2.y < (select s from (select sum(oa.n) s) d)) from oa group by x;
+select x, (select count(*) from (select sum(oa.n) s where false) d) from oa group by x;
+select x, (select count(*) from (select sum((select oa.n)) s where false) d) from oa group by x;
+select (select s from (select sum((select oa.n)) s) d) from oa;
+select x, (select c from (select count(*) c) d) from oa group by x;
+select x, (select g from generate_series(1, sum(oa.n)::int) g order by g desc limit 1) from oa group by x;
+select x, (select l.s from oa2, lateral (select sum(oa.n) s) l limit 1) from oa group by x;
+-- @error 42803
+select x from oa where (select s from (select sum(oa.n) s) d) > 0;
+-- @error 42803
+select count(*) from oa group by (select s from (select sum(oa.n) s) d);
+-- @error 42803
+select sum((select s from (select sum(oa.n) s) d)) from oa;
+-- @error 42803
+select * from oa, lateral (select s from (select sum(oa.n) s) d) l;
+-- @error
+select x, (select s from (select sum(oa.n) s from oa2) dt) from oa group by x;
+
+-- N-164: a call whose argument, FILTER or ORDER BY holds a subquery
+-- counts the columns that subquery reads toward its level, each by how
+-- far out of the call it reaches.
+-- @queries
 select x, (select sum(oa.n + (select 0))) from oa group by x;
+select x, (select sum(oa.n + (select oa.k))) from oa group by x;
+select x, (select sum((select oa.n))) from oa group by x;
+select (select sum(oa.n + (select 1))) from oa;
+select x, (select (select sum(oa.n + (select 0)))) from oa group by x;
+select x, (select sum(oa.n + (select max(oa3.z) from oa3))) from oa group by x;
+select x, (select sum(oa.n * (select count(*) from oa2 where oa2.x = oa.x))) from oa group by x;
+select x, (select count(*) filter (where oa.n > (select 15))) from oa group by x;
+select x, (select count(*) filter (where exists (select 1 from oa3 where oa3.z > oa.n * 9))) from oa group by x;
+select x, (select string_agg(oa.n::text, ',' order by (select -oa.n))) from oa group by x;
+select x, (select count(*) from oa2 where oa2.y * 3 < sum(oa.n + (select 0))) from oa group by x;
+select x, (select sum(oa.n + (select v from (select 1 as v) d))) from oa group by x;
+select x, (select sum(oa.n + (select oa3.z as w from oa3 order by w limit 1))) from oa group by x;
+select k, (select sum(oa.n + (select oa2.y)) from oa2) from oa;
+select k, (select sum(oa.n + (select 1 from oa3 where oa3.z > oa2.y limit 1)) from oa2) from oa;
+select (select avg(oa.n + (select 0))) from oa;
+-- @error 42803
+select x, (select sum(oa.n + (select oa2.y)) from oa2) from oa group by x;
+-- @error 42803
+select (select sum(oa.n + (select max(oa.k)))) from oa;
+-- @error 42803
+select x from oa where (select sum(oa.n + (select 0))) > 0;
+
+-- Where bytdb's move still does not reach, the call stays refused
+-- (0A000), never folded over the subquery's rows (docs/gotchas.md): one
+-- that holds a call of a level further out than its own.
+-- @todo N-165: a call holding a further-out level's call stays refused
+select x, (select (select sum(oa2.y + max(oa.n))) from oa2 limit 1) from oa group by x;
+-- @todo N-165: a call holding a further-out level's call stays refused
+select x, (select (select sum(oa2.y + (select max(oa.n)))) from oa2 limit 1) from oa group by x;

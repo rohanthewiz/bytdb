@@ -46,6 +46,18 @@ func (d *DB) execSelectWith(s *Select) (*Result, error) {
 		}
 		for i := range s.With {
 			cte := &s.With[i]
+			if cte.hoisted {
+				// An enclosing query took calls out of this derived
+				// table (N-164): its body reads that query's group
+				// results, so it only runs per run of its subquery
+				// (deferredBody). Running the body as written here
+				// could even succeed, when the outer column sits in a
+				// subquery that no row reaches (select sum((select
+				// t.n)) s where false), and its one aggregate row would
+				// then be read in place of the moved call's none.
+				dw.vtabs[cte.Name] = vtab{deferred: cte}
+				continue
+			}
 			// Each entry sees the ones before it (and the statement's
 			// views); its own With is always empty — Parse hoists
 			// everything to the top level.

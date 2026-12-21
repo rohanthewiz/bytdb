@@ -167,6 +167,37 @@ type typer struct {
 	// one when a FROM names it: that FROM's enclosing scopes are the
 	// derived table's too.
 	pending map[string]*CTE
+	// derived holds the statement's InSub WITH entries by name (the
+	// derived tables lifted out of expression subqueries), pointing at
+	// the typed statement's own With elements, so what is recorded on
+	// them is what execution sees. typePending leaves an entry's body,
+	// typed against its real scopes, in CTE.scoped, and hoistOuterAggs
+	// walks into it where a FROM inside a subquery names it (N-164).
+	derived map[string]*CTE
+	// frames are the levelFrames open around the node being typed, one
+	// per aggregate call whose parts hold a subquery and are being typed,
+	// innermost last (typer.aggCall, N-164). Nil for nearly every
+	// statement, so the hooks that feed them cost one length check.
+	frames []*levelFrame
+	// probeOuter is set while withEntries types an InSub entry that
+	// holds an aggregate call, and readsOuter is then set by any column
+	// reference that no scope of the chain claims (noteCol): with no
+	// enclosing scope there, that is a column of an enclosing query of
+	// the subquery the derived table came from. Such a body can describe
+	// fine, when the column sits in a subquery nested in it (select
+	// sum((select t.n)) s), and would then never be typed against its
+	// real scopes, where the hoist finds the call (N-164).
+	probeOuter bool
+	readsOuter bool
+	// inWith is above zero while sel types a statement's WITH entries.
+	// typePending waits until it is zero: an InSub entry whose FROM names
+	// another pending one (a derived table in a derived table inside a
+	// subquery) is typed there with no enclosing scope at all, so the
+	// inner one would be typed against none too, and spent (typePending
+	// types each entry once). Left pending, both are typed from the
+	// FROM inside the subquery, against the scopes they run with, and
+	// the calls in them can be moved to their owner (N-164).
+	inWith int
 	// views caches static shapes of views resolved on demand.
 	views map[string]*bytdb.TableDesc
 	// note, when set (Describe), receives the type a placeholder takes
@@ -414,47 +445,12 @@ func (t *typer) sel(s *Select, outer *tscope) (*Select, []bytdb.ColType, error) 
 	var newWith []CTE
 	changed := false
 	if len(s.With) > 0 {
-		with := make([]CTE, len(s.With))
-		for i, cte := range s.With {
-			with[i] = cte
-			if cte.InSub {
-				// A derived table inside an expression subquery may read
-				// the enclosing query's columns, which have no scope
-				// here: if it is deferred, it is typed again from this
-				// body against the real scopes (N-103, CTE.Untyped).
-				with[i].Untyped = cte.Sel
-				changed = true
-			}
-			typed, _, err := t.sel(cte.Sel, outer)
-			if err != nil {
-				if cte.InSub {
-					// It cannot run with the statement's CTEs either, and
-					// is deferred (execSelectWith); its typing waits for
-					// the FROM that names it (typer.core).
-					t.addPending(&with[i])
-					continue
-				}
-				return nil, nil, serr.Wrap(err, "with_query", displayCTEName(cte.Name))
-			}
-			with[i].Sel = typed
-			changed = changed || typed != cte.Sel
-			// Register the entry's shape so later entries and the body
-			// resolve its columns with their real types. A shape that
-			// cannot be derived is left out; execution reports why.
-			res := &Result{}
-			if err := describeSelect(t.lookup, typed, func(any, bytdb.ColType) {}, res); err == nil {
-				if desc, err := vtabDesc(displayCTEName(cte.Name), res.Cols, res, cte.Cols); err == nil {
-					if t.ctes == nil { // allocated only for statements with a WITH
-						t.ctes = map[string]*bytdb.TableDesc{}
-					}
-					t.ctes[cte.Name] = desc
-				}
-			} else if cte.InSub {
-				t.addPending(&with[i])
-			}
+		with, withChanged, err := t.withEntries(s.With, outer)
+		if err != nil {
+			return nil, nil, err
 		}
-		if changed {
-			newWith = with
+		if withChanged {
+			newWith, changed = with, true
 		}
 	}
 	core, types, err := t.core(s, outer)
@@ -511,6 +507,83 @@ func (t *typer) sel(s *Select, outer *tscope) (*Select, []bytdb.ColType, error) 
 	return &c, types, nil
 }
 
+// withEntries types a statement's WITH entries, in order, registering
+// each one's shape for the entries after it and the body (typer.ctes).
+// An InSub entry (a derived table lifted out of an expression subquery)
+// whose shape cannot be derived here becomes pending: typePending types
+// it from the FROM that names it, against that FROM's enclosing scopes.
+// changed reports a rebuilt slice, which is always the case with an
+// InSub entry (its Untyped is recorded).
+func (t *typer) withEntries(in []CTE, outer *tscope) ([]CTE, bool, error) {
+	with := make([]CTE, len(in))
+	changed := false
+	// No pending entry is typed while the entries are: this pass has
+	// none of an InSub entry's enclosing scopes (see typer.inWith).
+	t.inWith++
+	defer func() { t.inWith-- }()
+	for i, cte := range in {
+		with[i] = cte
+		if cte.InSub {
+			// A derived table inside an expression subquery may read
+			// the enclosing query's columns, which have no scope
+			// here: if it is deferred, it is typed again from this
+			// body against the real scopes (N-103, CTE.Untyped).
+			with[i].Untyped = cte.Sel
+			changed = true
+			if t.derived == nil {
+				t.derived = map[string]*CTE{}
+			}
+			t.derived[cte.Name] = &with[i]
+		}
+		// An InSub body that names a column no scope here claims reads
+		// its enclosing queries (or misspells one): see typer.probeOuter.
+		// Only a body with an aggregate call in it is probed: the probe
+		// is for the calls an enclosing query must take, and it costs a
+		// failed name lookup per enclosing column.
+		t.probeOuter, t.readsOuter = cte.InSub && anyAggIn(cte.Sel), false
+		typed, _, err := t.sel(cte.Sel, outer)
+		readsOuter := t.readsOuter
+		t.probeOuter = false
+		if err != nil {
+			if cte.InSub {
+				// It cannot run with the statement's CTEs either, and
+				// is deferred (execSelectWith); its typing waits for
+				// the FROM that names it (typer.core).
+				t.addPending(&with[i])
+				continue
+			}
+			return nil, false, serr.Wrap(err, "with_query", displayCTEName(cte.Name))
+		}
+		with[i].Sel = typed
+		changed = changed || typed != cte.Sel
+		// Register the entry's shape so later entries and the body
+		// resolve its columns with their real types. A shape that
+		// cannot be derived is left out; execution reports why.
+		res := &Result{}
+		if err := describeSelect(t.lookup, typed, func(any, bytdb.ColType) {}, res); err == nil {
+			if desc, err := vtabDesc(displayCTEName(cte.Name), res.Cols, res, cte.Cols); err == nil {
+				if t.ctes == nil { // allocated only for statements with a WITH
+					t.ctes = map[string]*bytdb.TableDesc{}
+				}
+				t.ctes[cte.Name] = desc
+			}
+			if readsOuter {
+				// Described all the same (the enclosing column sits in a
+				// nested subquery, which the description does not
+				// resolve), but typed only against no scope: pending
+				// too, so the FROM that names it types it against its
+				// real ones, and the hoist can find an enclosing
+				// query's call in it (N-164). The shape registered
+				// above stands until then.
+				t.addPending(&with[i])
+			}
+		} else if cte.InSub {
+			t.addPending(&with[i])
+		}
+	}
+	return with, changed, nil
+}
+
 // addPending records an InSub WITH entry whose shape is not known yet.
 func (t *typer) addPending(c *CTE) {
 	if t.pending == nil {
@@ -525,16 +598,34 @@ func (t *typer) addPending(c *CTE) {
 // not that FROM. The shape is the body's output names (the WITH column
 // list, when given) with the types the pass found, so the subquery
 // reading it types as Postgres types it (sum(s.y) is bigint, not text).
-// Only the shape is kept: execution types the body again per run
-// (deferredBody). A body that still fails, or has a star whose columns
-// cannot be named here, stays unknown, as before, unless the failure is
+// Execution types the body again per run (deferredBody), unless an
+// enclosing query's hoist took a call out of it: the typed body is kept
+// in CTE.scoped for that hoist (N-164), and then runs as rewritten. A
+// body that still fails stays unknown, as before, unless the failure is
 // a name that resolves nowhere (subNameErr, N-113): that one is the
 // statement's error now, as it is for the subquery around the derived
-// table, since the body would raise it on its first run anyway.
+// table, since the body would raise it on its first run anyway. A body
+// with a star, whose columns cannot be named from its items, takes its
+// shape from a description instead (starPending).
+//
+// While a levelFrame is open (N-164) a derived table the With pass
+// already typed is typed again here, so the frame sees what it reads.
 func (t *typer) typePending(from []FromItem, outer *tscope) error {
+	if t.inWith > 0 {
+		return nil
+	}
 	for _, it := range from {
 		c, ok := t.pending[it.Table]
 		if !ok {
+			if d := t.derived[it.Table]; d != nil && d.scoped == nil && len(t.frames) > 0 {
+				// A derived table the With pass typed alone, or one
+				// typed earlier with no frame open: typed again against
+				// the scopes it runs with, only so the open frames see
+				// what it reads (N-164).
+				if _, _, err := t.sel(d.Untyped, outer); err != nil {
+					t.noteUnsure()
+				}
+			}
 			continue
 		}
 		delete(t.pending, it.Table) // once; a failure stays unknown
@@ -543,11 +634,21 @@ func (t *typer) typePending(from []FromItem, outer *tscope) error {
 			src = c.Sel
 		}
 		if src.Star || slices.ContainsFunc(src.Items, func(si SelectItem) bool { return si.Star && si.Agg == AggNone }) {
+			t.starPending(c, src, outer)
 			continue
 		}
-		_, types, err := t.sel(src, outer)
+		typed, types, err := t.sel(src, outer)
 		if err != nil && t.nameErr != nil && errors.Is(err, t.nameErr) {
 			return err
+		}
+		if err == nil {
+			// Kept for the enclosing queries' hoists (N-164): a call in
+			// the body over an enclosing query's columns belongs to that
+			// query, which finds it here through the FROM naming c
+			// (typer.derived).
+			c.scoped = typed
+		} else {
+			t.noteUnsure() // a frame around missed what the body reads
 		}
 		names := aggOutputNames(src) // a set chain's names are its first arm's
 		if len(c.Cols) > 0 {
@@ -566,6 +667,41 @@ func (t *typer) typePending(from []FromItem, outer *tscope) error {
 		t.ctes[c.Name] = &bytdb.TableDesc{Name: displayCTEName(c.Name), Columns: cols}
 	}
 	return nil
+}
+
+// starPending is typePending for a body with a star (select * from
+// d1), whose columns cannot be named from its items. It is typed against
+// its real scopes all the same: a derived table it reads is typed then
+// (typePending, from its core), any open frame sees what it reads, and
+// the hoist can walk it (N-164). Its shape is then described from the
+// typed body, as the With pass describes its entries, which works when
+// the body itself reads no enclosing column. A failure leaves the entry
+// unknown, as before: the statement does not fail here, since nothing
+// typed this body before N-164 either.
+//
+// Until N-164 the With pass typed such an entry with no scope at all,
+// and in passing a derived table it reads; typer.inWith now holds both
+// back for the FROM that names them, so this is where the star body's
+// shape comes from.
+func (t *typer) starPending(c *CTE, src *Select, outer *tscope) {
+	typed, _, err := t.sel(src, outer)
+	if err != nil {
+		t.noteUnsure() // a frame around missed what the body reads
+		return
+	}
+	c.scoped = typed
+	res := &Result{}
+	if describeSelect(t.lookup, typed, func(any, bytdb.ColType) {}, res) != nil {
+		return
+	}
+	desc, err := vtabDesc(displayCTEName(c.Name), res.Cols, res, c.Cols)
+	if err != nil {
+		return
+	}
+	if t.ctes == nil {
+		t.ctes = map[string]*bytdb.TableDesc{}
+	}
+	t.ctes[c.Name] = desc
 }
 
 // core types one SELECT core: FROM's ON conditions, WHERE, the select
@@ -621,6 +757,7 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 		from[k].fn.lateral = lateral
 		changed = true
 		if from[k].fn.err != nil {
+			t.noteUnsure() // the rest of the core goes untyped
 			c := *s
 			c.From = from
 			return &c, nil, nil
@@ -629,6 +766,7 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 	if len(s.From) > 0 {
 		sc, err := buildScope(t.lookup, from)
 		if err != nil {
+			t.noteUnsure() // the core goes untyped
 			// Unknown table and the like: the executor reports it. The
 			// function items' verdicts typed above are kept, though: a
 			// LATERAL subquery (N-110) cannot run untyped, and its own
@@ -686,6 +824,9 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 		var group []GroupItem
 		for i, g := range s.GroupBy {
 			if g.Ex == nil {
+				if g.Pos == 0 {
+					t.noteKeyCol(g.Col, s.Items, ts)
+				}
 				continue
 			}
 			ex, _, err := t.expr(g.Ex, ts)
@@ -731,6 +872,9 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 				continue
 			}
 			if o.Ex == nil {
+				if !o.IsLit && !o.Star && o.Agg == AggNone {
+					t.noteKeyCol(o.Col, s.Items, ts)
+				}
 				continue
 			}
 			ex, _, err := t.expr(o.Ex, ts)
@@ -774,7 +918,7 @@ func (t *typer) hoist(s *Select, types []bytdb.ColType) (*Select, []bytdb.ColTyp
 	if t.upAggs == 0 {
 		return s, types, nil
 	}
-	h, err := hoistOuterAggs(s)
+	h, err := hoistOuterAggs(s, t.derived)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -825,7 +969,7 @@ func (t *typer) items(in []SelectItem, ts *tscope) ([]SelectItem, []bytdb.ColTyp
 		case it.IsLit:
 			types = append(types, outputType(litStaticType(it.Lit, "")))
 		default:
-			if err := t.subNameErr(it.Col, ts); err != nil {
+			if err := t.colRef(it.Col, ts); err != nil {
 				return nil, nil, false, err
 			}
 			types = append(types, ts.colType(it.Col))
@@ -1104,15 +1248,15 @@ func (t *typer) refuseDMLAggs(set map[string]Expr, where BoolExpr, ret []SelectI
 		return nil
 	}
 	for _, ex := range set {
-		if err := refuseOuterAggs("UPDATE", ex); err != nil {
+		if err := refuseOuterAggs(t.derived, "UPDATE", ex); err != nil {
 			return err
 		}
 	}
-	if err := refuseOuterAggsBool("WHERE", where); err != nil {
+	if err := refuseOuterAggsBool(t.derived, "WHERE", where); err != nil {
 		return err
 	}
 	for _, it := range ret {
-		if err := refuseOuterAggs("RETURNING", it.Ex); err != nil {
+		if err := refuseOuterAggs(t.derived, "RETURNING", it.Ex); err != nil {
 			return err
 		}
 	}
@@ -1468,7 +1612,7 @@ func (t *typer) itemNameErr(it SelectItem, ts *tscope) error {
 	if it.Ex != nil || it.IsLit || it.Star || it.Col.Name == "" {
 		return nil
 	}
-	return t.subNameErr(it.Col, ts)
+	return t.colRef(it.Col, ts)
 }
 
 // itemType is a Pred item's type: a column's, or in HAVING an
@@ -2108,7 +2252,7 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 	case *exRow:
 		return nil, "", errRowConstructor()
 	case *ExCol:
-		if err := t.subNameErr(n.Col, ts); err != nil {
+		if err := t.colRef(n.Col, ts); err != nil {
 			return nil, "", err
 		}
 		return n, ts.colType(n.Col), nil
@@ -2267,106 +2411,12 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 		}
 		return &ExSub{Sel: sel, Typ: typ}, typ, nil
 	case *ExAgg:
-		var arg bytdb.ColType
-		c := *n
-		changed := false
-		if n.Arg != nil {
-			a, at, err := t.expr(n.Arg, ts)
-			if err != nil {
-				return nil, "", err
-			}
-			arg = at
-			if a != n.Arg {
-				c.Arg, changed = a, true
-			}
-		} else if !n.Star {
-			if err := t.subNameErr(n.Col, ts); err != nil {
-				return nil, "", err
-			}
-			arg = ts.colType(n.Col)
-		}
-		// The D-53 parts type like any expression; the delimiter and the
-		// argument must fit the aggregate's one signature, and FILTER's
-		// condition must be boolean.
-		var sep bytdb.ColType
-		if n.Sep != nil {
-			e, st, err := t.expr(n.Sep, ts)
-			if err != nil {
-				return nil, "", err
-			}
-			sep = st
-			if e != n.Sep {
-				c.Sep, changed = e, true
-			}
-		}
-		if err := aggArgCheck(n.Fn, arg, sep); err != nil {
-			return nil, "", err
-		}
-		if n.Filter != nil {
-			// FILTER is a clause this level may not aggregate in.
-			prev, prevAt := t.noAgg, t.noAggAt
-			t.noAgg, t.noAggAt = "FILTER", ts
-			e, ft, err := t.expr(n.Filter, ts)
-			t.noAgg, t.noAggAt = prev, prevAt
-			if err != nil {
-				return nil, "", err
-			}
-			if concrete(ft) && ft != bytdb.TBool {
-				return nil, "", serr.New("argument of FILTER must be type boolean, not type " + pgTypeName(ft))
-			}
-			if e != n.Filter {
-				c.Filter, changed = e, true
-			}
-		}
-		if len(n.OrderBy) > 0 {
-			order := slices.Clone(n.OrderBy)
-			orderChanged := false
-			for i := range order {
-				e, _, err := t.expr(order[i].Ex, ts)
-				if err != nil {
-					return nil, "", err
-				}
-				if e != order[i].Ex {
-					order[i].Ex, orderChanged = e, true
-				}
-			}
-			if orderChanged {
-				c.OrderBy, changed = order, true
-			}
-		}
-		// Known bigint arguments: the typed argument, or the column.
-		var int8 bool
-		switch {
-		case c.Arg != nil:
-			int8 = int8Expr(ts.colLookup(), c.Arg)
-		case !n.Star:
-			int8 = int8Expr(ts.colLookup(), &ExCol{Col: n.Col})
-		}
-		typ := t.aggType(n.Fn, n.Star, sumArgType(n.Fn, arg, int8), n.Col)
-		// The level the call belongs to (N-105, outer_agg.go). Recorded
-		// on the node, with the type its stand-in will report, when it
-		// is an enclosing query's: the core that owns it moves it there.
-		if lvl := aggLevel(&c, ts); lvl != n.LevelsUp {
-			c.LevelsUp, c.upTyp, changed = lvl, typ, true
-		}
-		// Where this level may not aggregate (WHERE, ON, FILTER), a call
-		// of this level is refused; one of an enclosing level passes, to
-		// be moved to its owner. The parser left both to this pass.
-		if c.LevelsUp == 0 && t.noAggAt == ts {
-			return nil, "", serr.New("aggregate functions are not allowed in " + t.noAgg)
-		}
-		if err := aggNesting(&c); err != nil {
-			return nil, "", err
-		}
-		if c.LevelsUp > 0 {
-			t.upAggs++
-		}
-		if !changed {
-			return n, typ, nil
-		}
-		return &c, typ, nil
+		return t.aggCall(n, ts)
 	case *exUpAgg:
 		// A typed tree typed again: the stand-in keeps its call's type.
+		// Its call's level is not known from here, so a frame around it
+		// cannot settle its own call's level (N-164).
+		t.noteUnsure()
 		return n, n.typ, nil
 	case *ExWindow:
 		c := *n
@@ -2524,6 +2574,144 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 		return e, exprType(sc, e), nil
 	}
 	return e, "", nil
+}
+
+// aggCall types an aggregate call: its parts, its result type, and the
+// query level it belongs to (LevelsUp, N-105).
+//
+// A call whose parts hold a subquery opens a levelFrame while they are
+// typed (N-164): Postgres counts the columns and calls read inside such a
+// subquery toward the call's level, each adjusted by how deep it sits,
+// so sum(t.n + (select t.k)) in a subquery over t's group is t's call,
+// and sum(t.n + (select t2.y)) in one from t2 is the subquery's own. The
+// frame sees every column and call the pass types inside the parts,
+// counted from the call's own scope (outer_agg.go).
+func (t *typer) aggCall(n *ExAgg, ts *tscope) (Expr, bytdb.ColType, error) {
+	var fr *levelFrame
+	if aggReadsSubquery(n) {
+		fr = &levelFrame{base: ts, minVar: -1, minAgg: -1}
+		t.frames = append(t.frames, fr)
+		// Closed again before the level is worked out (the frames around
+		// see the call, not its parts), and on every error return.
+		defer t.dropFrame(fr)
+	}
+	var arg bytdb.ColType
+	c := *n
+	changed := false
+	if n.Arg != nil {
+		a, at, err := t.expr(n.Arg, ts)
+		if err != nil {
+			return nil, "", err
+		}
+		arg = at
+		if a != n.Arg {
+			c.Arg, changed = a, true
+		}
+	} else if !n.Star {
+		if err := t.colRef(n.Col, ts); err != nil {
+			return nil, "", err
+		}
+		arg = ts.colType(n.Col)
+	}
+	// The D-53 parts type like any expression; the delimiter and the
+	// argument must fit the aggregate's one signature, and FILTER's
+	// condition must be boolean.
+	var sep bytdb.ColType
+	if n.Sep != nil {
+		e, st, err := t.expr(n.Sep, ts)
+		if err != nil {
+			return nil, "", err
+		}
+		sep = st
+		if e != n.Sep {
+			c.Sep, changed = e, true
+		}
+	}
+	if err := aggArgCheck(n.Fn, arg, sep); err != nil {
+		return nil, "", err
+	}
+	if n.Filter != nil {
+		// FILTER is a clause this level may not aggregate in.
+		prev, prevAt := t.noAgg, t.noAggAt
+		t.noAgg, t.noAggAt = "FILTER", ts
+		e, ft, err := t.expr(n.Filter, ts)
+		t.noAgg, t.noAggAt = prev, prevAt
+		if err != nil {
+			return nil, "", err
+		}
+		if concrete(ft) && ft != bytdb.TBool {
+			return nil, "", serr.New("argument of FILTER must be type boolean, not type " + pgTypeName(ft))
+		}
+		if e != n.Filter {
+			c.Filter, changed = e, true
+		}
+	}
+	if len(n.OrderBy) > 0 {
+		order := slices.Clone(n.OrderBy)
+		orderChanged := false
+		for i := range order {
+			e, _, err := t.expr(order[i].Ex, ts)
+			if err != nil {
+				return nil, "", err
+			}
+			if e != order[i].Ex {
+				order[i].Ex, orderChanged = e, true
+			}
+		}
+		if orderChanged {
+			c.OrderBy, changed = order, true
+		}
+	}
+	// Known bigint arguments: the typed argument, or the column.
+	var int8 bool
+	switch {
+	case c.Arg != nil:
+		int8 = int8Expr(ts.colLookup(), c.Arg)
+	case !n.Star:
+		int8 = int8Expr(ts.colLookup(), &ExCol{Col: n.Col})
+	}
+	typ := t.aggType(n.Fn, n.Star, sumArgType(n.Fn, arg, int8), n.Col)
+	// The level the call belongs to (N-105, outer_agg.go). Recorded
+	// on the node, with the type its stand-in will report, when it
+	// is an enclosing query's: the core that owns it moves it there.
+	lvl, held := aggLevel(&c, ts), -1
+	if fr != nil {
+		t.dropFrame(fr)
+		lvl, held = fr.level()
+		// The level counted what the subqueries in the parts read, which
+		// the executor's own check (outerOnly) cannot see, and the hoist
+		// must leave the call where it is when the level is in doubt
+		// (some part went untyped) or the call holds one of a level
+		// further out (N-164).
+		c.deepLevel, c.pinned, changed = true, (fr.unsure && lvl > 0) || held > lvl, true
+	}
+	if lvl != n.LevelsUp {
+		c.LevelsUp, c.upTyp, changed = lvl, typ, true
+	}
+	// The frames around this call see it by its level, not what it
+	// holds (Postgres's min_agglevel).
+	t.noteAgg(c.LevelsUp, ts)
+	// Where this level may not aggregate (WHERE, ON, FILTER), a call
+	// of this level is refused; one of an enclosing level passes, to
+	// be moved to its owner. The parser left both to this pass.
+	if c.LevelsUp == 0 && t.noAggAt == ts {
+		return nil, "", serr.New("aggregate functions are not allowed in " + t.noAgg)
+	}
+	if err := aggNesting(&c); err != nil {
+		return nil, "", err
+	}
+	// The same refusal for a call of its own level held inside one of
+	// its subqueries: sum((select sum(t.n))) over t.
+	if held >= 0 && held == c.LevelsUp {
+		return nil, "", errAggNested()
+	}
+	if c.LevelsUp > 0 {
+		t.upAggs++
+	}
+	if !changed {
+		return n, typ, nil
+	}
+	return &c, typ, nil
 }
 
 func (t *typer) exprs(in []Expr, ts *tscope) ([]Expr, bool, error) {

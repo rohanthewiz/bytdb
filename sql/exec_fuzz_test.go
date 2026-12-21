@@ -152,6 +152,13 @@ func FuzzExec(f *testing.F) {
 		`SELECT name, (SELECT sum(t.age)), (SELECT count(*) FROM u WHERE u.tid < avg(t.id) AND u.label <> min(t.name)) FROM t GROUP BY name HAVING (SELECT max(t.bal)) IS NOT NULL ORDER BY (SELECT count(t.id))`,
 		`SELECT (SELECT sum(u.id + max(t.age)) FILTER (WHERE u.tid > min(t.id)) FROM u GROUP BY sum(t.bal) LIMIT 1), (SELECT (SELECT string_agg(t.name, ',' ORDER BY t.age))), rank() OVER () FROM t`,
 		`SELECT id FROM t WHERE (SELECT sum(t.age)) > 0 OR sum((SELECT max(t.id))) > 1`,
+		// N-164: the enclosing query's call in a derived table (nested,
+		// star, no row), a FROM function and a LATERAL body inside the
+		// subquery; a call whose parts hold a subquery, which counts
+		// what that subquery reads toward the call's level.
+		`SELECT name, (SELECT s FROM (SELECT s FROM (SELECT sum(t.age) s, count(*) c WHERE true) d1) d2), (SELECT count(*) FROM (SELECT u.*, max(t.id) m FROM u WHERE false) d) FROM t GROUP BY name`,
+		`SELECT (SELECT g FROM generate_series(1, count(t.id)::int) g ORDER BY g DESC LIMIT 1), (SELECT l.s FROM u, LATERAL (SELECT sum(t.bal) s) l LIMIT 1) FROM t`,
+		`SELECT name, (SELECT sum(t.age + (SELECT t.id)) FILTER (WHERE EXISTS (SELECT 1 FROM u WHERE u.tid = t.id))), (SELECT sum(u.id + (SELECT u.tid)) FROM u) FROM t GROUP BY name`,
 		// N-104: ntile/percent_rank/cume_dist and every aggregate as a
 		// window, FILTER and a per-row delimiter included.
 		`SELECT ntile(age % 5 + 1) OVER (PARTITION BY ok ORDER BY bal), percent_rank() OVER w, cume_dist() OVER w, string_agg(name, label) FILTER (WHERE ok) OVER w, array_agg(born) OVER (ORDER BY at ROWS 1 PRECEDING), bit_xor(age) OVER () FROM t, u WINDOW w AS (ORDER BY name)`,
