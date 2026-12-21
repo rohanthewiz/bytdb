@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-164
+**Next ID:** N-165
 
 ## Open
 
@@ -43,6 +43,24 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
+
+- **N-164** · raised `2026-1221-0012-n105-outer-level-aggregates` · value low
+  **An outer query's aggregate that the N-105 move does not reach is
+  still refused (0A000), where Postgres runs it.** Two shapes, pinned
+  `@todo N-164` in `sql/difftest/corpus/9zb_outer_level_aggregates.sql`
+  and listed in `docs/gotchas.md`: (1) the call inside a derived table
+  within the subquery (`(select s from (select sum(t.n) s) d)`, Postgres
+  30 per group), or inside the subquery's FROM function or LATERAL body:
+  the parser lifts a derived table to a WITH entry that runs as a query
+  of its own (deferred, N-103), and `aggHoist.sel` does not enter
+  `FromItem.fn`; (2) a call whose argument holds a subquery
+  (`(select sum(t.n + (select 0)))`, Postgres 30): Postgres counts the
+  columns the inner subquery reads toward the call's level (adjusted by
+  its depth), and `aggLevel` does not follow them, so `take` keeps the
+  call in place. (1) needs a way to hand a deferred CTE's call to its
+  owner's group; (2) needs the typer to report, per typed subquery, the
+  outermost level any column inside it reaches. Nobody has asked for
+  either; both fail loudly rather than answer wrong.
 
 ## Validate
 
@@ -112,38 +130,6 @@ arrives.
   *N-083 (`2026-1202-1516-n083-srf-grouped-nested`) added them in
   aggregate and window select lists, GROUP BY and nested calls.
   fksQuery not re-probed.*
-
-- **N-105** · raised `2026-1202-1857-n102-grouped-subquery` · value low
-  **An aggregate over outer columns inside a subquery belongs to the
-  outer query.** `select x, (select sum(t.n)) from t group by x` is
-  refused here; Postgres 17 answers it (1 30 | 2 30 | 3 NULL). Postgres
-  gives an aggregate whose arguments, ORDER BY and FILTER read only
-  outer-level columns to the innermost of those levels, which computes
-  it per group, and the subquery reads the result as a constant.
-  `select (select sum(t.n)) from t` even makes the outer query an
-  aggregate (one row, 60).
-  *Part done 2026-12-02 (`2026-1202-1914-n106-n105-group-by-pk-outer-aggregates`)*: an aggregate that reads the
-  subquery's own columns as well as outer ones (`(select sum(u.y * t.k)
-  from u)`) used to fail with "no such table in FROM" and now works
-  (`scope.outers`/`resolveOuter`, `exprKey`/`exprType`). The outer-only
-  form is refused with 0A000 (`aggQuery.outerOnly`, and the scalar
-  runner's plain aggregate item) instead of the misleading "no such
-  table", and never folded over the subquery's rows. Pinned `@todo
-  N-105` in `9g_grouped_subquery.sql` and `9i_correlated_aggregate_args.sql`;
-  documented in `docs/gotchas.md`.
-  *Moved to Roadmap 2026-12-02 by `/work-next-list`*: the rest is a
-  large change for an unusual form nobody has asked for. The outer
-  `resolveAgg` would walk every subquery (each nested Select's scope
-  built through a table lookup, which `resolveAgg` does not have today)
-  to find calls of its level. It would register them as its own
-  accumulators and substitute each with a node that evaluates the
-  accumulator reference in the outer group env, cloning the subquery
-  AST along the way, including the legacy `SelectItem.Agg` and HAVING
-  `Pred` forms. `runSelectCore` would treat a query whose subqueries
-  hold its aggregates as an aggregate query, and the positions Postgres
-  refuses (WHERE, GROUP BY, inside another aggregate) would keep the
-  refusal. **Trigger:** someone needs an outer-level aggregate inside a
-  subquery.
 
 - **N-111** · raised `2026-1209-1305-n081-server-version-17` · value low
   **pg_dump cannot dump a bytdb database.** pg_dump 17 (`-s`) stops at its
@@ -257,6 +243,39 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-105** · raised `2026-1202-1857-n102-grouped-subquery` · closed
+  2026-12-21, `2026-1221-0012-n105-outer-level-aggregates`. **Done: an aggregate in a subquery that reads
+  only an enclosing query's columns belongs to that query, as in Postgres
+  17.** `select x, (select sum(t.n)) from t group by x` is 1 30 | 2 30 |
+  3 NULL, and `select (select sum(t.n)) from t` makes the outer query an
+  aggregate (one row, 60). The typing pass gives every call its level
+  (`ExAgg.LevelsUp`, `aggLevel`: Postgres's min of column and held-call
+  levels), and each core moves the calls of its level out of its
+  subqueries into `Select.OuterAggs` (`hoistOuterAggs`, new
+  `sql/outer_agg.go`), leaving an `exUpAgg` that climbs the env chain to
+  the owner's group phase (`exEnv.gq`) and reads its accumulator
+  (`aggQuery.upCalls/upAccs`, registered in `resolveAgg`; one accumulator
+  with an equal call of the owner's own). Inside the subquery the call
+  may sit anywhere (WHERE, FILTER, GROUP BY, HAVING, ORDER BY, another
+  aggregate's argument), so the parser's refusals of an aggregate in
+  WHERE / ON / FILTER and of nested calls moved to the typer, which
+  refuses only a call of the clause's own level (`typer.noAgg`,
+  `aggNesting`); the parser now keeps a WHERE/ON aggregate in a Cond leaf
+  (never a Pred, which would read the column). Refused with Postgres's
+  42803 and words: the owner's WHERE, GROUP BY, JOIN conditions, FROM
+  functions and LATERAL, nesting, UPDATE / DELETE / RETURNING / ON
+  CONFLICT; the message changed from `aggregates are not allowed in
+  WHERE; use HAVING` to Postgres's, and pgwire maps every `aggregate
+  functions are not allowed in …` and the nesting error to 42803 (was
+  XX000). Not reached, still 0A000: raised as N-164. Allocations on a
+  prepared point read, a GROUP BY, a join and a correlated subquery are
+  unchanged (the hoist only runs while `typer.upAggs` > 0). New exported
+  AST fields `ExAgg.LevelsUp` and `Select.OuterAggs`. Tests:
+  `sql/outer_agg_test.go`, `TestAggregatePlacementErrors`, FuzzExec seeds;
+  corpus `9zb_outer_level_aggregates.sql` (the three `@todo N-105` lines
+  in 9g / 9i deleted); `/verify` over pgx, three protocol modes, 60/60.
+  Docs: features.md (Subqueries), gotchas.md.
 
 - **N-163** · raised `2026-1218-2048-n161-explain-index-only` · closed
   2026-12-18, `2026-1218-2105-n163-subquery-set-covered`. **Done: an `IN`
