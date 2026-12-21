@@ -47,6 +47,8 @@ func figureName(e Expr) (string, int) {
 		return n.fnName(), 2
 	case *exWinRef:
 		return n.name, 2
+	case *exUpAgg:
+		return n.call.Fn.name(), 2 // named as the call it stands for
 	case *ExArray:
 		return "array", 2 // ARRAY[...] is named like a function call
 	case *ExIndex:

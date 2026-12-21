@@ -4415,27 +4415,36 @@ func (p *parser) peekOpAt(n int, op string) bool {
 // expression grammar, then lowers it: AND/OR/NOT map to the legacy
 // tree, simple comparisons become Pred leaves (keeping index pushdown
 // and literal coercion), and everything else becomes a Cond leaf for
-// the expression evaluator. allowAgg permits aggregate calls (HAVING).
+// the expression evaluator. allowAgg is set for HAVING, where an
+// aggregate call may take a Pred leaf's item.
+//
+// An aggregate in WHERE or ON is not refused here: which query it
+// belongs to depends on the columns it reads, which only the typing
+// pass can resolve (N-105). In a subquery, where gs2.y < avg(gs.n) over
+// the enclosing query's gs.n is that query's aggregate, a constant to
+// the subquery, and Postgres runs it. The typing pass refuses a call of
+// the condition's own level with Postgres's words (tscope.noAgg), and
+// such a call is kept in a Cond leaf here, never lowered to a Pred: a
+// Pred reads its item as a column, so a call that reached a WHERE's
+// evaluation undetected (a tree the pass did not type) would compare
+// the column's value, while a Cond fails on it (evalEx's ExAgg case).
 func (p *parser) boolExpr(allowAgg bool) (BoolExpr, error) {
 	e, err := p.expression()
 	if err != nil {
 		return nil, err
 	}
-	if !allowAgg {
-		if fn := findAgg(e); fn != AggNone {
-			return nil, serr.New("aggregates are not allowed in WHERE; use HAVING", "function", fn.name())
-		}
-	}
-	return lowerBool(e)
+	return lowerBool(e, allowAgg)
 }
 
-func lowerBool(e Expr) (BoolExpr, error) {
+// lowerBool lowers a parsed condition (see boolExpr). aggItems lets an
+// aggregate call be a Pred leaf's item (HAVING).
+func lowerBool(e Expr, aggItems bool) (BoolExpr, error) {
 	switch n := e.(type) {
 	case *ExAnd:
 		out := &And{Exprs: make([]BoolExpr, len(n.Exprs))}
 		for i, sub := range n.Exprs {
 			var err error
-			if out.Exprs[i], err = lowerBool(sub); err != nil {
+			if out.Exprs[i], err = lowerBool(sub, aggItems); err != nil {
 				return nil, err
 			}
 		}
@@ -4444,19 +4453,19 @@ func lowerBool(e Expr) (BoolExpr, error) {
 		out := &Or{Exprs: make([]BoolExpr, len(n.Exprs))}
 		for i, sub := range n.Exprs {
 			var err error
-			if out.Exprs[i], err = lowerBool(sub); err != nil {
+			if out.Exprs[i], err = lowerBool(sub, aggItems); err != nil {
 				return nil, err
 			}
 		}
 		return out, nil
 	case *ExNot:
-		sub, err := lowerBool(n.E)
+		sub, err := lowerBool(n.E, aggItems)
 		if err != nil {
 			return nil, err
 		}
 		return &Not{Expr: sub}, nil
 	case *ExIsNull:
-		if it, ok := simpleItem(n.E); ok {
+		if it, ok := simpleItem(n.E, aggItems); ok {
 			op := OpIsNull
 			if n.Not {
 				op = OpIsNotNull
@@ -4465,8 +4474,8 @@ func lowerBool(e Expr) (BoolExpr, error) {
 		}
 		return &Cond{Ex: n}, nil
 	case *ExCmp:
-		lIt, lOK := simpleItem(n.L)
-		rIt, rOK := simpleItem(n.R)
+		lIt, lOK := simpleItem(n.L, aggItems)
+		rIt, rOK := simpleItem(n.R, aggItems)
 		lLit, lIsLit := n.L.(*ExLit)
 		rLit, rIsLit := n.R.(*ExLit)
 		switch {
@@ -4496,12 +4505,15 @@ func lowerBool(e Expr) (BoolExpr, error) {
 }
 
 // simpleItem recognizes the operands the legacy Pred shape carries: a
-// plain column or an aggregate call.
-func simpleItem(e Expr) (SelectItem, bool) {
+// plain column, or an aggregate call when aggs is set (HAVING).
+func simpleItem(e Expr, aggs bool) (SelectItem, bool) {
 	switch n := e.(type) {
 	case *ExCol:
 		return SelectItem{Col: n.Col}, true
 	case *ExAgg:
+		if !aggs {
+			break // stays in a Cond: see boolExpr
+		}
 		// Only a plain aggregate fits the legacy item: FILTER, an
 		// in-call ORDER BY and string_agg's separator have no slot in
 		// SelectItem, and converting dropped them silently — HAVING
@@ -5571,14 +5583,16 @@ func (p *parser) primary() (Expr, error) {
 			if agg.Filter, err = p.expression(); err != nil {
 				return nil, err
 			}
-			if findAgg(agg.Filter) != AggNone {
-				return nil, serr.New("aggregate functions are not allowed in FILTER")
-			}
 			if err := p.expectOp(")"); err != nil {
 				return nil, err
 			}
 		}
 		if p.cur().kind == tIdent && p.cur().text == "over" {
+			// A window's FILTER runs per frame row: an aggregate there
+			// has no group to belong to.
+			if agg.Filter != nil && findAgg(agg.Filter) != AggNone {
+				return nil, serr.New("aggregate functions are not allowed in FILTER")
+			}
 			if len(agg.OrderBy) > 0 {
 				return nil, serr.New("aggregate ORDER BY is not implemented for window functions")
 			}
@@ -5605,14 +5619,14 @@ func (p *parser) primary() (Expr, error) {
 			}
 			return p.windowOver(w)
 		}
-		nested := agg.Arg != nil && findAgg(agg.Arg) != AggNone ||
-			agg.Sep != nil && findAgg(agg.Sep) != AggNone
-		for _, o := range agg.OrderBy {
-			nested = nested || findAgg(o.Ex) != AggNone
-		}
-		if nested {
-			return nil, serr.New("aggregate function calls cannot be nested")
-		}
+		// An aggregate inside this call's argument, delimiter, ORDER BY
+		// or FILTER is refused by the typing pass, not here: Postgres
+		// refuses it only when it belongs to the same query level as
+		// this call (sum(max(x)), "aggregate function calls cannot be
+		// nested"; in FILTER, "not allowed in FILTER"). One over an
+		// enclosing query's columns is that query's, a constant here:
+		// (select sum(t2.y + max(t.n)) from t2) runs (N-105,
+		// typer.aggNesting). accumFor still refuses any that reaches it.
 		return agg, nil
 	}
 	// Window-only functions: the ranking family (row_number/rank/

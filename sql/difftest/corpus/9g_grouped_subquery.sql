@@ -73,5 +73,4 @@ select x, (select gs.n from gs2 where false) from gs group by x;
 -- A grouped primary key makes the table's other columns readable (N-106).
 select k, (select gs.n) from gs group by k;
 select k, n from gs group by k;
--- @todo N-105: an aggregate whose arguments are all outer columns belongs to the outer query
 select x, (select sum(gs.n)) from gs group by x;

@@ -135,6 +135,20 @@ type ExAgg struct {
 	// OrderBy is the ORDER BY inside the call — string_agg(x, ',' ORDER
 	// BY y), array_agg(x ORDER BY y) — the order values are combined in.
 	OrderBy []OrderItem
+	// LevelsUp is how many query levels out from the one it is written
+	// in the call belongs to: Postgres's agglevelsup, the innermost
+	// level among the columns its argument, ORDER BY and FILTER read,
+	// and 0 when they read none (count(*), sum(1)). The typing pass sets
+	// it (aggLevel, outer_agg.go); the parser leaves it 0. A call with
+	// LevelsUp > 0 is moved to the query that owns it (Select.OuterAggs)
+	// when that query is a SELECT and the call sits where it may;
+	// one that reaches an executor still in place is refused there.
+	LevelsUp int
+	// upTyp is the call's result type as the typing pass found it, kept
+	// for a call with LevelsUp > 0: the exUpAgg that replaces it is typed
+	// by it, since the subquery it sits in cannot resolve the owner's
+	// columns to type the call again.
+	upTyp bytdb.ColType
 }
 
 // plainAgg reports whether a call is the legacy shape a SelectItem can
@@ -1440,6 +1454,16 @@ type Select struct {
 	// views, for dispatch to check (checkLocking); set on the
 	// statement's top-level node only.
 	lockViews []lockRef
+	// OuterAggs are the aggregate calls written inside this query's
+	// subqueries that belong to this query (N-105): their columns are
+	// all this query's, as sum(t.n) in select x, (select sum(t.n)) from
+	// t group by x. The typing pass moves each one here (hoistOuterAggs,
+	// outer_agg.go) and leaves an exUpAgg in its place, which reads the
+	// result for the current group. They make this an aggregate query
+	// (isAggregate), and resolveAgg gives each an accumulator. A copy
+	// of the Select shares the slice, and the exUpAgg nodes point at
+	// these calls, so copies keep finding them.
+	OuterAggs []*ExAgg
 }
 
 // UnionArm is one set-operation continuation — UNION, INTERSECT or

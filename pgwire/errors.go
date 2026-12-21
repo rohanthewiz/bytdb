@@ -384,11 +384,15 @@ func sqlstate(msg string, hasPos bool) string {
 		strings.HasSuffix(msg, " columns specified"),
 		strings.HasPrefix(msg, "invalid reference to FROM-clause entry for table "):
 		return "42P10" // invalid_column_reference
-	// Grouping errors: an aggregate in a FROM function's arguments, a
-	// column an aggregate query reads that neither GROUP BY nor an
-	// aggregate covers, and a subquery's outer reference to such a
-	// column (N-102). The second used to fall through to XX000.
-	case msg == "aggregate functions are not allowed in functions in FROM",
+	// Grouping errors: an aggregate where its query may not aggregate
+	// (a FROM function's arguments, WHERE, GROUP BY, JOIN conditions,
+	// FILTER, UPDATE, RETURNING, VALUES, a CHECK constraint; N-105
+	// moved several to the typing pass) or inside another aggregate of
+	// its level, a column an aggregate query reads that neither GROUP
+	// BY nor an aggregate covers, and a subquery's outer reference to
+	// such a column (N-102). They used to fall through to XX000.
+	case strings.HasPrefix(msg, "aggregate functions are not allowed in "),
+		msg == "aggregate function calls cannot be nested",
 		strings.HasPrefix(msg, `column "`) &&
 			strings.HasSuffix(msg, `" must appear in the GROUP BY clause or be used in an aggregate function`),
 		strings.HasPrefix(msg, `subquery uses ungrouped column "`) && strings.HasSuffix(msg, `" from outer query`):
@@ -400,9 +404,10 @@ func sqlstate(msg string, hasPos bool) string {
 		msg == "aggregate function calls cannot contain set-returning function calls",
 		msg == "window function calls cannot contain set-returning function calls",
 		strings.HasPrefix(msg, "function arguments in FROM cannot reference other FROM items"),
-		// An aggregate that Postgres hands to the enclosing query
-		// ((select sum(t.n)) in an aggregate query, N-105): bytdb
-		// cannot, and refuses it rather than fold a constant.
+		// An aggregate that Postgres hands to the enclosing query where
+		// bytdb's move does not reach (a derived table inside the
+		// subquery, a subquery in the call's argument; N-105): refused
+		// rather than folded as a constant.
 		msg == "an aggregate whose arguments are all outer-query columns is not supported",
 		// An ORDER BY inside a window aggregate's call
 		// (string_agg(x, ',' order by id) over (...)): Postgres's own

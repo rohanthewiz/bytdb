@@ -251,12 +251,15 @@ Deliberate Postgres *divergences* to know about:
   every row or there are no groups, returns a result where Postgres
   refuses the query.
 - An aggregate inside a subquery that reads **only the enclosing query's
-  columns** (`SELECT x, (SELECT sum(t.n)) FROM t GROUP BY x`) belongs to
-  the enclosing query in Postgres, which computes it per group. bytdb
-  refuses it with 0A000, `an aggregate whose arguments are all outer-query
-  columns is not supported`; write the aggregate in the outer query
-  (`SELECT x, sum(t.n) FROM t GROUP BY x`). An aggregate that also reads
-  the subquery's own columns (`sum(u.y * t.k)`) works.
+  columns** belongs to the enclosing query, as in Postgres
+  ([Subqueries](features.md)). Two shapes the move does not reach are
+  refused with 0A000, `an aggregate whose arguments are all outer-query
+  columns is not supported`, where Postgres runs them: the call inside a
+  derived table within the subquery
+  (`(SELECT s FROM (SELECT sum(t.n) s) d)`), or inside the subquery's
+  `LATERAL` body or `FROM` function; and a call whose own argument holds a
+  subquery (`(SELECT sum(t.n + (SELECT 0)))`). Write the aggregate
+  directly in the subquery's select list, or in the outer query.
 
 Five semantic notes that surprise people (all Postgres-faithful):
 

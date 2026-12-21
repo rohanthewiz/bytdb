@@ -998,6 +998,29 @@ DELETE FROM t WHERE EXISTS (SELECT 1 FROM dead WHERE dead.t_id = t.id)
   beside its own: in `SELECT k, (SELECT sum(u.y * t.k) FROM u) FROM t` the
   sum is the subquery's and `t.k` a constant for each run of it.
 
+  An aggregate that reads **only** the enclosing query's columns belongs
+  to the enclosing query, as Postgres decides it (the innermost query
+  level among the columns it reads). It is computed per group of that
+  query, and the subquery reads the result as a constant, wherever in
+  the subquery it sits: its select list, `WHERE`, `FILTER`, `GROUP BY`,
+  `HAVING`, `ORDER BY`, or another aggregate's argument. It makes an
+  ungrouped query an aggregate query, so its other columns must then be
+  grouped:
+
+```sql
+SELECT x, (SELECT sum(t.n)) FROM t GROUP BY x                       -- per x
+SELECT (SELECT sum(t.n)) FROM t                                      -- one row
+SELECT x, (SELECT count(*) FROM u WHERE u.y < avg(t.n)) FROM t GROUP BY x
+```
+
+  Where the enclosing query may not aggregate, the call is refused with
+  Postgres's 42803: its `WHERE`, `GROUP BY`, `JOIN` conditions or `FROM`
+  items, inside one of its own aggregates (`sum((SELECT sum(t.n)))`), and
+  under `UPDATE`, `DELETE`, `RETURNING` or `ON CONFLICT DO UPDATE`.
+  *(verified in `sql/outer_agg_test.go` and
+  `sql/difftest/corpus/9zb_outer_level_aggregates.sql` against Postgres
+  17; two shapes still refused are in [Gotchas](gotchas.md))*
+
   A name inside a subquery that no enclosing scope has, or that is
   ambiguous where it resolves, fails when the statement starts (42703,
   42702), whatever the data, as Postgres refuses it at analysis. That

@@ -220,7 +220,8 @@ func selectLocalOnly(sel *Select, sc *scope) bool {
 	// Shapes the subquery evaluators reject anyway, plus CTEs and
 	// UNION arms whose scopes this walk does not model: assume the
 	// worst rather than reason about them.
-	if len(sel.With) > 0 || len(sel.Union) > 0 || sel.GroupBy != nil || sel.Having != nil {
+	if len(sel.With) > 0 || len(sel.Union) > 0 || sel.GroupBy != nil || sel.Having != nil ||
+		len(sel.OuterAggs) > 0 {
 		return false
 	}
 	for _, it := range sel.Items {
@@ -329,6 +330,11 @@ func exprLocalOnly(e Expr, sc *scope) bool {
 		case *ExSub, *ExAny, *ExWindow:
 			// ExAny may hold a subquery in R; cheaper to bail on the
 			// node than to distinguish its array forms.
+			local = false
+		case *exUpAgg:
+			// An enclosing query's aggregate (N-105): a value of the
+			// current outer group, so the subquery is correlated even
+			// when it names no outer column.
 			local = false
 		}
 		return local

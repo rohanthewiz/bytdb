@@ -426,16 +426,46 @@ func TestParseAggregates(t *testing.T) {
 
 func TestParseAggregateErrors(t *testing.T) {
 	for _, src := range []string{
-		`select * from t where count(*) > 1`, // aggregates belong in HAVING
 		`select sum() from t`,                // missing argument
 		`select sum(*) from t`,               // * only for count
 		`select city from t group by 1.5`,    // non-integer constant
 		`select city from t group by 'city'`, // non-integer constant
 		`select city from t group by 0`,      // position out of range
-		`select sum(count(*)) from t`,        // nested aggregates
 	} {
 		if _, err := Parse(src); err == nil {
 			t.Errorf("Parse(%q): expected error", src)
+		}
+	}
+}
+
+// TestAggregatePlacementErrors covers the refusals that moved from the
+// parser to the typing pass (N-105): whether an aggregate in WHERE, ON
+// or FILTER, or inside another aggregate, is allowed depends on the
+// query level its columns belong to, which only that pass resolves. A
+// call of the clause's own level keeps Postgres's refusal, before any
+// row is read (the table is empty here).
+func TestAggregatePlacementErrors(t *testing.T) {
+	d := openDB(t)
+	exec(t, d, `create table t (id int primary key, a int, b int)`)
+	exec(t, d, `create table u (id int primary key, a int, c int)`)
+	for _, c := range []struct{ q, want string }{
+		{`select * from t where count(*) > 1`, "aggregate functions are not allowed in WHERE"},
+		{`select * from t where a > 1 and sum(b) > 2`, "aggregate functions are not allowed in WHERE"},
+		{`select * from t join u on t.a = u.a and max(u.c) > 0`, "aggregate functions are not allowed in JOIN conditions"},
+		{`select count(*) filter (where sum(a) > 1) from t`, "aggregate functions are not allowed in FILTER"},
+		{`select sum(count(*)) from t`, "aggregate function calls cannot be nested"},
+		{`select string_agg(a::text, ',' order by max(b)) from t`, "aggregate function calls cannot be nested"},
+		{`update t set a = 1 where max(b) > 0`, "aggregate functions are not allowed in WHERE"},
+		{`delete from t where min(b) > 0`, "aggregate functions are not allowed in WHERE"},
+		// In a subquery the subquery's own call is refused the same way.
+		{`select (select count(*) from u where sum(u.c) > 0) from t`, "aggregate functions are not allowed in WHERE"},
+		// One of the enclosing level held by another enclosing-level
+		// call: nested at that level.
+		{`select (select sum(max(t.a))) from t`, "aggregate function calls cannot be nested"},
+	} {
+		_, err := d.Exec(c.q)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: got %v, want %q", c.q, err, c.want)
 		}
 	}
 }

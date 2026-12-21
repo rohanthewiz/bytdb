@@ -26,7 +26,9 @@ import (
 // aggregate in the select list or ORDER BY (including inside an
 // expression), a GROUP BY, or a HAVING.
 func (s *Select) isAggregate() bool {
-	if s.GroupBy != nil || s.Having != nil {
+	// OuterAggs: calls in its subqueries that belong to it (N-105), as
+	// (select sum(t.n)) does in select (select sum(t.n)) from t.
+	if s.GroupBy != nil || s.Having != nil || len(s.OuterAggs) > 0 {
 		return true
 	}
 	for _, it := range s.Items {
@@ -679,6 +681,12 @@ type aggQuery struct {
 	having Expr // nil: all groups
 	sorts  []aggSortKey
 
+	// upCalls are s.OuterAggs, the calls this query owns in its
+	// subqueries (N-105), and upAccs the accumulator each one feeds, by
+	// slot. An exUpAgg finds its owner by its call (upAggVal).
+	upCalls []*ExAgg
+	upAccs  []int
+
 	// rowMode makes rewrite emit positional exOrd reads instead of
 	// exGroupRef/exAccRef. The window-over-groups path sets it: groups
 	// materialize as synthetic rows (key values then accumulator
@@ -854,6 +862,7 @@ func resolveAgg(sc *scope, s *Select, rowMode bool) (*aggQuery, error) {
 		return nil, serr.New("SELECT * is not allowed in an aggregate query")
 	}
 	q := &aggQuery{sc: sc, rowMode: rowMode}
+	var err error
 	for _, g := range s.GroupBy {
 		var ex Expr
 		switch {
@@ -913,6 +922,20 @@ func resolveAgg(sc *scope, s *Select, rowMode bool) (*aggQuery, error) {
 	// q.keys, and the accumulator offsets in row mode start after the
 	// last key, dependent ones included.
 	q.addDependentKeys()
+
+	// The calls this query owns inside its subqueries (N-105) feed
+	// accumulators like its own calls do, and share one with an equal
+	// call of its own (sum(n), (select sum(t.n)) from t is one sum).
+	// The subqueries read them through exUpAgg, so nothing is rewritten.
+	if len(s.OuterAggs) > 0 {
+		q.upCalls = s.OuterAggs
+		q.upAccs = make([]int, len(s.OuterAggs))
+		for i, call := range s.OuterAggs {
+			if q.upAccs[i], err = q.accumFor(call); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	for _, it := range s.Items {
 		ex, err := aggItemExpr(it)
@@ -1258,7 +1281,12 @@ func (q *aggQuery) outerOnly(n *ExAgg) bool {
 // identical calls share one. SUM and AVG over a column require a
 // numeric column; expression arguments are checked at evaluation.
 func (q *aggQuery) accumFor(n *ExAgg) (int, error) {
-	if q.outerOnly(n) {
+	// LevelsUp is the typing pass's verdict, outerOnly the same rule
+	// checked against this scope for a tree the pass did not type. A
+	// call the pass moved to its owner (OuterAggs) arrives with
+	// LevelsUp 0; one that reaches here with more stayed where the move
+	// does not reach (outer_agg.go).
+	if n.LevelsUp > 0 || q.outerOnly(n) {
 		// Postgres gives such a call to the enclosing query, which
 		// computes it per group (N-105); bytdb has no way to hand it
 		// there, and folding it here would aggregate a constant over
@@ -1773,7 +1801,7 @@ func aggScanGroups(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*gro
 	// group phases (execSelectAgg, execSelectAggWindow) start here, so
 	// both get it; neither evaluates the scan's own expressions again.
 	env.row = nil
-	env.gkeys = q.colKeys()
+	env.gkeys, env.gq = q.colKeys(), q
 	return gr.sorted(), nil
 }
 
@@ -1858,7 +1886,7 @@ func aggScanOneGroup(tx *bytdb.Txn, fp *fromPlan, q *aggQuery, env *exEnv) ([]*g
 	// GROUP BY every column maps to no key, so a subquery's outer
 	// reference to one is the ungrouped-column error.
 	env.row = nil
-	env.gkeys = q.colKeys()
+	env.gkeys, env.gq = q.colKeys(), q
 	return []*group{g}, nil
 }
 

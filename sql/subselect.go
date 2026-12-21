@@ -44,8 +44,11 @@ func subNeedsExecutor(d *DB, sel *Select, kind subKind) bool {
 	if len(d.deferredRefs(sel)) > 0 {
 		return true
 	}
+	// OuterAggs: aggregates it owns in its own subqueries (N-105) make
+	// it an aggregate query, which only the executor runs.
 	if len(sel.Union) > 0 || len(sel.GroupBy) > 0 || sel.Having != nil || len(sel.OrderBy) > 0 ||
-		sel.Limit >= 0 || sel.Offset > 0 || sel.LimitParam != 0 || sel.OffsetParam != 0 {
+		sel.Limit >= 0 || sel.Offset > 0 || sel.LimitParam != 0 || sel.OffsetParam != 0 ||
+		len(sel.OuterAggs) > 0 {
 		return true
 	}
 	for _, it := range sel.Items {

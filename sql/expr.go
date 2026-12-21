@@ -55,6 +55,11 @@ type exEnv struct {
 	// which lookupVal serves from the current group's key values. See
 	// groupColVal.
 	gkeys []int
+	// gq is the aggregate query whose group phase this is, set with
+	// gkeys. An exUpAgg in a subquery climbs to the env whose gq holds
+	// its call, to read the current group's result of an aggregate the
+	// subquery's columns do not take part in (N-105, upAggVal).
+	gq *aggQuery
 }
 
 // exGroupRef and exAccRef are the shapes resolveAgg rewrites an
@@ -480,6 +485,8 @@ func evalEx(env *exEnv, e Expr) (any, error) {
 			return nil, serr.New("aggregate reference outside an aggregate query")
 		}
 		return env.grp.accs[n.idx].value(), nil
+	case *exUpAgg:
+		return upAggVal(env, n)
 	case *exWinRef:
 		if env.win == nil {
 			return nil, serr.New("window reference outside a window query")
@@ -1666,6 +1673,8 @@ func staticJSONB(env *exEnv, e Expr) bool {
 	case *exGroupRef:
 		return n.typ == bytdb.TJSONB
 	case *exAccRef:
+		return n.typ == bytdb.TJSONB
+	case *exUpAgg:
 		return n.typ == bytdb.TJSONB
 	case *exWinRef:
 		return n.typ == bytdb.TJSONB
@@ -3139,6 +3148,8 @@ func exprType(sc *scope, e Expr) bytdb.ColType {
 	case *exGroupRef:
 		return n.typ
 	case *exAccRef:
+		return n.typ
+	case *exUpAgg:
 		return n.typ
 	case *exWinRef:
 		return n.typ

@@ -345,6 +345,12 @@ func (u *colUse) walkSelect(sel *Select, lvl *useLevel) {
 	for _, o := range sel.OrderBy {
 		u.itemRefs(o.SelectItem, lvl)
 	}
+	// The calls moved here from sel's subqueries (N-105) read sel's own
+	// columns, in sel's scan: they are this level's references. Their
+	// stand-ins (exUpAgg) read none.
+	for _, a := range sel.OuterAggs {
+		u.exprRefs(a, lvl)
+	}
 	for _, arm := range sel.Union {
 		// An arm is a sibling of this core, not nested in it: it sees
 		// what this core's enclosing levels see.
@@ -411,7 +417,7 @@ func (u *colUse) exprRefs(e Expr, lvl *useLevel) {
 				u.itemRefs(o.SelectItem, lvl)
 			}
 		case *ExLit, *ExAnd, *ExOr, *ExNot, *ExCmp, *ExAny, *ExIsNull, *ExIn, *ExBetween, *ExDistinct,
-			*ExCase, *ExFunc, *ExCast, *ExIndex, *ExArray, *ExArith:
+			*ExCase, *ExFunc, *ExCast, *ExIndex, *ExArray, *ExArith, *exUpAgg:
 		default:
 			u.all = true // a node this walk does not know may hide references
 		}

@@ -275,6 +275,12 @@ func selectCalls(s *Select, match func(string) bool) bool {
 			return true
 		}
 	}
+	// The calls moved here from its subqueries (N-105) run in its scan.
+	for _, a := range s.OuterAggs {
+		if exprCalls(a, match) {
+			return true
+		}
+	}
 	return false
 }
 

@@ -142,10 +142,16 @@ func FuzzExec(f *testing.F) {
 		// under windows over groups.
 		`SELECT name, (SELECT count(*) FROM u WHERE u.label = t.name), (SELECT t.age) FROM t GROUP BY name HAVING (SELECT t.name) IS NOT NULL ORDER BY (SELECT max(u.id) FROM u WHERE u.tid = t.id)`,
 		`SELECT age, count(*), (SELECT t.age + u.tid FROM u LIMIT 1), rank() OVER (ORDER BY (SELECT t.age)) FROM t GROUP BY age`,
-		// N-105 (part): correlated aggregate arguments, and the refusal
-		// of an aggregate over outer columns only.
+		// N-105: correlated aggregate arguments, and an aggregate over
+		// outer columns only, which is the enclosing query's: per group,
+		// in a subquery's WHERE, FILTER, GROUP BY and own aggregate, two
+		// levels down, and refused where the enclosing query may not
+		// aggregate (its WHERE, inside its own aggregate).
 		`SELECT id, (SELECT sum(u.tid * t.age) FILTER (WHERE u.label <> t.name) FROM u), (SELECT max(t.bal) FROM u) FROM t`,
 		`SELECT name, (SELECT count(*) OVER () + t.age FROM u GROUP BY tid HAVING sum(id) > t.id - 5 LIMIT 1) FROM t GROUP BY name, age, id`,
+		`SELECT name, (SELECT sum(t.age)), (SELECT count(*) FROM u WHERE u.tid < avg(t.id) AND u.label <> min(t.name)) FROM t GROUP BY name HAVING (SELECT max(t.bal)) IS NOT NULL ORDER BY (SELECT count(t.id))`,
+		`SELECT (SELECT sum(u.id + max(t.age)) FILTER (WHERE u.tid > min(t.id)) FROM u GROUP BY sum(t.bal) LIMIT 1), (SELECT (SELECT string_agg(t.name, ',' ORDER BY t.age))), rank() OVER () FROM t`,
+		`SELECT id FROM t WHERE (SELECT sum(t.age)) > 0 OR sum((SELECT max(t.id))) > 1`,
 		// N-104: ntile/percent_rank/cume_dist and every aggregate as a
 		// window, FILTER and a per-row delimiter included.
 		`SELECT ntile(age % 5 + 1) OVER (PARTITION BY ok ORDER BY bal), percent_rank() OVER w, cume_dist() OVER w, string_agg(name, label) FILTER (WHERE ok) OVER w, array_agg(born) OVER (ORDER BY at ROWS 1 PRECEDING), bit_xor(age) OVER () FROM t, u WINDOW w AS (ORDER BY name)`,

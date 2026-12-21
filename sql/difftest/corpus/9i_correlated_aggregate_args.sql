@@ -2,7 +2,7 @@
 -- enclosing query's columns beside the subquery's own (N-105, part).
 -- The aggregate is the subquery's, and the outer column a constant per
 -- run. An aggregate reading only outer columns belongs to the enclosing
--- query in Postgres; bytdb refuses it (0A000), pinned @todo N-105.
+-- query, as in Postgres (N-105; 9zb_outer_level_aggregates.sql).
 
 -- @setup
 create table ca (x int, n int, k int primary key);
@@ -30,7 +30,5 @@ select k, (select x from ca2 group by x, ca.k order by 1 limit 1) from ca;
 -- Two levels down; and the subquery of an aggregate query.
 select k, (select count(*) from ca2 where ca2.y > (select sum(c3.n * ca.k) from ca c3)) from ca;
 select x, (select sum(ca2.y * ca.x) from ca2) from ca group by x;
--- @todo N-105: an aggregate whose arguments are all outer columns belongs to the outer query
 select (select sum(ca.n)) from ca;
--- @todo N-105: an aggregate whose arguments are all outer columns belongs to the outer query
 select x, (select sum(ca.n) from ca2 where ca2.id = 1) from ca group by x;

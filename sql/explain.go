@@ -1098,6 +1098,8 @@ func exprText(e Expr) string {
 		return "(" + exprText(n.L) + " " + n.Op + " " + exprText(n.R) + ")"
 	case *ExSub:
 		return "(subquery)"
+	case *exUpAgg:
+		return exprText(n.call) // an outer query's aggregate, shown as written (N-105)
 	}
 	return "?"
 }

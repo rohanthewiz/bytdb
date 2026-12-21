@@ -77,6 +77,15 @@ func TestSQLStateMapping(t *testing.T) {
 		{`table "g" has 1 columns available but 2 columns specified`, false, "42P10"},
 		{`invalid reference to FROM-clause entry for table "dst"`, false, "42P10"},
 		{"aggregate functions are not allowed in functions in FROM", false, "42803"},
+		// Placement and nesting (N-105), as Postgres 17 codes them.
+		{"aggregate functions are not allowed in WHERE", false, "42803"},
+		{"aggregate functions are not allowed in GROUP BY", false, "42803"},
+		{"aggregate functions are not allowed in JOIN conditions", false, "42803"},
+		{"aggregate functions are not allowed in FILTER", false, "42803"},
+		{"aggregate functions are not allowed in UPDATE", false, "42803"},
+		{"aggregate functions are not allowed in RETURNING", false, "42803"},
+		{"aggregate functions are not allowed in FROM clause of their own query level", false, "42803"},
+		{"aggregate function calls cannot be nested", false, "42803"},
 		// Grouping errors (N-102), Postgres's wording.
 		{`column "t.n" must appear in the GROUP BY clause or be used in an aggregate function`, false, "42803"},
 		{`subquery uses ungrouped column "t.n" from outer query`, false, "42803"},

@@ -179,6 +179,22 @@ type typer struct {
 	// the failures it leaves for evaluation.
 	inSub   int
 	nameErr error
+	// noAgg names the clause being typed where the query level typed
+	// in noAggAt may not aggregate ("WHERE", "JOIN conditions",
+	// "FILTER"): a call of that level found there is Postgres's 42803,
+	// "aggregate functions are not allowed in WHERE" (boolxNoAgg). A
+	// call of an enclosing level is that level's business (N-105), and
+	// a subquery's own calls are typed in the subquery's tscope, which
+	// is not noAggAt. It lives here rather than on the tscope so that
+	// typing a WHERE allocates no scope copy.
+	noAgg   string
+	noAggAt *tscope
+	// upAggs counts the aggregate calls typed so far that belong to an
+	// enclosing query (ExAgg.LevelsUp > 0) and that no core has moved to
+	// its owner yet (N-105). Each core runs hoistOuterAggs only while it
+	// is above zero, so a statement without such a call never walks for
+	// one. A count that runs high only costs a walk.
+	upAggs int
 }
 
 // coerceLit is coerceLit under the typer's session IntervalStyle: the
@@ -487,6 +503,7 @@ func (t *typer) sel(s *Select, outer *tscope) (*Select, []bytdb.ColType, error) 
 	if core != s {
 		c.From, c.Where, c.Items, c.GroupBy, c.Having, c.OrderBy =
 			core.From, core.Where, core.Items, core.GroupBy, core.Having, core.OrderBy
+		c.OuterAggs = core.OuterAggs // the calls core moved here (N-105)
 	}
 	if newUnion != nil {
 		c.Union = newUnion
@@ -631,7 +648,7 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 		if it.On == nil || ts.sc == nil {
 			continue
 		}
-		on, err := t.boolx(it.On, &tscope{sc: ts.sc.prefix(k + 1), outer: outer}, false)
+		on, err := t.boolxNoAgg(it.On, &tscope{sc: ts.sc.prefix(k + 1), outer: outer}, "JOIN conditions")
 		if err != nil {
 			return nil, nil, err
 		}
@@ -644,7 +661,7 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 		}
 	}
 
-	where, err := t.boolx(s.Where, ts, false)
+	where, err := t.boolxNoAgg(s.Where, ts, "WHERE")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -698,6 +715,21 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 	if len(s.OrderBy) > 0 {
 		var order []OrderItem
 		for i, o := range s.OrderBy {
+			if o.Ex == nil && o.Agg != AggNone {
+				// ORDER BY sum(t.n) over an enclosing query's column:
+				// that query's call, in the expression form (N-105).
+				ex, _, ok, err := t.upAggItem(o.SelectItem, ts)
+				if err != nil {
+					return nil, nil, err
+				}
+				if ok {
+					if order == nil {
+						order = append([]OrderItem(nil), s.OrderBy...)
+					}
+					order[i].SelectItem = SelectItem{Ex: ex}
+				}
+				continue
+			}
 			if o.Ex == nil {
 				continue
 			}
@@ -720,7 +752,7 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 		if err := checkSRFPlacement(s); err != nil {
 			return nil, nil, err
 		}
-		return s, types, nil
+		return t.hoist(s, types)
 	}
 	c := *s
 	c.From, c.Where, c.Items, c.GroupBy, c.Having, c.OrderBy = from, where, items, groupBy, having, orderBy
@@ -730,7 +762,24 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 	if err := checkSRFPlacement(&c); err != nil {
 		return nil, nil, err
 	}
-	return &c, types, nil
+	return t.hoist(&c, types)
+}
+
+// hoist ends a core: the calls its subqueries hold that belong to it
+// move to its OuterAggs (N-105, hoistOuterAggs). Its subqueries were
+// typed above, so their own calls are already moved, and a call still
+// pending in them is this core's or a level further out's. Only runs
+// while a call of an outer level is pending.
+func (t *typer) hoist(s *Select, types []bytdb.ColType) (*Select, []bytdb.ColType, error) {
+	if t.upAggs == 0 {
+		return s, types, nil
+	}
+	h, err := hoistOuterAggs(s)
+	if err != nil {
+		return nil, nil, err
+	}
+	t.upAggs -= len(h.OuterAggs) - len(s.OuterAggs)
+	return h, types, nil
 }
 
 // items types a select list (or RETURNING list) and reports each item's
@@ -755,6 +804,19 @@ func (t *typer) items(in []SelectItem, ts *tscope) ([]SelectItem, []bytdb.ColTyp
 		case it.Agg != AggNone: // before Star: count(*) is an aggregate with Star set
 			if err := t.itemNameErr(it, ts); err != nil {
 				return nil, nil, false, err
+			}
+			// sum(t.n) over an enclosing query's column is that query's
+			// call (N-105): it takes the expression form, which carries
+			// the level, for the owner's core to move.
+			if ex, typ, ok, err := t.upAggItem(it, ts); err != nil {
+				return nil, nil, false, err
+			} else if ok {
+				if out == nil {
+					out = append([]SelectItem(nil), in...)
+				}
+				out[i] = SelectItem{Ex: ex, As: it.As}
+				types = append(types, outputType(typ))
+				continue
 			}
 			types = append(types, t.aggType(it.Agg, it.Star, t.aggColType(it, ts), it.Col))
 		case it.Star:
@@ -790,6 +852,37 @@ func outputType(t bytdb.ColType) bytdb.ColType {
 func (t *typer) aggColType(it SelectItem, ts *tscope) bytdb.ColType {
 	arg := ts.colType(it.Col)
 	return sumArgType(it.Agg, arg, int8Expr(ts.colLookup(), &ExCol{Col: it.Col}))
+}
+
+// upAggItem types a legacy aggregate item (Agg + Col: sum(t.n)) whose
+// column an enclosing query's FROM claims, as the expression call it
+// abbreviates, so the call records its level (N-105). ok is false, and
+// the item stays as it is, for a call of the item's own level, count(*)
+// included.
+func (t *typer) upAggItem(it SelectItem, ts *tscope) (Expr, bytdb.ColType, bool, error) {
+	if it.Star {
+		return nil, "", false, nil
+	}
+	if lvl, ok := ts.level(it.Col); !ok || lvl == 0 {
+		return nil, "", false, nil
+	}
+	ex, typ, err := t.expr(&ExAgg{Fn: it.Agg, Col: it.Col}, ts)
+	return ex, typ, err == nil, err
+}
+
+// upAggPred reports whether a lowered comparison leaf has an aggregate
+// item over an enclosing query's column (HAVING sum(t.n) > 10 inside a
+// subquery): typer.boolx turns such a leaf into a Cond, whose call
+// records its level (N-105).
+func upAggPred(n *Pred, ts *tscope) bool {
+	up := func(it *SelectItem) bool {
+		if it == nil || it.Agg == AggNone || it.Star {
+			return false
+		}
+		lvl, ok := ts.level(it.Col)
+		return ok && lvl > 0
+	}
+	return up(&n.Item) || up(n.RItem)
 }
 
 func (t *typer) aggType(fn AggFunc, star bool, arg bytdb.ColType, _ ColRef) bytdb.ColType {
@@ -902,7 +995,7 @@ func (t *typer) insert(s *Insert) (Statement, error) {
 		if err != nil {
 			return nil, err
 		}
-		where, err := t.boolx(oc.Where, ocTS, false)
+		where, err := t.boolxNoAgg(oc.Where, ocTS, "WHERE")
 		if err != nil {
 			return nil, err
 		}
@@ -924,6 +1017,15 @@ func (t *typer) insert(s *Insert) (Statement, error) {
 	}
 	if retChanged {
 		c.Returning, changed = ret, true
+	}
+	// ON CONFLICT DO UPDATE's SET and WHERE are an UPDATE's to Postgres.
+	if oc := c.Conflict; oc != nil {
+		if err := t.refuseDMLAggs(oc.SetEx, oc.Where, nil); err != nil {
+			return nil, err
+		}
+	}
+	if err := t.refuseDMLAggs(nil, nil, c.Returning.RetItems); err != nil {
+		return nil, err
 	}
 	if !changed {
 		return s, nil
@@ -969,7 +1071,7 @@ func (t *typer) update(s *Update) (Statement, error) {
 	if setEx != nil {
 		c.SetEx, changed = setEx, true
 	}
-	where, err := t.boolx(s.Where, ts, false)
+	where, err := t.boolxNoAgg(s.Where, ts, "WHERE")
 	if err != nil {
 		return nil, err
 	}
@@ -983,10 +1085,38 @@ func (t *typer) update(s *Update) (Statement, error) {
 	if retChanged {
 		c.Returning, changed = ret, true
 	}
+	if err := t.refuseDMLAggs(c.SetEx, c.Where, c.Returning.RetItems); err != nil {
+		return nil, err
+	}
 	if !changed {
 		return s, nil
 	}
 	return &c, nil
+}
+
+// refuseDMLAggs refuses an aggregate call of a data-changing statement's
+// own level, written in a subquery of its SET, WHERE or RETURNING
+// (update t set n = (select sum(t.n))): the statement aggregates no
+// rows, and Postgres refuses the call with 42803 before running
+// anything (N-105, refuseOuterAggs). Only while such a call is pending.
+func (t *typer) refuseDMLAggs(set map[string]Expr, where BoolExpr, ret []SelectItem) error {
+	if t.upAggs == 0 {
+		return nil
+	}
+	for _, ex := range set {
+		if err := refuseOuterAggs("UPDATE", ex); err != nil {
+			return err
+		}
+	}
+	if err := refuseOuterAggsBool("WHERE", where); err != nil {
+		return err
+	}
+	for _, it := range ret {
+		if err := refuseOuterAggs("RETURNING", it.Ex); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // targetScope is the scope an UPDATE or DELETE's WHERE (and SET) sees:
@@ -1020,7 +1150,7 @@ func (t *typer) delete(s *Delete) (Statement, error) {
 	}
 	c := *s
 	c.Using = using
-	where, err := t.boolx(s.Where, ts, false)
+	where, err := t.boolxNoAgg(s.Where, ts, "WHERE")
 	if err != nil {
 		return nil, err
 	}
@@ -1033,6 +1163,9 @@ func (t *typer) delete(s *Delete) (Statement, error) {
 	}
 	if retChanged {
 		c.Returning, changed = ret, true
+	}
+	if err := t.refuseDMLAggs(nil, c.Where, c.Returning.RetItems); err != nil {
+		return nil, err
 	}
 	if !changed {
 		return s, nil
@@ -1241,6 +1374,13 @@ func (t *typer) boolx(e BoolExpr, ts *tscope, having bool) (BoolExpr, error) {
 	case nil:
 		return nil, nil
 	case *Pred:
+		if upAggPred(n, ts) {
+			ex, err := havingToExpr(n)
+			if err != nil {
+				return nil, err
+			}
+			return t.boolx(&Cond{Ex: ex}, ts, having)
+		}
 		return t.pred(n, ts, having)
 	case *Cond:
 		ex, _, err := t.expr(n.Ex, ts)
@@ -1285,6 +1425,19 @@ func (t *typer) boolx(e BoolExpr, ts *tscope, having bool) (BoolExpr, error) {
 		return &Or{Exprs: exprs}, nil
 	}
 	return e, nil
+}
+
+// boolxNoAgg types a WHERE or ON condition, where ts's own level may
+// not aggregate (see typer.noAgg).
+func (t *typer) boolxNoAgg(e BoolExpr, ts *tscope, clause string) (BoolExpr, error) {
+	if e == nil {
+		return nil, nil
+	}
+	prev, prevAt := t.noAgg, t.noAggAt
+	t.noAgg, t.noAggAt = clause, ts
+	out, err := t.boolx(e, ts, false)
+	t.noAgg, t.noAggAt = prev, prevAt
+	return out, err
 }
 
 func (t *typer) bools(in []BoolExpr, ts *tscope, having bool) ([]BoolExpr, bool, error) {
@@ -2150,7 +2303,11 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 			return nil, "", err
 		}
 		if n.Filter != nil {
+			// FILTER is a clause this level may not aggregate in.
+			prev, prevAt := t.noAgg, t.noAggAt
+			t.noAgg, t.noAggAt = "FILTER", ts
 			e, ft, err := t.expr(n.Filter, ts)
+			t.noAgg, t.noAggAt = prev, prevAt
 			if err != nil {
 				return nil, "", err
 			}
@@ -2186,10 +2343,31 @@ func (t *typer) expr(e Expr, ts *tscope) (Expr, bytdb.ColType, error) {
 			int8 = int8Expr(ts.colLookup(), &ExCol{Col: n.Col})
 		}
 		typ := t.aggType(n.Fn, n.Star, sumArgType(n.Fn, arg, int8), n.Col)
+		// The level the call belongs to (N-105, outer_agg.go). Recorded
+		// on the node, with the type its stand-in will report, when it
+		// is an enclosing query's: the core that owns it moves it there.
+		if lvl := aggLevel(&c, ts); lvl != n.LevelsUp {
+			c.LevelsUp, c.upTyp, changed = lvl, typ, true
+		}
+		// Where this level may not aggregate (WHERE, ON, FILTER), a call
+		// of this level is refused; one of an enclosing level passes, to
+		// be moved to its owner. The parser left both to this pass.
+		if c.LevelsUp == 0 && t.noAggAt == ts {
+			return nil, "", serr.New("aggregate functions are not allowed in " + t.noAgg)
+		}
+		if err := aggNesting(&c); err != nil {
+			return nil, "", err
+		}
+		if c.LevelsUp > 0 {
+			t.upAggs++
+		}
 		if !changed {
 			return n, typ, nil
 		}
 		return &c, typ, nil
+	case *exUpAgg:
+		// A typed tree typed again: the stand-in keeps its call's type.
+		return n, n.typ, nil
 	case *ExWindow:
 		c := *n
 		changed := false

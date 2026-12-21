@@ -7,15 +7,12 @@ package sql
 // and the outer column is a constant per run. These failed with "no
 // such table in FROM": the aggregate rewriter keyed and typed the
 // argument against the subquery's scope alone. An aggregate that reads
-// only outer columns belongs to the enclosing query in Postgres, which
-// bytdb does not implement; it is refused rather than folded here.
+// only outer columns belongs to the enclosing query, as in Postgres
+// (N-105, done 2026-12-20): outer_agg_test.go.
 // Every expectation is Postgres 17's answer (probed 2026-12-02); the
 // shapes are also in sql/difftest/corpus/9i_correlated_aggregate_args.sql.
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
 func TestCorrelatedAggregateArgs(t *testing.T) {
 	d := gsDB(t)
@@ -63,33 +60,5 @@ func TestCorrelatedAggregateArgs(t *testing.T) {
 		if got := srfText(res); got != c.want {
 			t.Errorf("%s:\n got %s\nwant %s", c.q, got, c.want)
 		}
-	}
-}
-
-// An aggregate reading only the enclosing query's columns is that
-// query's in Postgres (N-105, not implemented): refused, through both
-// the reduced scalar runner (a plain aggregate item) and the full
-// executor, never folded over the subquery's rows.
-func TestOuterOnlyAggregateRefused(t *testing.T) {
-	d := gsDB(t)
-	for _, q := range []string{
-		`select x, (select sum(gs.n)) from gs group by x`,
-		`select (select sum(gs.n)) from gs`,
-		`select x, (select sum(gs.n) from gs2) from gs group by x`,
-		`select x, (select max(gs.n) + min(gs2.y) from gs2 where gs2.x = gs.x) from gs group by x`,
-		`select (select sum(gs.n) filter (where gs.x = 1)) from gs`,
-		`select x, (select string_agg(gs.n::text, ',' order by gs.n)) from gs group by x`,
-		`select k, (select count(gs.k) from gs2 group by x limit 1) from gs`,
-	} {
-		_, err := d.Exec(q)
-		if err == nil || !strings.Contains(err.Error(), "all outer-query columns is not supported") {
-			t.Errorf("%s: got %v", q, err)
-		}
-	}
-	// An ambiguous or missing local name is still that error, not an
-	// outer reference.
-	_, err := d.Exec(`select k, (select sum(x) from gs2, gs g3) from gs`)
-	if err == nil || !strings.Contains(err.Error(), "ambiguous") {
-		t.Errorf("ambiguous: got %v", err)
 	}
 }
