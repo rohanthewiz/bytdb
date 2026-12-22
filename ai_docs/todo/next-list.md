@@ -44,7 +44,7 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-169** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` · value low
+- **N-169** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` · value low
   **A function in UPDATE ... FROM or DELETE ... USING cannot read an
   earlier FROM item.** `update t set n = g from u, generate_series(1,
   u.y) g where ...` is refused (0A000, `lateralRef`: "LATERAL is not
@@ -57,14 +57,14 @@ and N-049 are closed.
   (`fromFuncScan.hidden`, which only `lateralRows` applies today). A
   reference to the target stays an error, as in Postgres.
 
-- **N-170** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` · value low
+- **N-170** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` · value low
   **A scalar subquery that returns more than one row reports XX000, not
   21000.** Postgres's `cardinality_violation` ("more than one row returned
   by a subquery used as an expression"); bytdb's error ("... by a scalar
   subquery") has no SQLSTATE mapping in pgwire, so a client sees an
   internal error for a query mistake. Found by the N-166 probe.
 
-- **N-171** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` · value low
+- **N-171** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` · value low
   **An enclosing query's `t.*` in a derived table fails.** `select k,
   (select count(*) from (select t.*) d) from t` is `no such table in
   FROM` (42P01), where Postgres expands `t`'s columns (1 per row). A star
@@ -73,7 +73,7 @@ and N-049 are closed.
   (`typePending`), so it could rewrite such a star into the columns it
   names. Pinned `@todo N-171` in corpus 9m; listed in `docs/gotchas.md`.
 
-- **N-172** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` · value low
+- **N-172** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` · value low
   **A set operation over `u.*` and an enclosing query's column has no
   shape as a derived table.** The rest of N-168: `(select max(id) from
   (select u.*, t.k from u union all select 9, 9, 9, 9) d)` answers right
@@ -267,7 +267,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
-- **N-168** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` ·
+- **N-168** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` ·
   closed 2026-12-22, same session. **Done: a derived table selecting `u.*`
   beside an enclosing query's column or aggregate has a shape.**
   `starPending` described such a body in its own FROM only, so an outer
@@ -284,7 +284,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `/verify` over pgx in three modes. `docs/gotchas.md` narrowed.
 
 - **N-166** · raised `2026-1221-0945-n164-outer-aggs-derived-and-subquery-args` ·
-  closed 2026-12-22, `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks`. **Done: a subquery in a FROM
+  closed 2026-12-22, `2026-1222-0059-n165-n168-moved-aggs-column-masks`. **Done: a subquery in a FROM
   function's argument reads the items to the function's left, as
   Postgres's implicit LATERAL does.** `select k, g from t,
   generate_series(1, (select t.k)) g` failed to type (`function
@@ -303,7 +303,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   gone from `docs/gotchas.md`.
 
 - **N-165** · raised `2026-1221-0945-n164-outer-aggs-derived-and-subquery-args` ·
-  closed 2026-12-22, `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks`. **Done: a call moved
+  closed 2026-12-22, `2026-1222-0059-n165-n168-moved-aggs-column-masks`. **Done: a call moved
   to a query in between keeps the call of a level further out that it
   holds, and that query takes it from there, as in Postgres 17.** `select
   x, (select (select sum(t2.y + max(t.n))) from t2 limit 1) from t group
@@ -336,7 +336,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   corpus suites, race, vet, staticcheck, FuzzExec 45 s; `/verify` over
   pgx in three modes, 561/561. Allocations elsewhere unchanged.
 
-- **N-167** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` · closed
+- **N-167** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` · closed
   2026-12-22, same session. **Done: a column read only by a derived table
   inside a subquery is no longer masked out of the scan.** Found while
   probing N-165. The parser lifts such a derived table to a WITH entry of
