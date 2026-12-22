@@ -34,11 +34,14 @@ psql "postgres://ada@127.0.0.1:5433/shed?sslmode=disable" \
 A server has one database, so the name at the end of the address can be anything.
 For now the user name can be too.
 
-psql's own commands work as well:
+psql's own commands work as well. `\dt` lists the tables (`-At` leaves out the frame):
 
 ```sh run
-psql "postgres://ada@127.0.0.1:5433/shed?sslmode=disable" -c '\dt' -c '\d loans'
+psql "postgres://ada@127.0.0.1:5433/shed?sslmode=disable" -At -c '\dt'
 ```
+
+`\d loans` describes one table, with psql 17 or older. The query that psql 18 sends
+for it uses a function that bytdb does not have yet.
 
 ## Connecting from Go
 
