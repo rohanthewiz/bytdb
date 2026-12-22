@@ -51,7 +51,7 @@ and N-049 are closed.
 - **N-179** · raised `2026-1222-1515-bytdb-book` · value low
   **`mkdocs build --strict` fails** on one link: `docs/stdlib.md` points at
   `../README.md#monitoring-memory`, which is outside the site.
-- **N-181** · raised `2026-1222-1608-n176-n180-nested-joins-psql18` · value low
+- **N-181** · raised `2026-1222-1617-n176-n180-nested-joins-psql18` · value low
   **A `USING` column hides the same name in a table joined later.** `select x
   from a join b using (x) join c on c.id = a.id`, where c has an x too,
   returns a's x; Postgres refuses it as ambiguous (42702). Dropping
@@ -59,7 +59,7 @@ and N-049 are closed.
   would do it, since `hides` already leaves one candidate per merged
   column. It would refuse statements that work today, so weigh that first.
   `@todo N-181` in corpus 9zc.
-- **N-182** · raised `2026-1222-1608-n176-n180-nested-joins-psql18` · value low
+- **N-182** · raised `2026-1222-1617-n176-n180-nested-joins-psql18` · value low
   **An unnamed table-level CHECK over one column gets a different name.**
   `create table k (id int primary key, check (id > 0))` makes `k_check`;
   Postgres 17 names it after the only column it reads, `k_id_check`, and
@@ -250,7 +250,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
-- **N-180** · raised `2026-1222-1553-bytdb-book-test` · closed 2026-12-22, `2026-1222-1608-n176-n180-nested-joins-psql18`.
+- **N-180** · raised `2026-1222-1553-bytdb-book-test` · closed 2026-12-22, `2026-1222-1617-n176-n180-nested-joins-psql18`.
   **Done: psql 18's `\d TABLE` and `\d+ TABLE` work.** The first needed
   `pg_partition_ancestors`, the second `pg_constraint`'s `conislocal`,
   `coninhcount` and `connoinherit`. Found with it: psql 16 and 17 never
@@ -261,7 +261,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   against PG17's output. Tests: `TestPsql18Describe`, corpus 9zd. Chapter
   22 lost its note.
 
-- **N-176** · raised `2026-1222-1515-bytdb-book` · closed 2026-12-22, `2026-1222-1608-n176-n180-nested-joins-psql18`.
+- **N-176** · raised `2026-1222-1515-bytdb-book` · closed 2026-12-22, `2026-1222-1617-n176-n180-nested-joins-psql18`.
   **Done: parenthesised joins work**, `a LEFT JOIN (b JOIN c ON p) ON q`,
   nested to any depth, in SELECT, UPDATE ... FROM, DELETE ... USING, views
   and correlated subqueries. The FROM list stays flat and the first item of
