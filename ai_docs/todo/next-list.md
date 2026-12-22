@@ -44,9 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-179** · raised `2026-1222-1515-bytdb-book` · value low
-  **`mkdocs build --strict` fails** on one link: `docs/stdlib.md` points at
-  `../README.md#monitoring-memory`, which is outside the site.
 - **N-181** · raised `2026-1222-1617-n176-n180-nested-joins-psql18` · value low
   **A `USING` column hides the same name in a table joined later.** `select x
   from a join b using (x) join c on c.id = a.id`, where c has an x too,
@@ -245,6 +242,11 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-179** · raised `2026-1222-1515-bytdb-book` · closed 2026-12-22, `2026-1222-1621-n177-n179-error-details-strict-docs`.
+  **Done: `mkdocs build --strict` passes.** The link in `docs/stdlib.md`
+  points at the README on GitHub now, as the site does not hold it. Checked
+  with a strict build.
 
 - **N-177** · raised `2026-1222-1515-bytdb-book` · closed 2026-12-22, `2026-1222-1621-n177-n179-error-details-strict-docs`.
   **Done: an error's details appear once.** `bytdb.ErrText` (and so the

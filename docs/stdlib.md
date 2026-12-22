@@ -33,7 +33,7 @@ private database in a temporary file removed when the `*sql.DB` closes
 | `concurrent_writes=true` | Optimistic concurrency instead of the single-writer lock — commits may then fail with `bytdb.ErrTxConflict`, and sequences become gap-tolerant. See [Concurrency & Isolation](concurrency.md). |
 | `encryption_key_file=<path>` | **Preferred.** Encrypt the WAL at rest with the 32-byte key in the file (raw bytes, 64 hex characters, or base64 — the forms bytdbd's `-encryption-key-file` takes). See [Encryption & Security](security.md). |
 | `encryption_key=<64 hex digits>` | The same key inline. A DSN travels through configuration and logs, so prefer the file form; bytdb itself never repeats the value in an error. |
-| `memory_ceiling=<auto\|off\|size>` | `Engine.SetMemoryCeiling`, with GOMEMLIMIT's units (`6GiB`). See [Monitoring memory](../README.md#monitoring-memory). |
+| `memory_ceiling=<auto\|off\|size>` | `Engine.SetMemoryCeiling`, with GOMEMLIMIT's units (`6GiB`). See [Monitoring memory](https://github.com/rohanthewiz/bytdb/blob/main/README.md#monitoring-memory). |
 | `max_result_rows=<n>` | `Engine.SetMaxResultRows` (0 = no cap). |
 | `max_txn_writes=<n>` | `Engine.SetMaxTxnWrites` (0 = no cap). |
 | `auto_compact=false` | Turn background log compaction off. |
