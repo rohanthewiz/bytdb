@@ -251,7 +251,7 @@ SELECT * FROM logins WHERE email = 'ADA@EXAMPLE.COM';
 ```text
 CREATE TABLE
 INSERT 0 1
-Error: duplicate key value violates unique constraint "logins_pkey" (detail: Key (email)=(ada@example.com) already exists., table: logins, constraint: logins_pkey, op: insert, table: logins)
+Error: duplicate key value violates unique constraint "logins_pkey" (detail: Key (email)=(ada@example.com) already exists., table: logins, constraint: logins_pkey, op: insert)
 ┌─────────────────┐
 │      email      │
 ├─────────────────┤

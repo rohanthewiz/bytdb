@@ -10,6 +10,7 @@ package pgwire
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -291,7 +292,8 @@ func sqlstate(msg string, hasPos bool) string {
 		strings.HasPrefix(msg, "cannot OR bit strings"),
 		strings.HasPrefix(msg, "cannot XOR bit strings"):
 		return "22026" // string_data_length_mismatch
-	case strings.HasPrefix(msg, "bit string too long for type bit varying("):
+	case strings.HasPrefix(msg, "bit string too long for type bit varying("),
+		strings.HasPrefix(msg, "value too long for type character varying("): // XX000 before N-177
 		return "22001" // string_data_right_truncation
 	// substring with a negative length, and overlay starting before
 	// position 1 (N-067), which the standard defines through substring.
@@ -828,7 +830,11 @@ func errorBody(err error, query string, base int) wbuf {
 			explicit = v
 			continue
 		}
-		detail = append(detail, k+": "+v)
+		// Once each: a wrapper repeats the table its error already names
+		// (as in bytdb.ErrText, N-177).
+		if part := k + ": " + v; !slices.Contains(detail, part) {
+			detail = append(detail, part)
+		}
 	}
 	if lift {
 		// A class-23 DETAIL is Postgres's sentence or nothing (N-073):

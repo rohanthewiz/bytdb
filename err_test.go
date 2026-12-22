@@ -20,6 +20,14 @@ func TestErrText(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 
+	// A repeated attribute shows once (N-177); the same key with another
+	// value is not a repeat.
+	twice := serr.Wrap(serr.New("cannot rename", "table", "tools", "constraint", "fk"),
+		"op", "rename table", "table", "tools", "table", "loans")
+	if got := ErrText(twice); got != "cannot rename (table: tools, constraint: fk, op: rename table, table: loans)" {
+		t.Fatalf("got %q", got)
+	}
+
 	// Plain errors and serr errors without attributes pass through.
 	if got := ErrText(errors.New("plain")); got != "plain" {
 		t.Fatalf("got %q", got)

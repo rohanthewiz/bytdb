@@ -322,7 +322,7 @@ INSERT INTO tools (name, category, fee) VALUES ('Drill', 'power', 5);
 
 ```text
 CREATE INDEX
-Error: duplicate key value violates unique constraint "tools_name" (detail: Key (name)=(Drill) already exists., table: tools, constraint: tools_name, op: insert, table: tools)
+Error: duplicate key value violates unique constraint "tools_name" (detail: Key (name)=(Drill) already exists., table: tools, constraint: tools_name, op: insert)
 ```
 
 ## Housekeeping

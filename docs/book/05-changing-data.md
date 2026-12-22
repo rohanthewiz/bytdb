@@ -136,7 +136,7 @@ INSERT INTO visits VALUES ('2026-05-01', 1);
 ```text
 CREATE TABLE
 INSERT 0 1
-Error: duplicate key value violates unique constraint "visits_pkey" (detail: Key (day)=(2026-05-01) already exists., table: visits, constraint: visits_pkey, op: insert, table: visits)
+Error: duplicate key value violates unique constraint "visits_pkey" (detail: Key (day)=(2026-05-01) already exists., table: visits, constraint: visits_pkey, op: insert)
 ```
 
 You could check first and then decide, but that is two steps, and somebody else
@@ -237,7 +237,7 @@ SELECT count(*) FROM visits WHERE day >= '2026-06-01';
 ```
 
 ```text
-Error: null value in column "n" of relation "visits" violates not-null constraint (detail: Failing row contains (2026-06-02, null)., table: visits, column: n, op: insert, table: visits)
+Error: null value in column "n" of relation "visits" violates not-null constraint (detail: Failing row contains (2026-06-02, null)., table: visits, column: n, op: insert)
 ┌───────┐
 │ count │
 ├───────┤

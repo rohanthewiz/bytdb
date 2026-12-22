@@ -122,6 +122,11 @@ var ErrTxConflict = btypedb.ErrTxConflict
 // attributes in parentheses — "wrong number of parameters (want: 1,
 // got: 0)". Frame context (location, function) stays out; pass the
 // error to a structured logger to capture everything.
+//
+// An attribute appears once: a DDL or DML entry point's wrapper adds the
+// table it worked on to every error, including one that already names it.
+// Only an exact repeat (key and value) is dropped, so an error that
+// involves two tables still shows both.
 func ErrText(err error) string {
 	if err == nil {
 		return ""
@@ -130,17 +135,11 @@ func ErrText(err error) string {
 	if len(flds) < 2 {
 		return err.Error()
 	}
-	var b strings.Builder
-	b.WriteString(err.Error())
-	b.WriteString(" (")
+	var parts []string
 	for i := 0; i+1 < len(flds); i += 2 {
-		if i > 0 {
-			b.WriteString(", ")
+		if part := flds[i] + ": " + flds[i+1]; !slices.Contains(parts, part) {
+			parts = append(parts, part)
 		}
-		b.WriteString(flds[i])
-		b.WriteString(": ")
-		b.WriteString(flds[i+1])
 	}
-	b.WriteByte(')')
-	return b.String()
+	return err.Error() + " (" + strings.Join(parts, ", ") + ")"
 }

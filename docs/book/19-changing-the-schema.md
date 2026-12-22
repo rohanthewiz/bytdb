@@ -82,8 +82,8 @@ DROP TABLE tools;
 ```
 
 ```text
-Error: cannot drop a primary key column (table: tools, column: id, op: drop column, table: tools, column: id)
-Error: cannot rename a table referenced by a foreign key (table: tools, constraint: loans_tool_id_fkey, referencing_table: loans, op: rename table, table: tools, to: equipment)
+Error: cannot drop a primary key column (table: tools, column: id, op: drop column)
+Error: cannot rename a table referenced by a foreign key (table: tools, constraint: loans_tool_id_fkey, referencing_table: loans, op: rename table, to: equipment)
 Error: cannot drop table tools because other objects depend on it (detail: constraint loans_tool_id_fkey on table loans depends on table tools, hint: Use DROP ... CASCADE to drop the dependent objects too., op: drop table, table: tools)
 ```
 

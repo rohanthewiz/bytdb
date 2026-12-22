@@ -135,6 +135,22 @@ func TestDatetimeInputCodes(t *testing.T) {
 	mustExec(t, c, `insert into ev values (1, '2024-02-29', '2024-02-29 23:59:59')`)
 }
 
+// TestContextDetailOnce: outside class 23 the context fields ride in
+// DETAIL, each once, though both the error and its statement's wrapper
+// name the table (N-177).
+func TestContextDetailOnce(t *testing.T) {
+	c := connect(t, startServer(t))
+	mustExec(t, c, `create table tools (id int primary key, code varchar(6))`)
+	_, err := c.Exec(context.Background(), `insert into tools values (1, 'too long')`)
+	var pe *pgconn.PgError
+	if !errors.As(err, &pe) {
+		t.Fatalf("%v, want a PgError", err)
+	}
+	if want := "table: tools, column: code, op: insert"; pe.Code != "22001" || pe.Detail != want {
+		t.Errorf("code %s detail %q, want 22001 %q", pe.Code, pe.Detail, want)
+	}
+}
+
 // TestIntegrityDetailText (N-073): DETAIL renders values as Postgres's
 // output functions do and clips a failing row's long values at 64
 // bytes on a character boundary, while a key is never clipped. Every

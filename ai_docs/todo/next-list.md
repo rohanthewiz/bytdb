@@ -44,10 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-177** · raised `2026-1222-1515-bytdb-book` · value low
-  **Error details repeat `table:`.** The shell and `bytdb.ErrText` print it
-  twice for engine errors: `(table: tools, column: code, op: insert, table:
-  tools)`. The book's outputs show it, so they change with the fix.
 - **N-179** · raised `2026-1222-1515-bytdb-book` · value low
   **`mkdocs build --strict` fails** on one link: `docs/stdlib.md` points at
   `../README.md#monitoring-memory`, which is outside the site.
@@ -249,6 +245,14 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-177** · raised `2026-1222-1515-bytdb-book` · closed 2026-12-22, `2026-1222-1621-n177-n179-error-details-strict-docs`.
+  **Done: an error's details appear once.** `bytdb.ErrText` (and so the
+  shell) and the wire server's DETAIL drop an exact repeat of a key and
+  value; the error itself keeps every field, for loggers. Found with it: a
+  value too long for `varchar(n)` went out as XX000 and is 22001 now, as in
+  Postgres. Tests: `TestErrText`, `TestContextDetailOnce`; six book pages
+  regenerated.
 
 - **N-180** · raised `2026-1222-1553-bytdb-book-test` · closed 2026-12-22, `2026-1222-1617-n176-n180-nested-joins-psql18`.
   **Done: psql 18's `\d TABLE` and `\d+ TABLE` work.** The first needed

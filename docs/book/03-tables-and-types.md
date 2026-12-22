@@ -67,8 +67,8 @@ INSERT INTO tools (name, fee) VALUES ('Crane', 123456);
 
 ```text
 Error: invalid input syntax for type numeric: "cheap"
-Error: value too long for type character varying(6) (table: tools, column: code, op: insert, table: tools)
-Error: numeric field overflow (detail: A field with precision 6, scale 2 must round to an absolute value less than 10^4., table: tools, column: fee, op: insert, table: tools)
+Error: value too long for type character varying(6) (table: tools, column: code, op: insert)
+Error: numeric field overflow (detail: A field with precision 6, scale 2 must round to an absolute value less than 10^4., table: tools, column: fee, op: insert)
 ```
 
 None of those rows went in. The part in parentheses says where the trouble was:
@@ -163,7 +163,7 @@ INSERT INTO members (name) VALUES (NULL);
 
 ```text
 CREATE TABLE
-Error: null value in column "name" of relation "members" violates not-null constraint (detail: Failing row contains (1, null)., table: members, column: name, op: insert, table: members)
+Error: null value in column "name" of relation "members" violates not-null constraint (detail: Failing row contains (1, null)., table: members, column: name, op: insert)
 ```
 
 It is a good habit to write `NOT NULL` on every column unless you can say what a

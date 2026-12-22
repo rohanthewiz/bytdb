@@ -47,7 +47,7 @@ INSERT INTO members (name, email, joined) VALUES ('Ada Two', 'ada@example.com', 
 ```
 
 ```text
-Error: duplicate key value violates unique constraint "members_email_key" (detail: Key (email)=(ada@example.com) already exists., table: members, constraint: members_email_key, op: insert, table: members)
+Error: duplicate key value violates unique constraint "members_email_key" (detail: Key (email)=(ada@example.com) already exists., table: members, constraint: members_email_key, op: insert)
 ```
 
 `members.email` was declared `UNIQUE`. Several members may still have no email
@@ -87,7 +87,7 @@ INSERT INTO ratings (tool_id, member_id, stars) VALUES (1, 1, 3);
 ```text
 CREATE TABLE
 INSERT 0 2
-Error: duplicate key value violates unique constraint "ratings_tool_id_member_id_key" (detail: Key (tool_id, member_id)=(1, 1) already exists., table: ratings, constraint: ratings_tool_id_member_id_key, op: insert, table: ratings)
+Error: duplicate key value violates unique constraint "ratings_tool_id_member_id_key" (detail: Key (tool_id, member_id)=(1, 1) already exists., table: ratings, constraint: ratings_tool_id_member_id_key, op: insert)
 ```
 
 ## Foreign keys: a row must exist elsewhere
