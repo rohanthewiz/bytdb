@@ -45,6 +45,9 @@ func TestSQLStateMapping(t *testing.T) {
 		{`"count" is an aggregate function`, false, "42809"},
 		{"precision for type float must be less than 54 bits", false, "22023"},
 		{"precision for type float must be at least 1 bit", false, "22023"},
+		// Cardinality violations (N-170).
+		{"more than one row returned by a subquery used as an expression", false, "21000"},
+		{"ON CONFLICT DO UPDATE command cannot affect row a second time", false, "21000"},
 		// AT TIME ZONE with no such zone (N-136).
 		{`time zone "Nowhere/Land" not recognized`, false, "22023"},
 		{"LIKE pattern must not end with escape character", false, "22025"},

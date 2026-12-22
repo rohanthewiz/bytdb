@@ -234,6 +234,11 @@ func sqlstate(msg string, hasPos bool) string {
 		return "22003" // numeric_value_out_of_range
 	case msg == "division by zero":
 		return "22012" // division_by_zero
+	// A scalar subquery with a second row, and an upsert whose rows
+	// meet the same target row twice (N-170).
+	case msg == "more than one row returned by a subquery used as an expression",
+		strings.HasPrefix(msg, "ON CONFLICT DO UPDATE command cannot affect row a second time"):
+		return "21000" // cardinality_violation
 	// The math functions' domain errors, in Postgres's wording and codes
 	// (N-052: decimal.ErrSqrtNegative etc., and the float versions).
 	case strings.HasPrefix(msg, "cannot take logarithm of "):

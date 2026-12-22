@@ -2795,7 +2795,7 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 		case 1:
 			return vals[0], nil
 		}
-		return nil, serr.New("more than one row returned by a scalar subquery")
+		return nil, errSubManyRows()
 	}
 
 	var out any
@@ -2828,7 +2828,7 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 		return nil, evalErr
 	}
 	if count > 1 {
-		return nil, serr.New("more than one row returned by a scalar subquery")
+		return nil, errSubManyRows()
 	}
 	return out, nil
 }

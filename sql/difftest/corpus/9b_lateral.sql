@@ -94,7 +94,7 @@ select * from fa, generate_series(1, (select sum(fa.k + (select 0))::int)) g;
 select k, g from fa right join generate_series(1, (select fa.k)) g on true;
 -- @error
 select k, g from fa full join generate_series(1, (select fa.k)) g on true;
--- @error
+-- @error 21000
 select k, g from fa, generate_series(1, (select fb.y from fb where fb.x = fa.x)) g;
 -- @error 42702
 select k, g from fa, fa b, generate_series(1, (select k)) g;

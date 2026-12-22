@@ -57,13 +57,6 @@ and N-049 are closed.
   (`fromFuncScan.hidden`, which only `lateralRows` applies today). A
   reference to the target stays an error, as in Postgres.
 
-- **N-170** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` · value low
-  **A scalar subquery that returns more than one row reports XX000, not
-  21000.** Postgres's `cardinality_violation` ("more than one row returned
-  by a subquery used as an expression"); bytdb's error ("... by a scalar
-  subquery") has no SQLSTATE mapping in pgwire, so a client sees an
-  internal error for a query mistake. Found by the N-166 probe.
-
 - **N-171** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` · value low
   **An enclosing query's `t.*` in a derived table fails.** `select k,
   (select count(*) from (select t.*) d) from t` is `no such table in
@@ -266,6 +259,16 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-170** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` ·
+  closed 2026-12-22, `2026-1222-0130-n169-n170-target-funcs-cardinality`. **Done: a scalar
+  subquery with a second row reports 21000**, `cardinality_violation`, in
+  Postgres's words ("more than one row returned by a subquery used as an
+  expression"; it said "by a scalar subquery" under XX000). The upsert
+  that meets one target row twice had no code either and is 21000 too.
+  Tests: two rows in `TestSQLStateMapping`; corpus 10 (seven new entries:
+  the reduced runner, the executor, correlated, in WHERE and UPDATE, the
+  upsert) and 9b against PG17.
 
 - **N-168** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` ·
   closed 2026-12-22, same session. **Done: a derived table selecting `u.*`

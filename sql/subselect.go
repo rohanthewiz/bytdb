@@ -331,6 +331,13 @@ func subColumnValues(res *Result) []any {
 	return vals
 }
 
+// errSubManyRows is Postgres's refusal of a scalar subquery with a second
+// row, in its words; pgwire sends it as 21000, cardinality_violation
+// (N-170).
+func errSubManyRows() error {
+	return serr.New("more than one row returned by a subquery used as an expression")
+}
+
 // scalarFromExecutor runs a scalar subquery through the executor: no
 // row is NULL, one row is its value, more is an error.
 func scalarFromExecutor(env *exEnv, sel *Select) (any, error) {
@@ -347,7 +354,7 @@ func scalarFromExecutor(env *exEnv, sel *Select) (any, error) {
 	case 1:
 		return res.Rows[0][0], nil
 	}
-	return nil, serr.New("more than one row returned by a scalar subquery")
+	return nil, errSubManyRows()
 }
 
 // subSet is an uncorrelated IN-subquery's values as a hash set, built

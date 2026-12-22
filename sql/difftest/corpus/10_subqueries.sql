@@ -26,3 +26,23 @@ select count(*) from o where id not in (select cust from o);
 -- @ordered
 with v(x) as (values (3), (1), (2)) select x from v order by x;
 with v as (values (1, 'a'), (2.5, 'b')) select column1, column2 from v;
+
+-- N-170: cardinality violations carry Postgres's code, whichever way the
+-- subquery runs (the reduced runner, the executor, correlated).
+-- @setup
+create table cv (id int primary key, x int, y int);
+insert into cv values (1, 1, 5), (2, 1, 6), (3, 2, 7);
+-- @queries
+-- @error 21000
+select (select y from cv);
+-- @error 21000
+select (select y from cv order by y);
+-- @error 21000
+select a.id, (select b.y from cv b where b.x = a.x) from cv a;
+-- @error 21000
+select id from cv where y > (select y from cv where x = 1);
+-- @error 21000
+update cv set y = (select b.y from cv b where b.x = cv.x);
+-- @error 21000
+insert into cv values (9, 1, 1), (9, 2, 2) on conflict (id) do update set y = 5;
+select a.id, (select b.y from cv b where b.x = a.x limit 1) from cv a where a.x = 2;
