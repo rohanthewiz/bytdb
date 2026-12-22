@@ -256,13 +256,15 @@ Deliberate Postgres *divergences* to know about:
   whose arguments are all outer-query columns is not supported`, where
   Postgres runs it, only when a subquery in its argument reads something
   bytdb cannot describe, so that its query level is in doubt: a derived
-  table selecting `u.*` beside an enclosing query's column (`sum(t.n +
-  (SELECT id FROM (SELECT u.*, t.k FROM u LIMIT 1) d))`). Name the
-  columns instead of `u.*`.
-- A subquery reading a derived table whose body selects `u.*` beside an
-  enclosing query's aggregate (`(SELECT max(s) FROM (SELECT u.*,
-  sum(t.n) s FROM u) d)`) answers right, but its result is described as
-  `text` where Postgres gives the column's type (`bigint` here).
+  table like the one in the next entry. Name the columns instead of `u.*`.
+- A derived table inside a subquery whose body is a **set operation**
+  selecting `u.*` beside an enclosing query's column (`(SELECT max(id) FROM
+  (SELECT u.*, t.k FROM u UNION ALL SELECT ...) d)`) answers right, but what
+  reads it is described as `text`, and arithmetic on its columns can be
+  refused. Name the columns instead of `u.*`.
+- An enclosing query's `t.*` cannot be expanded in a derived table with no
+  `FROM` of its own (`(SELECT count(*) FROM (SELECT t.*) d)`): it fails with
+  `no such table in FROM`. Name the columns.
 
 Five semantic notes that surprise people (all Postgres-faithful):
 

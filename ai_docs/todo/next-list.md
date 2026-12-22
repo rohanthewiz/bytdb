@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-171
+**Next ID:** N-173
 
 ## Open
 
@@ -43,20 +43,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
-
-- **N-168** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` · value low
-  **A derived table selecting `u.*` beside an enclosing query's column has
-  no shape.** `starPending` describes such a body with `describeSelect`,
-  which resolves names in the body's own FROM only, so an outer column
-  among its items makes the description fail and the derived table's
-  columns stay unknown. Three effects, all loud or cosmetic: the result
-  is described as `text` (listed in `docs/gotchas.md`), an expression over
-  its columns can fail to type (`(select count(*) from (select u.*, t.k kk
-  from u) e where y > kk + 4)`: `operator does not exist: text + bigint`),
-  and an aggregate whose argument holds a subquery over it is refused
-  (0A000, `ExAgg.pinned`). The typed body has everything needed: expand
-  the star over the body's scope and take each other item's type from the
-  pass, as `lateralShape` does for a LATERAL body.
 
 - **N-169** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` · value low
   **A function in UPDATE ... FROM or DELETE ... USING cannot read an
@@ -77,6 +63,27 @@ and N-049 are closed.
   by a subquery used as an expression"); bytdb's error ("... by a scalar
   subquery") has no SQLSTATE mapping in pgwire, so a client sees an
   internal error for a query mistake. Found by the N-166 probe.
+
+- **N-171** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` · value low
+  **An enclosing query's `t.*` in a derived table fails.** `select k,
+  (select count(*) from (select t.*) d) from t` is `no such table in
+  FROM` (42P01), where Postgres expands `t`'s columns (1 per row). A star
+  is expanded by the executor and by `lateralShape` over the body's own
+  FROM (`scope.starTables`). The typing pass knows the enclosing scopes
+  (`typePending`), so it could rewrite such a star into the columns it
+  names. Pinned `@todo N-171` in corpus 9m; listed in `docs/gotchas.md`.
+
+- **N-172** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` · value low
+  **A set operation over `u.*` and an enclosing query's column has no
+  shape as a derived table.** The rest of N-168: `(select max(id) from
+  (select u.*, t.k from u union all select 9, 9, 9, 9) d)` answers right
+  but is described as `text`, arithmetic on the columns can be refused,
+  and an aggregate whose argument holds a subquery over it is refused
+  (0A000, `TestOuterLevelAggregatesStillRefused`). `typer.items` gives a
+  `u.*` item one unknown type, so the arms' types cannot be resolved
+  column by column (`setOpTypes`); it would have to give the expanded
+  types, with every reader of the list by item index checked. Pinned
+  `@todo N-172` in corpus 9m; listed in `docs/gotchas.md`.
 
 ## Validate
 
@@ -259,6 +266,22 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-168** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` ·
+  closed 2026-12-22, same session. **Done: a derived table selecting `u.*`
+  beside an enclosing query's column or aggregate has a shape.**
+  `starPending` described such a body in its own FROM only, so an outer
+  item made the description fail and the columns stayed unknown: results
+  described as `text`, `y > kk + 4` over them refused (`text + bigint`),
+  an aggregate whose argument read one refused (0A000). It now falls back
+  to `lateralShape` over the typed body: the star expanded, every other
+  item with the type the pass found. A set operation is left out
+  (raised as N-172), as `lateralShape` would take a star's types from the
+  first arm alone. Found alongside: an enclosing query's `t.*` in a
+  derived table with no FROM is refused (raised as N-171). Tests:
+  `TestStarBesideOuterColumnShape`; corpus 9m (25 new entries, two of
+  them `@todo`) against PG17; suites, race, vet, staticcheck, fuzz,
+  `/verify` over pgx in three modes. `docs/gotchas.md` narrowed.
 
 - **N-166** · raised `2026-1221-0945-n164-outer-aggs-derived-and-subquery-args` ·
   closed 2026-12-22, `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks`. **Done: a subquery in a FROM

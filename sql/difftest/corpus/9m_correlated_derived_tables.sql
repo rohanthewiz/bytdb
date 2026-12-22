@@ -61,3 +61,42 @@ select k, l.m from cdt, lateral (select max((select s from (select cdt3.y s) e):
 select 0, 2 union all select k, (select s from (select t from (select cdt.n t) e1) e2(s))::int from cdt;
 select 0, 2 union all select k, (select (select s from (select cdt.n s) e))::int from cdt;
 select 0, 2 union all select k, (select count(*) from (select 1 from cdt3 where cdt3.y > cdt.n) e) from cdt;
+
+-- N-168: a derived table selecting u.* beside an enclosing query's column
+-- or aggregate has a shape: its columns type as Postgres types them.
+-- @setup
+create table sa (x int, n int, k int primary key, d date);
+insert into sa values (1, 10, 1, '2024-01-01'), (1, 20, 2, '2024-01-02'), (2, 30, 3, '2024-01-03'), (3, null, 4, null);
+create table sb (id int primary key, x int, y int);
+insert into sb values (1, 1, 5), (2, 1, 6), (3, 2, 7), (4, 3, 8);
+-- @queries
+select k, (select count(*) from (select sb.*, sa.k kk from sb) e where y > kk + 4) from sa;
+select k, (select max(kk) from (select sb.*, sa.k kk from sb) e) from sa;
+select k, (select max(y + kk) from (select *, sa.k kk from sb) e) from sa;
+select k, (select max(k) from (select sb.*, sa.k from sb) e) from sa;
+select k, (select max(d) from (select sb.*, sa.d from sb) e) from sa;
+select k, (select max(d) + 1 from (select sb.*, sa.d from sb) e) from sa;
+select x, (select max(s) from (select sb.*, sum(sa.n) s from sb) e) from sa group by x;
+select x, (select max(s) + max(y) from (select sb.*, sum(sa.n) s from sb) e) from sa group by x;
+select x, (select sum(sa.n + (select id from (select sb.*, sa.k kk from sb limit 1) e))) from sa group by x;
+select x, (select sum(sa.n + (select max(id + kk) from (select sb.*, sa.k kk from sb) e))) from sa group by x;
+select k, (select e.b from (select sb.*, sa.k from sb where sb.id = sa.k) e(a, b, c, d)) from sa;
+select k, (select e.d + e.c from (select sb.*, sa.k from sb where sb.id = sa.k) e(a, b, c, d)) from sa;
+select k, (select kk from (select e.*, sa.k + 1 kk from (select sb.*, sa.n from sb) e where e.id = 1) f) from sa;
+select k, (select n + 1 from (select * from (select sb.*, sa.n from sb) e where e.id = 1) f) from sa;
+select k, (select count(*) from (select a.*, b.y yy, sa.k kk from sb a join sb b on b.id = a.id) e where yy >= kk + 5) from sa;
+select k, (select t from (select sb.*, 'lit' t, null u, sa.k from sb limit 1) e) from sa;
+select k, (select c + 1 from (select sb.*, (select max(sa.k)) c from sb limit 1) e) from sa group by k;
+select k, exists (select 1 from (select sb.*, sa.k kk from sb) e where e.id = e.kk) from sa;
+select k, 5 in (select y from (select sb.*, sa.k kk from sb) e where kk < 3) from sa;
+select k, g from sa, generate_series(1, (select max(kk) from (select sb.*, sa.k kk from sb) e)) g;
+-- @error 42883
+select k, (select count(*) from (select sb.*, sa.k kk from sb) e where kk = true) from sa;
+-- @error 42703
+select k, (select nosuch from (select sb.*, sa.k kk from sb) e) from sa;
+-- @error 42703
+select k, (select y from (select sb.*, sa.nosuch kk from sb) e) from sa;
+-- @todo N-172: a set operation over such a body still has no shape
+select k, (select max(id) from (select sb.*, sa.k kk from sb union all select 9, 9, 9, 9) e) from sa;
+-- @todo N-171: an enclosing query's table.* in a derived table
+select k, (select count(*) from (select sa.*) e) from sa;

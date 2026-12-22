@@ -703,10 +703,15 @@ func (t *typer) typePending(from []FromItem, outer *tscope) error {
 // its real scopes all the same: a derived table it reads is typed then
 // (typePending, from its core), any open frame sees what it reads, and
 // the hoist can walk it (N-164). Its shape is then described from the
-// typed body, as the With pass describes its entries, which works when
-// the body itself reads no enclosing column. A failure leaves the entry
-// unknown, as before: the statement does not fail here, since nothing
-// typed this body before N-164 either.
+// typed body, as the With pass describes its entries. That resolves
+// names in the body's own FROM alone, so it fails on a body with an
+// enclosing query's column or call among its items (select u.*, t.k from
+// u): the shape then comes from the types the pass just found, with the
+// star expanded over the body's FROM, as a LATERAL body's does
+// (lateralShape, N-168). A set operation's does not: lateralShape reads
+// a star's types from the first arm, and the arms may resolve to wider
+// ones. Its entry stays unknown, as before: the statement does not fail
+// here, since nothing typed this body before N-164 either.
 //
 // Until N-164 the With pass typed such an entry with no scope at all,
 // and in passing a derived table it reads; typer.inWith now holds both
@@ -714,7 +719,7 @@ func (t *typer) typePending(from []FromItem, outer *tscope) error {
 // shape comes from.
 func (t *typer) starPending(c *CTE, src *Select, outer *tscope) {
 	gaps := t.gaps
-	typed, _, err := t.sel(src, outer)
+	typed, types, err := t.sel(src, outer)
 	if err != nil {
 		t.noteUnsure() // a frame around missed what the body reads
 		return
@@ -722,7 +727,14 @@ func (t *typer) starPending(c *CTE, src *Select, outer *tscope) {
 	c.scoped, c.settled = typed, t.gaps == gaps && anyAggIn(src)
 	res := &Result{}
 	if describeSelect(t.lookup, typed, func(any, bytdb.ColType) {}, res) != nil {
-		return
+		if len(typed.Union) > 0 {
+			return
+		}
+		names, colTypes, err := lateralShape(t.lookup, typed, types)
+		if err != nil {
+			return
+		}
+		res = &Result{Cols: names, Types: colTypes}
 	}
 	desc, err := vtabDesc(displayCTEName(c.Name), res.Cols, res, c.Cols)
 	if err != nil {

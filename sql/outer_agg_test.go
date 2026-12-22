@@ -496,12 +496,13 @@ func TestOuterAggsUnderNestedDerived(t *testing.T) {
 
 // A call whose level the typing pass cannot settle, because part of a
 // subquery in its argument went untyped, stays refused (0A000), never
-// folded over the wrong rows. Here it is a derived table whose u.* body
-// also reads an enclosing column, which bytdb cannot describe.
+// folded over the wrong rows. Here it is a derived table whose body is a
+// set operation over u.* and an enclosing column, which bytdb cannot
+// describe (starPending; without the UNION it can, since N-168).
 func TestOuterLevelAggregatesStillRefused(t *testing.T) {
 	d := gsDB(t)
 	for _, q := range []string{
-		`select x, (select sum(gs.n + (select id from (select gs2.*, gs.k kk from gs2 limit 1) e))) from gs group by x`,
+		`select x, (select sum(gs.n + (select id from (select gs2.*, gs.k kk from gs2 union all select 9, 9, 9, 9) e limit 1))) from gs group by x`,
 	} {
 		_, err := d.Exec(q)
 		if err == nil || !strings.Contains(err.Error(), "all outer-query columns is not supported") {
@@ -513,5 +514,46 @@ func TestOuterLevelAggregatesStillRefused(t *testing.T) {
 	_, err := d.Exec(`select k, (select sum(x) from gs2, gs g3) from gs`)
 	if err == nil || !strings.Contains(err.Error(), "ambiguous") {
 		t.Errorf("ambiguous: got %v", err)
+	}
+}
+
+// N-168: a derived table selecting u.* beside an enclosing query's column
+// or aggregate takes its shape from the typed body, the star expanded, so
+// what reads it types as Postgres types it. Until then its columns were
+// unknown: results described as text, an expression over one could fail
+// to type (text + bigint), and an aggregate over it was refused.
+// Expectations are Postgres 17's (sql/difftest/corpus/9m).
+func TestStarBesideOuterColumnShape(t *testing.T) {
+	d := gsDB(t)
+	for _, c := range []struct{ q, want, typ string }{
+		{`select k, (select count(*) from (select gs2.*, gs.k kk from gs2) e where y > kk + 4) from gs order by 1`,
+			"1 3 | 2 2 | 3 1 | 4 0", "int"},
+		{`select k, (select max(y + kk) from (select *, gs.k kk from gs2) e) from gs order by 1`, "1 9 | 2 10 | 3 11 | 4 12", "int"},
+		{`select x, (select max(s) from (select gs2.*, sum(gs.n) s from gs2) e) from gs group by x order by 1`,
+			"1 30 | 2 30 | 3 <nil>", "int"},
+		{`select x, (select sum(gs.n + (select id from (select gs2.*, gs.k kk from gs2 limit 1) e))) from gs group by x order by 1`,
+			"1 32 | 2 31 | 3 <nil>", "int"},
+		// Renamed, and a star over a star.
+		{`select k, (select e.d + e.c from (select gs2.*, gs.k from gs2 where gs2.id = gs.k) e(a, b, c, d)) from gs order by 1`,
+			"1 6 | 2 8 | 3 10 | 4 12", "int"},
+		{`select k, (select n + 1 from (select * from (select gs2.*, gs.n from gs2) e where e.id = 1) f) from gs order by 1`,
+			"1 11 | 2 21 | 3 31 | 4 <nil>", "int"},
+	} {
+		res, err := d.Exec(c.q)
+		if err != nil {
+			t.Errorf("%s: %v", c.q, err)
+			continue
+		}
+		if got := srfText(res); got != c.want {
+			t.Errorf("%s:\n got %s\nwant %s", c.q, got, c.want)
+		}
+		if got := string(res.Types[1]); got != c.typ {
+			t.Errorf("%s: type %s, want %s", c.q, got, c.typ)
+		}
+	}
+	// A comparison Postgres refuses is refused at typing, now that the
+	// column has a type.
+	if _, err := d.Exec(`select k, (select count(*) from (select gs2.*, gs.k kk from gs2) e where kk = true) from gs`); err == nil {
+		t.Error("kk = true was accepted")
 	}
 }
