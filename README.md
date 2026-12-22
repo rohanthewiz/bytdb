@@ -1075,6 +1075,9 @@ so bind it to a private address.
 
 ## Documentation
 
+New to bytdb? Start with [the book](docs/book/index.md), a gentle introduction
+in 25 short chapters, full of small examples.
+
 The `docs/` site goes deeper on everything here:
 [architecture](docs/architecture.md) ·
 [features](docs/features.md) ·

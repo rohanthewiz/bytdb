@@ -131,6 +131,7 @@ psql "postgres://any@127.0.0.1:5433/any?sslmode=disable"
 
 | Page | What it covers |
 |---|---|
+| [The Book](book/index.md) | A gentle introduction from the first query to a small finished application, in 25 short chapters with examples |
 | [Architecture](architecture.md) | The keyspace, tuple encoding, WAL and recovery, transactions and COW snapshots, indexes, foreign keys, the SQL pipeline, compaction, the wire server |
 | [Features & Examples](features.md) | The full SQL surface with verified examples, the Go APIs, TTL and KV-level features |
 | [Concurrency & Isolation](concurrency.md) | The two write modes: single-writer default vs `WithConcurrentWrites()` OCC — isolation levels, 40001 conflicts, who retries what |

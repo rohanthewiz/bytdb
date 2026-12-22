@@ -45,6 +45,43 @@ markdown_extensions:
 
 nav:
   - Home: index.md
+  - The Book:
+      - About this book: book/index.md
+      - I. First steps:
+          - "1. What bytdb is": book/01-what-bytdb-is.md
+          - "2. Your first database": book/02-your-first-database.md
+          - "3. Tables and types": book/03-tables-and-types.md
+          - "4. Asking questions": book/04-asking-questions.md
+          - "5. Changing data": book/05-changing-data.md
+      - II. From Go:
+          - "6. bytdb in a Go program": book/06-bytdb-in-a-go-program.md
+          - "7. The sql package": book/07-the-sql-package.md
+      - III. Modelling and querying:
+          - "8. Keeping data honest": book/08-keeping-data-honest.md
+          - "9. Choosing keys": book/09-choosing-keys.md
+          - "10. Joining tables": book/10-joining-tables.md
+          - "11. Summing up": book/11-summing-up.md
+          - "12. Queries inside queries": book/12-queries-inside-queries.md
+          - "13. Window functions": book/13-window-functions.md
+          - "14. Dates and times": book/14-dates-and-times.md
+          - "15. Documents, lists and other types": book/15-documents-lists-and-other-types.md
+      - IV. Making it solid:
+          - "16. Transactions": book/16-transactions.md
+          - "17. Many writers": book/17-many-writers.md
+          - "18. Going faster with indexes": book/18-going-faster-with-indexes.md
+          - "19. Changing the schema": book/19-changing-the-schema.md
+      - V. Beneath and beside:
+          - "20. The engine API": book/20-the-engine-api.md
+          - "21. How it works": book/21-how-it-works.md
+          - "22. Serving over the wire": book/22-serving-over-the-wire.md
+          - "23. Keeping data safe": book/23-keeping-data-safe.md
+          - "24. Running it for real": book/24-running-it-for-real.md
+          - "25. A small application": book/25-a-small-application.md
+      - Appendices:
+          - "A. SQL at a glance": book/a1-sql-at-a-glance.md
+          - "B. Errors": book/a2-errors.md
+          - "C. Differences from Postgres": book/a3-differences-from-postgres.md
+          - "D. The shell": book/a4-the-shell.md
   - Architecture: architecture.md
   - Features & Examples: features.md
   - Concurrency & Isolation: concurrency.md
