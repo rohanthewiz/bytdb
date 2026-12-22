@@ -4161,7 +4161,7 @@ func (p *parser) tableRef() (FromItem, error) {
 		}
 		p.nDerived++
 		it.Table = fmt.Sprintf("*derived*%d", p.nDerived) // '*' cannot appear in identifiers
-		p.ctes = append(p.ctes, CTE{Name: it.Table, Cols: cols, Sel: st, InSub: p.subDepth > 0})
+		p.ctes = append(p.ctes, CTE{Name: it.Table, Cols: cols, Sel: st, InSub: p.subDepth > 0, alias: it.Alias})
 		return it, nil
 	}
 	name, err := p.tableName()

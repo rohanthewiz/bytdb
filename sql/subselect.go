@@ -33,6 +33,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/rohanthewiz/bytdb"
 	"github.com/rohanthewiz/serr"
 )
 
@@ -52,7 +53,17 @@ func subNeedsExecutor(d *DB, sel *Select, kind subKind) bool {
 		len(sel.OuterAggs) > 0 {
 		return true
 	}
+	// The reduced runners read one written item. A star is as many
+	// columns as its table has, which the executor counts: one is fine
+	// (x IN (SELECT * FROM ids)), more is errSubOneColumn's or
+	// errSubTooManyColumns' refusal (N-175). EXISTS reads no column.
+	if sel.Star && kind != subExists {
+		return true
+	}
 	for _, it := range sel.Items {
+		if it.Star && it.Agg == AggNone && kind != subExists {
+			return true
+		}
 		if it.Agg != AggNone && kind != subScalar {
 			return true
 		}
@@ -163,9 +174,19 @@ func (d *DB) materializeDeferred(env *exEnv, name string) error {
 	if err != nil {
 		return serr.Wrap(err, "with_query", displayCTEName(cte.Name))
 	}
-	desc, err := vtabDesc(displayCTEName(cte.Name), res.Cols, res, cte.Cols)
+	desc, err := cteDesc(cte, res)
 	if err != nil {
 		return err
+	}
+	// A column that is only an outer reference reports no type of its own
+	// here, which reads as text, and sum or avg over it was refused: the
+	// statement's typing pass resolved it (N-173).
+	if len(cte.colTypes) == len(desc.Columns) {
+		for i, typ := range cte.colTypes {
+			if desc.Columns[i].Type == bytdb.TString && concrete(typ) {
+				desc.Columns[i].Type = typ
+			}
+		}
 	}
 	d.vtabs[name] = materialized(desc, res.Rows)
 	return nil
@@ -313,14 +334,12 @@ func decorrelateSelect(env *exEnv, d *DB, sel *Select) *Select {
 	return &c
 }
 
-// oneColumn checks a subquery result's width for a context that takes a
-// single column.
-func oneColumn(res *Result, what string) error {
-	if len(res.Cols) != 1 {
-		return serr.New(what + " must select exactly one column")
-	}
-	return nil
-}
+// errSubOneColumn and errSubTooManyColumns are Postgres's refusals of a
+// subquery with more than one column (42601, N-175): the first for a
+// scalar or ARRAY subquery, the second for one a single value is compared
+// with (IN, ANY, ALL).
+func errSubOneColumn() error      { return serr.New("subquery must return only one column") }
+func errSubTooManyColumns() error { return serr.New("subquery has too many columns") }
 
 // subColumnValues is a one-column result's values, in result order.
 func subColumnValues(res *Result) []any {
@@ -345,8 +364,8 @@ func scalarFromExecutor(env *exEnv, sel *Select) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := oneColumn(res, "a scalar subquery"); err != nil {
-		return nil, err
+	if len(res.Cols) != 1 {
+		return nil, errSubOneColumn()
 	}
 	switch len(res.Rows) {
 	case 0:

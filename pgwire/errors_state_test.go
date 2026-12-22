@@ -45,6 +45,12 @@ func TestSQLStateMapping(t *testing.T) {
 		{`"count" is an aggregate function`, false, "42809"},
 		{"precision for type float must be less than 54 bits", false, "22023"},
 		{"precision for type float must be at least 1 bit", false, "22023"},
+		// Column counts (N-174, N-175).
+		{`WITH query "c" has 1 columns available but 2 columns specified`, false, "42P10"},
+		{"subquery must return only one column", false, "42601"},
+		{"subquery has too many columns", false, "42601"},
+		{"each UNION query must have the same number of columns", false, "42601"},
+		{"each EXCEPT query must have the same number of columns", false, "42601"},
 		// Cardinality violations (N-170).
 		{"more than one row returned by a subquery used as an expression", false, "21000"},
 		{"ON CONFLICT DO UPDATE command cannot affect row a second time", false, "21000"},

@@ -130,3 +130,77 @@ select (select max(z) from (select sb.*, null z from sb union all select 1, 2, 3
 select x, (select count(*) from (select sa.*) e) from sa group by x;
 -- @error 42P01
 select k, (select count(*) from (select nosuch.*) e) from sa;
+
+-- N-173: sum and avg over a derived table's plain outer column. N-174: a
+-- column list renaming the first columns. N-175: the SQLSTATE of a wrong
+-- column count, and a star over one column in a subquery.
+-- @queries
+select k, (select sum(e.k) from (select sa.k) e) from sa;
+select k, (select avg(e.k) from (select sa.k) e) from sa;
+select k, (select sum(e.k) from (select sa.k from sb) e) from sa;
+select k, (select sum(e.kk) from (select sa.k + 1 kk) e) from sa;
+select k, (select sum(e.kk) from (select sa.k kk union all select 1) e) from sa;
+select k, (select e.d + 1 from (select sa.d) e) from sa;
+select k, (select e.k || 'x' from (select sa.k) e) from sa;
+select k, (select max(e.k) from (select sa.k from sb) e where e.k > 2) from sa;
+select k, (select e.k from (select sa.k from sb limit 2) e order by e.k limit 1) from sa;
+select k, (select string_agg(e.k::text, ',') from (select sa.k from sb) e) from sa;
+select k, (select sum(e.n) from (select sa.n where false) e) from sa;
+select * from (select 1 x, 2 y) e(a);
+select e.a, e.y from (select 1 x, 2 y) e(a);
+with c(a) as (select 1 x, 2 y) select * from c;
+-- @error 42P10
+select * from (select 1 x) e(a, b);
+-- @error 42P10
+with c(a, b) as (select 1 x) select * from c;
+-- @error 42601
+select 1, 2 union select 1;
+-- @error 42601
+select (select 1, 2);
+-- @error 42601
+select 1 where 1 in (select 1, 2);
+select * from (select 1 x, 2 y, 3 z) e(a, b);
+select k, (select e.b + e.d from (select sa.k, sa.n, sa.d from sb limit 1) e(a, b)) from sa where false;
+select k, (select e.a + e.n from (select sa.k, sa.n from sb limit 1) e(a)) from sa;
+select k, (select sum(a) from (select sa.*, 1 from sb limit 1) e(z, y, a)) from sa;
+select k, (select sum(e.a + e.y) from (select sb.*, sa.k from sb) e(a)) from sa;
+with c(a) as (select k, n from sa), d(p, q) as (select a, n from c) select sum(p), sum(q) from d;
+with c(a) as (values (1, 2), (3, 4)) select a, column2 from c;
+select a, column2 from (values (1, 2), (3, 4)) v(a);
+select a, y from (select 1 x, 2 y union all select 3, 4) v(a);
+-- @error 42P10
+select k, (select count(*) from (select sa.k) e(a, b)) from sa;
+-- @error 42601
+select array(select 1, 2);
+-- @error 42601
+select 1 = any (select 1, 2);
+-- @error 42601
+select k, (select y, x from sb where sb.id = sa.k) from sa;
+-- @error 42601
+select k in (select y, x from sb order by 1) from sa;
+-- @error 42601
+select 1 intersect select 1, 2;
+-- @error 42601
+select k, (select sb.* from sb where sb.id = sa.k) from sa;
+select k, (select avg(e.k) from (select sa.k where sa.k > 1) e) from sa;
+select k, (select sum(e.n) + sum(e.k) from (select sa.n, sa.k from sb where sb.x = sa.x) e) from sa;
+select x, (select sum(e.x) from (select sa.x from sb) e) from sa group by x;
+select k, (select sum(m) from (select e.k m from (select sa.k) e) f) from sa;
+-- @bytdb: a scalar subquery over a star is named ?column?, not after the star's one column
+select k, (select * from (select sb.y from sb where sb.id = sa.k) e) from sa;
+-- @bytdb: a scalar subquery over a star is named ?column?, not after the star's one column
+select k, (select e.* from (select sb.y from sb where sb.id = sa.k) e) from sa;
+select k, k in (select * from (select id from sb where id < 3) e) from sa;
+select k, k = any (select e.* from (select id from sb where id < 3) e) from sa;
+with ids as (select id from sb where id < 3) select k from sa where k in (select * from ids);
+with ids as (select id from sb where id < 3) select k from sa where k not in (select ids.* from ids);
+with ids as (select id from sb where id < 3) select k, exists (select * from ids where id = k) from sa;
+with ids as (select id::text from sb where id < 3) select array(select * from ids order by 1);
+-- @error 42601
+select k, (select * from sb where sb.id = sa.k) from sa;
+-- @error 42601
+select k from sa where k in (select * from sb);
+-- @error 42601
+select k from sa where k in (select sb.* from sb);
+-- @error 42601
+select array(select sb.* from sb);

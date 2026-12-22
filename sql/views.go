@@ -10,6 +10,7 @@ package sql
 // catalog is served), so downstream nothing changes.
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -18,20 +19,46 @@ import (
 )
 
 // vtabDesc builds a virtual table's synthetic descriptor from a
-// result shape, applying WITH's optional output-column renames.
-func vtabDesc(name string, colNames []string, res *Result, renames []string) (*bytdb.TableDesc, error) {
-	if len(renames) > 0 {
-		if len(renames) != len(res.Cols) {
-			return nil, serr.New("WITH column list does not match the query's columns",
-				"name", name)
-		}
-		colNames = renames
-	}
-	cols := make([]bytdb.Column, len(colNames))
-	for i, cn := range colNames {
+// result shape.
+func vtabDesc(name string, res *Result) *bytdb.TableDesc {
+	cols := make([]bytdb.Column, len(res.Cols))
+	for i, cn := range res.Cols {
 		cols[i] = bytdb.Column{Name: cn, Type: res.Types[i]}
 	}
-	return &bytdb.TableDesc{Name: name, Columns: cols}, nil
+	return &bytdb.TableDesc{Name: name, Columns: cols}
+}
+
+// cteDesc is vtabDesc for a WITH entry or derived table, its column list
+// applied.
+func cteDesc(cte *CTE, res *Result) (*bytdb.TableDesc, error) {
+	names, err := cteColNames(cte, res.Cols)
+	if err != nil {
+		return nil, err
+	}
+	desc := vtabDesc(displayCTEName(cte.Name), res)
+	for i, n := range names {
+		desc.Columns[i].Name = n
+	}
+	return desc, nil
+}
+
+// cteColNames is the output names of cte, whose body's are names: its
+// column list renames the first of them and the rest keep their own
+// (N-174), as for a FROM function and a LATERAL subquery. A longer list is
+// Postgres's 42P10.
+func cteColNames(cte *CTE, names []string) ([]string, error) {
+	if len(cte.Cols) == 0 {
+		return names, nil
+	}
+	if len(cte.Cols) > len(names) {
+		what := `WITH query "` + cte.Name + `"`
+		if strings.HasPrefix(cte.Name, "*derived*") {
+			what = `table "` + cte.alias + `"`
+		}
+		return nil, serr.New(what + " has " + strconv.Itoa(len(names)) + " columns available but " +
+			strconv.Itoa(len(cte.Cols)) + " columns specified")
+	}
+	return append(slices.Clone(cte.Cols), names[len(cte.Cols):]...), nil
 }
 
 // execSelectWith is the SELECT entry point above runSelectCore: it
@@ -76,7 +103,7 @@ func (d *DB) execSelectWith(s *Select) (*Result, error) {
 				}
 				return nil, serr.Wrap(err, "with_query", displayCTEName(cte.Name))
 			}
-			desc, err := vtabDesc(displayCTEName(cte.Name), res.Cols, res, cte.Cols)
+			desc, err := cteDesc(cte, res)
 			if err != nil {
 				return nil, err
 			}
@@ -215,11 +242,7 @@ func (dw *DB) materializeView(name string, depth int) error {
 	if err != nil {
 		return serr.Wrap(err, "view", name)
 	}
-	desc, err := vtabDesc(name, res.Cols, res, nil)
-	if err != nil {
-		return err
-	}
-	dw.vtabs[name] = materialized(desc, res.Rows)
+	dw.vtabs[name] = materialized(vtabDesc(name, res), res.Rows)
 	return nil
 }
 
@@ -463,7 +486,7 @@ func (d *DB) staticWith(s *Select) (*DB, error) {
 			}
 			return nil, serr.Wrap(err, "with_query", displayCTEName(cte.Name))
 		}
-		desc, err := vtabDesc(displayCTEName(cte.Name), res.Cols, res, cte.Cols)
+		desc, err := cteDesc(&cte, res)
 		if err != nil {
 			return nil, err
 		}
@@ -534,10 +557,7 @@ func (d *DB) staticView(name string, depth int) (*DB, error) {
 		func(any, bytdb.ColType) {}, res); err != nil {
 		return nil, serr.Wrap(err, "view", name)
 	}
-	desc, err := vtabDesc(name, res.Cols, res, nil)
-	if err != nil {
-		return nil, err
-	}
+	desc := vtabDesc(name, res)
 	out := *dw
 	out.vtabs = make(map[string]vtab, len(dw.vtabs)+1)
 	for k, v := range dw.vtabs {

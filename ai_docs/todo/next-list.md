@@ -44,32 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-173** · raised `2026-1222-0108-n169-n172-target-funcs-outer-stars` · value medium
-  **`sum`/`avg` over a derived table's plain outer column is refused.**
-  `select k, (select sum(e.k) from (select t.k) e) from t` fails with `sum
-  requires a numeric column` (also `from (select t.k from u) e`), where
-  Postgres sums it. The statement's typing pass knows the column is a
-  bigint (`typePending`), but the derived table is materialized per run
-  with the shape its rows' own query reports, and there a column that is
-  only an outer reference has no type, so `text`. An expression (`t.k +
-  1`) and `max` work. Found by the N-171 probe; older than it.
-
-- **N-174** · raised `2026-1222-0108-n169-n172-target-funcs-outer-stars` · value low
-  **A derived table or WITH entry cannot rename only its first columns.**
-  `select * from (select 1 x, 2 y) e(a)` and `with c(a) as (select 1 x, 2
-  y) ...` fail with `WITH column list does not match the query's columns`;
-  Postgres renames a prefix and keeps the rest, as bytdb does for a FROM
-  function and a LATERAL subquery. More names than columns is refused in
-  both, but as XX000 here (Postgres 42P10, `table "e" has 1 columns
-  available but 2 columns specified`). `vtabDesc`, `typePending`.
-
-- **N-175** · raised `2026-1222-0108-n169-n172-target-funcs-outer-stars` · value low
-  **Column-count mistakes in subqueries and set operations report XX000.**
-  Postgres's are 42601: `each UNION query must have the same number of
-  columns` (same words here), `subquery must return only one column` (`a
-  scalar subquery must select exactly one column`) and `subquery has too
-  many columns` (`a subquery on the right of ANY/ALL must ...`).
-
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -251,6 +225,36 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-173** · raised `2026-1222-0108-n169-n172-target-funcs-outer-stars` · closed
+  2026-12-22, `2026-1222-0130-n173-n175-derived-table-columns`. **Done: `sum` and `avg` over a
+  derived table's plain outer column work.** `select k, (select sum(e.k)
+  from (select t.k) e) from t` failed with `sum requires a numeric
+  column`. The typing pass keeps the types it resolved on the entry
+  (`CTE.colTypes`), and `materializeDeferred` uses them for a column whose
+  run reports none (it read as `text`). Tests: `TestDeferredDerivedColumnTypes`.
+  N-173 to N-175 are one commit, as they change the same functions:
+  corpus 9m (51 new entries) against PG17; root, sql, pgwire and
+  corpus suites, race, vet, staticcheck, FuzzExec 45 s; `/verify` over
+  pgx in three modes.
+
+- **N-174** · raised `2026-1222-0108-n169-n172-target-funcs-outer-stars` · closed
+  2026-12-22, `2026-1222-0130-n173-n175-derived-table-columns`. **Done: a derived table's or WITH
+  entry's column list may rename only the first columns**, as Postgres
+  allows (`from (select 1 x, 2 y) e(a)` has columns a, y). A longer list
+  is 42P10 in Postgres's words, naming the alias or the WITH query
+  (`cteColNames`, `cteDesc`). Test: `TestPartialColumnList`.
+
+- **N-175** · raised `2026-1222-0108-n169-n172-target-funcs-outer-stars` · closed
+  2026-12-22, `2026-1222-0130-n173-n175-derived-table-columns`. **Done: a wrong number of columns
+  in a subquery or a set operation's arm is 42601**, in Postgres's words.
+  Found with it: a scalar, `IN`, `ANY` or `ARRAY` subquery written as a
+  star was refused even over a one-column table (`k in (select * from
+  ids)`), and as `u.*` it failed on a column named `""`. The reduced
+  runners now leave a star to the executor, which counts its columns. One
+  cosmetic difference stays (`@bytdb` in corpus 9m): the result column of
+  such a scalar subquery is named `?column?`. Tests:
+  `TestSubqueryColumnCount`, five rows in `TestSQLStateMapping`.
 
 - **N-171** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` ·
   closed 2026-12-22, `2026-1222-0108-n169-n172-target-funcs-outer-stars`. **Done: an enclosing

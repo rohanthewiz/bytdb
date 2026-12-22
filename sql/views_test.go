@@ -83,7 +83,7 @@ func TestWithCTE(t *testing.T) {
 	for q, want := range map[string]string{
 		`with recursive r as (select 1) select * from r`: "WITH RECURSIVE is not supported",
 		`with a as (select 1), a as (select 2) select 1`: "specified more than once",
-		`with p(a, b) as (select 1) select * from p`:     "does not match",
+		`with p(a, b) as (select 1) select * from p`:     "has 1 columns available but 2 columns specified",
 	} {
 		if _, err := d.Exec(q); err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("%s: %v", q, err)

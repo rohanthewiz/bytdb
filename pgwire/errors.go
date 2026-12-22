@@ -234,6 +234,11 @@ func sqlstate(msg string, hasPos bool) string {
 		return "22003" // numeric_value_out_of_range
 	case msg == "division by zero":
 		return "22012" // division_by_zero
+	// A subquery or a set operation's arm with the wrong number of
+	// columns (N-175).
+	case msg == "subquery must return only one column", msg == "subquery has too many columns",
+		strings.HasPrefix(msg, "each ") && strings.HasSuffix(msg, " query must have the same number of columns"):
+		return "42601" // syntax_error
 	// A scalar subquery with a second row, and an upsert whose rows
 	// meet the same target row twice (N-170).
 	case msg == "more than one row returned by a subquery used as an expression",
@@ -385,8 +390,8 @@ func sqlstate(msg string, hasPos bool) string {
 	// argument checks.
 	case strings.HasPrefix(msg, "function ") && strings.HasSuffix(msg, " is not unique"):
 		return "42725" // ambiguous_function
-	case strings.HasPrefix(msg, `table "`) && strings.Contains(msg, " columns available but ") &&
-		strings.HasSuffix(msg, " columns specified"),
+	case (strings.HasPrefix(msg, `table "`) || strings.HasPrefix(msg, `WITH query "`)) &&
+		strings.Contains(msg, " columns available but ") && strings.HasSuffix(msg, " columns specified"),
 		strings.HasPrefix(msg, "invalid reference to FROM-clause entry for table "):
 		return "42P10" // invalid_column_reference
 	// Grouping errors: an aggregate where its query may not aggregate

@@ -852,13 +852,13 @@ func runSubColumn(env *exEnv, sel *Select) ([]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := oneColumn(res, "a subquery on the right of ANY/ALL"); err != nil {
-			return nil, err
+		if len(res.Cols) != 1 {
+			return nil, errSubTooManyColumns()
 		}
 		return subColumnValues(res), nil
 	}
 	if sel.Star || len(sel.Items) != 1 {
-		return nil, serr.New("a subquery on the right of ANY/ALL must select exactly one column")
+		return nil, errSubTooManyColumns()
 	}
 	it := sel.Items[0]
 	if it.Agg != AggNone || sel.GroupBy != nil || sel.Having != nil || len(sel.Union) > 0 {
@@ -2649,7 +2649,7 @@ func runScalarSub(env *exEnv, sel *Select) (any, error) {
 		return nil, serr.New("UNION in a scalar subquery is not supported")
 	}
 	if sel.Star || len(sel.Items) != 1 {
-		return nil, serr.New("a scalar subquery must select exactly one column")
+		return nil, errSubOneColumn()
 	}
 	it := sel.Items[0]
 	if sel.GroupBy != nil || sel.Having != nil {
@@ -2868,8 +2868,8 @@ func runArraySub(env *exEnv, sel *Select, typ bytdb.ColType) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := oneColumn(res, "ARRAY(SELECT ...)"); err != nil {
-			return nil, err
+		if len(res.Cols) != 1 {
+			return nil, errSubOneColumn()
 		}
 		// The executed subquery knows its column's type for certain;
 		// the static one is only the fallback.
@@ -2879,7 +2879,7 @@ func runArraySub(env *exEnv, sel *Select, typ bytdb.ColType) (any, error) {
 		return textArrayValue(env, subColumnValues(res), func(int) bytdb.ColType { return typ }), nil
 	}
 	if sel.Star || len(sel.Items) != 1 {
-		return nil, serr.New("ARRAY(SELECT ...) must select exactly one column")
+		return nil, errSubOneColumn()
 	}
 	it := sel.Items[0]
 	if it.Agg != AggNone || sel.GroupBy != nil || sel.Having != nil || len(sel.Union) > 0 {

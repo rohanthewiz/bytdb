@@ -1398,11 +1398,15 @@ type FromItem struct {
 // statement. Derived tables (FROM (SELECT ...) alias) lower to
 // synthetic CTEs at parse — their names contain '*', which no real
 // identifier can, so they can never collide. Cols, when non-empty,
-// renames the output columns (WITH x(a, b) AS ...).
+// renames the output columns (WITH x(a, b) AS ...), the first of them
+// when it is the shorter list (cteDesc).
 type CTE struct {
 	Name string
 	Cols []string
 	Sel  *Select
+	// alias is a derived table's alias as written, which its errors name
+	// (its Name is synthetic); "" for a WITH entry.
+	alias string
 	// InSub marks an entry hoisted from inside an expression subquery
 	// (a derived table in a scalar, EXISTS, IN or ARRAY subquery's
 	// FROM). Its body may read the enclosing query's row, which does
@@ -1434,6 +1438,12 @@ type CTE struct {
 	// statement's pass; typing Untyped again per run sees their names
 	// alone, and refused a call it could not place (N-165).
 	settled bool
+	// colTypes are the types of the entry's columns as the pass resolved
+	// them against the enclosing scopes (typePending); nil when it did
+	// not. A run's own rows report no type for a column that is only an
+	// enclosing query's (select t.k), so materializeDeferred takes it
+	// from here (N-173).
+	colTypes []bytdb.ColType
 }
 
 // Select is SELECT over one table or a chain of joins. A query with

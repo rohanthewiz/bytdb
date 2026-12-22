@@ -574,7 +574,7 @@ func (t *typer) withEntries(in []CTE, outer *tscope) ([]CTE, bool, error) {
 		// cannot be derived is left out; execution reports why.
 		res := &Result{}
 		if err := describeSelect(t.lookup, typed, func(any, bytdb.ColType) {}, res); err == nil {
-			if desc, err := vtabDesc(displayCTEName(cte.Name), res.Cols, res, cte.Cols); err == nil {
+			if desc, err := cteDesc(&cte, res); err == nil {
 				if t.ctes == nil { // allocated only for statements with a WITH
 					t.ctes = map[string]*bytdb.TableDesc{}
 				}
@@ -679,16 +679,17 @@ func (t *typer) typePending(from []FromItem, outer *tscope) error {
 		} else {
 			t.noteUnsure() // a frame around missed what the body reads
 		}
-		names := aggOutputNames(src) // a set chain's names are its first arm's
-		if len(c.Cols) > 0 {
-			names = c.Cols
-		}
-		if err != nil || len(types) != len(names) {
+		// A set chain's names are its first arm's. A column list that does
+		// not fit is reported when the entry runs.
+		names, namesErr := cteColNames(c, aggOutputNames(src))
+		if err != nil || namesErr != nil || len(types) != len(names) {
 			continue
 		}
 		cols := make([]bytdb.Column, len(names))
+		c.colTypes = make([]bytdb.ColType, len(names))
 		for i, n := range names {
-			cols[i] = bytdb.Column{Name: n, Type: outputType(types[i])}
+			c.colTypes[i] = outputType(types[i])
+			cols[i] = bytdb.Column{Name: n, Type: c.colTypes[i]}
 		}
 		if t.ctes == nil {
 			t.ctes = map[string]*bytdb.TableDesc{}
@@ -736,9 +737,13 @@ func (t *typer) starPending(c *CTE, src *Select, outer *tscope) {
 		}
 		res = &Result{Cols: names, Types: colTypes}
 	}
-	desc, err := vtabDesc(displayCTEName(c.Name), res.Cols, res, c.Cols)
+	desc, err := cteDesc(c, res)
 	if err != nil {
 		return
+	}
+	c.colTypes = make([]bytdb.ColType, len(desc.Columns))
+	for i, col := range desc.Columns {
+		c.colTypes[i] = col.Type
 	}
 	if t.ctes == nil {
 		t.ctes = map[string]*bytdb.TableDesc{}
