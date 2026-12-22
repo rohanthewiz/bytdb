@@ -235,7 +235,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
-- **N-182** · raised `2026-1222-1617-n176-n180-nested-joins-psql18` · closed 2026-12-22, `2026-1222-1621-n177-n179-error-details-strict-docs`.
+- **N-182** · raised `2026-1222-1617-n176-n180-nested-joins-psql18` · closed 2026-12-22, `2026-1222-1627-n177-n179-n182-error-details-check-names`.
   **Done: an unnamed CHECK is named as Postgres names it**: after the one
   column its expression reads (`k_id_check`), else `k_check`, wherever it
   was written, in CREATE TABLE and ALTER TABLE (`checkName`). So a
@@ -243,12 +243,12 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   a script that drops a constraint by its old generated name needs the new
   one on a fresh database. Corpus 9ze against PG17.
 
-- **N-179** · raised `2026-1222-1515-bytdb-book` · closed 2026-12-22, `2026-1222-1621-n177-n179-error-details-strict-docs`.
+- **N-179** · raised `2026-1222-1515-bytdb-book` · closed 2026-12-22, `2026-1222-1627-n177-n179-n182-error-details-check-names`.
   **Done: `mkdocs build --strict` passes.** The link in `docs/stdlib.md`
   points at the README on GitHub now, as the site does not hold it. Checked
   with a strict build.
 
-- **N-177** · raised `2026-1222-1515-bytdb-book` · closed 2026-12-22, `2026-1222-1621-n177-n179-error-details-strict-docs`.
+- **N-177** · raised `2026-1222-1515-bytdb-book` · closed 2026-12-22, `2026-1222-1627-n177-n179-n182-error-details-check-names`.
   **Done: an error's details appear once.** `bytdb.ErrText` (and so the
   shell) and the wire server's DETAIL drop an exact repeat of a key and
   value; the error itself keeps every field, for loggers. Found with it: a
