@@ -227,7 +227,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 ## Closed
 
 - **N-173** · raised `2026-1222-0108-n169-n172-target-funcs-outer-stars` · closed
-  2026-12-22, `2026-1222-0130-n173-n175-derived-table-columns`. **Done: `sum` and `avg` over a
+  2026-12-22, `2026-1222-0112-n173-n175-derived-table-columns`. **Done: `sum` and `avg` over a
   derived table's plain outer column work.** `select k, (select sum(e.k)
   from (select t.k) e) from t` failed with `sum requires a numeric
   column`. The typing pass keeps the types it resolved on the entry
@@ -239,14 +239,14 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   pgx in three modes.
 
 - **N-174** · raised `2026-1222-0108-n169-n172-target-funcs-outer-stars` · closed
-  2026-12-22, `2026-1222-0130-n173-n175-derived-table-columns`. **Done: a derived table's or WITH
+  2026-12-22, `2026-1222-0112-n173-n175-derived-table-columns`. **Done: a derived table's or WITH
   entry's column list may rename only the first columns**, as Postgres
   allows (`from (select 1 x, 2 y) e(a)` has columns a, y). A longer list
   is 42P10 in Postgres's words, naming the alias or the WITH query
   (`cteColNames`, `cteDesc`). Test: `TestPartialColumnList`.
 
 - **N-175** · raised `2026-1222-0108-n169-n172-target-funcs-outer-stars` · closed
-  2026-12-22, `2026-1222-0130-n173-n175-derived-table-columns`. **Done: a wrong number of columns
+  2026-12-22, `2026-1222-0112-n173-n175-derived-table-columns`. **Done: a wrong number of columns
   in a subquery or a set operation's arm is 42601**, in Postgres's words.
   Found with it: a scalar, `IN`, `ANY` or `ARRAY` subquery written as a
   star was refused even over a one-column table (`k in (select * from
