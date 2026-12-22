@@ -1110,7 +1110,8 @@ func lateralRef(args []Expr, sc *scope) error {
 }
 
 // refIn finds the first column reference in args (outside subqueries)
-// that resolves in sc.
+// that resolves in sc. What a subquery in the arguments reads is only
+// known once it is typed: typer.core learns that from a levelFrame.
 func refIn(args []Expr, sc *scope) (ColRef, bool) {
 	var found *ColRef
 	for _, a := range args {

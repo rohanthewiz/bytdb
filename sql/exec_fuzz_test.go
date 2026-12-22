@@ -152,6 +152,9 @@ func FuzzExec(f *testing.F) {
 		`SELECT name, (SELECT sum(t.age)), (SELECT count(*) FROM u WHERE u.tid < avg(t.id) AND u.label <> min(t.name)) FROM t GROUP BY name HAVING (SELECT max(t.bal)) IS NOT NULL ORDER BY (SELECT count(t.id))`,
 		`SELECT (SELECT sum(u.id + max(t.age)) FILTER (WHERE u.tid > min(t.id)) FROM u GROUP BY sum(t.bal) LIMIT 1), (SELECT (SELECT string_agg(t.name, ',' ORDER BY t.age))), rank() OVER () FROM t`,
 		`SELECT id FROM t WHERE (SELECT sum(t.age)) > 0 OR sum((SELECT max(t.id))) > 1`,
+		// N-166: a FROM function's subquery argument reading the items to
+		// its left, and one that reads nothing there.
+		`SELECT t.id, g, h FROM t, generate_series(1, (SELECT t.id + count(*) FROM u WHERE u.tid = t.id)) g LEFT JOIN generate_series(1, (SELECT max(u.id) FROM u)) h ON h = g`,
 		// N-165: a call moved to a query in between, holding one of a level
 		// further out, directly, under a derived table, and three deep.
 		`SELECT age, (SELECT (SELECT sum(u.tid + max(t.id))) FROM u) FROM t GROUP BY age`,

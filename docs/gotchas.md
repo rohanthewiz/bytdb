@@ -263,10 +263,6 @@ Deliberate Postgres *divergences* to know about:
   enclosing query's aggregate (`(SELECT max(s) FROM (SELECT u.*,
   sum(t.n) s FROM u) d)`) answers right, but its result is described as
   `text` where Postgres gives the column's type (`bigint` here).
-- A subquery inside a `FROM` function's argument cannot read the `FROM`
-  items to the function's left: `FROM t, generate_series(1, (SELECT t.k))`
-  fails, where Postgres reads it as an implicit `LATERAL`. A column
-  written directly in the argument can (`generate_series(1, t.k)`).
 
 Five semantic notes that surprise people (all Postgres-faithful):
 

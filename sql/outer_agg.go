@@ -268,7 +268,9 @@ func aggLevel(n *ExAgg, ts *tscope) int {
 
 // levelFrame collects, while one aggregate call's parts are typed, the
 // levels of the columns and calls typed inside them, counted outward
-// from base, the scope the call itself is typed in.
+// from base, the scope the call itself is typed in. typer.core opens one
+// around a FROM function whose arguments hold a subquery as well, to
+// learn whether anything in there reads the items to its left (N-166).
 type levelFrame struct {
 	base   *tscope
 	minVar int // smallest level among the columns noted; -1: none

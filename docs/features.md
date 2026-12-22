@@ -1145,7 +1145,9 @@ SELECT x, (SELECT s FROM (SELECT sum(t.n) s) d) FROM t GROUP BY x   -- per x
     re-runs the function per outer row; they may also read the items to
     their left in the same `FROM` (Postgres's implicit `LATERAL`:
     `FROM t, unnest(t.tags) u`, `t LEFT JOIN generate_series(1, t.n) g ON
-    true`), and the function then runs once per combined row of them. A
+    true`), directly or from a subquery in the argument
+    (`generate_series(1, (SELECT count(*) FROM u WHERE u.x = t.x))`), and
+    the function then runs once per combined row of them. A
     function that is the first `FROM` item streams its rows; one joined
     later is held, under the result row cap, unless it is lateral.
   - In a select list (and `ORDER BY`), Postgres 10+'s lock-step rule: one

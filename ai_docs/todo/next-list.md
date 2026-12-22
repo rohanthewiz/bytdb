@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-169
+**Next ID:** N-171
 
 ## Open
 
@@ -43,19 +43,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
-
-- **N-166** · raised `2026-1221-0945-n164-outer-aggs-derived-and-subquery-args` · value low
-  **A subquery inside a FROM function's argument cannot read the FROM
-  items to the function's left.** `select k, g from t, generate_series(1,
-  (select t.k)) g` fails (`function generate_series(bigint, ) does not
-  exist`), where Postgres reads it as an implicit LATERAL (1 1 | 2 1 |
-  2 2 | ...). A column written directly in the argument works (N-083):
-  `refIn` looks for a left item's column only outside subqueries, so a
-  function whose only such reference sits in a subquery is typed with
-  the enclosing queries alone as its scope. Listed in `docs/gotchas.md`.
-  Found under N-164 while probing `generate_series(1, (select
-  sum(t.n)::int))` at the outer query's own level, which Postgres refuses
-  with 42803 and bytdb with this error.
 
 - **N-168** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` · value low
   **A derived table selecting `u.*` beside an enclosing query's column has
@@ -70,6 +57,26 @@ and N-049 are closed.
   (0A000, `ExAgg.pinned`). The typed body has everything needed: expand
   the star over the body's scope and take each other item's type from the
   pass, as `lateralShape` does for a LATERAL body.
+
+- **N-169** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` · value low
+  **A function in UPDATE ... FROM or DELETE ... USING cannot read an
+  earlier FROM item.** `update t set n = g from u, generate_series(1,
+  u.y) g where ...` is refused (0A000, `lateralRef`: "LATERAL is not
+  supported"), and with the reference in a subquery (`(select u.y)`) it
+  fails as `function generate_series(bigint, ) does not exist`. Postgres
+  runs both, and bytdb runs them in a SELECT (N-083, N-166) and runs a
+  LATERAL subquery here (N-110, `typeTargetFuncs`). The same steps should
+  do for a function: type it with the earlier items in scope, mark it
+  lateral, and hide the target table from its arguments
+  (`fromFuncScan.hidden`, which only `lateralRows` applies today). A
+  reference to the target stays an error, as in Postgres.
+
+- **N-170** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` · value low
+  **A scalar subquery that returns more than one row reports XX000, not
+  21000.** Postgres's `cardinality_violation` ("more than one row returned
+  by a subquery used as an expression"); bytdb's error ("... by a scalar
+  subquery") has no SQLSTATE mapping in pgwire, so a client sees an
+  internal error for a query mistake. Found by the N-166 probe.
 
 ## Validate
 
@@ -252,6 +259,25 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-166** · raised `2026-1221-0945-n164-outer-aggs-derived-and-subquery-args` ·
+  closed 2026-12-22, `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks`. **Done: a subquery in a FROM
+  function's argument reads the items to the function's left, as
+  Postgres's implicit LATERAL does.** `select k, g from t,
+  generate_series(1, (select t.k)) g` failed to type (`function
+  generate_series(bigint, ) does not exist`). `typer.core` now types a
+  function whose arguments hold a subquery with the left items in scope,
+  under a `levelFrame` (N-164), and marks it lateral only if something in
+  there, at any depth (a derived table, a nested FROM function, a LATERAL
+  body), resolved at that level; one that reads its own tables alone still
+  runs once. `generate_series(1, (select sum(t.n)::int))` is now
+  Postgres's 42803 ("not allowed in functions in FROM"). SELECT only:
+  UPDATE ... FROM and DELETE ... USING are N-169. Tests:
+  `TestFromFuncSubqueryArgReadsLeft` (13 values, 3 refusals),
+  `TestFromFuncSubqueryArgLateral` (which ones run per row), one FuzzExec
+  seed; corpus 9b (54 new entries) against PG17; suites, race, vet,
+  staticcheck, fuzz, `/verify` over pgx in three modes. The gotcha is
+  gone from `docs/gotchas.md`.
 
 - **N-165** · raised `2026-1221-0945-n164-outer-aggs-derived-and-subquery-args` ·
   closed 2026-12-22, `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks`. **Done: a call moved
