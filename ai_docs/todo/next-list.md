@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-176
+**Next ID:** N-180
 
 ## Open
 
@@ -43,6 +43,23 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
+
+- **N-176** · raised `2026-1222-1515-bytdb-book` · value medium
+  **Parenthesised joins.** `a LEFT JOIN (b JOIN c ON …) ON …` is a syntax
+  error, and `docs/gotchas.md` doesn't list it. Support it, or add the
+  gotchas row. Workaround, in the book's Appendix C: join a derived table.
+- **N-177** · raised `2026-1222-1515-bytdb-book` · value low
+  **Error details repeat `table:`.** The shell and `bytdb.ErrText` print it
+  twice for engine errors: `(table: tools, column: code, op: insert, table:
+  tools)`. The book's outputs show it, so they change with the fix.
+- **N-178** · raised `2026-1222-1515-bytdb-book` · value medium
+  **Keep the book's examples running.** The outputs in `docs/book` were
+  produced by a script (`build.py`) from annotated chapter sources, and both
+  exist only in that session's scratchpad. Without them nothing notices when
+  an example goes stale. Offered as a repo test; the user has not answered.
+- **N-179** · raised `2026-1222-1515-bytdb-book` · value low
+  **`mkdocs build --strict` fails** on one link: `docs/stdlib.md` points at
+  `../README.md#monitoring-memory`, which is outside the site.
 
 ## Validate
 
