@@ -82,15 +82,32 @@ package sql
 // (select t.k)) is the enclosing query's call, sum(t.n + (select t2.y))
 // in a subquery from t2 that subquery's own.
 //
+// A moved call may itself hold a call of a level further out, directly
+// or through a subquery (N-165). It keeps it when it moves, and the
+// further-out query takes it from there in its own hoist, which walks
+// each query's OuterAggs beside its clauses (aggHoist.upCalls):
+//
+//	select x, (select (select sum(t2.y + max(t.n))) from t2 limit 1)
+//	from t group by x                                  -- 1 106 | 2 146 | 3 NULL
+//
+//	  T  top       OuterAggs: [max(t.n)] ◄───────────────┐ 2. T's hoist
+//	  └─ M  from t2  OuterAggs: [sum(t2.y + max(t.n))] ──┘    (exUpAgg left
+//	      │                          ▲                         in sum's argument)
+//	      └─ S  (select sum(...)) ───┘ 1. M's hoist (exUpAgg left in S)
+//
+// max's LevelsUp is 2, counted from S, where it is written; found in M's
+// OuterAggs it is one level below T. The levels are not rewritten when a
+// call moves: ExAgg.moved records the distance instead, and the walk of
+// its parts starts that much deeper. That keeps right every level inside
+// them, whatever sits in between (a subquery, a derived table's body, a
+// LATERAL body, a call that moved within the parts).
+//
 // What stays refused (0A000, outerOnlyAggErr): a call the hoist leaves
-// where it is written (take). That is one whose level the typing pass
-// could not settle (ExAgg.pinned: part of a subquery in its parts went
-// untyped), and one that holds a call of a level further out than its
-// own, directly (sum(t2.y + max(t.n)) two levels below t, sum t2's) or
-// through a subquery (pinned too): the move would carry the held call
-// with a level counted from where it was written. Each still has
-// LevelsUp > 0 when an executor meets it, and accumFor refuses it there
-// instead of folding a constant over the wrong rows.
+// where it is written (take), because the typing pass could not settle
+// its level (ExAgg.pinned: part of a subquery in its parts went
+// untyped). It still has LevelsUp > 0 when an executor meets it, and
+// accumFor refuses it there instead of folding a constant over the wrong
+// rows.
 
 import (
 	"slices"
@@ -369,8 +386,10 @@ func (t *typer) noteAgg(lvl int, ts *tscope) {
 }
 
 // noteUnsure marks every open frame unsure: part of what they enclose
-// was not typed, or not as it will run.
+// was not typed, or not as it will run. It counts the gap, too, for the
+// body being typed around it (typer.gaps).
 func (t *typer) noteUnsure() {
+	t.gaps++
 	for _, f := range t.frames {
 		f.unsure = true
 	}
@@ -521,17 +540,16 @@ func (h *aggHoist) take(n *ExAgg, clause string, inAgg bool) (Expr, error) {
 		return nil, errAggNested()
 	case clause != "":
 		return nil, serr.New("aggregate functions are not allowed in " + clause)
-	case n.pinned, aggReadsSubquery(n) && !n.deepLevel,
-		slices.ContainsFunc(aggParts(n), func(e Expr) bool { return findAgg(e) != AggNone }):
+	case n.pinned, aggReadsSubquery(n) && !n.deepLevel:
 		// Stays, refused if it runs (file comment): its level is in
 		// doubt (pinned, or a subquery in its parts the typing pass
-		// never measured), or it holds a further-out level's call,
-		// which it would carry here with a level counted from the
-		// subquery.
+		// never measured).
 		return n, nil
 	}
 	c := *n
-	c.LevelsUp = 0 // it is evaluated at the owner's level from now on
+	// It is evaluated at the owner's level from now on; what it holds
+	// keeps levels counted from where it was written (N-165).
+	c.LevelsUp, c.moved = 0, n.LevelsUp
 	h.calls = append(h.calls, &c)
 	return &exUpAgg{call: &c, slot: len(h.calls) - 1, typ: n.upTyp}, nil
 }
@@ -555,6 +573,34 @@ func (h *aggHoist) own(e Expr, clause string, inAgg bool) (Expr, error) {
 		}
 	}
 	return mapExprChildren(e, func(x Expr) (Expr, error) { return h.own(x, clause, inAgg) })
+}
+
+// upCalls walks the calls a query depth levels below the owner took from
+// its own subqueries (its OuterAggs): one may hold a call of the
+// owner's (N-165, file comment). The parts are walked at the depth they
+// were written at, moved levels below the query that now evaluates them,
+// since that is where the levels inside them count from.
+//
+// A call that gave one up is rewritten in place, not copied: the exUpAgg
+// left where it was written finds its accumulator by this pointer
+// (upAggVal). The node is this statement's own, made by the take that
+// moved it, so nothing else shares it. The report says whether any was
+// rewritten, so that the body of a derived table counts as changed
+// (derivedBody) even when nothing else in it did.
+func (h *aggHoist) upCalls(calls []*ExAgg, depth int, clause string, inAgg bool) (bool, error) {
+	changed := false
+	for _, call := range calls {
+		r, err := mapExprChildren(call, func(x Expr) (Expr, error) {
+			return h.nested(x, depth+call.moved, clause, inAgg)
+		})
+		if err != nil {
+			return false, err
+		}
+		if r != Expr(call) {
+			*call, changed = *r.(*ExAgg), true
+		}
+	}
+	return changed, nil
 }
 
 // nested walks an expression depth levels below the owner, where a call
@@ -641,7 +687,8 @@ func (h *aggHoist) boolx(b BoolExpr, depth int, clause string, inAgg bool) (Bool
 // sel walks a subquery depth levels below the owner: every clause of it,
 // since a constant from the owner may be read anywhere in a subquery
 // (Postgres takes (select count(*) from t2 group by sum(t.n)), a key that
-// is the same for every row). Its UNION arms sit at its own depth, and
+// is the same for every row), and the calls it took from its own
+// subqueries (upCalls). Its UNION arms sit at its own depth, and
 // so do its FROM functions' calls and the bodies of the derived tables
 // in its FROM (each typed with the subquery's enclosing scopes, not
 // below it); a LATERAL body sits one level further down (N-164).
@@ -731,7 +778,11 @@ func (h *aggHoist) sel(s *Select, depth int, clause string, inAgg bool) (*Select
 			c.Union[i].Sel, changed = arm, true
 		}
 	}
-	if !changed {
+	up, err := h.upCalls(s.OuterAggs, depth, clause, inAgg)
+	if err != nil {
+		return nil, err
+	}
+	if !changed && !up {
 		return s, nil
 	}
 	return &c, nil

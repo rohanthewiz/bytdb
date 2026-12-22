@@ -252,15 +252,13 @@ Deliberate Postgres *divergences* to know about:
   refuses the query.
 - An aggregate inside a subquery that reads **only the enclosing query's
   columns** belongs to the enclosing query, as in Postgres
-  ([Subqueries](features.md)). One shape the move does not reach is
-  refused with 0A000, `an aggregate whose arguments are all outer-query
-  columns is not supported`, where Postgres runs it: a call that belongs
-  to a query between the two and holds a call of a level further out,
-  directly or through a subquery. In `SELECT x, (SELECT (SELECT
-  sum(u.y + max(t.n))) FROM u LIMIT 1) FROM t GROUP BY x`, `sum` is the
-  middle query's (`u.y`) and `max` the top one's. Compute the inner call
-  in the query it belongs to, for example as a column of a derived table
-  there.
+  ([Subqueries](features.md)). It is refused with 0A000, `an aggregate
+  whose arguments are all outer-query columns is not supported`, where
+  Postgres runs it, only when a subquery in its argument reads something
+  bytdb cannot describe, so that its query level is in doubt: a derived
+  table selecting `u.*` beside an enclosing query's column (`sum(t.n +
+  (SELECT id FROM (SELECT u.*, t.k FROM u LIMIT 1) d))`). Name the
+  columns instead of `u.*`.
 - A subquery reading a derived table whose body selects `u.*` beside an
   enclosing query's aggregate (`(SELECT max(s) FROM (SELECT u.*,
   sum(t.n) s FROM u) d)`) answers right, but its result is described as

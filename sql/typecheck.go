@@ -179,6 +179,10 @@ type typer struct {
 	// innermost last (typer.aggCall, N-164). Nil for nearly every
 	// statement, so the hooks that feed them cost one length check.
 	frames []*levelFrame
+	// gaps counts the places the pass left part of a core untyped
+	// (noteUnsure), so that typePending can tell a body it typed whole,
+	// whose verdicts a later typing could not better (CTE.settled).
+	gaps int
 	// probeOuter is set while withEntries types an InSub entry that
 	// holds an aggregate call, and readsOuter is then set by any column
 	// reference that no scope of the chain claims (noteCol): with no
@@ -186,10 +190,12 @@ type typer struct {
 	// the subquery the derived table came from. Such a body can describe
 	// fine, when the column sits in a subquery nested in it (select
 	// sum((select t.n)) s), and would then never be typed against its
-	// real scopes, where the hoist finds the call (N-164).
+	// real scopes, where the hoist finds the call (N-164). A body that
+	// names a pending entry counts as well (typePending, N-165).
 	probeOuter bool
 	readsOuter bool
-	// inWith is above zero while sel types a statement's WITH entries.
+	// inWith is above zero while sel types a statement's InSub WITH
+	// entries (one a query wrote itself has no enclosing scope to miss).
 	// typePending waits until it is zero: an InSub entry whose FROM names
 	// another pending one (a derived table in a derived table inside a
 	// subquery) is typed there with no enclosing scope at all, so the
@@ -517,10 +523,6 @@ func (t *typer) sel(s *Select, outer *tscope) (*Select, []bytdb.ColType, error) 
 func (t *typer) withEntries(in []CTE, outer *tscope) ([]CTE, bool, error) {
 	with := make([]CTE, len(in))
 	changed := false
-	// No pending entry is typed while the entries are: this pass has
-	// none of an InSub entry's enclosing scopes (see typer.inWith).
-	t.inWith++
-	defer func() { t.inWith-- }()
 	for i, cte := range in {
 		with[i] = cte
 		if cte.InSub {
@@ -541,8 +543,19 @@ func (t *typer) withEntries(in []CTE, outer *tscope) ([]CTE, bool, error) {
 		// is for the calls an enclosing query must take, and it costs a
 		// failed name lookup per enclosing column.
 		t.probeOuter, t.readsOuter = cte.InSub && anyAggIn(cte.Sel), false
+		// No pending entry is typed while an InSub one is: this pass has
+		// none of its enclosing scopes (see typer.inWith). A WITH entry
+		// the query wrote has all of its own here, so the derived tables
+		// its subqueries read are typed from it, and the calls in them
+		// moved to it, as from the statement's body (N-165).
+		if cte.InSub {
+			t.inWith++
+		}
 		typed, _, err := t.sel(cte.Sel, outer)
-		readsOuter := t.readsOuter
+		if cte.InSub {
+			t.inWith--
+		}
+		readsOuter := cte.InSub && t.readsOuter
 		t.probeOuter = false
 		if err != nil {
 			if cte.InSub {
@@ -610,8 +623,23 @@ func (t *typer) addPending(c *CTE) {
 //
 // While a levelFrame is open (N-164) a derived table the With pass
 // already typed is typed again here, so the frame sees what it reads.
+//
+// While the With pass types an InSub entry nothing is typed here, but a
+// body that names a pending entry anywhere is noted as reading an
+// enclosing query (typer.readsOuter), since the entry does: it must be
+// typed against its real scopes too. It would otherwise describe fine
+// when the entry sits under a subquery nested in it, whose core goes
+// untyped here, and in
+//
+//	select (select s from (select sum((select m from (select t.n m) e)) s) d) from t
+//
+// sum stayed d's own call, one row per row of t, where it is t's
+// (N-165).
 func (t *typer) typePending(from []FromItem, outer *tscope) error {
 	if t.inWith > 0 {
+		if len(t.pending) > 0 && !t.readsOuter {
+			t.readsOuter = slices.ContainsFunc(from, func(it FromItem) bool { return t.pending[it.Table] != nil })
+		}
 		return nil
 	}
 	for _, it := range from {
@@ -637,6 +665,7 @@ func (t *typer) typePending(from []FromItem, outer *tscope) error {
 			t.starPending(c, src, outer)
 			continue
 		}
+		gaps := t.gaps
 		typed, types, err := t.sel(src, outer)
 		if err != nil && t.nameErr != nil && errors.Is(err, t.nameErr) {
 			return err
@@ -646,7 +675,7 @@ func (t *typer) typePending(from []FromItem, outer *tscope) error {
 			// the body over an enclosing query's columns belongs to that
 			// query, which finds it here through the FROM naming c
 			// (typer.derived).
-			c.scoped = typed
+			c.scoped, c.settled = typed, t.gaps == gaps && anyAggIn(src)
 		} else {
 			t.noteUnsure() // a frame around missed what the body reads
 		}
@@ -684,12 +713,13 @@ func (t *typer) typePending(from []FromItem, outer *tscope) error {
 // back for the FROM that names them, so this is where the star body's
 // shape comes from.
 func (t *typer) starPending(c *CTE, src *Select, outer *tscope) {
+	gaps := t.gaps
 	typed, _, err := t.sel(src, outer)
 	if err != nil {
 		t.noteUnsure() // a frame around missed what the body reads
 		return
 	}
-	c.scoped = typed
+	c.scoped, c.settled = typed, t.gaps == gaps && anyAggIn(src)
 	res := &Result{}
 	if describeSelect(t.lookup, typed, func(any, bytdb.ColType) {}, res) != nil {
 		return
@@ -2681,9 +2711,8 @@ func (t *typer) aggCall(n *ExAgg, ts *tscope) (Expr, bytdb.ColType, error) {
 		// The level counted what the subqueries in the parts read, which
 		// the executor's own check (outerOnly) cannot see, and the hoist
 		// must leave the call where it is when the level is in doubt
-		// (some part went untyped) or the call holds one of a level
-		// further out (N-164).
-		c.deepLevel, c.pinned, changed = true, (fr.unsure && lvl > 0) || held > lvl, true
+		// (some part went untyped, N-164).
+		c.deepLevel, c.pinned, changed = true, fr.unsure && lvl > 0, true
 	}
 	if lvl != n.LevelsUp {
 		c.LevelsUp, c.upTyp, changed = lvl, typ, true

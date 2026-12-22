@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-168
+**Next ID:** N-169
 
 ## Open
 
@@ -43,21 +43,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
-
-- **N-165** · raised `2026-1221-0945-n164-outer-aggs-derived-and-subquery-args` · value low
-  **A call that holds a call of a level further out than its own is
-  still refused (0A000), where Postgres runs it.** In `select x, (select
-  (select sum(t2.y + max(t.n))) from t2 limit 1) from t group by x`,
-  `sum` belongs to the middle query (`t2.y`) and `max` to the top one;
-  Postgres gives 106 | 146 | NULL. The same with the held call inside a
-  subquery (`sum(t2.y + (select max(t.n)))`). Pinned `@todo N-165` in
-  `sql/difftest/corpus/9zb_outer_level_aggregates.sql` and listed in
-  `docs/gotchas.md`. Moving `sum` to the middle query's `OuterAggs`
-  would carry `max` with a level counted from where it was written: it
-  needs the moved call's held calls re-levelled (by the distance moved),
-  the outer hoist to walk each query's `OuterAggs`, and the moved call
-  rewritten in place so its `exUpAgg` keeps pointing at it. Nobody has
-  asked; it fails loudly (`take` leaves it in place, `ExAgg.pinned`).
 
 - **N-166** · raised `2026-1221-0945-n164-outer-aggs-derived-and-subquery-args` · value low
   **A subquery inside a FROM function's argument cannot read the FROM
@@ -71,6 +56,20 @@ and N-049 are closed.
   Found under N-164 while probing `generate_series(1, (select
   sum(t.n)::int))` at the outer query's own level, which Postgres refuses
   with 42803 and bytdb with this error.
+
+- **N-168** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` · value low
+  **A derived table selecting `u.*` beside an enclosing query's column has
+  no shape.** `starPending` describes such a body with `describeSelect`,
+  which resolves names in the body's own FROM only, so an outer column
+  among its items makes the description fail and the derived table's
+  columns stay unknown. Three effects, all loud or cosmetic: the result
+  is described as `text` (listed in `docs/gotchas.md`), an expression over
+  its columns can fail to type (`(select count(*) from (select u.*, t.k kk
+  from u) e where y > kk + 4)`: `operator does not exist: text + bigint`),
+  and an aggregate whose argument holds a subquery over it is refused
+  (0A000, `ExAgg.pinned`). The typed body has everything needed: expand
+  the star over the body's scope and take each other item's type from the
+  pass, as `lateralShape` does for a LATERAL body.
 
 ## Validate
 
@@ -253,6 +252,40 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-165** · raised `2026-1221-0945-n164-outer-aggs-derived-and-subquery-args` ·
+  closed 2026-12-22, `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks`. **Done: a call moved
+  to a query in between keeps the call of a level further out that it
+  holds, and that query takes it from there, as in Postgres 17.** `select
+  x, (select (select sum(t2.y + max(t.n))) from t2 limit 1) from t group
+  by x` is 106 | 146 | NULL, and so is the form with the held call in a
+  subquery. The item's plan was to re-level the held calls by the
+  distance moved. Instead `take` records the distance (`ExAgg.moved`) and
+  the outer hoist walks each query's `OuterAggs` that much deeper
+  (`aggHoist.upCalls`), so no level is ever rewritten, whatever sits
+  between (a subquery, a derived table's body, a `LATERAL` body, a third
+  owner). A moved call that gives one up is rewritten in place, so its
+  `exUpAgg` still finds it. `pinned` now means only a level in doubt.
+  Three gaps next to it, found by probing and fixed: (1) an aggregate
+  around a derived table that holds another one reading an enclosing
+  query was typed against no scope: `select (select s from (select
+  sum((select m from (select t.n m) e)) s) d) from t` gave 10 | 20 | 30 |
+  NULL, a **wrong answer released in v0.27.0** (Postgres 60). Naming a
+  pending entry now makes the body pending too. (2) A deferred body
+  holding an aggregate was typed again per run, where the derived tables
+  under it are names only, and refused a call it could not place; it now
+  runs as the statement's pass typed it (`CTE.settled`, 1260 → 1107
+  allocations for such a query). (3) A derived table in a subquery of a
+  written WITH entry or a derived table of the statement was never typed
+  against its scopes (0A000 for an outer call, `text` for its columns);
+  `typer.inWith` now covers InSub entries only. No new exported API.
+  Still refused: a call over a subquery bytdb cannot describe (raised as
+  N-168). Tests: `TestMovedCallHoldsOuterCall` (21 values, 7 refusals, a
+  prepared statement), `TestOuterAggsUnderNestedDerived` (10, with
+  types), three FuzzExec seeds; corpus 9zb (the two `@todo N-165` lines
+  now plain, about 95 new entries) against PG17; root, sql, pgwire and
+  corpus suites, race, vet, staticcheck, FuzzExec 45 s; `/verify` over
+  pgx in three modes, 561/561. Allocations elsewhere unchanged.
 
 - **N-167** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` · closed
   2026-12-22, same session. **Done: a column read only by a derived table

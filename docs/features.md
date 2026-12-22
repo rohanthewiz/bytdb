@@ -1021,13 +1021,18 @@ SELECT x, (SELECT s FROM (SELECT sum(t.n) s) d) FROM t GROUP BY x   -- per x
   over `t` is `t`'s aggregate; `sum(t.n + (SELECT u.y))` in a subquery
   `FROM u` is that subquery's own, with `t.n` a constant per run.
 
+  Calls of different levels may hold one another. In `SELECT x, (SELECT
+  (SELECT sum(u.y + max(t.n))) FROM u) FROM t GROUP BY x`, `max` is
+  computed per group of `t`, and `sum` is the middle query's, over the
+  rows of `u`, with `max`'s result a constant in it.
+
   Where the enclosing query may not aggregate, the call is refused with
   Postgres's 42803: its `WHERE`, `GROUP BY`, `JOIN` conditions or `FROM`
   items, inside one of its own aggregates (`sum((SELECT sum(t.n)))`), and
   under `UPDATE`, `DELETE`, `RETURNING` or `ON CONFLICT DO UPDATE`.
   *(verified in `sql/outer_agg_test.go` and
   `sql/difftest/corpus/9zb_outer_level_aggregates.sql` against Postgres
-  17; the shape still refused is in [Gotchas](gotchas.md))*
+  17; what is still refused is in [Gotchas](gotchas.md))*
 
   A name inside a subquery that no enclosing scope has, or that is
   ambiguous where it resolves, fails when the statement starts (42703,

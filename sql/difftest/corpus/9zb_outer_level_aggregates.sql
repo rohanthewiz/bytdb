@@ -154,10 +154,123 @@ select (select sum(oa.n + (select max(oa.k)))) from oa;
 -- @error 42803
 select x from oa where (select sum(oa.n + (select 0))) > 0;
 
--- Where bytdb's move still does not reach, the call stays refused
--- (0A000), never folded over the subquery's rows (docs/gotchas.md): one
--- that holds a call of a level further out than its own.
--- @todo N-165: a call holding a further-out level's call stays refused
+-- N-165: a call moved to a query in between keeps the call of a level
+-- further out that it holds, and that query takes it from there.
+-- @queries
 select x, (select (select sum(oa2.y + max(oa.n))) from oa2 limit 1) from oa group by x;
--- @todo N-165: a call holding a further-out level's call stays refused
 select x, (select (select sum(oa2.y + (select max(oa.n)))) from oa2 limit 1) from oa group by x;
+select (select (select sum(oa2.y + max(oa.n))) from oa2) from oa;
+select x, (select (select (select sum(oa2.y + max(oa.n)))) from oa2) from oa group by x;
+select x, (select (select (select sum(oa2.y + (select (select max(oa.n)))))) from oa2) from oa group by x;
+select x, (select (select sum(oa2.y) filter (where oa2.y < max(oa.n) / 3)) from oa2) from oa group by x;
+select x, (select (select string_agg(oa2.y::text, ',' order by oa2.y * sum(oa.n) desc)) from oa2) from oa group by x;
+select x, (select (select string_agg(oa2.y::text, max(oa.n)::text order by oa2.y)) from oa2) from oa group by x;
+select x, (select string_agg(s::text, ',' order by s) from (select (select sum(oa2.y + max(oa.n))) s from oa2 group by oa2.x) d) from oa group by x;
+-- @notype
+select x, array(select (select sum(oa2.y + max(oa.n))) from oa2 group by oa2.x order by 1) from oa group by x;
+select x, (select oa2.x from oa2 group by oa2.x having (select sum(oa2.y + max(oa.n))) > 30 order by 1 limit 1) from oa group by x;
+select x, (select oa2.x from oa2 group by oa2.x order by (select sum(oa2.y * max(oa.n))) desc, 1 limit 1) from oa group by x;
+select x, (select s from (select (select sum(oa2.y + max(oa.n))) s from oa2) d) from oa group by x;
+select x, (select s from (select (select sum(oa2.y + (select max(oa.n)))) s from oa2) d) from oa group by x;
+select x, (select (select sum(oa2.y + (select m from (select max(oa.n) m) d))) from oa2) from oa group by x;
+select x, (select s from (select (select sum(oa2.y + (select m from (select max(oa.n) m) e))) s from oa2) d) from oa group by x;
+select x, (select s from (select s from (select (select sum(oa2.y + max(oa.n))) s from oa2) d) e) from oa group by x;
+select x, (select (select v from (select sum(oa2.y + max(oa.n)) v) d) from oa2) from oa group by x;
+select x, (select l.s from oa3, lateral (select (select sum(oa2.y + max(oa.n))) s from oa2) l limit 1) from oa group by x;
+select x, (select (select sum(oa2.y + (select g from generate_series(1, max(oa.n)) g order by g desc limit 1))) from oa2) from oa group by x;
+select x, (select (select sum(oa2.y + (select l.m from oa3, lateral (select max(oa.n) m) l limit 1))) from oa2) from oa group by x;
+-- @notype
+select x, array(select (select sum(oa2.y + max(oa.n))) from oa2 union all select (select max(oa3.z + min(oa.n))) from oa3 order by 1) from oa group by x;
+select x, (select (select sum(oa2.y + max(oa.n)) union all select 1 limit 1) from oa2) from oa group by x;
+select x, (select (select sum(oa2.y + max(oa.n + (select 1)))) from oa2) from oa group by x;
+select x, (select (select sum(oa2.y + max(oa.n) - min(oa.k))) from oa2) from oa group by x;
+select x, (select (select (select sum(oa3.z + max(oa2.y + min(oa.n)))) from oa3) from oa2) from oa group by x;
+select x, (select (select (select sum(oa3.z + (select max(oa2.y + (select min(oa.n)))))) from oa3) from oa2) from oa group by x;
+select x, (select (select (select sum(oa3.z + max(oa2.y) + min(oa.n))) from oa3) from oa2) from oa group by x;
+select x, (select (select (select (select sum(oa3.z + max(oa2.y + min(oa.n))))) from oa3) from oa2) from oa group by x;
+select x, (select (select sum(oa3.z + (select (select max(oa2.y + min(oa.n))) from oa2)) ) from oa3) from oa group by x;
+select x, max(n), (select sum(oa2.y) + (select sum(oa2.y + max(oa.n))) + (select max(oa.n)) from oa2) from oa group by x;
+select x, (select (select sum(oa2.y + max(oa.n))) + (select sum(oa2.y + max(oa.n))) + (select sum(oa2.y + min(oa.n))) from oa2) from oa group by x;
+select x, (select (select sum(distinct oa2.y / 5 + max(oa.n))) from oa2) from oa group by x;
+select x, sum((select (select sum(oa2.y + max(oa.n))) from oa2)) over (order by x) from oa group by x;
+select x, (select sum((select sum(oa2.y + max(oa.n)))) over () from oa2) from oa group by x;
+select x, rank() over (order by (select (select sum(oa2.y + max(oa.n))) from oa2) desc) from oa group by x;
+select x, (select count(*) from oa3 where oa3.z < (select (select sum(oa2.y + max(oa.n))) from oa2)) from oa group by x;
+select x, exists (select 1 from oa2 having (select sum(oa2.y + max(oa.n))) > 110) from oa group by x;
+select x, 106 in (select (select sum(oa2.y + max(oa.n))) from oa2) from oa group by x;
+select x, 106 = any (select (select sum(oa2.y + max(oa.n))) from oa2) from oa group by x;
+select x from oa group by x having (select (select sum(oa2.y + max(oa.n))) from oa2) > 110;
+-- @ordered
+select x from oa group by x order by (select (select sum(oa2.y + max(oa.n))) from oa2) nulls first, x;
+select k, (select (select (select sum(oa2.y + max(g.n))) from oa2) from oa g where g.x = oa.x) from oa;
+select k, (select (select (select sum(oa2.y + max(g.n) + oa.k)) from oa2) from oa g where g.x = oa.x) from oa;
+select x, (select (select sum(oa2.y + max(oa.n)) from oa3 limit 1) from oa2) from oa group by x;
+select x, (select (select sum(oa2.y + max(oa.n))) from oa2 where oa2.x = oa.x) from oa group by x;
+select x, (select (select count(oa2.y + max(oa.n))) from oa2), (select (select avg(oa2.y + max(oa.n))) from oa2) from oa group by x;
+-- @notype
+select x, (select (select array_agg(oa2.y + max(oa.n) order by oa2.y)) from oa2) from oa group by x;
+select (select (select sum(oa2.y + max(oa.n))) from oa2) from oa where false;
+select x, (select (select sum(oa2.y + max(oa.n))) from oa2 where false) from oa group by x;
+select x, (select (select count(oa2.y + max(oa.n))) from oa2 where false) from oa group by x;
+-- @error 42803
+select x from oa where (select (select sum(oa2.y + max(oa.n))) from oa2) > 0;
+-- @error 42803
+select count(*) from oa group by (select (select sum(oa2.y + max(oa.n))) from oa2);
+-- @error 42803
+select sum((select (select sum(oa2.y + max(oa.n))) from oa2)) from oa;
+-- @error 42803
+select count(*) from oa join oa3 on oa3.z < (select (select sum(oa2.y + max(oa.n))) from oa2);
+-- @error 42803
+select x, (select 1 from oa2 where (select sum(oa2.y + max(oa.n))) > 0) from oa group by x;
+-- @error 42803
+update oa set n = (select (select sum(oa2.y + max(oa.n))) from oa2);
+-- @error 42803
+delete from oa where n = (select (select sum(oa2.y + max(oa.n))) from oa2);
+-- @error 42803
+select x, (select (select sum(oa2.y + max(oa.n) + min(oa2.x))) from oa2) from oa group by x;
+-- @error 42803
+select k, (select (select sum(oa2.y + max(oa.n))) from oa2) from oa;
+-- @error 42803
+select x, (select oa2.y + (select sum(oa2.y + max(oa.n))) from oa2) from oa group by x;
+-- @error 42803
+select x, (select (select sum(oa2.y + max(oa.n) + oa.k)) from oa2) from oa group by x;
+-- @error 42803
+select * from oa, lateral (select (select sum(oa2.y + max(oa.n))) from oa2) l;
+
+-- N-165: an aggregate around a derived table that holds one reading an
+-- enclosing query is typed against its real scopes, and a derived table
+-- inside a WITH entry's subquery is typed from that entry.
+-- @queries
+select (select s from (select sum((select m from (select oa.n m) e)) s) d) from oa;
+select x, (select s from (select sum((select m from (select oa.n m) e)) s) d) from oa group by x;
+select x, (select s from (select sum((select m from (select oa.n m) e)) s from oa2) d limit 1) from oa group by x;
+select x, (select s from (select (select sum(oa2.y + (select m from (select max(oa.n) m) e))) s from oa2) d) from oa group by x;
+select x, (select s from (select (select sum(oa2.y + (select m from (select m from (select max(oa.n) m) f) e))) s from oa2) d) from oa group by x;
+select x, (select s from (select sum(oa2.y + (select m from (select max(oa.n) m) e)) s from oa2) d) from oa group by x;
+select x, (select s from (select (select sum(oa.n + (select m from (select 1 m) e))) s from oa2 limit 1) d) from oa group by x;
+select k, (select s from (select sum(oa2.y + (select m from (select oa.n m) e)) s from oa2) d) from oa;
+select k, (select s from (select sum(oa.n + (select m from (select oa2.y m) e)) s from oa2) d) from oa;
+select x, (select s from (select count(*) s from oa2 where oa2.y < (select m from (select max(oa.n) m) e)) d) from oa group by x;
+select k, (select s from (select count(*) s, (select m from (select oa.n m) e) z from oa2) d) from oa;
+select k, (select z from (select count(*) s, (select m from (select oa.n m) e) z from oa2) d) from oa;
+select k, (select s from (select sum(oa2.y) s from oa2 where exists (select 1 from (select oa.n m) e where m > oa2.y)) d) from oa;
+select k, (select z from (select * from (select count(*) s, (select m from (select oa.n m) e) z from oa2) c) d) from oa;
+-- @error 42803
+select x, (select s from (select sum(oa.n + (select m from (select oa2.y m) e)) s from oa2) d) from oa group by x;
+with c as (select x, (select s from (select sum(oa.n) s) e) s from oa group by x) select * from c;
+with c as (select x, (select (select sum(oa2.y + max(oa.n))) from oa2) s from oa group by x) select * from c;
+with c as (select x, (select s from (select (select sum(oa2.y + (select m from (select max(oa.n) m) f))) s from oa2) e) s from oa group by x) select sum(s) from c;
+with c as (select k, (select s from (select oa.n s) e) s from oa) select * from c;
+with c as (select k, (select count(*) from (select oa2.y from oa2 where oa2.x = oa.x) e) s from oa), d as (select s, (select max(z) from (select c.s z) e) from c) select * from d;
+select * from (select x, (select s from (select sum(oa.n) s) e) s from oa group by x) q;
+select x, (select z from (select (select m from (select max(oa.n) m) e) z) d) from oa group by x;
+select x, (select z from (select * from (select (select m from (select max(oa.n) m) e) z) d) f) from oa group by x;
+select k, (select z from (select (select m from (select oa.n m) e) z) d) from oa;
+select k, (select z from (select * from (select (select m from (select oa.n m) e) z) d) f) from oa;
+select k, (select m from (select * from (select oa.n m) e) f) from oa;
+select x, (select s from (select sum(m) s from (select oa2.y + max(oa.n) m from oa2 group by oa2.y) e) d) from oa group by x;
+select x, (select s from (select sum(m) s from (select oa2.y m from oa2 where oa2.x = oa.x) e) d) from oa group by x;
+select k, (select s from (select max(m) s from (select oa2.y m, oa.k kk from oa2) e where m > kk + 4) d) from oa;
+select k, (select s from (select string_agg(m, ',' order by m) s from (select oa2.y::text m from oa2 where oa2.x = oa.x) e) d) from oa;
+select k, (select s from (select sum(m) filter (where m > '5') s from (select * from (select oa2.y m from oa2 where oa2.x <= oa.x) f) e) d) from oa;
+select k, (select count(*) from (select 1 from oa2 group by oa2.x having sum(oa2.y) > oa.k * 5) d) from oa;

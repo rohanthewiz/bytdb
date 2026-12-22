@@ -155,10 +155,16 @@ type ExAgg struct {
 	// so it must not overrule LevelsUp then (accumFor).
 	deepLevel bool
 	// pinned keeps the call where it is written: its level is in doubt
-	// (part of a subquery in its parts went untyped), or it holds a call
-	// of a level further out than its own. The hoist leaves it in place,
-	// and one with LevelsUp > 0 is refused when it runs (N-164).
+	// (part of a subquery in its parts went untyped). The hoist leaves it
+	// in place, and one with LevelsUp > 0 is refused when it runs (N-164).
 	pinned bool
+	// moved is how many levels out the hoist carried the call (its
+	// LevelsUp then), 0 for a call that sits where it was written. The
+	// calls it holds keep the levels typing gave them, counted from
+	// where they were written, so a walk of its parts for a query further
+	// out starts this much deeper than the owner (aggHoist.upCalls,
+	// N-165).
+	moved int
 }
 
 // plainAgg reports whether a call is the legacy shape a SelectItem can
@@ -1421,6 +1427,13 @@ type CTE struct {
 	// stands instead of typing Untyped again per run, which would bring
 	// the moved call back (deferredBody).
 	hoisted bool
+	// settled is set when the pass typed all of scoped and the body holds
+	// an aggregate call. The deferred entry then runs scoped as well: a
+	// call's level counts what the derived tables its subqueries read
+	// (ExAgg.LevelsUp), and those are typed in place only by the
+	// statement's pass; typing Untyped again per run sees their names
+	// alone, and refused a call it could not place (N-165).
+	settled bool
 }
 
 // Select is SELECT over one table or a chain of joins. A query with

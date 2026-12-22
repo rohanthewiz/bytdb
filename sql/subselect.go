@@ -172,13 +172,15 @@ func (d *DB) materializeDeferred(env *exEnv, name string) error {
 }
 
 // deferredBody prepares a deferred CTE's body for run (N-103). The
-// statement's typing pass typed it with no enclosing scope, so it is
+// statement's With pass typed it with no enclosing scope, so it is
 // typed again from the bound body (CTE.Untyped) with the scopes of
 // env's chain as its enclosing queries, the way a correlated subquery
-// is typed in place. It is then decorrelated as a subquery body is: a
-// predicate naming an outer column becomes a Cond leaf the planner
-// leaves alone. Both depend only on the shapes in scope, which are the
-// same on every run, so the result is cached per statement.
+// is typed in place, unless the pass did that itself and its answer
+// must stand (CTE.hoisted, CTE.settled). It is then decorrelated as a
+// subquery body is: a predicate naming an outer column becomes a Cond
+// leaf the planner leaves alone. Both depend only on the shapes in
+// scope, which are the same on every run, so the result is cached per
+// statement.
 func deferredBody(env *exEnv, run *DB, cte *CTE) (*Select, error) {
 	src := cte.Untyped
 	if src == nil {
@@ -191,12 +193,14 @@ func deferredBody(env *exEnv, run *DB, cte *CTE) (*Select, error) {
 		}
 	}
 	var typed *Select
-	if cte.hoisted {
+	if cte.hoisted || cte.settled {
 		// An enclosing query took calls out of the body (N-164): the
 		// statement's pass typed it against these same scopes
 		// (typePending) and left exUpAgg stand-ins for the calls, which
 		// read the enclosing group's results. Typing the bound body
-		// again would bring the calls back, to be refused here.
+		// again would bring the calls back, to be refused here. Or
+		// the pass placed the body's own calls by what the derived
+		// tables under them read, which typing it here cannot (N-165).
 		typed = cte.scoped
 	} else {
 		var err error
