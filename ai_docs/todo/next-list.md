@@ -44,19 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-169** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` · value low
-  **A function in UPDATE ... FROM or DELETE ... USING cannot read an
-  earlier FROM item.** `update t set n = g from u, generate_series(1,
-  u.y) g where ...` is refused (0A000, `lateralRef`: "LATERAL is not
-  supported"), and with the reference in a subquery (`(select u.y)`) it
-  fails as `function generate_series(bigint, ) does not exist`. Postgres
-  runs both, and bytdb runs them in a SELECT (N-083, N-166) and runs a
-  LATERAL subquery here (N-110, `typeTargetFuncs`). The same steps should
-  do for a function: type it with the earlier items in scope, mark it
-  lateral, and hide the target table from its arguments
-  (`fromFuncScan.hidden`, which only `lateralRows` applies today). A
-  reference to the target stays an error, as in Postgres.
-
 - **N-171** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` · value low
   **An enclosing query's `t.*` in a derived table fails.** `select k,
   (select count(*) from (select t.*) d) from t` is `no such table in
@@ -259,6 +246,25 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-169** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` ·
+  closed 2026-12-22, `2026-1222-0130-n169-n170-target-funcs-cardinality`. **Done: a function in
+  UPDATE ... FROM or DELETE ... USING reads the items to its left**,
+  directly or from a subquery in its argument, as a SELECT's does.
+  `typer.typeFuncOver` now holds the scope and lateral decision for both
+  (moved out of `typer.core`), and `fromFuncScan.streamAt` hides the
+  target table from a function's arguments as it did from a LATERAL
+  body. The target stays out of scope: `generate_series(1, t.k)` is
+  42P10, and so is a bare name the target shares with an item to the
+  left, as in Postgres. An aggregate over the left items there is 42803
+  (it was 0A000). One difference kept: inside a subquery such a shared
+  bare name reads the left item, where Postgres refuses it (`@bytdb` in
+  corpus 9b). `lateralRef` is gone; pgwire keeps the mapping of its
+  message, since pgwire built against v0.27.0 can still meet it. Tests:
+  `TestTargetFromFuncReadsLeft` (6 values, 8 refusals), `TestSRFStatements`,
+  one FuzzExec seed; corpus 9b (27 new entries) against PG17; root, sql,
+  pgwire and corpus suites, race, vet, staticcheck, FuzzExec 45 s;
+  `/verify` over pgx in three modes, 93/93.
 
 - **N-170** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` ·
   closed 2026-12-22, `2026-1222-0130-n169-n170-target-funcs-cardinality`. **Done: a scalar

@@ -741,6 +741,47 @@ func (t *typer) typeFromFunc(it FromItem, ts *tscope) *fromFuncType {
 	return ft
 }
 
+// typeFuncOver types the function item it with left, the FROM items
+// before it (nil when it is the first, or their scope cannot be built),
+// in scope where it reads them, and marks it lateral then, so the join
+// runs it per combined row of those items. outer is the enclosing
+// queries' chain. A SELECT's FROM (typer.core) and UPDATE ... FROM's and
+// DELETE ... USING's (typeTargetFuncs) share it.
+//
+// A column written directly in an argument shows itself (refIn). A
+// subquery there is typed with left in scope too, and whether anything
+// in it, at any depth, reads an item to the left is only known then: a
+// levelFrame open around the call notes each column by the level it
+// resolves at, 0 being this one (N-166).
+//
+//	FROM t, generate_series(1, (select t.k)) g                 per row of t
+//	FROM t, generate_series(1, (select max(u.y) from u)) g     once
+//
+// Typing the second in the wider scope changes nothing in it: a name
+// that could mean a left item would have resolved there.
+func (t *typer) typeFuncOver(it FromItem, left *scope, outer *tscope) *fromFuncType {
+	if left == nil {
+		return t.typeFromFunc(it, &tscope{outer: outer})
+	}
+	ts := &tscope{sc: left, outer: outer}
+	if _, ok := refIn(it.FuncArgs, left); ok || it.Lateral {
+		fn := t.typeFromFunc(it, ts)
+		fn.lateral = true
+		return fn
+	}
+	if !slices.ContainsFunc(it.FuncArgs, exprHasSub) {
+		return t.typeFromFunc(it, &tscope{outer: outer})
+	}
+	fr := &levelFrame{base: ts, minVar: -1, minAgg: -1}
+	t.frames = append(t.frames, fr)
+	fn := t.typeFromFunc(it, ts)
+	t.dropFrame(fr)
+	// A part that went untyped may read the left as well: per row is then
+	// the safe reading, as it only costs time.
+	fn.lateral = fr.minVar == 0 || fr.unsure
+	return fn
+}
+
 // --- LATERAL subqueries (N-110) ---
 //
 // A LATERAL (subquery) item is a function item whose one argument is the
@@ -869,11 +910,6 @@ func (fs *fromFuncScan) lateralRows(env *exEnv, sc *scope, row []any, yield func
 	if env == nil || env.d == nil {
 		return serr.New("LATERAL subquery run without a database")
 	}
-	if fs.hidden > 0 && len(sc.tables) >= fs.hidden {
-		// The tables keep their offsets into the combined row, so the
-		// narrowed scope still reads row as it is.
-		sc = &scope{tables: sc.tables[fs.hidden:], width: sc.width, merged: sc.merged}
-	}
 	subEnv := &exEnv{d: env.d, tx: env.tx, sc: sc, row: row, outer: env.outer, subs: env.subs}
 	res, err := runSubSelect(subEnv, fs.sub)
 	if err != nil {
@@ -889,13 +925,23 @@ func (fs *fromFuncScan) lateralRows(env *exEnv, sc *scope, row []any, yield func
 	return nil
 }
 
-// typeTargetFuncs types the function items of UPDATE ... FROM and
-// DELETE ... USING as core types a SELECT's, with no enclosing query.
-// The target table is never in a FROM function's scope, in Postgres
-// either, which refuses a reference to it as below (42P10); a reference
-// to an earlier FROM item is the LATERAL refusal. It returns a copy of
-// items when any was typed; a typing error rides in the item and is
-// raised when the scope is built (targetScope).
+// typeTargetFuncs types the function items and LATERAL subqueries of
+// UPDATE ... FROM and DELETE ... USING as core types a SELECT's, with no
+// enclosing query: they read the FROM items to their left (N-110 for a
+// LATERAL subquery, N-169 for a function's arguments), and run per
+// combined row of them when they do.
+//
+//	UPDATE t SET ... FROM u, generate_series(1, u.y) g WHERE ...
+//	       │              │                     └ reads u: lateral
+//	       │              └ in scope
+//	       └ not in scope: hidden
+//
+// The target table is never in scope there, in Postgres either, which
+// refuses a reference to it as below (42P10). At run time the join's
+// prefix starts with the target, so the scan hides that table from the
+// item (fromFuncType.hidden). It returns a copy of items when any was
+// typed; a typing error rides in the item and is raised when the scope
+// is built (targetScope).
 func (t *typer) typeTargetFuncs(table, alias string, items []FromItem) ([]FromItem, bool, error) {
 	var out []FromItem
 	target := []FromItem{{Table: table, Alias: alias}}
@@ -906,39 +952,47 @@ func (t *typer) typeTargetFuncs(table, alias string, items []FromItem) ([]FromIt
 		if out == nil {
 			out = append([]FromItem(nil), items...)
 		}
-		if it.Lateral {
-			// A LATERAL subquery (N-110) reads the FROM items to its left,
-			// as in a SELECT, but not the target, which is not in its
-			// scope (a reference to it fails to type, as Postgres refuses
-			// it). At run time the join's prefix starts with the target,
-			// so the scan hides that table from the body (hidden).
-			ts, lateral := &tscope{}, false
-			if k > 0 {
-				if sc, err := buildScope(t.lookup, out[:k]); err == nil {
-					ts, lateral = &tscope{sc: sc}, true
-				}
-			}
-			out[k].fn = t.typeFromFunc(it, ts)
-			out[k].fn.lateral = lateral
-			if lateral {
-				out[k].fn.hidden = 1
-			}
-			continue
+		var left *scope
+		if k > 0 {
+			// Without one (an unknown table) targetScope reports it.
+			left, _ = buildScope(t.lookup, out[:k])
 		}
-		if sc, err := buildScope(t.lookup, target); err == nil {
+		if !it.Lateral {
+			// Checked before the items to the left: Postgres refuses a
+			// bare name the target has even where one of them has it too.
+			// Inside a subquery such a name is left's here (N-169).
+			sc, err := buildScope(t.lookup, target)
+			if err != nil {
+				sc = &scope{}
+			}
 			if _, ok := refIn(it.FuncArgs, sc); ok {
 				return nil, false, serr.New(`invalid reference to FROM-clause entry for table "`+sc.tables[0].name+`"`,
 					"hint", `There is an entry for table "`+sc.tables[0].name+`", but it cannot be referenced from this part of the query.`)
 			}
 		}
-		if k > 0 {
-			if sc, err := buildScope(t.lookup, out[:k]); err == nil {
-				if err := lateralRef(it.FuncArgs, sc); err != nil {
-					return nil, false, err
-				}
+		if left == nil && !it.Lateral && slices.ContainsFunc(it.FuncArgs, exprHasSub) {
+			// No query encloses the statement and nothing is to the left,
+			// so a name a subquery here does not resolve itself (the
+			// target's, most likely) resolves nowhere. An empty scope,
+			// rather than none, has subNameErr say so.
+			left = &scope{}
+		}
+		fn := t.typeFuncOver(it, left, nil)
+		if fn.lateral {
+			fn.hidden = 1
+		}
+		// An aggregate in there over the items to the left would be this
+		// statement's own, which aggregates nothing (as in core's hoist).
+		if t.upAggs > 0 && fn.err == nil {
+			clause := "functions in FROM"
+			if it.Lateral {
+				clause = "FROM clause of their own query level"
+			}
+			if err := refuseOuterAggs(t.derived, clause, fn.calls...); err != nil {
+				return nil, false, err
 			}
 		}
-		out[k].fn = t.typeFromFunc(it, &tscope{})
+		out[k].fn = fn
 	}
 	if out == nil {
 		return items, false, nil
@@ -1054,6 +1108,11 @@ func (fs *fromFuncScan) stream(env *exEnv, yield func(row []any) bool) error {
 // combined row built so far, so FROM t, unnest(t.tags) unnests each
 // row's own tags.
 func (fs *fromFuncScan) streamAt(env *exEnv, sc *scope, row []any, yield func(row []any) bool) error {
+	if fs.hidden > 0 && len(sc.tables) >= fs.hidden {
+		// The tables keep their offsets into the combined row, so the
+		// narrowed scope still reads row as it is.
+		sc = &scope{tables: sc.tables[fs.hidden:], width: sc.width, merged: sc.merged}
+	}
 	if fs.sub != nil {
 		return fs.lateralRows(env, sc, row, yield)
 	}
@@ -1096,22 +1155,9 @@ func (fs *fromFuncScan) rows(env *exEnv) ([][]any, error) {
 	return rows, err
 }
 
-// lateralRef reports a reference in a FROM function's arguments that
-// resolves to an earlier FROM item of the same level — what Postgres's
-// implicit LATERAL would read, and bytdb cannot (0A000). sc is the
-// scope of the items before the function. Subqueries in the arguments
-// are not entered.
-func lateralRef(args []Expr, sc *scope) error {
-	if c, ok := refIn(args, sc); ok {
-		return serr.New("function arguments in FROM cannot reference other FROM items: LATERAL is not supported",
-			"column", c.String())
-	}
-	return nil
-}
-
 // refIn finds the first column reference in args (outside subqueries)
 // that resolves in sc. What a subquery in the arguments reads is only
-// known once it is typed: typer.core learns that from a levelFrame.
+// known once it is typed: typeFuncOver learns that from a levelFrame.
 func refIn(args []Expr, sc *scope) (ColRef, bool) {
 	var found *ColRef
 	for _, a := range args {

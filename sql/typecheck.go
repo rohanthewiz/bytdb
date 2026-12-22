@@ -783,43 +783,16 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 		// to read its left. Past the first item it therefore runs per
 		// combined row, even in the rare body that reads nothing to its
 		// left, which costs time but not correctness.
-		//
-		// A function whose arguments hold a subquery is typed in that
-		// scope too, and whether anything in the subquery, at any depth,
-		// reads an item to the left is only known then: a levelFrame open
-		// around the call notes each column by the level it resolves at,
-		// 0 being this one (N-166).
-		//
-		//	FROM t, generate_series(1, (select t.k)) g                 per row of t
-		//	FROM t, generate_series(1, (select max(u.y) from u)) g     once
-		//
-		// Typing the second in the wider scope changes nothing in it: a
-		// name that could mean a left item would have resolved there.
-		fnScope := &tscope{outer: outer}
-		lateral := false
-		var fr *levelFrame
+		var left *scope
 		if k > 0 {
-			if left, err := buildScope(t.lookup, from[:k]); err == nil {
-				if _, ok := refIn(it.FuncArgs, left); ok || it.Lateral {
-					fnScope, lateral = &tscope{sc: left, outer: outer}, true
-				} else if slices.ContainsFunc(it.FuncArgs, exprHasSub) {
-					fnScope = &tscope{sc: left, outer: outer}
-					fr = &levelFrame{base: fnScope, minVar: -1, minAgg: -1}
-					t.frames = append(t.frames, fr)
-				}
-			}
+			// A scope that cannot be built (an unknown table) is left
+			// out: building the whole FROM's below meets the same error.
+			left, _ = buildScope(t.lookup, from[:k])
 		}
 		if !fromCopied {
 			from, fromCopied = append([]FromItem(nil), s.From...), true
 		}
-		from[k].fn = t.typeFromFunc(it, fnScope)
-		if fr != nil {
-			t.dropFrame(fr)
-			// A part that went untyped may read the left as well: per row
-			// is then the safe reading, as it only costs time.
-			lateral = fr.minVar == 0 || fr.unsure
-		}
-		from[k].fn.lateral = lateral
+		from[k].fn = t.typeFuncOver(it, left, outer)
 		changed = true
 		if from[k].fn.err != nil {
 			t.noteUnsure() // the rest of the core goes untyped

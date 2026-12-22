@@ -98,3 +98,51 @@ select k, g from fa full join generate_series(1, (select fa.k)) g on true;
 select k, g from fa, generate_series(1, (select fb.y from fb where fb.x = fa.x)) g;
 -- @error 42702
 select k, g from fa, fa b, generate_series(1, (select k)) g;
+
+-- N-169: a function in UPDATE ... FROM or DELETE ... USING reads the items
+-- to its left, never the target.
+-- @setup
+create table ua (x int, n int, k int primary key);
+insert into ua values (1, 10, 1), (1, 20, 2), (2, 30, 3), (3, null, 4);
+create table ub (id int primary key, x int, y int);
+insert into ub values (1, 1, 2), (2, 1, 3), (3, 2, 1), (4, 3, 0);
+-- @queries
+update ua set n = ub.y from ub, generate_series(1, ub.y) g where ub.id = ua.k and g = ub.y returning ua.k, ua.n, g;
+select * from ua;
+update ua set n = g from ub, generate_series(ub.y, (select ub.y)) g where ub.id = ua.k returning ua.k, ua.n;
+update ua set n = g * 10 from ub, generate_series((select max(b.y) from ub b where b.x = ub.x), (select max(b.y) from ub b where b.x = ub.x)) g where ub.id = ua.k returning ua.k, ua.n;
+-- A bare name the target has is refused, though ub has it too.
+-- @error 42P10
+update ua set n = g from ub, generate_series(x, x) g where ub.id = ua.k returning ua.k, ua.n;
+-- @bytdb: inside a subquery a bare name both the target and an item to the left have is the left item's; Postgres refuses it (42P10)
+update ua set n = g from ub, generate_series((select x), (select x)) g where ub.id = ua.k returning ua.k, ua.n;
+update ua set n = g from generate_series(1, 4) i, generate_series(i, i) g where i = ua.k returning ua.k, ua.n;
+update ua set n = c from ub left join generate_series(3, ub.y) g on true, lateral (select coalesce(g, -1) c) l where ub.id = ua.k returning ua.k, ua.n;
+update ua set n = g from ub, generate_series(1, (select max(y) from ub)) g where ub.id = ua.k and g = 2 returning ua.k, ua.n;
+update ua set n = g from generate_series(1, (select max(y) from ub)) g where g = ua.k returning ua.k, ua.n;
+update ua set n = o from ub, generate_series(ub.y, ub.y) with ordinality as t(g, o) where ub.id = ua.k returning ua.k, ua.n, g;
+update ua as t set n = g from ub, generate_series(ub.y, ub.y) g where ub.id = t.k returning t.k, t.n;
+update ua set n = s.c from ub, lateral (select count(*) c from generate_series(1, ub.y)) s where ub.id = ua.k returning ua.k, ua.n;
+delete from ua using ub, generate_series(1, ub.y) g where ub.id = ua.k and g = 3 returning ua.k, g;
+delete from ua using ub, generate_series(1, (select ub.y)) g where ub.id = ua.k and g = 2 returning ua.k, g;
+select * from ua;
+-- @error 42P10
+update ua set n = g from generate_series(1, ua.k) g;
+-- @error 42P10
+update ua set n = g from ub, generate_series(1, ua.k) g;
+-- @error 42P10
+delete from ua using ub, generate_series(1, ua.k) g;
+-- @error
+update ua set n = g from generate_series(1, n) g;
+-- @error
+update ua set n = g from generate_series(1, (select ua.k)) g;
+-- @error
+update ua set n = g from ub, generate_series(1, (select ua.k)) g;
+-- @error
+update ua set n = g from generate_series(1, ub.y) g, ub;
+-- @error 42703
+update ua set n = g from ub, generate_series(1, (select nosuch)) g;
+-- @error 42803
+update ua set n = g from ub, generate_series(1, (select sum(ub.y)::int)) g;
+-- @error 42803
+update ua set n = l.s from ub, lateral (select sum(ub.y) s) l;

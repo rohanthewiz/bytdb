@@ -1224,7 +1224,8 @@ SELECT x, (SELECT s FROM (SELECT sum(t.n) s) d) FROM t GROUP BY x   -- per x
   under WHERE; a target row matching several rows is updated once, from the
   first match. `RETURNING` reads the target's columns and the other
   tables' (`RETURNING *` lists the target's, then each other table's), as
-  in Postgres. `SET col = DEFAULT`
+  in Postgres. A function there may read the items to its left, not the
+  target (`FROM u, generate_series(1, u.n) g`). `SET col = DEFAULT`
   (also in `ON CONFLICT DO UPDATE`) assigns the column's default
 - Expression values in `INSERT ... VALUES` — evaluated per row, so
   `VALUES (nextval('s'), 'by'||'tdb', (SELECT max(id) FROM t))` all work;

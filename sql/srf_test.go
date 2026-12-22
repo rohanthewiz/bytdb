@@ -579,8 +579,10 @@ func TestSRFStatements(t *testing.T) {
 	if msg := execErr(t, d, `update dst set x = 1 from generate_series(1, dst.x) g`); !strings.Contains(msg, `invalid reference to FROM-clause entry for table "dst"`) {
 		t.Errorf("update target reference: %q", msg)
 	}
-	if msg := execErr(t, d, `delete from dst using dst d2, generate_series(1, d2.x) g`); !strings.Contains(msg, "LATERAL is not supported") {
-		t.Errorf("delete lateral: %q", msg)
+	// An item to its left is (N-169): row x = 4 is the one whose d2.x a
+	// series up to 50 reaches.
+	if got := srfText(exec(t, d, `delete from dst using dst d2, generate_series(1, d2.x) g where d2.x = dst.x and d2.x < 50 and g = d2.x returning dst.x, g`)); got != "4 4" {
+		t.Errorf("delete lateral: %s", got)
 	}
 	// A view over a function depends on no table of that name.
 	exec(t, d, `drop view v1`)
