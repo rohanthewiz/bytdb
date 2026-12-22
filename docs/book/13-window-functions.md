@@ -1,3 +1,5 @@
+<!-- Generated from book/src/13-window-functions.md, which is the file to edit; then: cd book && go test -update -->
+
 # 13. Window functions
 
 `GROUP BY` gives you totals but loses the rows. Sometimes you want both: each row,

@@ -5,6 +5,7 @@
 #   pgwire/     github.com/rohanthewiz/bytdb/pgwire    (released, pgwire/vX.Y.Z)
 #   bench/      benchmarks, never released, own nested go.work
 #   sql/difftest/  Postgres differential harness, own nested go.work
+#   book/       runs the examples of docs/book, own nested go.work
 #
 # The committed go.work also `use`s ../btypedb, a sibling checkout that
 # only exists on a developer machine. CI therefore drops that entry and
@@ -157,6 +158,24 @@ jobs:
       - name: differential corpus
         working-directory: sql/difftest
         run: go test -count=1 -v ./...
+
+  # Runs every example in docs/book and compares the pages with what the
+  # examples print (book/doc.go). With CI set, a missing psql, curl or
+  # openssl fails the job instead of skipping a chapter.
+  book:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: book/go.sum
+      - name: psql
+        run: command -v psql || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+      - name: examples of the book
+        working-directory: book
+        run: go vet . && go test -count=1 .
 
   # Cross-repo canary: bytdb's working tree against btypedb main, using
   # the committed go.work exactly as a developer machine does.

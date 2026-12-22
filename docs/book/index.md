@@ -1,3 +1,5 @@
+<!-- Generated from book/src/index.md, which is the file to edit; then: cd book && go test -update -->
+
 # The bytdb Book
 
 A gentle introduction to bytdb, from a first query to a small finished application.

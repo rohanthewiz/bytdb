@@ -1,3 +1,5 @@
+<!-- Generated from book/src/18-going-faster-with-indexes.md, which is the file to edit; then: cd book && go test -update -->
+
 # 18. Going faster with indexes
 
 With ten loans, every query is instant. Let us make a hundred thousand and see

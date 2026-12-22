@@ -1,3 +1,5 @@
+<!-- Generated from book/src/08-keeping-data-honest.md, which is the file to edit; then: cd book && go test -update -->
+
 # 8. Keeping data honest
 
 You can check data in your program before saving it, and you should. But programs

@@ -1,3 +1,5 @@
+<!-- Generated from book/src/10-joining-tables.md, which is the file to edit; then: cd book && go test -update -->
+
 # 10. Joining tables
 
 The `loans` table is full of numbers:

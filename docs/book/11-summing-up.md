@@ -1,3 +1,5 @@
+<!-- Generated from book/src/11-summing-up.md, which is the file to edit; then: cd book && go test -update -->
+
 # 11. Summing up
 
 So far each row of a result has come from a row of a table. This chapter boils

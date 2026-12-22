@@ -1,3 +1,5 @@
+<!-- Generated from book/src/a3-differences-from-postgres.md, which is the file to edit; then: cd book && go test -update -->
+
 # Appendix C. Differences from Postgres
 
 bytdb follows Postgres 17 closely, down to the wording of its errors. Where it does

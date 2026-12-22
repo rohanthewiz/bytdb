@@ -1,3 +1,5 @@
+<!-- Generated from book/src/02-your-first-database.md, which is the file to edit; then: cd book && go test -update -->
+
 # 2. Your first database
 
 In this chapter you will create a database, put three rows in it, close it, and

@@ -1,3 +1,5 @@
+<!-- Generated from book/src/05-changing-data.md, which is the file to edit; then: cd book && go test -update -->
+
 # 5. Changing data
 
 You have seen `INSERT`. This chapter adds `UPDATE`, `DELETE`, and two features

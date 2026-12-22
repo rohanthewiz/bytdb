@@ -1,3 +1,5 @@
+<!-- Generated from book/src/a2-errors.md, which is the file to edit; then: cd book && go test -update -->
+
 # Appendix B. Errors
 
 Inside Go, compare errors with `errors.Is`. Over the wire, clients see the code in the

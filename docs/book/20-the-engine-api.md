@@ -1,3 +1,5 @@
+<!-- Generated from book/src/20-the-engine-api.md, which is the file to edit; then: cd book && go test -update -->
+
 # 20. The engine API
 
 SQL is not the only way in. Under it lies a Go API that works with tables and rows

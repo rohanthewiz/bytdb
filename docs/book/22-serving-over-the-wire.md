@@ -1,3 +1,5 @@
+<!-- Generated from book/src/22-serving-over-the-wire.md, which is the file to edit; then: cd book && go test -update -->
+
 # 22. Serving over the wire
 
 So far, only one program could use the database. `bytdbd` turns it into a server.

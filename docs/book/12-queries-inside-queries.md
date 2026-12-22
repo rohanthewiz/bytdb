@@ -1,3 +1,5 @@
+<!-- Generated from book/src/12-queries-inside-queries.md, which is the file to edit; then: cd book && go test -update -->
+
 # 12. Queries inside queries
 
 A query produces a table, so you can use one wherever a table or a value will do.

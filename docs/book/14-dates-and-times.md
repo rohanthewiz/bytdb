@@ -1,3 +1,5 @@
+<!-- Generated from book/src/14-dates-and-times.md, which is the file to edit; then: cd book && go test -update -->
+
 # 14. Dates and times
 
 Dates look simple until months have different lengths and the clocks change. bytdb

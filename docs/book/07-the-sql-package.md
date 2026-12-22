@@ -1,3 +1,5 @@
+<!-- Generated from book/src/07-the-sql-package.md, which is the file to edit; then: cd book && go test -update -->
+
 # 7. The sql package
 
 `database/sql` has to suit every database there is, so it hides what makes each

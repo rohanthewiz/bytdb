@@ -1,3 +1,5 @@
+<!-- Generated from book/src/03-tables-and-types.md, which is the file to edit; then: cd book && go test -update -->
+
 # 3. Tables and types
 
 A table is a list of things of one kind. Each column says what we record about

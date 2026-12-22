@@ -1,3 +1,5 @@
+<!-- Generated from book/src/a4-the-shell.md, which is the file to edit; then: cd book && go test -update -->
+
 # Appendix D. The shell
 
 ```sh

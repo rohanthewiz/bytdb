@@ -1,3 +1,5 @@
+<!-- Generated from book/src/19-changing-the-schema.md, which is the file to edit; then: cd book && go test -update -->
+
 # 19. Changing the schema
 
 Programs grow, and their tables have to change while holding data that matters.

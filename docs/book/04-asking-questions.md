@@ -1,3 +1,5 @@
+<!-- Generated from book/src/04-asking-questions.md, which is the file to edit; then: cd book && go test -update -->
+
 # 4. Asking questions
 
 `SELECT` is the statement you will write most. This chapter builds one up, a

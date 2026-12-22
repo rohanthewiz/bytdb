@@ -1,3 +1,5 @@
+<!-- Generated from book/src/23-keeping-data-safe.md, which is the file to edit; then: cd book && go test -update -->
+
 # 23. Keeping data safe
 
 This chapter is about bad days: power cuts, lost disks and stolen laptops.

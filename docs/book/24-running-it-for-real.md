@@ -1,3 +1,5 @@
+<!-- Generated from book/src/24-running-it-for-real.md, which is the file to edit; then: cd book && go test -update -->
+
 # 24. Running it for real
 
 bytdb needs little care. There is one resource to watch, memory, and this chapter is

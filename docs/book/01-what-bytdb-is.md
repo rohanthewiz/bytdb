@@ -1,3 +1,5 @@
+<!-- Generated from book/src/01-what-bytdb-is.md, which is the file to edit; then: cd book && go test -update -->
+
 # 1. What bytdb is
 
 bytdb is a database that lives inside your program.

@@ -1,3 +1,5 @@
+<!-- Generated from book/src/15-documents-lists-and-other-types.md, which is the file to edit; then: cd book && go test -update -->
+
 # 15. Documents, lists and other types
 
 Not everything fits neat columns. A drill has a voltage, a ladder has a height,

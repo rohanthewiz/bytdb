@@ -1,3 +1,5 @@
+<!-- Generated from book/src/17-many-writers.md, which is the file to edit; then: cd book && go test -update -->
+
 # 17. Many writers
 
 The one-writer rule of the last chapter is simple and, for most programs, fast

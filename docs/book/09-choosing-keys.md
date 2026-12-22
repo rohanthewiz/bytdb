@@ -1,3 +1,5 @@
+<!-- Generated from book/src/09-choosing-keys.md, which is the file to edit; then: cd book && go test -update -->
+
 # 9. Choosing keys
 
 Every table has a primary key, and in bytdb it does more than identify rows. It

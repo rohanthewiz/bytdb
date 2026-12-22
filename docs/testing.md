@@ -128,6 +128,28 @@ adopted 17's infinite intervals; against a 16 server today,
 `89_interval_infinity.sql` cannot load its setup and
 `81_interval.sql`'s infinite timestamp subtraction differs.
 
+### The book's examples
+
+[The book](book/index.md) shows real output, and `book/` (its own module, like
+`difftest`) keeps it real. The chapters live in `book/src/` with a short
+annotation on each example. The test runs the examples against the working
+tree and fails when a page in `docs/book/` differs from what they print now.
+It also proves some claims that print nothing, such as Appendix C's list of
+what bytdb refuses.
+
+```sh
+cd book
+go test .                       # all chapters, about 15 s once compiled
+go test -run TestBook/16 .      # one chapter
+go test -update .               # rewrite docs/book after editing book/src
+```
+
+Edit `book/src/`, never `docs/book/`: the pages are generated. The one
+exception is `docs/book/toolshed.sql`, the sample database, which lives only
+there. The annotations are documented in `book/doc.go`. Chapter 22 needs `psql`,
+chapter 23 `openssl` and chapter 25 `curl`; without them the chapter is skipped,
+except in CI, where it fails.
+
 ## Continuous integration
 
 `.github/workflows/ci.yml` (and the same file in btypedb) runs on every push
@@ -140,6 +162,7 @@ to `main` and every pull request:
 | `pgwire-no-replace` | `pgwire/go.mod` carries no `replace` (next-list N-031) |
 | `pgwire-released-pin` | `GOWORK=off` build and test of `pgwire/` against the bytdb version it pins; **allowed to fail**, since a pgwire change that needs unreleased root API stays red until the next tag |
 | `difftest` | the Postgres differential corpus against a `postgres:17` service container |
+| `book` | the examples of `docs/book` run, and their output matches the pages |
 | `btypedb-main` | bytdb against btypedb `main` checked out beside it; **allowed to fail**, an early warning for cross-repo breakage |
 | `fuzz` | nightly (and on manual dispatch): every fuzz target for 60 s; a failing input is uploaded as an artifact to commit as a seed |
 

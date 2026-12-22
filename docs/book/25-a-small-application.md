@@ -1,3 +1,5 @@
+<!-- Generated from book/src/25-a-small-application.md, which is the file to edit; then: cd book && go test -update -->
+
 # 25. A small application
 
 Let us put the pieces together. We will build the tool shed's lending desk: a small

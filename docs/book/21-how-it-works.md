@@ -1,3 +1,5 @@
+<!-- Generated from book/src/21-how-it-works.md, which is the file to edit; then: cd book && go test -update -->
+
 # 21. How it works
 
 You can use bytdb without this chapter. But a little knowledge of the inside

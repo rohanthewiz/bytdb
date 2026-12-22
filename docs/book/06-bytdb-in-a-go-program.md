@@ -1,3 +1,5 @@
+<!-- Generated from book/src/06-bytdb-in-a-go-program.md, which is the file to edit; then: cd book && go test -update -->
+
 # 6. bytdb in a Go program
 
 Go's standard library has an interface to SQL databases called `database/sql`.

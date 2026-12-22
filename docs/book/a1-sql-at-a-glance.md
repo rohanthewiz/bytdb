@@ -1,3 +1,5 @@
+<!-- Generated from book/src/a1-sql-at-a-glance.md, which is the file to edit; then: cd book && go test -update -->
+
 # Appendix A. SQL at a glance
 
 One example of each form, for looking things up. The chapter in brackets has the

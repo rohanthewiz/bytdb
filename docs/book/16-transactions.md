@@ -1,3 +1,5 @@
+<!-- Generated from book/src/16-transactions.md, which is the file to edit; then: cd book && go test -update -->
+
 # 16. Transactions
 
 One statement is always all or nothing. A **transaction** gives you the same
