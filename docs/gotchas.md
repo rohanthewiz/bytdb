@@ -250,21 +250,6 @@ Deliberate Postgres *divergences* to know about:
   reference that never evaluates, because the subquery's `WHERE` drops
   every row or there are no groups, returns a result where Postgres
   refuses the query.
-- An aggregate inside a subquery that reads **only the enclosing query's
-  columns** belongs to the enclosing query, as in Postgres
-  ([Subqueries](features.md)). It is refused with 0A000, `an aggregate
-  whose arguments are all outer-query columns is not supported`, where
-  Postgres runs it, only when a subquery in its argument reads something
-  bytdb cannot describe, so that its query level is in doubt: a derived
-  table like the one in the next entry. Name the columns instead of `u.*`.
-- A derived table inside a subquery whose body is a **set operation**
-  selecting `u.*` beside an enclosing query's column (`(SELECT max(id) FROM
-  (SELECT u.*, t.k FROM u UNION ALL SELECT ...) d)`) answers right, but what
-  reads it is described as `text`, and arithmetic on its columns can be
-  refused. Name the columns instead of `u.*`.
-- An enclosing query's `t.*` cannot be expanded in a derived table with no
-  `FROM` of its own (`(SELECT count(*) FROM (SELECT t.*) d)`): it fails with
-  `no such table in FROM`. Name the columns.
 
 Five semantic notes that surprise people (all Postgres-faithful):
 

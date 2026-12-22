@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-173
+**Next ID:** N-176
 
 ## Open
 
@@ -44,26 +44,31 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-171** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` · value low
-  **An enclosing query's `t.*` in a derived table fails.** `select k,
-  (select count(*) from (select t.*) d) from t` is `no such table in
-  FROM` (42P01), where Postgres expands `t`'s columns (1 per row). A star
-  is expanded by the executor and by `lateralShape` over the body's own
-  FROM (`scope.starTables`). The typing pass knows the enclosing scopes
-  (`typePending`), so it could rewrite such a star into the columns it
-  names. Pinned `@todo N-171` in corpus 9m; listed in `docs/gotchas.md`.
+- **N-173** · raised `2026-1222-0130-n169-n170-target-funcs-cardinality` · value medium
+  **`sum`/`avg` over a derived table's plain outer column is refused.**
+  `select k, (select sum(e.k) from (select t.k) e) from t` fails with `sum
+  requires a numeric column` (also `from (select t.k from u) e`), where
+  Postgres sums it. The statement's typing pass knows the column is a
+  bigint (`typePending`), but the derived table is materialized per run
+  with the shape its rows' own query reports, and there a column that is
+  only an outer reference has no type, so `text`. An expression (`t.k +
+  1`) and `max` work. Found by the N-171 probe; older than it.
 
-- **N-172** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` · value low
-  **A set operation over `u.*` and an enclosing query's column has no
-  shape as a derived table.** The rest of N-168: `(select max(id) from
-  (select u.*, t.k from u union all select 9, 9, 9, 9) d)` answers right
-  but is described as `text`, arithmetic on the columns can be refused,
-  and an aggregate whose argument holds a subquery over it is refused
-  (0A000, `TestOuterLevelAggregatesStillRefused`). `typer.items` gives a
-  `u.*` item one unknown type, so the arms' types cannot be resolved
-  column by column (`setOpTypes`); it would have to give the expanded
-  types, with every reader of the list by item index checked. Pinned
-  `@todo N-172` in corpus 9m; listed in `docs/gotchas.md`.
+- **N-174** · raised `2026-1222-0130-n169-n170-target-funcs-cardinality` · value low
+  **A derived table or WITH entry cannot rename only its first columns.**
+  `select * from (select 1 x, 2 y) e(a)` and `with c(a) as (select 1 x, 2
+  y) ...` fail with `WITH column list does not match the query's columns`;
+  Postgres renames a prefix and keeps the rest, as bytdb does for a FROM
+  function and a LATERAL subquery. More names than columns is refused in
+  both, but as XX000 here (Postgres 42P10, `table "e" has 1 columns
+  available but 2 columns specified`). `vtabDesc`, `typePending`.
+
+- **N-175** · raised `2026-1222-0130-n169-n170-target-funcs-cardinality` · value low
+  **Column-count mistakes in subqueries and set operations report XX000.**
+  Postgres's are 42601: `each UNION query must have the same number of
+  columns` (same words here), `subquery must return only one column` (`a
+  scalar subquery must select exactly one column`) and `subquery has too
+  many columns` (`a subquery on the right of ANY/ALL must ...`).
 
 ## Validate
 
@@ -247,6 +252,30 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
 
 ## Closed
 
+- **N-171** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` ·
+  closed 2026-12-22, `2026-1222-0130-n169-n170-target-funcs-cardinality`. **Done: an enclosing
+  query's `t.*` in a subquery's select list expands to t's columns**, in a
+  derived table too (`select k, (select count(*) from (select t.*) d) from
+  t`, which was `no such table in FROM`). `typer.items` replaces such a
+  star by plain references (`outerStars`), so a grouped query's ungrouped
+  columns are refused (42803) as Postgres refuses them. Done in one change
+  with N-172, which lists the tests.
+
+- **N-172** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` ·
+  closed 2026-12-22, `2026-1222-0130-n169-n170-target-funcs-cardinality`. **Done: a set operation
+  over `u.*` and an enclosing query's column has a shape as a derived
+  table**, with the types resolved across its arms. `typer.items` now
+  gives a star one type per column it expands to (it gave one unknown
+  type, which also shifted the types after it against the other arms'),
+  and `lateralShape` reads the list by output column. With this no shape
+  is known that leaves an outer aggregate's level in doubt, so the 0A000
+  refusal (`ExAgg.pinned`) is a guard only; its gotcha and the two of
+  N-168 are gone from `docs/gotchas.md`. Tests:
+  `TestOuterStarAndSetOpShapes` (8 values with types, 2 refusals), one
+  FuzzExec seed; corpus 9m (28 new entries) against PG17; root, sql,
+  pgwire and corpus suites, race, vet, staticcheck, FuzzExec 45 s;
+  `/verify` over pgx in three modes on the four corpora this run touched.
+
 - **N-169** · raised `2026-1222-0059-n165-n168-moved-aggs-column-masks` ·
   closed 2026-12-22, `2026-1222-0130-n169-n170-target-funcs-cardinality`. **Done: a function in
   UPDATE ... FROM or DELETE ... USING reads the items to its left**,
@@ -262,7 +291,7 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   corpus 9b). `lateralRef` is gone; pgwire keeps the mapping of its
   message, since pgwire built against v0.27.0 can still meet it. Tests:
   `TestTargetFromFuncReadsLeft` (6 values, 8 refusals), `TestSRFStatements`,
-  one FuzzExec seed; corpus 9b (27 new entries) against PG17; root, sql,
+  one FuzzExec seed; corpus 9b (26 new entries) against PG17; root, sql,
   pgwire and corpus suites, race, vet, staticcheck, FuzzExec 45 s;
   `/verify` over pgx in three modes, 93/93.
 

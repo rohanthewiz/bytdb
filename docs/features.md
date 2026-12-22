@@ -1032,7 +1032,7 @@ SELECT x, (SELECT s FROM (SELECT sum(t.n) s) d) FROM t GROUP BY x   -- per x
   under `UPDATE`, `DELETE`, `RETURNING` or `ON CONFLICT DO UPDATE`.
   *(verified in `sql/outer_agg_test.go` and
   `sql/difftest/corpus/9zb_outer_level_aggregates.sql` against Postgres
-  17; what is still refused is in [Gotchas](gotchas.md))*
+  17)*
 
   A name inside a subquery that no enclosing scope has, or that is
   ambiguous where it resolves, fails when the statement starts (42703,

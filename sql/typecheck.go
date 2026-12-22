@@ -708,10 +708,10 @@ func (t *typer) typePending(from []FromItem, outer *tscope) error {
 // enclosing query's column or call among its items (select u.*, t.k from
 // u): the shape then comes from the types the pass just found, with the
 // star expanded over the body's FROM, as a LATERAL body's does
-// (lateralShape, N-168). A set operation's does not: lateralShape reads
-// a star's types from the first arm, and the arms may resolve to wider
-// ones. Its entry stays unknown, as before: the statement does not fail
-// here, since nothing typed this body before N-164 either.
+// (lateralShape, N-168). For a set operation those are the types resolved
+// across the arms (N-172); where one is undetermined the entry stays
+// unknown, as before, rather than take the first arm's: the statement
+// does not fail here, since nothing typed this body before N-164 either.
 //
 // Until N-164 the With pass typed such an entry with no scope at all,
 // and in passing a derived table it reads; typer.inWith now holds both
@@ -727,7 +727,7 @@ func (t *typer) starPending(c *CTE, src *Select, outer *tscope) {
 	c.scoped, c.settled = typed, t.gaps == gaps && anyAggIn(src)
 	res := &Result{}
 	if describeSelect(t.lookup, typed, func(any, bytdb.ColType) {}, res) != nil {
-		if len(typed.Union) > 0 {
+		if len(typed.Union) > 0 && (len(types) == 0 || slices.Contains(types, "")) {
 			return
 		}
 		names, colTypes, err := lateralShape(t.lookup, typed, types)
@@ -964,10 +964,65 @@ func (t *typer) hoist(s *Select, types []bytdb.ColType) (*Select, []bytdb.ColTyp
 	return h, types, nil
 }
 
-// items types a select list (or RETURNING list) and reports each item's
-// type ("" where unknown).
+// outerStars replaces each t.* of a subquery's select list whose t is an
+// enclosing query's FROM item, not one of its own, by t's columns, as
+// Postgres expands it (N-171):
+//
+//	select k, (select count(*) from (select t.*) d) from t
+//	                                        └─ t.x, t.n, t.k
+//
+// Projection expands a star over the query's own FROM alone, and refused
+// this one. The columns are plain references then, resolved outward like
+// any other, so a grouped query's ungrouped ones are refused too. in is
+// returned as it is when it holds no such star.
+func outerStars(in []SelectItem, ts *tscope) []SelectItem {
+	var out []SelectItem
+	for i, it := range in {
+		var from *scopeTable
+		if it.Star && it.Agg == AggNone && it.Col.Table != "" {
+			for s := ts; s != nil; s = s.outer {
+				if s.sc == nil {
+					continue
+				}
+				if st, err := s.sc.table(it.Col.Table); err == nil {
+					if s != ts {
+						from = &st
+					}
+					break // the innermost item of that name decides
+				}
+			}
+		}
+		if from == nil {
+			if out != nil {
+				out = append(out, it)
+			}
+			continue
+		}
+		if out == nil {
+			out = append(make([]SelectItem, 0, len(in)+len(from.desc.Columns)), in[:i]...)
+		}
+		for _, c := range from.desc.Columns {
+			out = append(out, SelectItem{Col: ColRef{Table: it.Col.Table, Name: c.Name}})
+		}
+	}
+	if out == nil {
+		return in
+	}
+	return out
+}
+
+// items types a select list (or RETURNING list) and reports the type of
+// each output column ("" where unknown): one per item, except that a star
+// over the query's own FROM gives one per column it expands to, so that
+// the lists of a set operation's arms line up (N-172). It is a single ""
+// when its table is unknown.
 func (t *typer) items(in []SelectItem, ts *tscope) ([]SelectItem, []bytdb.ColType, bool, error) {
 	var out []SelectItem
+	if ts.outer != nil {
+		if exp := outerStars(in, ts); len(exp) != len(in) || (len(in) > 0 && &exp[0] != &in[0]) {
+			in, out = exp, exp // a new slice, so typing may write to it
+		}
+	}
 	types := make([]bytdb.ColType, 0, len(in))
 	for i, it := range in {
 		switch {
@@ -1002,8 +1057,19 @@ func (t *typer) items(in []SelectItem, ts *tscope) ([]SelectItem, []bytdb.ColTyp
 			}
 			types = append(types, t.aggType(it.Agg, it.Star, t.aggColType(it, ts), it.Col))
 		case it.Star:
-			// t.* expands at projection; its columns are not one type.
-			types = append(types, "")
+			// t.* expands at projection, to its table's columns.
+			var sts []scopeTable
+			if ts.sc != nil {
+				sts, _ = ts.sc.starTables(it)
+			}
+			if sts == nil {
+				types = append(types, "") // projection reports it
+			}
+			for _, st := range sts {
+				for _, c := range st.desc.Columns {
+					types = append(types, c.Type)
+				}
+			}
 		case it.IsLit:
 			types = append(types, outputType(litStaticType(it.Lit, "")))
 		default:

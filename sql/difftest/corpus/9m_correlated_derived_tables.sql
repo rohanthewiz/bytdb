@@ -96,7 +96,37 @@ select k, (select count(*) from (select sb.*, sa.k kk from sb) e where kk = true
 select k, (select nosuch from (select sb.*, sa.k kk from sb) e) from sa;
 -- @error 42703
 select k, (select y from (select sb.*, sa.nosuch kk from sb) e) from sa;
--- @todo N-172: a set operation over such a body still has no shape
-select k, (select max(id) from (select sb.*, sa.k kk from sb union all select 9, 9, 9, 9) e) from sa;
--- @todo N-171: an enclosing query's table.* in a derived table
+
+-- N-171: an enclosing query's table.* in a subquery's select list. N-172: a
+-- set operation over u.* and an enclosing query's column has a shape.
+-- @queries
 select k, (select count(*) from (select sa.*) e) from sa;
+select k, (select e.n + e.k from (select sa.*) e) from sa;
+select k, exists (select sa.*) from sa;
+select sa.k, l.* from sa, lateral (select sa.*) l;
+select sa.k, l.* from sa, lateral (select sa.*, sb.* from sb where sb.id = sa.k) l;
+select k, (select max(y + n) from (select sa.*, sb.* from sb) e(a, n, k, d, id, x, y)) from sa;
+select k, (select max(e.n) from (select sb.id, sa.* from sb) e) from sa;
+select k, (select max(e.n) from (select f.* from (select sa.*) f) e) from sa;
+select k, (select (select max(e.n) from (select sa.*) e)) from sa;
+select x, (select count(*) from (select sa.*) e) from sa group by k;
+select sq.x, (select sq.* ) from (select x from sa) sq;
+select k, (select max(sa.y) from (select sa.*) e, sb sa) from sa;
+select k, (select count(*) from (select sa.* from sb sa) e) from sa;
+select k, (select max(id) from (select sb.*, sa.k kk from sb union all select 9, 9, 9, 9) e) from sa;
+select k, (select max(id + kk) from (select sb.*, sa.k kk from sb union all select 9, 9, 9, 9) e) from sa;
+select k, (select max(kk) from (select sb.*, sa.k kk from sb union all select 9, 9, 9, 9.5) e) from sa;
+select k, (select max(y) from (select sb.*, sa.k kk from sb union select 9, 9, 9.5, 9) e) from sa;
+select k, (select count(*) from (select 9, 9, 9, 9 union all select sb.*, sa.k kk from sb) e(a, b, c, d) where d + a > 10) from sa;
+select k, (select max(y) from (select *, sa.k kk from sb union select * , 1 from sb) e) from sa;
+select k, (select max(y) from (select * from sb union select sa.k, 1, 100) e) from sa;
+select k, (select max(k) from (select sa.* union all select sa.*) e) from sa;
+select k, (select max(k) from (select sa.* except select sa.*) e) from sa;
+select k, l.* from sa, lateral (select * from sb where sb.id = sa.k union all select 1, 2, 3.5) l;
+select x, (select sum(sa.n + (select max(id) from (select sb.*, sa.k kk from sb union all select 9, 9, 9, 9) e))) from sa group by x;
+select * from (select sb.*, 1.5 z from sb union all select 1, 2, 3, 4) q;
+select (select max(z) from (select sb.*, null z from sb union all select 1, 2, 3, sa.k) e) from sa;
+-- @error 42803
+select x, (select count(*) from (select sa.*) e) from sa group by x;
+-- @error 42P01
+select k, (select count(*) from (select nosuch.*) e) from sa;

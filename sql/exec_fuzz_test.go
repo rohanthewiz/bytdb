@@ -152,6 +152,9 @@ func FuzzExec(f *testing.F) {
 		`SELECT name, (SELECT sum(t.age)), (SELECT count(*) FROM u WHERE u.tid < avg(t.id) AND u.label <> min(t.name)) FROM t GROUP BY name HAVING (SELECT max(t.bal)) IS NOT NULL ORDER BY (SELECT count(t.id))`,
 		`SELECT (SELECT sum(u.id + max(t.age)) FILTER (WHERE u.tid > min(t.id)) FROM u GROUP BY sum(t.bal) LIMIT 1), (SELECT (SELECT string_agg(t.name, ',' ORDER BY t.age))), rank() OVER () FROM t`,
 		`SELECT id FROM t WHERE (SELECT sum(t.age)) > 0 OR sum((SELECT max(t.id))) > 1`,
+		// N-171, N-172: an enclosing query's t.*, and a set operation over
+		// u.* beside an enclosing column, as derived tables.
+		`SELECT id, (SELECT max(d.age + d.tid) FROM (SELECT t.*, u.* FROM u) d(a, b, age, c, e, f, g, h, i, j, tid)), (SELECT max(kk) FROM (SELECT u.*, t.age kk FROM u UNION SELECT 1, 2, 'x', 2.5) d) FROM t`,
 		// N-169: the same in UPDATE ... FROM, the target out of scope.
 		`UPDATE t SET age = g FROM u, generate_series(u.id, (SELECT u.tid + 1)) g WHERE u.id = t.id`,
 		// N-166: a FROM function's subquery argument reading the items to

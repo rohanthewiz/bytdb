@@ -831,17 +831,15 @@ func (t *typer) typeLateralSub(it FromItem, ts *tscope) *fromFuncType {
 // lateralShape lists a SELECT's output columns without running it, by
 // projectSelect's rule: an item's AS alias, else the name its
 // expression gives (exprName), a literal's, an aggregate's or the
-// column's own, with itemTypes[i] (the typing pass's type of item i) as
-// its type; a star expands to its tables' columns with their declared
-// types, which needs the body's own FROM scope (lookup must see the
-// shapes the typing pass registered for its CTEs). The typing pass
-// gives a t.* item one "" in itemTypes, and a whole-list * the
-// expanded types, so the two are read differently. A set operation's
-// names are its first arm's, as in Postgres, and its types are the
-// ones the pass resolved across the arms. An undetermined type (a
-// NULL or untyped literal) reads as text, as Postgres resolves an
-// unknown subquery output.
-func lateralShape(lookup tableLookup, sel *Select, itemTypes []bytdb.ColType) ([]string, []bytdb.ColType, error) {
+// column's own; a star expands to its tables' columns, which needs the
+// body's own FROM scope (lookup must see the shapes the typing pass
+// registered for its CTEs). colTypes are the typing pass's types of those
+// columns, in order (typer.items); a star's column it has none for keeps
+// its declared type. A set operation's names are its first arm's, as in
+// Postgres, and its types are the ones the pass resolved across the arms.
+// An undetermined type (a NULL or untyped literal) reads as text, as
+// Postgres resolves an unknown subquery output.
+func lateralShape(lookup tableLookup, sel *Select, colTypes []bytdb.ColType) ([]string, []bytdb.ColType, error) {
 	var sc *scope
 	scopeOf := func() (*scope, error) {
 		if sc == nil {
@@ -854,7 +852,13 @@ func lateralShape(lookup tableLookup, sel *Select, itemTypes []bytdb.ColType) ([
 	}
 	var names []string
 	var types []bytdb.ColType
-	add := func(name string, typ bytdb.ColType) {
+	// add takes the next output column, whose type is the pass's, or
+	// declared ("" for an item that is not a star's column).
+	add := func(name string, declared bytdb.ColType) {
+		typ := declared
+		if i := len(types); i < len(colTypes) && concrete(colTypes[i]) {
+			typ = colTypes[i]
+		}
 		if !concrete(typ) {
 			typ = bytdb.TString
 		}
@@ -879,7 +883,7 @@ func lateralShape(lookup tableLookup, sel *Select, itemTypes []bytdb.ColType) ([
 		addTables(s.tables)
 		return names, types, nil
 	}
-	for i, it := range sel.Items {
+	for _, it := range sel.Items {
 		if it.Star && it.Agg == AggNone {
 			s, err := scopeOf()
 			if err != nil {
@@ -892,11 +896,7 @@ func lateralShape(lookup tableLookup, sel *Select, itemTypes []bytdb.ColType) ([
 			addTables(sts)
 			continue
 		}
-		var typ bytdb.ColType
-		if i < len(itemTypes) {
-			typ = itemTypes[i]
-		}
-		add(aggOutputName(it), typ)
+		add(aggOutputName(it), "")
 	}
 	return names, types, nil
 }

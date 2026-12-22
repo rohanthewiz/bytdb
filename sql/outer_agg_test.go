@@ -494,21 +494,10 @@ func TestOuterAggsUnderNestedDerived(t *testing.T) {
 	}
 }
 
-// A call whose level the typing pass cannot settle, because part of a
-// subquery in its argument went untyped, stays refused (0A000), never
-// folded over the wrong rows. Here it is a derived table whose body is a
-// set operation over u.* and an enclosing column, which bytdb cannot
-// describe (starPending; without the UNION it can, since N-168).
-func TestOuterLevelAggregatesStillRefused(t *testing.T) {
+// A name that is ambiguous where it resolves is that error, not a call
+// handed to an enclosing query that has the name too.
+func TestOuterLevelAggregateAmbiguousName(t *testing.T) {
 	d := gsDB(t)
-	for _, q := range []string{
-		`select x, (select sum(gs.n + (select id from (select gs2.*, gs.k kk from gs2 union all select 9, 9, 9, 9) e limit 1))) from gs group by x`,
-	} {
-		_, err := d.Exec(q)
-		if err == nil || !strings.Contains(err.Error(), "all outer-query columns is not supported") {
-			t.Errorf("%s: got %v", q, err)
-		}
-	}
 	// An ambiguous or missing local name is still that error, not an
 	// outer reference.
 	_, err := d.Exec(`select k, (select sum(x) from gs2, gs g3) from gs`)
@@ -555,5 +544,49 @@ func TestStarBesideOuterColumnShape(t *testing.T) {
 	// column has a type.
 	if _, err := d.Exec(`select k, (select count(*) from (select gs2.*, gs.k kk from gs2) e where kk = true) from gs`); err == nil {
 		t.Error("kk = true was accepted")
+	}
+}
+
+// N-171: an enclosing query's t.* in a subquery's select list expands to
+// t's columns, wherever the subquery has it: alone, beside its own table's,
+// under a derived table or a LATERAL body. N-172: a set operation over
+// u.* and an enclosing column has a shape, with the types resolved across
+// its arms. Expectations are Postgres 17's (sql/difftest/corpus/9m).
+func TestOuterStarAndSetOpShapes(t *testing.T) {
+	d := gsDB(t)
+	for _, c := range []struct{ q, want, typ string }{
+		{`select k, (select count(*) from (select gs.*) e) from gs order by 1`, "1 1 | 2 1 | 3 1 | 4 1", "int"},
+		{`select k, (select e.n + e.k from (select gs.*) e) from gs order by 1`, "1 11 | 2 22 | 3 33 | 4 <nil>", "int"},
+		{`select k, (select max(y + n) from (select gs.*, gs2.* from gs2) e(a, n, k, id, x, y)) from gs order by 1`,
+			"1 18 | 2 28 | 3 38 | 4 <nil>", "int"},
+		{`select gs.k, l.n from gs, lateral (select gs.*) l order by 1`, "1 10 | 2 20 | 3 30 | 4 <nil>", "int"},
+		// The subquery's own table of that name wins.
+		{`select k, (select count(*) from (select gs.* from gs2 gs) e) from gs order by 1`, "1 4 | 2 4 | 3 4 | 4 4", "int"},
+		{`select k, (select max(id + kk) from (select gs2.*, gs.k kk from gs2 union all select 9, 9, 9, 9) e) from gs order by 1`,
+			"1 18 | 2 18 | 3 18 | 4 18", "int"},
+		{`select k, (select max(y) from (select gs2.*, gs.k kk from gs2 union select 9, 9, 9.5, 9) e) from gs order by 1`,
+			"1 9.5 | 2 9.5 | 3 9.5 | 4 9.5", "numeric"},
+		{`select x, (select sum(gs.n + (select max(id) from (select gs2.*, gs.k kk from gs2 union all select 9, 9, 9, 9) e))) from gs group by x order by 1`,
+			"1 48 | 2 39 | 3 <nil>", "int"},
+	} {
+		res, err := d.Exec(c.q)
+		if err != nil {
+			t.Errorf("%s: %v", c.q, err)
+			continue
+		}
+		if got := srfText(res); got != c.want {
+			t.Errorf("%s:\n got %s\nwant %s", c.q, got, c.want)
+		}
+		if got := string(res.Types[1]); got != c.typ {
+			t.Errorf("%s: type %s, want %s", c.q, got, c.typ)
+		}
+	}
+	for _, c := range []struct{ q, want string }{
+		{`select x, (select count(*) from (select gs.*) e) from gs group by x`, `subquery uses ungrouped column "gs.n" from outer query`},
+		{`select k, (select count(*) from (select nosuch.*) e) from gs`, "no such table in FROM"},
+	} {
+		if _, err := d.Exec(c.q); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: got %v, want %q", c.q, err, c.want)
+		}
 	}
 }
