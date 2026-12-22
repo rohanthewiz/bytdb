@@ -100,7 +100,11 @@ func (ns *nameSet) hasStored(name string) bool {
 //     top's;
 //   - a WITH body (written, derived, or hoisted from a subquery, N-103)
 //     is walked as nested in the level that holds it, though most of
-//     them see less;
+//     them see less. Only the statement's own body carries its WITH: a
+//     query that runs apart from it (a UNION arm, a WITH entry's own
+//     body, a subquery or LATERAL body scanning its own tables) finds the
+//     derived tables its subqueries read, whose bodies may read its row,
+//     through the DB it runs on (deferredBody, N-167);
 //   - a name no level claims (an outer query's column when the statement
 //     is itself a subquery body, a whole-row reference, an output alias,
 //     a typo) is kept as if the top could claim it.
@@ -312,6 +316,7 @@ func (u *colUse) walkSelect(sel *Select, lvl *useLevel) {
 	for _, c := range sel.With {
 		u.walkSelect(c.Sel, u.level(c.Sel, lvl))
 	}
+	u.deferredBodies(sel, lvl)
 	// A FROM function's arguments (and a LATERAL body) resolve past
 	// their own level's claims: see the section comment. Past the top
 	// nothing claims, so there every name they hold marks.
@@ -359,6 +364,48 @@ func (u *colUse) walkSelect(sel *Select, lvl *useLevel) {
 			outer = lvl.outer
 		}
 		u.walkSelect(arm.Sel, u.level(arm.Sel, outer))
+	}
+}
+
+// deferredBodies walks the bodies of the deferred derived tables (N-103,
+// vtab.deferred) sel's FROM names. The parser lifts a derived table out
+// of an expression subquery to a WITH entry of the statement, so nothing
+// in the subquery but the entry's name leads to what it reads, and that
+// may be a column of the row being scanned here:
+//
+//	... UNION ALL SELECT k, (SELECT s FROM (SELECT t.n s) e) FROM t
+//	    └ this arm scans t        └ e: *derived*1, reads t.n
+//
+// Until N-167 only the statement's own body, which carries the WITH, was
+// masked with that in view. Any other query masked t.n out and the
+// derived table read it as NULL: a wrong answer with nothing to show it.
+//
+// A derived table sees the queries around the FROM it sits in, not that
+// FROM (typePending), so its level opens on lvl's enclosing one: a name
+// lvl claims may still be the scanned row's. The bound body is walked,
+// which has every reference the forms that run have (typed, or with
+// calls moved out by a hoist).
+func (u *colUse) deferredBodies(sel *Select, lvl *useLevel) {
+	if u.d == nil || len(u.d.vtabs) == 0 || len(u.sel.With) > 0 {
+		return // a body with the WITH walks its entries itself
+	}
+	var outer *useLevel
+	if !lvl.top {
+		outer = lvl.outer
+	}
+	for _, f := range sel.From {
+		if f.FuncArgs != nil {
+			continue
+		}
+		cte := u.d.vtabs[f.Table].deferred
+		if cte == nil {
+			continue
+		}
+		body := cte.Untyped
+		if body == nil {
+			body = cte.Sel
+		}
+		u.walkSelect(body, u.level(body, outer))
 	}
 }
 

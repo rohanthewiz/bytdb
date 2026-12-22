@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-167
+**Next ID:** N-168
 
 ## Open
 
@@ -253,6 +253,27 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-167** · raised `2026-1222-0130-n165-n166-n167-outer-aggs-column-masks` · closed
+  2026-12-22, same session. **Done: a column read only by a derived table
+  inside a subquery is no longer masked out of the scan.** Found while
+  probing N-165. The parser lifts such a derived table to a WITH entry of
+  the statement (N-103), and the column-mask walk (`colUse`, D-39/N-117)
+  reached its body only through the statement's own `WITH`. A query that
+  scans apart from that body (a UNION arm, a WITH entry, a derived table,
+  a subquery or `LATERAL` body scanning its own table) therefore never
+  decoded the column, and the derived table read it as NULL: a **wrong
+  answer with no error, released in v0.27.0**. `select 1, 2 union all
+  select k, (select s from (select t.n s) e) from t` gave NULL for every
+  `n`, and `select sum((select s from (select t2.y s) e)::int) from t2`
+  as a subquery gave NULL. `colUse.deferredBodies` now walks the bodies of
+  the deferred entries a FROM names, through the DB it runs on, at the
+  level they see. Tests: seven queries in
+  `TestColumnMasksDoNotChangeAnswers` (masks on vs off),
+  `TestColumnMasksSeeDeferredDerivedTables` (nine values), corpus 9m (12
+  new entries, against PG17). All of them failed before the fix. Root,
+  sql, pgwire and corpus suites, vet, staticcheck; `/verify` over pgx in
+  three protocol modes, 114/114.
 
 - **N-164** · raised `2026-1221-0012-n105-outer-level-aggregates` · closed
   2026-12-21, `2026-1221-0945-n164-outer-aggs-derived-and-subquery-args`. **Done: the N-105 move reaches into

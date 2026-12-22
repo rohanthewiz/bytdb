@@ -110,6 +110,15 @@ func TestColumnMasksDoNotChangeAnswers(t *testing.T) {
 		`select o.cust, count(c.name) from o join c on c.id = o.cust group by o.cust order by 1`,
 		`select note from o join c using (id) order by 1`,
 		`with w as (select id, region from c) select o.note from o join w on w.id = o.cust order by 1`,
+		// N-167: a column read only by a derived table inside a
+		// subquery, where the scan is not the statement's own body's.
+		`select 'x', 1 union all select o.note, (select s from (select o.amount s) e)::int from o order by 1, 2`,
+		`with w as (select id, (select s from (select o.note s) e) s from o) select * from w order by 1`,
+		`select * from (select id, (select s from (select t from (select o.note t) f) e(s)) s from o) q order by 1`,
+		`select id, (select sum((select s from (select o.amount s) e)::int) from o where o.cust = c.id) from c order by 1`,
+		`select id, array(select (select s from (select o.note s) e) from o where o.cust = c.id order by o.id) from c order by 1`,
+		`select id, 7 in (select (select s from (select o.amount s) e)::int from o) from c order by 1`,
+		`select c.id, l.m from c, lateral (select max((select s from (select o.note s) e)) m from o where o.cust = c.id) l order by 1`,
 	}
 	run := func(masks bool) []string {
 		useColumnMasks = masks
@@ -190,4 +199,40 @@ func masksOf(t *testing.T, d *DB, q string, items ...FromItem) []string {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// N-167: a derived table inside an expression subquery is a WITH entry of
+// the statement, so only the statement's own body led the mask walk to
+// what it reads. Any other query scanning a table whose column only such
+// a derived table reads (a UNION arm, a WITH entry, a derived table, a
+// subquery or LATERAL body) masked the column out and read it as NULL.
+// Expectations are Postgres 17's (sql/difftest/corpus/9m).
+func TestColumnMasksSeeDeferredDerivedTables(t *testing.T) {
+	d := gsDB(t)
+	for _, c := range []struct{ q, want string }{
+		{`select 0, 2 union all select k, (select s from (select gs.n s) e)::int from gs order by 1`,
+			"0 2 | 1 10 | 2 20 | 3 30 | 4 <nil>"},
+		{`with c as (select k, (select s from (select gs.n s) e)::int s from gs) select * from c order by 1`,
+			"1 10 | 2 20 | 3 30 | 4 <nil>"},
+		{`select * from (select k, (select s from (select gs.n s) e)::int s from gs) q order by 1`,
+			"1 10 | 2 20 | 3 30 | 4 <nil>"},
+		// The subquery's own scan: grouped, a value set, a filter.
+		{`select k, (select max((select s from (select gs2.y s) e)::int) from gs2 where gs2.x = gs.x) from gs order by 1`,
+			"1 6 | 2 6 | 3 7 | 4 8"},
+		{`select k, 7 in (select (select s from (select gs2.y s) e)::int from gs2) from gs order by 1`,
+			"1 t | 2 t | 3 t | 4 t"},
+		{`select k, (select count(*) from gs2 where (select s from (select gs2.y s) e)::int > 5 and gs2.x = gs.x) from gs order by 1`,
+			"1 1 | 2 1 | 3 1 | 4 1"},
+		{`select k, l.m from gs, lateral (select max((select s from (select gs2.y s) e)::int) m from gs2 where gs2.x = gs.x) l order by 1`,
+			"1 6 | 2 6 | 3 7 | 4 8"},
+		// A derived table in a derived table, and one two levels down.
+		{`select 0, 2 union all select k, (select s from (select t from (select gs.n t) e1) e2(s))::int from gs order by 1`,
+			"0 2 | 1 10 | 2 20 | 3 30 | 4 <nil>"},
+		{`select 0, 2 union all select k, (select (select s from (select gs.n s) e))::int from gs order by 1`,
+			"0 2 | 1 10 | 2 20 | 3 30 | 4 <nil>"},
+	} {
+		if got := srfText(exec(t, d, c.q)); got != c.want {
+			t.Errorf("%s:\n got %s\nwant %s", c.q, got, c.want)
+		}
+	}
 }

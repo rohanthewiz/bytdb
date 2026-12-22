@@ -43,3 +43,21 @@ select (select cdt3.y as w from cdt3 order by w desc limit 1) from cdt;
 select (select cdt3.y as k from cdt3 order by k desc limit 1) from cdt;
 select (select cdt.k as kk from cdt3 order by kk limit 1) from cdt;
 select (select cdt.k from cdt3 order by k limit 1) from cdt;
+
+-- A column only a derived table inside a subquery reads, where the table
+-- is scanned by a query other than the statement's own body: a UNION arm,
+-- a WITH entry, a derived table, a subquery, a LATERAL body (N-167; it
+-- read as NULL).
+-- @queries
+select 0, 2 union all select k, (select s from (select cdt.n s) e)::int from cdt;
+with c as (select k, (select s from (select cdt.n s) e)::int s from cdt) select * from c;
+select * from (select k, (select s from (select cdt.n s) e)::int s from cdt) q;
+select k, (select max((select s from (select cdt3.y s) e)::int) from cdt3 where cdt3.id >= cdt.x) from cdt;
+select k, (select sum((select s from (select cdt3.y s) e)::int) from cdt3) from cdt;
+select k, 20 in (select (select s from (select cdt3.y s) e)::int from cdt3) from cdt;
+select k, array(select (select s from (select cdt3.y s) e)::int::text from cdt3 where cdt3.id >= cdt.x) from cdt;
+select k, (select count(*) from cdt3 where (select s from (select cdt3.y s) e)::int > 15 and cdt3.id >= cdt.x) from cdt;
+select k, l.m from cdt, lateral (select max((select s from (select cdt3.y s) e)::int) m from cdt3 where cdt3.id >= cdt.x) l;
+select 0, 2 union all select k, (select s from (select t from (select cdt.n t) e1) e2(s))::int from cdt;
+select 0, 2 union all select k, (select (select s from (select cdt.n s) e))::int from cdt;
+select 0, 2 union all select k, (select count(*) from (select 1 from cdt3 where cdt3.y > cdt.n) e) from cdt;
