@@ -115,16 +115,20 @@ func encodingName(n int64) string {
 var compositeSRFs = map[string][]string{
 	"pg_options_to_table": {"option_name", "option_value"},
 	"pg_partition_tree":   {"relid", "parentrelid", "isleaf", "level"},
+	// One column, listed for its name: in FROM it is relid, whatever the
+	// function is called.
+	"pg_partition_ancestors": {"relid"},
 }
 
-// partitionTreeCol types one column of pg_partition_tree(regclass), the
-// function psql's \dP+ reads each relation's size through (N-110). Its
-// argument is a relation's oid, or a name an untyped literal resolves
-// as regclass, as Postgres's one regclass overload takes it. bytdb has
-// no partitioned tables, and Postgres returns no rows for a relation
-// that is not one (or names nothing), so the function yields no rows
-// whatever the argument; the column types are Postgres's, with
-// regclass carried as bigint like bytdb's other reg* values.
+// partitionTreeCol types pg_partition_ancestors(regclass) and one column
+// of pg_partition_tree(regclass), the function psql's \dP+ reads each
+// relation's size through (N-110). The argument is a relation's oid, or a
+// name an untyped literal resolves as regclass, as Postgres's one regclass
+// overload takes it. bytdb has no partitioned tables, and Postgres returns
+// no rows for a relation that is not one (or names nothing), so the
+// functions yield no rows whatever the argument; the column types are
+// Postgres's, with regclass carried as bigint like bytdb's other reg*
+// values.
 func partitionTreeCol(ret bytdb.ColType) *scalarFunc {
 	return &scalarFunc{min: 1, max: 1,
 		typ: func(f *funcCall) (bytdb.ColType, error) {
@@ -265,6 +269,13 @@ func registerCatalogFuncs(lib map[string]*scalarFunc) {
 
 	lib["pg_options_to_table~option_name"] = &scalarFunc{min: 1, max: 1, typ: optionsTyp, set: optionsColumn(false)}
 	lib["pg_options_to_table~option_value"] = &scalarFunc{min: 1, max: 1, typ: optionsTyp, set: optionsColumn(true)}
+	// The set of a relation's partition ancestors, itself included; psql
+	// 18's \d TABLE unions it with the table's own oid to find the foreign
+	// keys pointing at it (N-180). Empty for a relation that is neither a
+	// partition nor partitioned, in Postgres too, so for every one here.
+	// The plain name is its call in a select list, as psql writes it.
+	lib["pg_partition_ancestors"] = partitionTreeCol(bytdb.TInt)
+	lib["pg_partition_ancestors~relid"] = partitionTreeCol(bytdb.TInt)
 	lib["pg_partition_tree~relid"] = partitionTreeCol(bytdb.TInt)
 	lib["pg_partition_tree~parentrelid"] = partitionTreeCol(bytdb.TInt)
 	lib["pg_partition_tree~isleaf"] = partitionTreeCol(bytdb.TBool)

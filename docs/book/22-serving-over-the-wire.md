@@ -50,8 +50,8 @@ public|members|table|bytdb
 public|tools|table|bytdb
 ```
 
-`\d loans` describes one table, with psql 17 or older. The query that psql 18 sends
-for it uses a function that bytdb does not have yet.
+`\d loans` describes one table: its columns, indexes and constraints, and the
+foreign keys on both sides.
 
 ## Connecting from Go
 

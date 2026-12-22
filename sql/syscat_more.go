@@ -380,9 +380,10 @@ func moreSysTables() map[string]*sysTableDef {
 				// User tables only; system tables are virtual and not what
 				// a tool listing schema tables is after.
 				var rows [][]any
+				hasFK := d.fkTables()
 				for _, desc := range d.userDescs() {
 					rows = append(rows, []any{"public", desc.Name, sysDatabase, nil,
-						true, false, false, false})
+						true, false, hasFK[desc.Name], false})
 				}
 				return rows
 			},

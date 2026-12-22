@@ -1479,6 +1479,7 @@ Tested against real clients, not just protocol specs:
   built-in functions, operators and types, `\dC` the casts, and `\sf now`
   prints Postgres's definition (see "Built-in functions, operators and
   casts" below)
+- **psql 16 and 18**: the same commands (N-180)
 - **ORM probes** sent verbatim in tests: GORM's `HasTable`
   (`information_schema.tables`), SQLAlchemy's `select pg_catalog.version()`,
   ActiveRecord/SQLAlchemy column introspection over

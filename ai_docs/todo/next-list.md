@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-182
+**Next ID:** N-183
 
 ## Open
 
@@ -51,13 +51,6 @@ and N-049 are closed.
 - **N-179** · raised `2026-1222-1515-bytdb-book` · value low
   **`mkdocs build --strict` fails** on one link: `docs/stdlib.md` points at
   `../README.md#monitoring-memory`, which is outside the site.
-- **N-180** · raised `2026-1222-1553-bytdb-book-test` · value medium
-  **`\d TABLE` fails with psql 18.** `function
-  pg_partition_ancestors(unknown) does not exist`; psql 16 and 17 work.
-  Seen on 2026-12-22 with `postgres:18`'s psql against `bytdbd`. Add the
-  function to `sql/catfuncs.go` beside `pg_partition_tree`, then try the
-  rest of psql 18's `\d` queries. When it works, drop the note about psql
-  18 from chapter 22 (`book/src/22-serving-over-the-wire.md`).
 - **N-181** · raised `2026-1222-1608-n176-n180-nested-joins-psql18` · value low
   **A `USING` column hides the same name in a table joined later.** `select x
   from a join b using (x) join c on c.id = a.id`, where c has an x too,
@@ -66,6 +59,14 @@ and N-049 are closed.
   would do it, since `hides` already leaves one candidate per merged
   column. It would refuse statements that work today, so weigh that first.
   `@todo N-181` in corpus 9zc.
+- **N-182** · raised `2026-1222-1608-n176-n180-nested-joins-psql18` · value low
+  **An unnamed table-level CHECK over one column gets a different name.**
+  `create table k (id int primary key, check (id > 0))` makes `k_check`;
+  Postgres 17 names it after the only column it reads, `k_id_check`, and
+  uses `k_check` when it reads none or several. `checkDefs` and the ALTER
+  path (`sql/check.go:44`, `:219`) use the table's name alone, and the
+  comments there say that is Postgres's rule. Only new constraints would
+  change; stored names stay.
 
 ## Validate
 
@@ -248,6 +249,17 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-180** · raised `2026-1222-1553-bytdb-book-test` · closed 2026-12-22, `2026-1222-1608-n176-n180-nested-joins-psql18`.
+  **Done: psql 18's `\d TABLE` and `\d+ TABLE` work.** The first needed
+  `pg_partition_ancestors`, the second `pg_constraint`'s `conislocal`,
+  `coninhcount` and `connoinherit`. Found with it: psql 16 and 17 never
+  listed a table's foreign keys in `\d`, because `relhastriggers` was
+  false; it is true now for both ends of a foreign key, as in Postgres
+  (`pg_tables.hastriggers` too). Checked by running about 60 `\` commands
+  through psql 16, 17 and 18 against `bytdbd` with no error, and `\d`
+  against PG17's output. Tests: `TestPsql18Describe`, corpus 9zd. Chapter
+  22 lost its note.
 
 - **N-176** · raised `2026-1222-1515-bytdb-book` · closed 2026-12-22, `2026-1222-1608-n176-n180-nested-joins-psql18`.
   **Done: parenthesised joins work**, `a LEFT JOIN (b JOIN c ON p) ON q`,

@@ -40,8 +40,8 @@ psql's own commands work as well. `\dt` lists the tables (`-At` leaves out the f
 psql "postgres://ada@127.0.0.1:5433/shed?sslmode=disable" -At -c '\dt'
 ```
 
-`\d loans` describes one table, with psql 17 or older. The query that psql 18 sends
-for it uses a function that bytdb does not have yet.
+`\d loans` describes one table: its columns, indexes and constraints, and the
+foreign keys on both sides.
 
 ## Connecting from Go
 

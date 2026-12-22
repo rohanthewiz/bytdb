@@ -462,6 +462,23 @@ func (d *DB) viewColumnsImpl() []viewShape {
 // index is id 0.
 func indexOID(tableID uint64, indexID uint64) int64 { return int64(tableID*1000 + indexID) }
 
+// fkTables names the tables on either end of a foreign key. Postgres
+// enforces a foreign key with triggers on both of its tables, so they are
+// the ones whose relhastriggers (pg_class) and hastriggers (pg_tables)
+// are true. psql up to 17 reads that flag before it lists foreign keys in
+// \d, and printed none while it was false for every table (N-180).
+// pg_trigger stays empty: Postgres marks these triggers internal, and
+// psql leaves them out.
+func (d *DB) fkTables() map[string]bool {
+	out := map[string]bool{}
+	for _, desc := range d.userDescs() {
+		for i := range desc.ForeignKeys {
+			out[desc.Name], out[desc.ForeignKeys[i].RefTable] = true, true
+		}
+	}
+	return out
+}
+
 // attnumArray renders 0-based column ordinals as the int2[] text
 // literal pg_constraint.conkey carries ({1,2}). This is the array form,
 // unlike pg_index.indkey, which is an int2vector and space-separated.
@@ -572,6 +589,7 @@ var sysTables = map[string]*sysTableDef{
 			sysCol("tableoid", bytdb.TInt)),
 		rows: func(d *DB) [][]any {
 			var rows [][]any
+			hasFK := d.fkTables()
 			rel := func(oid int64, name, kind string, hasIdx bool, nChecks, natts int) {
 				am := int64(0) // sequences have no access method
 				switch kind {
@@ -582,7 +600,7 @@ var sysTables = map[string]*sysTableDef{
 				}
 				rows = append(rows, []any{
 					oid, name, oidPublic, kind, int64(10), "p", hasIdx, -1.0, int64(0),
-					am, int64(nChecks), false, false, false, false, false, int64(0),
+					am, int64(nChecks), false, kind == "r" && hasFK[name], false, false, false, int64(0),
 					int64(0), "d", int64(0), nil, int64(natts),
 					nil, // relacl: default privileges
 					oidPgClassRel,
@@ -889,6 +907,12 @@ var sysTables = map[string]*sysTableDef{
 			sysCol("contypid", bytdb.TInt), sysCol("conindid", bytdb.TInt),
 			sysCol("conparentid", bytdb.TInt), sysCol("confrelid", bytdb.TInt),
 			sysCol("confupdtype", bytdb.TString), sysCol("confdeltype", bytdb.TString),
+			// The inheritance columns: \d+ in psql 18 reads them (N-180).
+			// Every constraint is the table's own, and connoinherit is what
+			// Postgres stores: false for a CHECK, which a child table would
+			// inherit, and true for the rest.
+			sysCol("conislocal", bytdb.TBool), sysCol("coninhcount", bytdb.TInt),
+			sysCol("connoinherit", bytdb.TBool),
 			sysCol("conkey", bytdb.TString), sysCol("confkey", bytdb.TString),
 			// tableoid: \dd joins pg_description on it (N-091).
 			sysCol("tableoid", bytdb.TInt)),
@@ -924,6 +948,7 @@ var sysTables = map[string]*sysTableDef{
 					false, false, true, int64(desc.ID),
 					int64(0), pkOID, int64(0), int64(0),
 					" ", " ",
+					true, int64(0), true,
 					attnumArray(desc.PKCols), nil, oidPgConstraintRel,
 				})
 				for _, ix := range desc.Indexes {
@@ -940,6 +965,7 @@ var sysTables = map[string]*sysTableDef{
 						false, false, true, int64(desc.ID),
 						int64(0), ixOID, int64(0), int64(0),
 						" ", " ",
+						true, int64(0), true,
 						attnumArray(ix.Cols), nil, oidPgConstraintRel,
 					})
 				}
@@ -949,6 +975,7 @@ var sysTables = map[string]*sysTableDef{
 						false, false, true, int64(desc.ID),
 						int64(0), int64(0), int64(0), int64(0),
 						" ", " ", // action chars are ' ' on non-FK rows, as in Postgres
+						true, int64(0), false,
 						nil, nil, oidPgConstraintRel,
 					})
 				}
@@ -969,6 +996,7 @@ var sysTables = map[string]*sysTableDef{
 						false, false, true, int64(desc.ID),
 						int64(0), int64(0), int64(0), confrelid,
 						"a", deltype,
+						true, int64(0), true,
 						attnumArray(fk.Cols), confkey, oidPgConstraintRel,
 					})
 				}
