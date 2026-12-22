@@ -641,8 +641,9 @@ one, with an optional `WHERE` to leave non-matching pairs alone.
 
 `FROM` names one table or a left-deep chain of joins — `a [AS] x
 [INNER] JOIN b ON x.id = b.a_id`, `LEFT [OUTER] JOIN`, `CROSS JOIN`
-(a comma is a cross join) — with qualified column references and
-`t.*`. A FROM item may also be a derived table (`(SELECT ...) alias`),
+(a comma is a cross join), any of whose operands may be a join in
+parentheses (`a LEFT JOIN (b JOIN c ON ...) ON ...`) — with qualified
+column references and `t.*`. A FROM item may also be a derived table (`(SELECT ...) alias`),
 a `WITH` CTE (non-recursive; materialized once, visible everywhere in
 the statement), or a persistent view (`CREATE [OR REPLACE] VIEW`
 stores the SELECT's text and any statement naming it materializes it

@@ -100,6 +100,10 @@ func TestSQLStateMapping(t *testing.T) {
 		{`subquery uses ungrouped column "t.n" from outer query`, false, "42803"},
 		{"argument of ntile must be greater than zero", false, "22014"},
 		{"set-returning functions are not allowed in WHERE", false, "0A000"},
+		// Joins (N-176).
+		{"an alias on a parenthesized join is not supported", false, "0A000"},
+		{`common column name "x" appears more than once in left table`, false, "42702"},
+		{`column "x" specified in USING clause does not exist in right table`, false, "42703"},
 		{"an aggregate whose arguments are all outer-query columns is not supported", false, "0A000"},
 		// An ORDER BY inside a window aggregate's call (N-157).
 		{"aggregate ORDER BY is not implemented for window functions", false, "0A000"},

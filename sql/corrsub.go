@@ -142,7 +142,7 @@ func buildSubFrom(env *exEnv, sel *Select, sp *subPrep) (*fromPlan, error) {
 	from := make([]FromItem, len(sel.From))
 	copy(from, sel.From)
 	for k := range from {
-		from[k].On = decorrelate(from[k].On, sc.prefix(k+1))
+		from[k].On = decorrelate(from[k].On, sc.onScope(sel.From, k))
 	}
 	var specs []corrSpec
 	var where BoolExpr
@@ -165,7 +165,7 @@ func buildSubFrom(env *exEnv, sel *Select, sp *subPrep) (*fromPlan, error) {
 		}
 		k := sc.tableOf(ord)
 		step := &fp.steps[k]
-		if step.it.Join == JoinLeft || step.st.rows != nil {
+		if nullable(from, k) || step.st.rows != nil {
 			// prepareFrom's WHERE-pushdown rule: a NULL-extended table's
 			// WHERE conjuncts wait for the post-join filter. Virtual
 			// tables take no pushdown at all. The Cond still filters.

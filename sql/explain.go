@@ -495,54 +495,30 @@ func (x *explainer) fromNode(fp *fromPlan, coverFirst bool) (*planNode, error) {
 			return nil, err
 		}
 	}
-	var n *planNode
-	for k := range fp.steps {
-		step := &fp.steps[k]
-		scan, err := x.stepScan(fp, step, claimed, k == 0 && coverFirst)
+	// chain renders steps lo to hi (exclusive), a parenthesised join in it
+	// (FromItem.Span) as a subtree on the right of its own join. The
+	// steps are still visited in order, so conjuncts are claimed in the
+	// order execution applies them. Where a parenthesised join's first
+	// table is hashed, its join node carries the Hash Cond.
+	var chain func(lo, hi int) (*planNode, error)
+	chain = func(lo, hi int) (*planNode, error) {
+		n, err := x.stepScan(fp, &fp.steps[lo], claimed, lo == 0 && coverFirst)
 		if err != nil {
 			return nil, err
 		}
-		if k == 0 {
-			n = scan
-			continue
-		}
-		title := "Nested Loop"
-		if step.it.Join == JoinLeft {
-			title = "Nested Loop Left Join"
-		}
-		var hashCond string
-		if len(step.hashEq) > 0 {
-			title = "Hash Join"
-			if step.it.Join == JoinLeft {
-				title = "Hash Left Join"
+		for k, end := lo+1, 0; k < hi; k = end {
+			end = k + fp.steps[k].it.span()
+			right, err := chain(k, end)
+			if err != nil {
+				return nil, err
 			}
-			var conds []string
-			for _, tp := range step.tmpls {
-				if !step.isHashKey(tp) {
-					continue // an equality left out of the key renders as Join Filter or Filter
-				}
-				src := fp.sc.tableOf(tp.srcOrd)
-				st := fp.sc.tables[src]
-				// The hashed table's column comes first.
-				inner, outer := tp.item.Col.String(), st.name+"."+st.desc.Columns[tp.srcOrd-st.off].Name
-				if flipped {
-					inner, outer = outer, inner
-				}
-				conds = append(conds, "("+inner+" = "+outer+")")
-			}
-			hashCond = strings.Join(conds, " AND ")
+			n = x.joinNode(fp, k, n, right, claimed, flipped)
 		}
-		loop := &planNode{title: title, children: []*planNode{n, scan}}
-		if flipped {
-			loop.children = []*planNode{scan, n}
-		}
-		if hashCond != "" {
-			loop.details = append(loop.details, "Hash Cond: "+hashCond)
-		}
-		if parts := unclaimed(boolParts(step.it.On), claimed); len(parts) > 0 {
-			loop.details = append(loop.details, "Join Filter: "+x.condText(parts))
-		}
-		n = loop
+		return n, nil
+	}
+	n, err := chain(0, len(fp.steps))
+	if err != nil {
+		return nil, err
 	}
 	// WHERE parts no scan consumed apply after the join — on the top
 	// node (which for one table is the scan itself).
@@ -550,6 +526,49 @@ func (x *explainer) fromNode(fp *fromPlan, coverFirst bool) (*planNode, error) {
 		n.details = append(n.details, "Filter: "+x.condText(parts))
 	}
 	return n, nil
+}
+
+// joinNode renders the join step k starts, over the nodes of its two
+// sides. flipped is fromNode's: a two-table hash join built on its left.
+func (x *explainer) joinNode(fp *fromPlan, k int, left, right *planNode, claimed map[BoolExpr]bool, flipped bool) *planNode {
+	step := &fp.steps[k]
+	title := "Nested Loop"
+	if step.it.Join == JoinLeft {
+		title = "Nested Loop Left Join"
+	}
+	var hashCond string
+	if len(step.hashEq) > 0 {
+		title = "Hash Join"
+		if step.it.Join == JoinLeft {
+			title = "Hash Left Join"
+		}
+		var conds []string
+		for _, tp := range step.tmpls {
+			if !step.isHashKey(tp) {
+				continue // an equality left out of the key renders as Join Filter or Filter
+			}
+			src := fp.sc.tableOf(tp.srcOrd)
+			st := fp.sc.tables[src]
+			// The hashed table's column comes first.
+			inner, outer := tp.item.Col.String(), st.name+"."+st.desc.Columns[tp.srcOrd-st.off].Name
+			if flipped {
+				inner, outer = outer, inner
+			}
+			conds = append(conds, "("+inner+" = "+outer+")")
+		}
+		hashCond = strings.Join(conds, " AND ")
+	}
+	loop := &planNode{title: title, children: []*planNode{left, right}}
+	if flipped {
+		loop.children = []*planNode{right, left}
+	}
+	if hashCond != "" {
+		loop.details = append(loop.details, "Hash Cond: "+hashCond)
+	}
+	if parts := unclaimed(boolParts(step.it.On), claimed); len(parts) > 0 {
+		loop.details = append(loop.details, "Join Filter: "+x.condText(parts))
+	}
+	return loop
 }
 
 // stepScan explains one join step's table access, synthesizing the

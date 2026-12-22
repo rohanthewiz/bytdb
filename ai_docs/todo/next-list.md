@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-181
+**Next ID:** N-182
 
 ## Open
 
@@ -44,10 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-176** · raised `2026-1222-1515-bytdb-book` · value medium
-  **Parenthesised joins.** `a LEFT JOIN (b JOIN c ON …) ON …` is a syntax
-  error, and `docs/gotchas.md` doesn't list it. Support it, or add the
-  gotchas row. Workaround, in the book's Appendix C: join a derived table.
 - **N-177** · raised `2026-1222-1515-bytdb-book` · value low
   **Error details repeat `table:`.** The shell and `bytdb.ErrText` print it
   twice for engine errors: `(table: tools, column: code, op: insert, table:
@@ -62,6 +58,14 @@ and N-049 are closed.
   function to `sql/catfuncs.go` beside `pg_partition_tree`, then try the
   rest of psql 18's `\d` queries. When it works, drop the note about psql
   18 from chapter 22 (`book/src/22-serving-over-the-wire.md`).
+- **N-181** · raised `2026-1222-1608-n176-n180-nested-joins-psql18` · value low
+  **A `USING` column hides the same name in a table joined later.** `select x
+  from a join b using (x) join c on c.id = a.id`, where c has an x too,
+  returns a's x; Postgres refuses it as ambiguous (42702). Dropping
+  `scope.mergedCol`'s early return in `scope.resolve` (`sql/join.go`)
+  would do it, since `hides` already leaves one candidate per merged
+  column. It would refuse statements that work today, so weigh that first.
+  `@todo N-181` in corpus 9zc.
 
 ## Validate
 
@@ -244,6 +248,20 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-176** · raised `2026-1222-1515-bytdb-book` · closed 2026-12-22, `2026-1222-1608-n176-n180-nested-joins-psql18`.
+  **Done: parenthesised joins work**, `a LEFT JOIN (b JOIN c ON p) ON q`,
+  nested to any depth, in SELECT, UPDATE ... FROM, DELETE ... USING, views
+  and correlated subqueries. The FROM list stays flat and the first item of
+  the parentheses records how many it covers (`FromItem.Span`), so the
+  inner tables keep their index and hash access per outer row
+  (`joinNest`). An alias on the parentheses is refused (0A000, gotchas).
+  Two bugs in the same code went with it: `a JOIN b USING (x) JOIN c USING
+  (x)` was refused, and a bare name in an ON expression was looked up among
+  tables joined later. Tests: `sql/n176_test.go` (600 random trees against
+  their derived-table form, with hash joins and row lending on and off),
+  corpus 9zc against PG17, and 1,500 random queries against PG17 with no
+  difference. No cost to a point select (same bytes and allocations).
 
 - **N-178** · raised `2026-1222-1515-bytdb-book` · closed 2026-12-22, `2026-1222-1553-bytdb-book-test`.
   **Done: the book's examples run as a test.** `book/` is a module of its

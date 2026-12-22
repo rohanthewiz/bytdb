@@ -3695,33 +3695,37 @@ func (p *parser) deleteStmt() (Statement, error) {
 // fromClause parses FROM t [alias] followed by any number of joins.
 // A comma-separated table reads as CROSS JOIN; RIGHT and FULL joins
 // are rejected.
-func (p *parser) fromClause() ([]FromItem, error) {
-	first, err := p.tableRef()
+func (p *parser) fromClause() ([]FromItem, error) { return p.joinChain(true) }
+
+// joinChain parses one FROM operand and the joins that follow it. comma
+// admits the comma-separated form, which Postgres allows in a FROM
+// clause but not inside a parenthesised join.
+func (p *parser) joinChain(comma bool) ([]FromItem, error) {
+	items, err := p.fromOperand()
 	if err != nil {
 		return nil, err
 	}
-	items := []FromItem{first}
 	for {
-		var it FromItem
+		var right []FromItem
 		switch {
-		case p.acceptOp(","):
-			if it, err = p.tableRef(); err != nil {
+		case comma && p.acceptOp(","):
+			if right, err = p.fromOperand(); err != nil {
 				return nil, err
 			}
-			it.Join = JoinCross
+			right[0].Join = JoinCross
 		case p.acceptKw("cross"):
 			if err := p.expectKw("join"); err != nil {
 				return nil, err
 			}
-			if it, err = p.tableRef(); err != nil {
+			if right, err = p.fromOperand(); err != nil {
 				return nil, err
 			}
-			it.Join = JoinCross
+			right[0].Join = JoinCross
 		case p.acceptKw("inner"):
 			if err := p.expectKw("join"); err != nil {
 				return nil, err
 			}
-			if it, err = p.joinOn(JoinInner); err != nil {
+			if right, err = p.joinOn(JoinInner); err != nil {
 				return nil, err
 			}
 		case p.acceptKw("left"):
@@ -3729,11 +3733,11 @@ func (p *parser) fromClause() ([]FromItem, error) {
 			if err := p.expectKw("join"); err != nil {
 				return nil, err
 			}
-			if it, err = p.joinOn(JoinLeft); err != nil {
+			if right, err = p.joinOn(JoinLeft); err != nil {
 				return nil, err
 			}
 		case p.acceptKw("join"):
-			if it, err = p.joinOn(JoinInner); err != nil {
+			if right, err = p.joinOn(JoinInner); err != nil {
 				return nil, err
 			}
 		case p.cur().kind == tIdent && (p.cur().text == "right" || p.cur().text == "full"):
@@ -3742,31 +3746,137 @@ func (p *parser) fromClause() ([]FromItem, error) {
 		default:
 			return items, nil
 		}
-		items = append(items, it)
+		if len(right) > 1 {
+			right[0].Span = int32(len(right))
+		}
+		items = append(items, right...)
 	}
 }
 
 // joinOn parses "t [alias] ON expr" (or "USING (cols)") after a JOIN
-// keyword.
-func (p *parser) joinOn(jt JoinType) (FromItem, error) {
-	it, err := p.tableRef()
+// keyword; t may be a parenthesised join. The condition goes on the
+// operand's first item (FromItem.Span).
+func (p *parser) joinOn(jt JoinType) ([]FromItem, error) {
+	items, err := p.fromOperand()
 	if err != nil {
-		return FromItem{}, err
+		return nil, err
 	}
+	it := &items[0]
 	it.Join = jt
 	if p.acceptKw("using") {
 		if it.Using, err = p.identList("a join column"); err != nil {
-			return FromItem{}, err
+			return nil, err
 		}
-		return it, nil
+		return items, nil
 	}
 	if err := p.expectKw("on"); err != nil {
-		return FromItem{}, err
+		return nil, err
 	}
 	if it.On, err = p.boolExpr(false); err != nil {
-		return FromItem{}, err
+		return nil, err
 	}
-	return it, nil
+	return items, nil
+}
+
+// fromOperand parses one operand of a join: a single table, function or
+// derived table (tableRef), or a parenthesised join, returned as its
+// items (N-176). The first item's Join, On and Using are free for the
+// caller: nothing inside the parentheses joins to it.
+func (p *parser) fromOperand() ([]FromItem, error) {
+	if !p.atJoinParen() {
+		it, err := p.tableRef()
+		if err != nil {
+			return nil, err
+		}
+		return []FromItem{it}, nil
+	}
+	// The nesting is recursion, so it is counted like any other.
+	if err := p.enter(); err != nil {
+		return nil, err
+	}
+	defer p.leave()
+	p.advance() // (
+	items, err := p.joinChain(false)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 1 {
+		// FROM (t) is a syntax error in Postgres too.
+		return nil, p.unexpected("a join")
+	}
+	if err := p.expectOp(")"); err != nil {
+		return nil, err
+	}
+	// Postgres lets the join take an alias, which hides the names inside
+	// it. Reading past one would leave those names visible, so it is
+	// refused; without the check it would be a syntax error at the alias.
+	if t := p.cur(); t.kind == tQIdent || (t.kind == tIdent && (t.text == "as" || !noAlias[t.text])) {
+		return nil, serr.New("an alias on a parenthesized join is not supported",
+			"hint", "alias the tables inside the parentheses, or join a derived table: (SELECT ... FROM a JOIN b ON ...) alias")
+	}
+	return items, nil
+}
+
+// atJoinParen reports whether the parser is at the '(' of a
+// parenthesised join rather than a derived table's. The first token past
+// the opening parentheses decides, except when it starts a query, where
+// the outer ones may still belong to either:
+//
+//	((SELECT 1) UNION SELECT 2) d        a derived table
+//	((SELECT 1) d JOIN t ON true)        a join whose first table is one
+//
+// What follows the inner query's ')' tells them apart: an alias or a join
+// keyword can only follow a table, while after a set operator, a query
+// clause or another ')' the level around is a query as well, and the
+// question moves one level out.
+func (p *parser) atJoinParen() bool {
+	n := 0
+	for p.peekOpAt(n, "(") {
+		n++
+	}
+	if n == 0 {
+		return false
+	}
+	switch t := p.tokAt(n); {
+	case t.kind == tQIdent:
+		return true
+	case t.kind != tIdent:
+		return false // no table starts so; the query parser reports it
+	case t.text != "select" && t.text != "values" && t.text != "with":
+		return true
+	}
+	// open counts the leading parentheses not yet closed, inner those
+	// opened later. Closing the last leading one ends the scan.
+	open, inner := n, 0
+	for i := n; ; i++ {
+		t := p.tokAt(i)
+		switch {
+		case t.kind == tEOF:
+			return false // unbalanced: the query parser reports it
+		case t.kind != tOp:
+			continue
+		case t.text == "(":
+			inner++
+		case t.text == ")" && inner > 0:
+			inner--
+		case t.text == ")":
+			if open--; open == 0 {
+				return false // the whole operand was one query
+			}
+			next := p.tokAt(i + 1)
+			if next.kind == tOp && next.text == ")" || next.kind == tIdent && afterQuery[next.text] {
+				continue // the level around this one is a query too
+			}
+			return true
+		}
+	}
+}
+
+// afterQuery is the keywords that continue a query after one of its
+// parenthesised operands.
+var afterQuery = map[string]bool{
+	"union": true, "intersect": true, "except": true, "order": true,
+	"limit": true, "offset": true, "fetch": true, "for": true,
 }
 
 // noAlias is the keywords that cannot follow a table name as a bare

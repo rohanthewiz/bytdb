@@ -499,8 +499,8 @@ DROP INDEX orders_age ON orders;
 
 `INNER`, `LEFT [OUTER]`, and `CROSS` (including comma syntax), in left-deep
 chains, with `ON` or `USING (cols)`; an unqualified USING column names the
-merged column, as in Postgres. Two physical strategies, chosen per join
-step:
+merged column, as in Postgres. An operand may be a join in parentheses. Two
+physical strategies, chosen per join step:
 
 ```sql
 -- anti-join: users with no orders (sql/join_test.go)
@@ -537,6 +537,24 @@ flowchart TD
 - `EXPLAIN` names them: `Nested Loop [Left Join]`, `Hash Join` / `Hash Left
   Join` with a `Hash Cond:` line. *(verified in `sql/hashjoin_test.go`,
   including a 3000×3000-row unindexed join as the linearity guard)*
+
+**Parenthesised joins** (N-176) keep their grouping, which matters on the
+right of a `LEFT JOIN`:
+
+```sql
+-- each user once, or once per order that has a shipped item; an order
+-- without one does not appear
+SELECT u.name, o.id FROM users u
+    LEFT JOIN (orders o JOIN items i ON i.order_id = o.id AND i.shipped)
+    ON o.user_id = u.id
+```
+
+- The tables inside still join one row at a time to the rows before them, so
+  an index on `orders.user_id` or `items.order_id` serves here as it would
+  without the parentheses; joining a derived table instead would materialize
+  the inner join first.
+- A condition inside the parentheses sees only the tables inside them. An
+  alias on the parentheses (`(a JOIN b ON ...) j`) is refused.
 
 **`LATERAL` subqueries** (N-110) read the `FROM` items to their left, in
 comma, `CROSS JOIN`, `[INNER] JOIN … ON` and `LEFT JOIN … ON` form:

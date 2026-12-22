@@ -26,7 +26,7 @@ func TestEverydaySQLErrors(t *testing.T) {
 		`select * from t where (id, a) in (select id, a from t)`: "not supported",
 		`values (1), (1, 2)`:                                     "same length",
 		`select $x$abc`:                                          "unterminated dollar-quoted",
-		`select * from t join u using (nope)`:                    "does not exist in right table",
+		`select * from t join u using (nope)`:                    "does not exist in left table",
 		`select * from t join v using (a)`:                       "does not exist in right table",
 		`select * from v join t using (a)`:                       "does not exist in left table",
 		`select * from t, u join v using (id)`:                   "appears more than once in left table",

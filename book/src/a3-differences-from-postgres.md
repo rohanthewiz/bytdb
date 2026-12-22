@@ -24,7 +24,6 @@ not support something, it says so instead of guessing.
 | Missing | Instead |
 |---|---|
 | `RIGHT`, `FULL` and `NATURAL` joins | turn the tables round and use `LEFT JOIN` |
-| Joins grouped in parentheses, `a LEFT JOIN (b JOIN c …)` | join a subquery: `LEFT JOIN (SELECT … FROM b JOIN c …) AS x` |
 | `WITH RECURSIVE` | loop in your program |
 | `INSERT`, `UPDATE` or `DELETE` inside `WITH` | separate statements in one transaction |
 | `SELECT DISTINCT ON` | `row_number()` in a subquery (chapter 13) |
@@ -42,19 +41,7 @@ not support something, it says so instead of guessing.
 | `COPY` | `.import` in the shell, or many rows per `INSERT` |
 | `MERGE` | `INSERT … ON CONFLICT` |
 
-The workaround for a parenthesised join, written out:
-
-```sql run
-SELECT m.name, x.tool
-FROM members m
-LEFT JOIN (SELECT l.member_id, t.name AS tool
-           FROM loans l JOIN tools t ON t.id = l.tool_id
-           WHERE t.category = 'garden') AS x ON x.member_id = m.id
-ORDER BY m.name;
-```
-
 ```sql refused
-SELECT count(*) FROM members m LEFT JOIN (loans l JOIN tools t ON t.id = l.tool_id) ON l.member_id = m.id;
 WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r;
 SELECT DISTINCT ON (category) * FROM tools;
 CREATE TABLE x AS SELECT 1;

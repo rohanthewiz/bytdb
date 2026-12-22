@@ -359,7 +359,7 @@ func describeCore(lk tableLookup, st *Select, note func(any, bytdb.ColType), res
 	}
 	for k, it := range st.From {
 		if it.On != nil {
-			if err := inferPredParams(it.On, columnType(sc.prefix(k+1)), note); err != nil {
+			if err := inferPredParams(it.On, columnType(sc.onScope(st.From, k)), note); err != nil {
 				return err
 			}
 		}

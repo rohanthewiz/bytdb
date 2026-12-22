@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -30,13 +31,14 @@ type scope struct {
 	// (select sum(t2.y * t.k) from t2), and spots an aggregate that
 	// reads only such columns (resolveOuter, exprKey, exprType).
 	outers []*scope
-	// merged maps the columns of JOIN ... USING to the left table's
-	// ordinal: an unqualified reference to one is not ambiguous, as in
-	// Postgres, where the USING column is a single merged column. For
-	// the INNER and LEFT joins bytdb has, the merged value is the left
-	// table's (equal to the right's, or the left row's own when the
-	// right side is NULL-extended).
-	merged map[string]int
+	// merged holds the columns of JOIN ... USING: an unqualified
+	// reference to one is not ambiguous, as in Postgres, where the USING
+	// column is a single merged column. For the INNER and LEFT joins
+	// bytdb has, the merged value is the left table's (equal to the
+	// right's, or the left row's own when the right side is
+	// NULL-extended). nil without USING; a pointer for the size's sake,
+	// as colMemo is.
+	merged *usingMerges
 	// colMemo remembers the ordinal each column-reference node resolved
 	// to in this scope (NP-45; exEnv.colVal), so a statement resolves a
 	// node by name once rather than once per row. It is written during
@@ -48,6 +50,76 @@ type scope struct {
 	// merged are only written while buildScope builds the scope.
 	// It is a pointer to keep scope in its size class (see colMemo).
 	colMemo *colMemo
+}
+
+// usingMerges lists the merged columns of a FROM's USING joins, in the
+// order the joins complete. right indexes them by their right-hand
+// ordinal, which is in at most one: once merged, a column is hidden from
+// every join around that one. A long USING chain asks about each of its
+// columns once per join, so hides must not walk the list.
+type usingMerges struct {
+	list  []usingMerge
+	right map[int]int
+}
+
+// usingMerge is one USING column of one join: left and right are the
+// combined ordinals of the two columns it equates, and start is where
+// the join's left side begins.
+//
+// Scopes over part of a FROM (window) share the whole list, so each
+// question below first asks whether the join lies inside the scope: a
+// parenthesised join's own conditions do not see what a join around it
+// merges.
+type usingMerge struct {
+	name               string
+	left, right, start int
+}
+
+// inside reports whether both of m's columns are in sc.
+func (sc *scope) inside(m usingMerge) bool {
+	return len(sc.tables) > 0 && m.left >= sc.tables[0].off && m.right < sc.width
+}
+
+// mergedCol is the ordinal an unqualified name means when a USING join
+// merged it: one on this scope's own chain of joins, not one inside a
+// parenthesised join on its right, whose merged column is only one
+// candidate among the chain's (hides leaves it a single one).
+func (sc *scope) mergedCol(name string) (int, bool) {
+	if sc.merged == nil {
+		return 0, false
+	}
+	for _, m := range sc.merged.list {
+		if m.name == name && sc.inside(m) && m.start <= sc.tables[0].off {
+			return m.left, true
+		}
+	}
+	return 0, false
+}
+
+// hides reports whether ord is the right-hand copy of a USING column
+// merged within sc: an unqualified name means the left copy, so the
+// right one does not count as a second match.
+func (sc *scope) hides(ord int) bool {
+	if sc.merged == nil {
+		return false
+	}
+	i, ok := sc.merged.right[ord]
+	return ok && sc.inside(sc.merged.list[i])
+}
+
+// usingCol finds the column a USING name means on one side of a join
+// (sc is that side alone): its table and ordinal, and how many visible
+// columns have the name. A column merged by an earlier USING counts
+// once, so a JOIN b USING (x) JOIN c USING (x) equates c.x with a.x.
+func (sc *scope) usingCol(name string) (st scopeTable, ord, n int) {
+	for _, t := range sc.tables {
+		if i := t.desc.ColIndex(name); i >= 0 && !sc.hides(t.off+i) {
+			if n++; n == 1 {
+				st, ord = t, t.off+i
+			}
+		}
+	}
+	return st, ord, n
 }
 
 type scopeTable struct {
@@ -65,6 +137,7 @@ type scopeTable struct {
 func buildScope(lookup tableLookup, items []FromItem) (*scope, error) {
 	sc := newScope(len(items))
 	seen := map[string]bool{}
+	using := false
 	for _, it := range items {
 		name := it.Alias
 		if name == "" {
@@ -96,23 +169,86 @@ func buildScope(lookup tableLookup, items []FromItem) (*scope, error) {
 			return nil, serr.New("table name appears twice in FROM; alias one of them", "name", name)
 		}
 		seen[name] = true
-		for _, c := range it.Using {
-			for _, st := range sc.tables {
-				if ord := st.desc.ColIndex(c); ord >= 0 {
-					if sc.merged == nil {
-						sc.merged = map[string]int{}
-					}
-					if _, already := sc.merged[c]; !already {
-						sc.merged[c] = st.off + ord
-					}
-					break
-				}
-			}
-		}
+		using = using || len(it.Using) > 0
 		sc.tables = append(sc.tables, scopeTable{name: name, desc: desc, off: sc.width, rows: rows, fn: fn})
 		sc.width += len(desc.Columns)
 	}
+	if using {
+		sc.mergeUsing(items)
+	}
 	return sc, nil
+}
+
+// mergeUsing records the USING columns of items' joins. A join is
+// visited once both its sides are complete (by the item its right side
+// ends at, innermost first where several end together), because what a
+// name means on a side depends on the merges inside it. A name either
+// side lacks is left for foldUsing to refuse; so is a join whose right
+// side runs past items, which a caller may cut short (the scope to the
+// left of a lateral item).
+func (sc *scope) mergeUsing(items []FromItem) {
+	type join struct{ lo, k, hi int }
+	var joins []join
+	for k := range items {
+		if len(items[k].Using) > 0 {
+			if lo, hi := joinWindow(items, k); k > 0 && hi <= len(items) {
+				joins = append(joins, join{lo, k, hi})
+			}
+		}
+	}
+	slices.SortFunc(joins, func(a, b join) int { return cmp.Or(a.hi-b.hi, b.k-a.k) })
+	ms := &usingMerges{right: map[int]int{}}
+	sc.merged = ms // the windows below share it, and see each join's merges once added
+	for _, j := range joins {
+		left, right := sc.window(j.lo, j.k), sc.window(j.k, j.hi)
+		for _, c := range items[j.k].Using {
+			_, l, ln := left.usingCol(c)
+			_, r, rn := right.usingCol(c)
+			if ln > 0 && rn > 0 {
+				ms.right[r] = len(ms.list)
+				ms.list = append(ms.list, usingMerge{name: c, left: l, right: r, start: sc.tables[j.lo].off})
+			}
+		}
+	}
+}
+
+// joinWindow gives the items the join item k starts is made of, as the
+// half-open range [lo, hi): k's right side runs from k to hi (one item,
+// or a parenthesised join's Span), and its left side from lo, the start
+// of the innermost parentheses around k, or of the FROM. It is also
+// what the join's ON condition may name:
+//
+//	a LEFT JOIN (b JOIN c ON p) ON q     p: [1, 3)   q: [0, 3)
+//
+// hi may lie past the end of items when a caller passes only the first
+// ones.
+func joinWindow(items []FromItem, k int) (lo, hi int) {
+	hi = k + items[k].span()
+	for g := k - 1; g > 0; g-- {
+		if g+items[g].span() > k {
+			return g, hi
+		}
+	}
+	return 0, hi
+}
+
+// nullable reports whether a LEFT JOIN of items can NULL-extend item k:
+// k is its right side, or lies in the parenthesised join that is. A
+// condition from outside that join must not narrow k's scan, since a
+// row it dropped early would come back NULL-extended.
+func nullable(items []FromItem, k int) bool {
+	for ; k > 0; k, _ = joinWindow(items, k) {
+		if items[k].Join == JoinLeft {
+			return true
+		}
+	}
+	return false
+}
+
+// hasSpan reports whether items hold a parenthesised join that matters
+// (FromItem.Span).
+func hasSpan(items []FromItem) bool {
+	return slices.ContainsFunc(items, func(it FromItem) bool { return it.Span > 1 })
 }
 
 // scopeOfOne is a one-table scope and its table in one allocation.
@@ -140,11 +276,20 @@ func newScope(n int) *scope {
 	return &scope{}
 }
 
-// prefix is the scope an ON condition sees: the first n tables.
-func (sc *scope) prefix(n int) *scope {
-	last := sc.tables[n-1]
-	return &scope{tables: sc.tables[:n], width: last.off + len(last.desc.Columns), merged: sc.merged}
+// prefix is the scope of the first n tables: what a lateral item after
+// them may read.
+func (sc *scope) prefix(n int) *scope { return sc.window(0, n) }
+
+// window is the scope of tables lo to hi (exclusive). They keep their
+// offsets, so ordinals stay those of the combined row.
+func (sc *scope) window(lo, hi int) *scope {
+	last := sc.tables[hi-1]
+	return &scope{tables: sc.tables[lo:hi], width: last.off + len(last.desc.Columns), merged: sc.merged}
 }
+
+// onScope is the scope item k's ON condition sees: its join's two sides
+// (joinWindow). items must be the whole FROM sc was built from.
+func (sc *scope) onScope(items []FromItem, k int) *scope { return sc.window(joinWindow(items, k)) }
 
 // resolve maps a column reference to its combined-row ordinal. An
 // unqualified name must be unambiguous across the scope's tables, and
@@ -170,12 +315,12 @@ func (sc *scope) resolve(c ColRef) (int, error) {
 		}
 		return -1, serr.New("no such table in FROM", "table", c.Table)
 	}
-	if ord, ok := sc.merged[c.Name]; ok && ord < sc.width {
+	if ord, ok := sc.mergedCol(c.Name); ok {
 		return ord, nil
 	}
 	found := -1
 	for _, st := range sc.tables {
-		if ord, unique := st.desc.ColIndexUnique(c.Name); ord >= 0 {
+		if ord, unique := st.desc.ColIndexUnique(c.Name); ord >= 0 && !sc.hides(st.off+ord) {
 			if found >= 0 || !unique {
 				return -1, ambiguousColumn(c.Name)
 			}
@@ -216,9 +361,6 @@ func (sc *scope) setOuter(env *exEnv) {
 func (sc *scope) claims(c ColRef) bool {
 	if c.Table != "" {
 		return slices.ContainsFunc(sc.tables, func(st scopeTable) bool { return st.name == c.Table })
-	}
-	if _, ok := sc.merged[c.Name]; ok {
-		return true
 	}
 	return slices.ContainsFunc(sc.tables, func(st scopeTable) bool { return st.desc.ColIndex(c.Name) >= 0 })
 }
@@ -439,10 +581,90 @@ type fromPlan struct {
 	// (corrsub.go) keeps its right table's build across outer rows,
 	// which a left build would rebuild per row.
 	flip bool
+	// nest is what a FROM needs beyond a plain chain of joins (joinNest);
+	// nil for almost every statement.
+	nest *joinNest
 	// use is the SELECT's column-reference analysis its steps' masks
 	// read (colneed.go, N-117), held here so setting it allocates
 	// nothing; readColumnsOf points every step at it.
 	use colUse
+}
+
+// joinNest is the part of a prepared FROM that only some joins need.
+//
+// Parenthesised joins (FromItem.Span, N-176) run in the same nested loop
+// as any other, one step per table, because the parentheses change only
+// when a condition is checked and what a LEFT JOIN extends with NULLs:
+//
+//	a LEFT JOIN (b JOIN c ON p) ON q JOIN d ON r
+//
+//	step 0  a
+//	step 1    b            starts the parentheses: clears hit[1]
+//	step 2      c, p       the last item inside
+//	        ── ends[3]: q true? then hit[1] = true, go on; else drop the row
+//	step 3        d, r
+//	after step 1's scan: hit[1] still false ─► a + NULLs for b and c ─► step 3
+//
+// So each step still scans with the bounds its conditions give it, per
+// row of the steps before, and c may be reached through an index on a
+// value of a, which materializing the inner join would lose.
+type joinNest struct {
+	// ends[k] lists the parenthesised joins whose last item is k-1, by
+	// the item each starts at, innermost first; nil without any.
+	ends [][]int
+	// on[k] is the scope step k's ON is evaluated in when it holds an
+	// expression condition and does not see the whole FROM. Such a
+	// condition finds its columns by name as it runs, where an
+	// unqualified name must not meet a table the ON does not see:
+	//
+	//	a JOIN b ON abs(y) = 1 JOIN c ON ...     c may have a y as well
+	//
+	// Plain comparisons need none; they are bound to ordinals up front.
+	on []*scope
+}
+
+// newJoinNest builds a FROM's joinNest, nil when it needs none.
+func newJoinNest(sc *scope, items []FromItem) *joinNest {
+	var ends [][]int
+	if hasSpan(items) {
+		ends = make([][]int, len(items)+1)
+		for k := len(items) - 1; k > 0; k-- { // later starts are the inner ones
+			if s := items[k].span(); s > 1 {
+				ends[k+s] = append(ends[k+s], k)
+			}
+		}
+	}
+	var ons []*scope
+	for k := range items {
+		if on := items[k].On; on == nil || !hasCond(on) {
+			continue
+		}
+		if on := sc.onScope(items, k); len(on.tables) < len(sc.tables) {
+			if ons == nil {
+				ons = make([]*scope, len(items))
+			}
+			ons[k] = on
+		}
+	}
+	if ends == nil && ons == nil {
+		return nil
+	}
+	return &joinNest{ends: ends, on: ons}
+}
+
+// hasCond reports whether a condition holds an expression leaf (Cond).
+func hasCond(e BoolExpr) bool {
+	switch n := e.(type) {
+	case *Cond:
+		return true
+	case *And:
+		return slices.ContainsFunc(n.Exprs, hasCond)
+	case *Or:
+		return slices.ContainsFunc(n.Exprs, hasCond)
+	case *Not:
+		return hasCond(n.Expr)
+	}
+	return false
 }
 
 // joinStep scans one table once per combination of the tables before
@@ -550,11 +772,12 @@ func prepareFrom(lk tableLookup, items []FromItem, where BoolExpr) (*fromPlan, e
 	fp.sc, fp.where = sc, where
 	for k, it := range items {
 		if it.On != nil {
-			if err := fp.b.bind(it.On, sc.prefix(k+1)); err != nil {
+			if err := fp.b.bind(it.On, sc.onScope(items, k)); err != nil {
 				return nil, err
 			}
 		}
 	}
+	fp.nest = newJoinNest(sc, items)
 	if err := fp.b.bind(where, sc); err != nil {
 		return nil, err
 	}
@@ -564,12 +787,26 @@ func prepareFrom(lk tableLookup, items []FromItem, where BoolExpr) (*fromPlan, e
 	// with no ON conjuncts reads the WHERE's list as is, where it used to
 	// copy it (NP-47).
 	var wbuf, abuf [8]*Pred
+	var obuf [4]int
 	whereConj := appendConjuncts(wbuf[:0], where)
 	for k, it := range items {
 		st := sc.tables[k]
 		step := joinStep{it: it, st: st}
 		avail := appendConjuncts(abuf[:0], it.On)
-		if it.Join != JoinLeft {
+		ons := append(obuf[:0], k) // the items whose ON narrows this step
+		// The conditions of the parentheses around this item narrow its
+		// scan too, from the inside out, until a LEFT JOIN has this item on
+		// its right: a condition outside that one must see the rows it
+		// NULL-extends. The WHERE is outside them all.
+		outer := k
+		for items[outer].Join != JoinLeft && outer > 0 {
+			if outer, _ = joinWindow(items, outer); outer > 0 {
+				avail = appendConjuncts(avail, items[outer].On)
+				ons = append(ons, outer)
+			}
+		}
+		pushWhere := items[outer].Join != JoinLeft
+		if pushWhere {
 			if len(avail) == 0 {
 				avail = whereConj
 			} else {
@@ -578,18 +815,27 @@ func prepareFrom(lk tableLookup, items []FromItem, where BoolExpr) (*fromPlan, e
 		}
 		end := st.off + len(st.desc.Columns)
 		// IN-list conjuncts whose column is this table's. The column is
-		// resolved against the scope as far as this step, so an
-		// unqualified name that belongs to another table never probes
-		// this one.
+		// resolved in the scope its condition sees (for the WHERE, as far
+		// as this step), so an unqualified name that belongs to another
+		// table never probes this one.
+		var see *scope
 		addProbe := func(part BoolExpr) {
 			if col, ok := isInShape(part); ok {
-				if ord, err := sc.prefix(k + 1).resolve(col); err == nil && ord >= st.off && ord < end {
+				if ord, err := see.resolve(col); err == nil && ord >= st.off && ord < end {
 					step.probes = append(step.probes, part)
 				}
 			}
 		}
-		eachPart(it.On, addProbe)
-		if it.Join != JoinLeft {
+		for _, g := range ons {
+			if items[g].On != nil {
+				see = sc.onScope(items, g)
+				eachPart(items[g].On, addProbe)
+			}
+		}
+		if pushWhere && where != nil {
+			if see = sc; k < len(items)-1 {
+				see = sc.prefix(k + 1)
+			}
 			eachPart(where, addProbe)
 		}
 		for _, pr := range avail {
@@ -1386,6 +1632,87 @@ type joinRun struct {
 	// fnRows are the FROM-function steps' rows for this run, indexed by
 	// step; nil when the FROM has no function (see runJoin).
 	fnRows [][][]any
+
+	// hit[k] says a row of the parenthesised join starting at step k has
+	// matched the current row of the steps before it (joinNest). One flag
+	// per join is enough: the nested loop never enters step k again from
+	// inside it. nil without parenthesised joins.
+	hit []bool
+}
+
+// evalOn evaluates step k's ON over a combined row, in the scope the
+// condition sees (joinNest.on).
+func (j *joinRun) evalOn(k int, vals []any) (tri, error) {
+	on := j.fp.steps[k].it.On
+	if n := j.fp.nest; n != nil && n.on != nil && n.on[k] != nil && j.env != nil {
+		prev := j.env.sc
+		j.env.sc = n.on[k]
+		t, err := evalPreds(on, &j.fp.b, j.env, vals)
+		j.env.sc = prev
+		return t, err
+	}
+	return evalPreds(on, &j.fp.b, j.env, vals)
+}
+
+// proceed hands the combined row of steps 0..k-1 to step k, first
+// closing the parenthesised joins that end there: each one's ON must
+// hold, and then it has matched. below leaves out the joins starting at
+// that step or later, for a row that already is one's NULL extension;
+// the ones around it still judge the row.
+func (j *joinRun) proceed(k, below int, vals []any, lent bool) {
+	if n := j.fp.nest; n != nil && n.ends != nil {
+		for _, g := range n.ends[k] {
+			if g >= below {
+				continue
+			}
+			if j.fp.steps[g].it.On != nil {
+				t, err := j.evalOn(g, vals)
+				if err != nil {
+					j.err = err
+					return
+				}
+				if t != triTrue {
+					return
+				}
+			}
+			j.hit[g] = true
+		}
+	}
+	j.rec(k, vals, lent)
+}
+
+// enter readies step k for the current row of the steps before it: a
+// parenthesised join starting there has matched nothing yet.
+func (j *joinRun) enter(k int) {
+	if j.fp.steps[k].it.Span > 1 {
+		if j.hit == nil {
+			j.hit = make([]bool, len(j.fp.steps))
+		}
+		j.hit[k] = false
+	}
+}
+
+// extend ends step k's scan for one row of the steps before it: a LEFT
+// JOIN that matched nothing goes on with NULLs for its right side, which
+// is step k's table or the whole parenthesised join. matched is the
+// step's own account; for parentheses, whose match is only known at
+// their end, hit is.
+func (j *joinRun) extend(k int, partial []any, matched bool) {
+	step := &j.fp.steps[k]
+	if step.it.Join != JoinLeft {
+		return
+	}
+	hi := k + 1
+	if step.it.Span > 1 {
+		hi, matched = k+step.it.span(), j.hit[k]
+	}
+	if matched {
+		return
+	}
+	last := &j.fp.steps[hi-1].st
+	vals := make([]any, last.off+len(last.desc.Columns))
+	copy(vals, partial)
+	j.proceed(hi, k, vals, false)
 }
 
 // stepRows is virtual-table step k's materialized rows: a FROM
@@ -1457,6 +1784,7 @@ func (j *joinRun) rec(k int, partial []any, lent bool) {
 		return
 	}
 	step := &j.fp.steps[k]
+	j.enter(k)
 	if len(step.hashEq) > 0 {
 		j.hashStep(k, partial)
 		return
@@ -1570,11 +1898,7 @@ func (j *joinRun) rec(k int, partial []any, lent bool) {
 			return
 		}
 	}
-	if step.it.Join == JoinLeft && !matched {
-		vals := make([]any, len(partial)+len(step.st.desc.Columns))
-		copy(vals, partial)
-		j.rec(k+1, vals, false)
-	}
+	j.extend(k, partial, matched)
 }
 
 // virtualRows returns the rows of virtual-table step k that pass the
@@ -1801,8 +2125,8 @@ func (j *joinRun) stepNext(k int, partial, rowVals []any, rowLent bool, matched 
 		copy(vals[len(partial):], rowVals)
 		lent = true
 	}
-	if step.it.On != nil {
-		t, err := evalPreds(step.it.On, &j.fp.b, j.env, vals)
+	if step.it.On != nil && step.it.Span <= 1 { // parentheses are judged at their end (proceed)
+		t, err := j.evalOn(k, vals)
 		if err != nil {
 			j.err = err
 			return false
@@ -1812,7 +2136,7 @@ func (j *joinRun) stepNext(k int, partial, rowVals []any, rowLent bool, matched 
 		}
 	}
 	*matched = true
-	j.rec(k+1, vals, lent)
+	j.proceed(k+1, k+1, vals, lent)
 	return !j.stop && j.err == nil
 }
 
@@ -1919,11 +2243,7 @@ func (j *joinRun) hashStep(k int, partial []any) {
 	if j.stop || j.err != nil {
 		return
 	}
-	if step.it.Join == JoinLeft && !matched {
-		vals := make([]any, len(partial)+len(step.st.desc.Columns))
-		copy(vals, partial)
-		j.rec(k+1, vals, false)
-	}
+	j.extend(k, partial, matched)
 }
 
 // Build-side choice for a two-table inner hash join (NP-44).
@@ -2121,7 +2441,9 @@ func (j *joinRun) runFlipped() {
 
 // foldUsing turns each JOIN ... USING (cols) into ON conditions, now
 // that the scope knows every table's columns: for each column, the one
-// earlier table that has it equals the joined table's (deep-look D-52).
+// column of that name on the join's left side equals the one on its
+// right (deep-look D-52). A copy an earlier USING merged does not count
+// again (usingCol), so chains over one name join it throughout.
 // Items are copied before any is changed — they belong to a parsed tree
 // that may be shared.
 //
@@ -2136,26 +2458,27 @@ func foldUsing(sc *scope, items []FromItem) ([]FromItem, error) {
 		if !copied {
 			items, copied = slices.Clone(items), true
 		}
-		right := sc.tables[k]
+		lo, hi := joinWindow(items, k)
+		left, right := sc.window(lo, k), sc.window(k, hi)
 		var conds []BoolExpr
 		for _, c := range it.Using {
-			if right.desc.ColIndex(c) < 0 {
-				return nil, serr.New(`column "` + c + `" specified in USING clause does not exist in right table`)
+			// The left side first, as Postgres checks them.
+			lt, _, n := left.usingCol(c)
+			if n > 1 {
+				return nil, serr.New(`common column name "` + c + `" appears more than once in left table`)
 			}
-			left := ""
-			for _, st := range sc.tables[:k] {
-				if st.desc.ColIndex(c) >= 0 {
-					if left != "" {
-						return nil, serr.New(`common column name "` + c + `" appears more than once in left table`)
-					}
-					left = st.name
-				}
-			}
-			if left == "" {
+			if n == 0 {
 				return nil, serr.New(`column "` + c + `" specified in USING clause does not exist in left table`)
 			}
-			r := SelectItem{Col: ColRef{Table: right.name, Name: c}}
-			conds = append(conds, &Pred{Item: SelectItem{Col: ColRef{Table: left, Name: c}}, Op: OpEQ, RItem: &r})
+			rt, _, n := right.usingCol(c)
+			if n == 0 {
+				return nil, serr.New(`column "` + c + `" specified in USING clause does not exist in right table`)
+			}
+			if n > 1 { // only a parenthesised join has two
+				return nil, serr.New(`common column name "` + c + `" appears more than once in right table`)
+			}
+			r := SelectItem{Col: ColRef{Table: rt.name, Name: c}}
+			conds = append(conds, &Pred{Item: SelectItem{Col: ColRef{Table: lt.name, Name: c}}, Op: OpEQ, RItem: &r})
 		}
 		if it.On != nil {
 			conds = append(conds, it.On)

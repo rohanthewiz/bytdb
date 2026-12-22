@@ -287,7 +287,7 @@ func decorrelateSelect(env *exEnv, d *DB, sel *Select) *Select {
 	if len(sel.From) > 0 {
 		c.From = append([]FromItem(nil), sel.From...)
 		for k := range c.From {
-			c.From[k].On = decorrelate(c.From[k].On, sc.prefix(k+1))
+			c.From[k].On = decorrelate(c.From[k].On, sc.onScope(sel.From, k))
 		}
 	}
 	outerCol := func(it SelectItem) bool {

@@ -126,6 +126,23 @@ WHERE m.id <= 2;
 expected from an ordinary join, a missing `ON` condition has probably turned it
 into one of these.
 
+## Joins in parentheses
+
+Who has borrowed a garden tool? Every member should be listed, with the tool or
+with nothing. A loan only counts if its tool is a garden tool, so loans and tools
+must be joined to each other first. Parentheses say so:
+
+```sql run
+SELECT m.name, t.name AS tool
+FROM members m
+LEFT JOIN (loans l JOIN tools t ON t.id = l.tool_id AND t.category = 'garden')
+    ON l.member_id = m.id
+ORDER BY m.name, tool;
+```
+
+Without them, `LEFT JOIN loans … JOIN tools …` would drop the members who have
+borrowed no garden tool: the last join keeps only rows that have one.
+
 ## USING
 
 When the joining columns have the same name in both tables, `USING` is shorter

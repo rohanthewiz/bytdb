@@ -111,9 +111,11 @@ func sqlstate(msg string, hasPos bool) string {
 	// (42704, below) out of this case.
 	case strings.Contains(msg, "no such column"),
 		strings.Contains(msg, "primary key column not declared"),
-		strings.HasPrefix(msg, `column "`) && strings.HasSuffix(msg, `" does not exist`):
+		strings.HasPrefix(msg, `column "`) && strings.HasSuffix(msg, `" does not exist`),
+		strings.HasPrefix(msg, `column "`) && strings.Contains(msg, `" specified in USING clause does not exist in `):
 		return "42703" // undefined_column
-	case strings.Contains(msg, "ambiguous"):
+	case strings.Contains(msg, "ambiguous"),
+		strings.HasPrefix(msg, `common column name "`): // JOIN ... USING (N-176)
 		return "42702" // ambiguous_column
 	// A column named twice in a key, a RENAME onto a taken name, or a
 	// view whose output columns repeat a name (N-086; the `column "`
@@ -432,6 +434,7 @@ func sqlstate(msg string, hasPos bool) string {
 			strings.HasPrefix(msg, "stop value ") || strings.HasPrefix(msg, "step size ")):
 		return "22023" // invalid_parameter_value
 	case strings.Contains(msg, "subquery is not supported"),
+		msg == "an alias on a parenthesized join is not supported",
 		strings.Contains(msg, "cached plan must not change result type"),
 		strings.HasPrefix(msg, "a primary key index cannot be renamed"):
 		return "0A000" // feature_not_supported

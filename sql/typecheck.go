@@ -829,7 +829,7 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 		if it.On == nil || ts.sc == nil {
 			continue
 		}
-		on, err := t.boolxNoAgg(it.On, &tscope{sc: ts.sc.prefix(k + 1), outer: outer}, "JOIN conditions")
+		on, err := t.boolxNoAgg(it.On, &tscope{sc: ts.sc.onScope(s.From, k), outer: outer}, "JOIN conditions")
 		if err != nil {
 			return nil, nil, err
 		}

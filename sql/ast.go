@@ -1343,8 +1343,9 @@ const (
 	NullsLast
 )
 
-// JoinType is how a FROM item combines with the tables before it.
-type JoinType int
+// JoinType is how a FROM item combines with the tables before it. One
+// byte, so it packs with FromItem's other small fields.
+type JoinType uint8
 
 const (
 	JoinInner JoinType = iota
@@ -1355,10 +1356,12 @@ const (
 // FromItem is one table of a FROM clause. Joins are left-deep: each
 // item after the first joins to the combination of all items before
 // it. The first item's Join and On are unset; CROSS JOIN has no On.
+//
+// A parenthesised join on the right of another join is the exception,
+// and Span records it (N-176).
 type FromItem struct {
 	Table    string
 	Alias    string // "" : referenced by the table name
-	Join     JoinType
 	On       BoolExpr
 	FuncArgs []Expr // non-nil: a set-returning function call in FROM
 	// (generate_series(1, 3) g): Table is the function's name and its
@@ -1387,11 +1390,38 @@ type FromItem struct {
 	// through its existing *ExSub case. See srf.go's lateral subquery
 	// section.
 	Lateral bool
+	// Join is how this item (with those its Span covers) joins the ones
+	// before it.
+	Join JoinType
+	// Span is set (above 1) on the first item of a parenthesised join
+	// that is itself the right side of a join: this item's Join, On and
+	// Using join the combination of the Span items starting here, not
+	// this item alone. The list stays flat, in written order:
+	//
+	//	a LEFT JOIN (b JOIN c ON p) ON q
+	//
+	//	[0] a
+	//	[1] b   LEFT, On q, Span 2
+	//	[2] c   INNER, On p
+	//
+	// Every join has a right side, and every item but the first starts
+	// exactly one of them, so each join's condition has an item of its
+	// own to sit on and code that only visits conditions needs to know
+	// nothing about nesting. joinWindow gives what a condition may see.
+	// Parentheses on the left change nothing and leave no mark.
+	//
+	// int32, it packs with the fields above into one word. The size
+	// matters because every prepared FROM copies its items
+	// (fromPlanOfOne). Read it through span.
+	Span int32
 	// fn is the typing pass's verdict on a function item: the typed
 	// calls, one per output column, or the typing error, which is raised
 	// only when the scan is built (srf.go). nil before typing.
 	fn *fromFuncType
 }
+
+// span is how many items the right side of the join it starts holds.
+func (it *FromItem) span() int { return max(int(it.Span), 1) }
 
 // CTE is one WITH entry: a named subquery materialized once, before
 // the statement body runs, and visible as a table everywhere in the

@@ -25,7 +25,6 @@ not support something, it says so instead of guessing.
 | Missing | Instead |
 |---|---|
 | `RIGHT`, `FULL` and `NATURAL` joins | turn the tables round and use `LEFT JOIN` |
-| Joins grouped in parentheses, `a LEFT JOIN (b JOIN c …)` | join a subquery: `LEFT JOIN (SELECT … FROM b JOIN c …) AS x` |
 | `WITH RECURSIVE` | loop in your program |
 | `INSERT`, `UPDATE` or `DELETE` inside `WITH` | separate statements in one transaction |
 | `SELECT DISTINCT ON` | `row_number()` in a subquery (chapter 13) |
@@ -42,28 +41,5 @@ not support something, it says so instead of guessing.
 | `EXPLAIN ANALYZE` | `EXPLAIN` and `.timer on` |
 | `COPY` | `.import` in the shell, or many rows per `INSERT` |
 | `MERGE` | `INSERT … ON CONFLICT` |
-
-The workaround for a parenthesised join, written out:
-
-```sql
-SELECT m.name, x.tool
-FROM members m
-LEFT JOIN (SELECT l.member_id, t.name AS tool
-           FROM loans l JOIN tools t ON t.id = l.tool_id
-           WHERE t.category = 'garden') AS x ON x.member_id = m.id
-ORDER BY m.name;
-```
-
-```text
-┌───────┬───────────────┐
-│ name  │     tool      │
-├───────┼───────────────┤
-│ Ada   │ NULL          │
-│ Ben   │ Wheelbarrow   │
-│ Chloe │ NULL          │
-│ Dev   │ Hedge trimmer │
-│ Esi   │ NULL          │
-└───────┴───────────────┘
-```
 
 The [gotchas page](../gotchas.md) has the complete list, with the fine points.
