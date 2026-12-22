@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-180
+**Next ID:** N-181
 
 ## Open
 
@@ -52,14 +52,16 @@ and N-049 are closed.
   **Error details repeat `table:`.** The shell and `bytdb.ErrText` print it
   twice for engine errors: `(table: tools, column: code, op: insert, table:
   tools)`. The book's outputs show it, so they change with the fix.
-- **N-178** · raised `2026-1222-1515-bytdb-book` · value medium
-  **Keep the book's examples running.** The outputs in `docs/book` were
-  produced by a script (`build.py`) from annotated chapter sources, and both
-  exist only in that session's scratchpad. Without them nothing notices when
-  an example goes stale. Offered as a repo test; the user has not answered.
 - **N-179** · raised `2026-1222-1515-bytdb-book` · value low
   **`mkdocs build --strict` fails** on one link: `docs/stdlib.md` points at
   `../README.md#monitoring-memory`, which is outside the site.
+- **N-180** · raised `2026-1222-1553-bytdb-book-test` · value medium
+  **`\d TABLE` fails with psql 18.** `function
+  pg_partition_ancestors(unknown) does not exist`; psql 16 and 17 work.
+  Seen on 2026-12-22 with `postgres:18`'s psql against `bytdbd`. Add the
+  function to `sql/catfuncs.go` beside `pg_partition_tree`, then try the
+  rest of psql 18's `\d` queries. When it works, drop the note about psql
+  18 from chapter 22 (`book/src/22-serving-over-the-wire.md`).
 
 ## Validate
 
@@ -242,6 +244,12 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-178** · raised `2026-1222-1515-bytdb-book` · closed 2026-12-22, `2026-1222-1553-bytdb-book-test`.
+  **Done: the book's examples run as a test.** `book/` is a module of its
+  own with the annotated chapters in `book/src`; `go test` there fails when
+  a page in `docs/book` differs from what its examples print, and `-update`
+  writes the pages. CI job `book`.
 
 - **N-173** · raised `2026-1222-0108-n169-n172-target-funcs-outer-stars` · closed
   2026-12-22, `2026-1222-0112-n173-n175-derived-table-columns`. **Done: `sum` and `avg` over a
