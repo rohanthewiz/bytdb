@@ -52,14 +52,6 @@ and N-049 are closed.
   would do it, since `hides` already leaves one candidate per merged
   column. It would refuse statements that work today, so weigh that first.
   `@todo N-181` in corpus 9zc.
-- **N-182** · raised `2026-1222-1617-n176-n180-nested-joins-psql18` · value low
-  **An unnamed table-level CHECK over one column gets a different name.**
-  `create table k (id int primary key, check (id > 0))` makes `k_check`;
-  Postgres 17 names it after the only column it reads, `k_id_check`, and
-  uses `k_check` when it reads none or several. `checkDefs` and the ALTER
-  path (`sql/check.go:44`, `:219`) use the table's name alone, and the
-  comments there say that is Postgres's rule. Only new constraints would
-  change; stored names stay.
 
 ## Validate
 
@@ -242,6 +234,14 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-182** · raised `2026-1222-1617-n176-n180-nested-joins-psql18` · closed 2026-12-22, `2026-1222-1621-n177-n179-error-details-strict-docs`.
+  **Done: an unnamed CHECK is named as Postgres names it**: after the one
+  column its expression reads (`k_id_check`), else `k_check`, wherever it
+  was written, in CREATE TABLE and ALTER TABLE (`checkName`). So a
+  column-level check over another column changed too. Stored names stay;
+  a script that drops a constraint by its old generated name needs the new
+  one on a fresh database. Corpus 9ze against PG17.
 
 - **N-179** · raised `2026-1222-1515-bytdb-book` · closed 2026-12-22, `2026-1222-1621-n177-n179-error-details-strict-docs`.
   **Done: `mkdocs build --strict` passes.** The link in `docs/stdlib.md`

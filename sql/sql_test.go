@@ -235,7 +235,7 @@ func TestSQLCheckValidation(t *testing.T) {
 	// Default names dedup with numeric suffixes, as in Postgres.
 	exec(t, d, `create table t (a int primary key check (a > 0) check (a < 100), check (a != 13))`)
 	res := exec(t, d, `select conname from pg_constraint where conrelid = 't'::regclass and contype = 'c' order by 1`)
-	want := [][]any{{"t_a_check"}, {"t_a_check1"}, {"t_check"}}
+	want := [][]any{{"t_a_check"}, {"t_a_check1"}, {"t_a_check2"}}
 	if !reflect.DeepEqual(res.Rows, want) {
 		t.Fatalf("default names: got %v", res.Rows)
 	}
@@ -248,7 +248,7 @@ func TestSQLAddDropConstraint(t *testing.T) {
 
 	// Existing rows must satisfy a new check; NULL evaluations pass.
 	if _, err := d.Exec(`alter table items add check (price > 15)`); err == nil ||
-		!strings.Contains(err.Error(), `check constraint "items_check" of relation "items" is violated by some row`) {
+		!strings.Contains(err.Error(), `check constraint "items_price_check" of relation "items" is violated by some row`) {
 		t.Fatalf("violated add: %v", err)
 	}
 	exec(t, d, `alter table items add check (price > 0)`)
@@ -256,7 +256,7 @@ func TestSQLAddDropConstraint(t *testing.T) {
 
 	// The new checks enforce on writes and show in the catalog.
 	if _, err := d.Exec(`insert into items values (3, -1, 1)`); err == nil ||
-		!strings.Contains(err.Error(), `violates check constraint "items_check"`) {
+		!strings.Contains(err.Error(), `violates check constraint "items_price_check"`) {
 		t.Fatalf("insert after add: %v", err)
 	}
 	if _, err := d.Exec(`update items set qty = -2 where id = 1`); err == nil ||
@@ -264,22 +264,23 @@ func TestSQLAddDropConstraint(t *testing.T) {
 		t.Fatalf("update after add: %v", err)
 	}
 	res := exec(t, d, `select conname from pg_constraint where conrelid = 'items'::regclass and contype = 'c' order by 1`)
-	if want := [][]any{{"items_check"}, {"qty_sane"}}; !reflect.DeepEqual(res.Rows, want) {
+	if want := [][]any{{"items_price_check"}, {"qty_sane"}}; !reflect.DeepEqual(res.Rows, want) {
 		t.Fatalf("pg_constraint: got %v", res.Rows)
 	}
 
-	// Default names dedup against existing constraints.
+	// A default name follows the column the check reads (N-182), and
+	// dedups against existing constraints (corpus 9ze).
 	exec(t, d, `alter table items add check (qty < 1000)`)
 	res = exec(t, d, `select conname from pg_constraint where conrelid = 'items'::regclass and contype = 'c' order by 1`)
-	if want := [][]any{{"items_check"}, {"items_check1"}, {"qty_sane"}}; !reflect.DeepEqual(res.Rows, want) {
+	if want := [][]any{{"items_price_check"}, {"items_qty_check"}, {"qty_sane"}}; !reflect.DeepEqual(res.Rows, want) {
 		t.Fatalf("after dedup add: got %v", res.Rows)
 	}
 
 	// DROP CONSTRAINT lifts enforcement.
-	exec(t, d, `alter table items drop constraint items_check1`)
+	exec(t, d, `alter table items drop constraint items_qty_check`)
 	exec(t, d, `alter table items drop constraint qty_sane`)
 	exec(t, d, `alter table items drop column qty`)
-	exec(t, d, `alter table items drop constraint items_check`)
+	exec(t, d, `alter table items drop constraint items_price_check`)
 	exec(t, d, `insert into items values (3, -1)`) // no checks left
 
 	// Error and IF EXISTS shapes.

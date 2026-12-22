@@ -16,9 +16,7 @@ import (
 
 // resolveChecks validates a CREATE TABLE's check constraints against
 // its declared columns and returns them named and rendered for the
-// descriptor. Default names follow Postgres: table_col_check for a
-// column-level check, table_check for a table-level one, with a
-// numeric suffix on collision.
+// descriptor. Default names follow Postgres (checkName).
 func resolveChecks(ct *CreateTable, cols []bytdb.Column) ([]bytdb.CheckDesc, error) {
 	if len(ct.Checks) == 0 {
 		return nil, nil
@@ -41,19 +39,39 @@ func resolveChecks(ct *CreateTable, cols []bytdb.Column) ([]bytdb.CheckDesc, err
 		}
 		name := ck.Name
 		if name == "" {
-			// Postgres's ChooseConstraintName: table_col_check for a
-			// column check, table_check for a table one, numbered in the
-			// label (check1, check2) past a taken name, and shortened to
-			// 63 bytes by makeObjectName's rule (N-063).
-			name = bytdb.MakeObjectName(ct.Table, ck.Col, "check")
-			for n := 1; taken[name]; n++ {
-				name = bytdb.MakeObjectName(ct.Table, ck.Col, fmt.Sprintf("check%d", n))
-			}
+			name = checkName(ct.Table, ck.Ex, taken)
 			taken[name] = true
 		}
 		out[i] = bytdb.CheckDesc{Name: name, Expr: ck.Text}
 	}
 	return out, nil
+}
+
+// checkName is the name Postgres gives an unnamed CHECK: table_col_check
+// when the expression reads exactly one column, table_check when it reads
+// none or several, numbered in the label (check1, check2) past a taken
+// name, and shortened to 63 bytes by makeObjectName's rule (N-063).
+//
+// Only the expression decides. Where the CHECK was written does not
+// (N-182): a int CHECK (b > 0) is t_b_check, and CHECK (a > 0) after the
+// columns is t_a_check, the same as beside a.
+func checkName(table string, ex Expr, taken map[string]bool) string {
+	col, several := "", false
+	walkExpr(ex, func(sub Expr) bool {
+		if c, ok := sub.(*ExCol); ok {
+			several = several || col != "" && col != c.Col.Name
+			col = c.Col.Name
+		}
+		return true
+	})
+	if several {
+		col = ""
+	}
+	name := bytdb.MakeObjectName(table, col, "check")
+	for n := 1; taken[name]; n++ {
+		name = bytdb.MakeObjectName(table, col, fmt.Sprintf("check%d", n))
+	}
+	return name
 }
 
 // validateCheckExpr enforces what a check expression may contain:
@@ -216,12 +234,7 @@ func (d *DB) execAddConstraint(s *AddConstraint) (*Result, error) {
 		for _, ck := range desc.Checks {
 			taken[ck.Name] = true
 		}
-		// ALTER adds table-level checks only: table_check, numbered in
-		// the label past a taken name (N-063's makeObjectName rule).
-		name = bytdb.MakeObjectName(s.Table, "", "check")
-		for n := 1; taken[name]; n++ {
-			name = bytdb.MakeObjectName(s.Table, "", fmt.Sprintf("check%d", n))
-		}
+		name = checkName(s.Table, s.Check.Ex, taken)
 	}
 	// Checks cannot hold subqueries, so evaluation never needs a
 	// transaction in the environment.

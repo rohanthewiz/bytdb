@@ -906,9 +906,10 @@ const (
 
 // CheckDef is one CHECK constraint of a CREATE TABLE: the parsed
 // expression plus its source text (which is what the descriptor
-// stores). Col names the column a column-level check was declared on
-// (naming only — the expression may reference any column, as in
-// Postgres); "" for a table-level check.
+// stores). Col names the column a column-level check was declared on, ""
+// for a table-level check. Nothing depends on it: the expression may
+// reference any column, and an unnamed check is named after what it
+// reads (checkName), as in Postgres.
 type CheckDef struct {
 	Name string // from CONSTRAINT name; "": named by convention
 	Col  string

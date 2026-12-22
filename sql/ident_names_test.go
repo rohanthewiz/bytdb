@@ -19,6 +19,8 @@ func TestGeneratedNamesFitPostgres(t *testing.T) {
 	exec(t, d, `create index on `+tn+` (c)`)
 	exec(t, d, `create index on `+tn+` (c)`)
 	exec(t, d, `alter table `+tn+` add check (id > 0)`)
+	exec(t, d, `alter table `+tn+` add check (id > p)`) // two columns: named after neither
+	exec(t, d, `alter table `+tn+` add check (id >= c)`)
 
 	desc := d.e.TableShared(tn)
 	var idx []string
@@ -30,7 +32,7 @@ func TestGeneratedNamesFitPostgres(t *testing.T) {
 		checks = append(checks, ck.Name)
 	}
 	wantIdx := []string{a(57) + "_c_key", a(57) + "_c_idx", a(56) + "_c_idx1"}
-	wantChecks := []string{a(55) + "_c_check", a(57) + "_check", a(56) + "_check1"}
+	wantChecks := []string{a(55) + "_c_check", a(55) + "_p_check", a(54) + "_id_check", a(57) + "_check", a(56) + "_check1"}
 	if strings.Join(idx, ",") != strings.Join(wantIdx, ",") {
 		t.Errorf("indexes:\n got %v\nwant %v", idx, wantIdx)
 	}
