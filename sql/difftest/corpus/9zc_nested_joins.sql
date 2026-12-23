@@ -79,8 +79,35 @@ select count(*) from a left join (b join c on b.x = c.x) on a.x = b.x group by a
 select * from a left join (b join c on b.x = c.x) on a.x = b.x order by 1,4,7;
 -- @ordered
 select a.id, exists(select 1 from (b join c on b.x=c.x) where b.id=a.id) from a order by 1;
--- @todo N-181: a USING column hides the same name in a table joined later
+-- A USING column beside the same name in a table it did not join (N-181).
+-- @error 42702
 select x from a join b using (x) join c on c.id = a.id;
+-- @error 42702
+select x from a join b using (x), c;
+-- @error 42702
+select x from c join (a join b using (x)) on c.id = a.id;
+-- @error 42702
+select x from a join b using (x) join d using (x) join c on c.id = a.id;
+-- @error 42702
+select a.id from a join b using (x) join c on c.id = a.id where x = 1;
+-- @error 42702
+select a.id from a join b using (x) join c on x = 1;
+-- @error 42702
+select count(*) from a join b using (x) join c on c.id = a.id group by x;
+-- @error 42702
+select a.id from a join b using (x) join c on c.id = a.id order by x;
+-- @error 42702
+select s.v from a join b using (x) join c on c.id = a.id, lateral (select x + 1 as v) s;
+-- @error 42702
+select (select x + 0) from a join b using (x) join c on c.id = a.id;
+-- @error 42702
+select d.id from d where exists (select 1 from a join b using (x) join c on c.id = a.id where x = d.w);
+-- @ordered
+select a.x from a join b using (x) join c on c.id = a.id order by x desc;
+-- @ordered
+select s.v, c.id from a join b using (x) cross join lateral (select x + 1 as v) s join c on c.id = a.id order by 1, b.id;
+-- @ordered
+select a.id, e.k from c join (a join b using (x) join (select id as k from d) e on x = e.k) on c.id = a.id order by 1, 2;
 -- @ordered
 select a.id, b.id, c.id from a left join (b join c on (select b.x) = c.x) on a.x = b.x order by 1,2,3;
 -- @error 42702

@@ -499,8 +499,10 @@ DROP INDEX orders_age ON orders;
 
 `INNER`, `LEFT [OUTER]`, and `CROSS` (including comma syntax), in left-deep
 chains, with `ON` or `USING (cols)`; an unqualified USING column names the
-merged column, as in Postgres. An operand may be a join in parentheses. Two
-physical strategies, chosen per join step:
+merged column, as in Postgres. If a table that `USING` did not join has a
+column of that name too, the bare name is ambiguous (42702): qualify it. An
+operand may be a join in parentheses. Two physical strategies, chosen per
+join step:
 
 ```sql
 -- anti-join: users with no orders (sql/join_test.go)

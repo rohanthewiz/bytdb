@@ -31,14 +31,14 @@ type scope struct {
 	// (select sum(t2.y * t.k) from t2), and spots an aggregate that
 	// reads only such columns (resolveOuter, exprKey, exprType).
 	outers []*scope
-	// merged holds the columns of JOIN ... USING: an unqualified
-	// reference to one is not ambiguous, as in Postgres, where the USING
-	// column is a single merged column. For the INNER and LEFT joins
-	// bytdb has, the merged value is the left table's (equal to the
-	// right's, or the left row's own when the right side is
-	// NULL-extended). nil without USING; a pointer for the size's sake,
-	// as colMemo is.
-	merged *usingMerges
+	// merged holds the columns of JOIN ... USING: to an unqualified
+	// reference a join's two copies are one column, as in Postgres, so
+	// they are not ambiguous with each other. They still are with a
+	// column of that name in a table the USING did not join (resolve).
+	// For the INNER and LEFT joins bytdb has, the merged value is the
+	// left table's (equal to the right's, or the left row's own when the
+	// right side is NULL-extended). nil without USING.
+	merged usingMerges
 	// colMemo remembers the ordinal each column-reference node resolved
 	// to in this scope (NP-45; exEnv.colVal), so a statement resolves a
 	// node by name once rather than once per row. It is written during
@@ -52,59 +52,26 @@ type scope struct {
 	colMemo *colMemo
 }
 
-// usingMerges lists the merged columns of a FROM's USING joins, in the
-// order the joins complete. right indexes them by their right-hand
-// ordinal, which is in at most one: once merged, a column is hidden from
-// every join around that one. A long USING chain asks about each of its
-// columns once per join, so hides must not walk the list.
-type usingMerges struct {
-	list  []usingMerge
-	right map[int]int
-}
+// usingMerges holds the merged columns of a FROM's USING joins, as the
+// combined ordinals of the two columns each equates: the right-hand copy
+// maps to the left-hand one. A right-hand copy is in at most one merge:
+// once merged, a column is hidden from every join around that one. It is
+// a map because a long USING chain asks about each of its columns once
+// per join (hides).
+type usingMerges map[int]int
 
-// usingMerge is one USING column of one join: left and right are the
-// combined ordinals of the two columns it equates, and start is where
-// the join's left side begins.
+// hides reports whether ord, a column of one of sc's tables, is the
+// right-hand copy of a USING column merged within sc: an unqualified
+// name means the left copy, so the right one does not count as a second
+// match.
 //
-// Scopes over part of a FROM (window) share the whole list, so each
-// question below first asks whether the join lies inside the scope: a
-// parenthesised join's own conditions do not see what a join around it
-// merges.
-type usingMerge struct {
-	name               string
-	left, right, start int
-}
-
-// inside reports whether both of m's columns are in sc.
-func (sc *scope) inside(m usingMerge) bool {
-	return len(sc.tables) > 0 && m.left >= sc.tables[0].off && m.right < sc.width
-}
-
-// mergedCol is the ordinal an unqualified name means when a USING join
-// merged it: one on this scope's own chain of joins, not one inside a
-// parenthesised join on its right, whose merged column is only one
-// candidate among the chain's (hides leaves it a single one).
-func (sc *scope) mergedCol(name string) (int, bool) {
-	if sc.merged == nil {
-		return 0, false
-	}
-	for _, m := range sc.merged.list {
-		if m.name == name && sc.inside(m) && m.start <= sc.tables[0].off {
-			return m.left, true
-		}
-	}
-	return 0, false
-}
-
-// hides reports whether ord is the right-hand copy of a USING column
-// merged within sc: an unqualified name means the left copy, so the
-// right one does not count as a second match.
+// Scopes over part of a FROM (window) share the whole map, so a merge
+// counts only when its left copy is in sc too: a parenthesised join's
+// own conditions do not see what a join around it merges. The left copy
+// always precedes ord, so only sc's start needs checking.
 func (sc *scope) hides(ord int) bool {
-	if sc.merged == nil {
-		return false
-	}
-	i, ok := sc.merged.right[ord]
-	return ok && sc.inside(sc.merged.list[i])
+	left, ok := sc.merged[ord]
+	return ok && left >= sc.tables[0].off
 }
 
 // usingCol finds the column a USING name means on one side of a join
@@ -197,16 +164,14 @@ func (sc *scope) mergeUsing(items []FromItem) {
 		}
 	}
 	slices.SortFunc(joins, func(a, b join) int { return cmp.Or(a.hi-b.hi, b.k-a.k) })
-	ms := &usingMerges{right: map[int]int{}}
-	sc.merged = ms // the windows below share it, and see each join's merges once added
+	sc.merged = usingMerges{} // the windows below share it, and see each join's merges once added
 	for _, j := range joins {
 		left, right := sc.window(j.lo, j.k), sc.window(j.k, j.hi)
 		for _, c := range items[j.k].Using {
 			_, l, ln := left.usingCol(c)
 			_, r, rn := right.usingCol(c)
 			if ln > 0 && rn > 0 {
-				ms.right[r] = len(ms.list)
-				ms.list = append(ms.list, usingMerge{name: c, left: l, right: r, start: sc.tables[j.lo].off})
+				sc.merged[r] = l
 			}
 		}
 	}
@@ -299,6 +264,17 @@ func (sc *scope) onScope(items []FromItem, k int) *scope { return sc.window(join
 // resolving to the first silently picked a column the query never
 // named (deep-look D-21). TableDesc.ColIndexUnique answers both
 // questions in one pass, through a name index on wide descriptors.
+//
+// A USING column needs no case of its own. Each join hides its right
+// copy, so a merged column is one candidate however long the chain, and
+// like any other it is ambiguous beside a second one (c has an x too):
+//
+//	a JOIN b USING (x) JOIN c USING (x)       x: a.x
+//	a JOIN b USING (x) JOIN c ON c.id = a.id  x: a.x or c.x, refused
+//
+// The second form read a.x until N-181: the merged column was looked up
+// first and hid every other x in the FROM. Postgres refuses it (42702),
+// and the statement gave no sign of which x it had read.
 func (sc *scope) resolve(c ColRef) (int, error) {
 	if c.Table != "" {
 		for _, st := range sc.tables {
@@ -314,9 +290,6 @@ func (sc *scope) resolve(c ColRef) (int, error) {
 			}
 		}
 		return -1, serr.New("no such table in FROM", "table", c.Table)
-	}
-	if ord, ok := sc.mergedCol(c.Name); ok {
-		return ord, nil
 	}
 	found := -1
 	for _, st := range sc.tables {

@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-183
+**Next ID:** N-184
 
 ## Open
 
@@ -44,14 +44,18 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-181** · raised `2026-1222-1617-n176-n180-nested-joins-psql18` · value low
-  **A `USING` column hides the same name in a table joined later.** `select x
-  from a join b using (x) join c on c.id = a.id`, where c has an x too,
-  returns a's x; Postgres refuses it as ambiguous (42702). Dropping
-  `scope.mergedCol`'s early return in `scope.resolve` (`sql/join.go`)
-  would do it, since `hides` already leaves one candidate per merged
-  column. It would refuse statements that work today, so weigh that first.
-  `@todo N-181` in corpus 9zc.
+- **N-183** · raised `2026-1223-1436-n181-using-ambiguous-name` · value medium
+  **A comma, and an UPDATE or DELETE target, count as the left side of a
+  later join.** In Postgres `from a, c join d using (x)` joins c and d
+  alone, and the target of `delete from a using c join d using (x)` is in
+  no join. bytdb reads both left-deep, so with an x in a too it refuses
+  them ("appears more than once in left table"), parentheses around
+  `c join d` do not help the DELETE, and when only a has the USING column
+  it joins on a's, where Postgres says 42703. `from a, c join d on d.id =
+  a.id` runs too (Postgres: 42P01). `FromItem.Span` (N-176) can already say
+  it: a comma operand's joins, and the target's FROM, as one spanned
+  operand (`joinChain`, `sql/parser.go`). ON conditions that name an
+  earlier comma item work today and would be refused.
 
 ## Validate
 
@@ -234,6 +238,16 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-181** · raised `2026-1222-1617-n176-n180-nested-joins-psql18` · closed 2026-12-23, `2026-1223-1436-n181-using-ambiguous-name`.
+  **Done: a bare `USING` column is ambiguous (42702) when a table the
+  `USING` did not join has the name too**, as in Postgres. `scope.resolve`
+  has no case for merged columns now; `hides` leaves each one candidate.
+  Weighed: 6,000 random join statements against PG17 changed only where
+  Postgres refuses them (369), and none it accepts is newly refused; no
+  bytdb app on this machine uses such a join. A stored view that relied
+  on it fails when read, and only there, until it is replaced
+  (`TestStoredViewWithAmbiguousUsing`). Corpus 9zc.
 
 - **N-182** · raised `2026-1222-1617-n176-n180-nested-joins-psql18` · closed 2026-12-22, `2026-1222-1627-n177-n179-n182-error-details-check-names`.
   **Done: an unnamed CHECK is named as Postgres names it**: after the one
