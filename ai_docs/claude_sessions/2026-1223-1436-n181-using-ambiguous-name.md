@@ -42,8 +42,9 @@ Yes: they read one of two different columns with no sign of which.
   refused and 3 accepted cases.
 - root, sql, pgwire, stdlib, replicate, corpus (PG 17.11) and book suites; vet and
   staticcheck on `sql`. The race detector was not run.
-- Over the wire with pgx, both protocols: a server built from `39f4703` made the
-  view, and the new server opened the same database.
+- Over the wire with pgx: a server built from `39f4703` made the view, and the
+  new server opened the same database (extended protocol). The corpus covers the
+  simple protocol.
 - The fuzzer was a throwaway and is not in the repo.
 
 ## Next
