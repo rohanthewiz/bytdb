@@ -2724,8 +2724,11 @@ func (p *parser) insertValue() (any, error) {
 // WHERE are qualified with the target table here, at parse time: at
 // execution they resolve against a two-table scope (the table plus
 // the excluded pseudo-table, both the same descriptor), where a bare
-// name would otherwise be ambiguous — Postgres reads bare names as
-// the target row and requires excluded to be spelled out.
+// name would otherwise be ambiguous. That is a bytdb extension, kept on
+// purpose (N-185): in SET n = n + 1 the row being updated is the only
+// sensible reading, but Postgres does refuse the name (42702). Names in
+// the clause's subqueries are left as written (qualifyExprCols), so a
+// bare one that reaches this scope is ambiguous here too.
 func (p *parser) onConflictClause(table string) (*OnConflict, error) {
 	if !p.acceptKw("on") {
 		return nil, nil

@@ -390,8 +390,9 @@
 // index's columns (inferred set-wise, order-insensitive); DO NOTHING
 // may omit it to absorb a collision on any of them. DO NOTHING drops
 // the conflicting proposal silently. DO UPDATE applies its SET to the
-// existing row instead: unqualified and table-qualified references
-// read that row, excluded.col reads the proposed one, and an optional
+// existing row instead: table-qualified references read that row, and
+// so do unqualified ones, which Postgres refuses as ambiguous (a bytdb
+// extension); excluded.col reads the proposed one, and an optional
 // WHERE limits which conflicting pairs update — a filtered pair is
 // skipped entirely. Only rows actually inserted or updated count in
 // the result (and feed RETURNING). A NULL in a key position never

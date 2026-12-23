@@ -633,11 +633,13 @@ list omits the column, by the `DEFAULT` keyword in VALUES, and by
 `DEFAULT VALUES`; general expression defaults stay rejected — a
 default is a stored constant or a clock marker, never an expression
 tree. `ON CONFLICT` follows
-Postgres exactly: the conflict target names the primary key's or a
+Postgres: the conflict target names the primary key's or a
 unique index's columns (`DO NOTHING` may omit it to absorb any
-uniqueness collision), and in `DO UPDATE SET` bare or table-qualified
-names read the existing row while `excluded.col` reads the proposed
-one, with an optional `WHERE` to leave non-matching pairs alone.
+uniqueness collision), and in `DO UPDATE SET` table-qualified names
+read the existing row while `excluded.col` reads the proposed one,
+with an optional `WHERE` to leave non-matching pairs alone. As an
+extension, a bare name there reads the existing row too
+(`SET hits = hits + 1`), where Postgres calls it ambiguous.
 
 `FROM` names one table or a left-deep chain of joins — `a [AS] x
 [INNER] JOIN b ON x.id = b.a_id`, `LEFT [OUTER] JOIN`, `CROSS JOIN`

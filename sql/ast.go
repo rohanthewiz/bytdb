@@ -1285,7 +1285,8 @@ type Insert struct {
 // is DO NOTHING: the proposed row is silently dropped. Update true is
 // DO UPDATE: the existing row gets Set/SetEx applied (the same split
 // as Update's), where unqualified column references read the existing
-// row and excluded.col reads the proposed one; Where, when present,
+// row (a bytdb extension: parser.onConflictClause) and excluded.col
+// reads the proposed one; Where, when present,
 // limits which conflicting rows update.
 type OnConflict struct {
 	TargetCols []string

@@ -65,6 +65,14 @@ delete from n0 returning nosuch + 1;
 insert into n0 (id, x) select id, nosuch + 1 from m0;
 -- @error 42703
 insert into n0 (id) values (1) on conflict (id) do update set y = nosuch + 1;
+-- A bare name in DO UPDATE's SET or WHERE. The query gives no row, so the
+-- tables stay the same on both sides.
+-- @bytdb: a bare name in DO UPDATE is the existing row's; Postgres finds it ambiguous (42702) (docs/gotchas.md)
+insert into n0 (id) select 1 from n1 where false on conflict (id) do update set y = y + 1;
+-- @bytdb: a bare name in DO UPDATE is the existing row's; Postgres finds it ambiguous (42702) (docs/gotchas.md)
+insert into n0 (id) select 1 from n1 where false on conflict (id) do update set y = n0.y + 1 where x = 1;
+-- @error 42702
+insert into n0 (id) select 1 from n1 where false on conflict (id) do update set y = (select y + 1);
 -- A VALUES row does not see the target's columns.
 -- @error 42703
 insert into n0 (id, x) values (1, case when true then 1 else id end);

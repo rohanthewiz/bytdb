@@ -448,9 +448,14 @@ INSERT INTO t VALUES (1, 'x')
 - The conflict target names the primary key's or a unique index's columns
   (matched as a set, order-insensitive); `DO NOTHING` may omit it to absorb a
   collision on **any** uniqueness constraint.
-- In `DO UPDATE`, bare and table-qualified names read the **existing** row,
-  `excluded.col` reads the proposed one — Postgres semantics exactly. The
-  optional `WHERE` skips conflicting pairs that don't satisfy it.
+- In `DO UPDATE`, table-qualified names read the **existing** row and
+  `excluded.col` reads the proposed one, as in Postgres. The optional
+  `WHERE` skips conflicting pairs that don't satisfy it.
+- **A bytdb extension:** a bare name in `DO UPDATE`'s `SET` or `WHERE` reads
+  the existing row (`SET hits = hits + 1`). Postgres refuses it as ambiguous
+  (42702), since `excluded` has the column too, so write `kv.hits` in SQL
+  that must run on both. The extension stops at a subquery in the clause,
+  where such a name is ambiguous here as well (N-185).
 - Only rows actually inserted or updated count (`INSERT 0 1` after a
   DO NOTHING skip) and feed `RETURNING`. The resolved row is re-checked
   against foreign keys.

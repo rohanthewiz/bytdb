@@ -70,7 +70,7 @@ func TestUpsertDoUpdate(t *testing.T) {
 	}
 
 	// Unqualified references in SET expressions read the existing row
-	// (Postgres semantics), qualified excluded reads the proposal.
+	// (a bytdb extension, N-185), qualified excluded reads the proposal.
 	res = exec(t, d, `insert into kv values ('a', 0, 0)
 		on conflict (k) do update set v = v + excluded.v returning v`)
 	if !reflect.DeepEqual(res.Rows, [][]any{{int64(42)}}) {

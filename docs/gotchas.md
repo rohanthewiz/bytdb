@@ -236,6 +236,11 @@ Deliberate Postgres *divergences* to know about:
 - `DISTINCT` inside a window aggregate (`COUNT(DISTINCT x) OVER (...)`)
   **works** here — Postgres rejects it ("DISTINCT is not implemented for
   window functions"); DuckDB supports it the same way.
+- A **bare column name in `ON CONFLICT DO UPDATE`** (`SET n = n + 1`, or in
+  its `WHERE`) reads the existing row here. It is an extension: Postgres
+  refuses the name as ambiguous (42702), because `excluded` has the column
+  too. Qualify it (`SET n = t.n + 1`) in SQL that must also run on Postgres.
+  In a subquery of the clause bytdb refuses it as well.
 - Sequence allocation is **transactional** in the default single-writer mode:
   a `nextval` in a rolled-back transaction is not consumed, so the value is
   handed out again later. Postgres burns it. Code that relies on rolled-back

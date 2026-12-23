@@ -59,6 +59,8 @@ func TestExpressionNamesFailUpFront(t *testing.T) {
 		{`delete from n0 returning nosuch + 1`, missing},
 		{`insert into n0 (id, x) select id, nosuch + 1 from m0`, missing},
 		{`insert into n0 (id) values (1) on conflict (id) do update set y = nosuch + 1`, `column "nosuch" of relation "n0" does not exist`},
+		// The extension for bare names in DO UPDATE stops at a subquery.
+		{`insert into n0 (id) values (1) on conflict (id) do update set y = (select y + 1)`, ambiguous},
 		// VALUES has no FROM: the target's columns are not its to read.
 		{`insert into n0 (id, x) values (1, case when true then 1 else id end)`, `column "id" does not exist`},
 		{`insert into n0 (id, x) values (1, case when true then 1 else n0.id end)`, noTable},
@@ -110,8 +112,11 @@ func TestExpressionNamesStillResolve(t *testing.T) {
 		{`select (select d.k + 1 from (select coalesce(n1.x, i.y) as k from n1 i where i.id = 1) d) from n1 order by 1`, "2 | 11"},
 		{`select n1.id, g from n1, generate_series(1, n1.id) g order by 1, 2`, "1 1 | 2 1 | 2 2"},
 		{`select (select count(*) from n1 i, generate_series(1, n1.id) g) from n1 order by 1`, "2 | 4"},
-		// A bare name in DO UPDATE is the target row's.
+		// A bare name in DO UPDATE's SET or WHERE is the target row's, which
+		// Postgres finds ambiguous: a bytdb extension (N-185).
 		{`insert into n1 values (1, 5, 5) on conflict (id) do update set y = y + excluded.y returning y`, "15"},
+		{`insert into n1 values (1, 5, 5) on conflict (id) do update set y = n1.y + 1 where x in (1) returning y`, "16"},
+		{`insert into n1 values (1, 5, 5) on conflict (id) do update set y = n1.y + 1 where x = 5 returning y`, ""},
 		// A catalog query may name a column bytdb's catalogs lack, as long
 		// as nothing evaluates it.
 		{`select c.nosuch + 1 from pg_class c where false`, ""},
