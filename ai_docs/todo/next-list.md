@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-185
+**Next ID:** N-186
 
 ## Open
 
@@ -44,19 +44,18 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-184** · raised `2026-1223-1507-n183-comma-target-join-scope` · value medium
-  **A wrong name inside an expression is only found when a row reaches
-  it.** A plain comparison's columns are bound before the statement runs,
-  but an expression's are looked up as it is evaluated, so on an empty
-  table (or behind a filter that keeps no row) `update a set y = nosuch`,
-  `delete from a where nosuch in (1, 2)`, `select case when nosuch = 1
-  then 1 end from a` and `select 1 from a, b where id in (1, 2)`
-  (ambiguous) all succeed. Postgres refuses each (42703, 42702). A typo so
-  passes a test on empty tables and fails later. A function's arguments
-  and names in a subquery are checked already (N-113), and so are ON
-  conditions since N-183: `typeOn` runs `tscope.unresolvedInConds` after
-  typing. WHERE, HAVING, SET, RETURNING, the select list and ORDER BY
-  could do the same, with the same leniency for catalog queries.
+- **N-185** · raised `2026-1223-1545-n184-expression-names-up-front` · value medium
+  **A bare name in `ON CONFLICT DO UPDATE` reads the target row, where
+  Postgres refuses it.** `insert into u ... on conflict (id) do update set
+  n = n + 1` runs here; Postgres 17.11 answers 42702, `column reference "n"
+  is ambiguous`, as `excluded` has an `n` too, and the same in the `WHERE`.
+  A bare name in the clause's own subqueries was not compared.
+  `onConflictClause` (`sql/parser.go`) qualifies the names on purpose, and
+  its comment, `README.md` and `docs/features.md` ("Postgres semantics
+  exactly") say Postgres does so. **To decide:** refuse them as Postgres
+  does, which breaks statements that run today, or keep it and call it a
+  bytdb extension in the docs and the gotchas. The docs are wrong either
+  way.
 
 ## Validate
 
@@ -239,6 +238,24 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-184** · raised `2026-1223-1507-n183-comma-target-join-scope` · closed 2026-12-23, `2026-1223-1545-n184-expression-names-up-front`.
+  **Done: a name that does not resolve is refused when the statement is
+  typed**, in every clause, whatever the data (42703, 42702, 42P01), and at
+  Describe and in EXPLAIN. `typer.colRef` checks every column the pass
+  types; the check was limited to subqueries (N-113) and ON (N-183).
+  `tscope.resolve` finds the type and the error in one search. Catalog
+  queries keep their leniency. The same hole was open, and is closed, in a
+  statement with no FROM (`select nosuch + 1 where false`), a function or
+  `LATERAL` item and a star body inside a subquery, and `INSERT ... VALUES`,
+  which could name the target's columns. Fixed with it: a derived table in
+  a subquery whose column is computed from an outer one
+  (`coalesce(t.x, u.y)`) was typed as text, so `d.k + 1` was refused.
+  Weighed: 26,000 random statements against PG17, old code and new: 1,826
+  that wrongly ran are refused, 7 wrongly refused run, and none that ran
+  correctly changed. The 16 that still wrongly run are the ungrouped
+  columns `docs/gotchas.md` lists. No measurable cost on point reads.
+  Tests: `sql/n184_test.go`, corpus 9zf.
 
 - **N-183** · raised `2026-1223-1436-n181-using-ambiguous-name` · closed 2026-12-23, `2026-1223-1507-n183-comma-target-join-scope`.
   **Done: a comma, and an UPDATE or DELETE target, are not the left side of
