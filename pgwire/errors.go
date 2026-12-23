@@ -115,6 +115,10 @@ func sqlstate(msg string, hasPos bool) string {
 		strings.HasPrefix(msg, `column "`) && strings.HasSuffix(msg, `" does not exist`),
 		strings.HasPrefix(msg, `column "`) && strings.Contains(msg, `" specified in USING clause does not exist in `):
 		return "42703" // undefined_column
+	// ON CONFLICT DO UPDATE on a target called excluded (N-186). Ahead of
+	// the column's code, which goes by the word "ambiguous" alone.
+	case strings.HasPrefix(msg, `table reference "`) && strings.HasSuffix(msg, `" is ambiguous`):
+		return "42P09" // ambiguous_alias
 	case strings.Contains(msg, "ambiguous"),
 		strings.HasPrefix(msg, `common column name "`): // JOIN ... USING (N-176)
 		return "42702" // ambiguous_column

@@ -1187,7 +1187,8 @@ func (t *typer) insert(s *Insert) (Statement, error) {
 			cols = append(cols, desc.Columns[i])
 		}
 	}
-	ts := &tscope{sc: tableScope(s.Table, desc)}
+	name := targetName(s.Table, s.Alias)
+	ts := &tscope{sc: tableScope(name, desc)}
 	// A VALUES row has no FROM: the target's columns are RETURNING's to
 	// read, not its own, and evaluation gives it none.
 	valTS := &tscope{}
@@ -1230,12 +1231,7 @@ func (t *typer) insert(s *Insert) (Statement, error) {
 		}
 	}
 	if oc := s.Conflict; oc != nil {
-		// The DO UPDATE arm resolves over the target plus "excluded";
-		// both share the descriptor.
-		ocTS := &tscope{sc: &scope{tables: []scopeTable{
-			{name: s.Table, desc: desc},
-			{name: "excluded", desc: desc, off: len(desc.Columns)},
-		}, width: 2 * len(desc.Columns)}}
+		ocTS := &tscope{sc: conflictScope(name, desc)}
 		set, setEx, err := t.assignments(desc, oc.Set, oc.SetEx, ocTS)
 		if err != nil {
 			return nil, err

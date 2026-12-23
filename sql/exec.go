@@ -1836,7 +1836,11 @@ func (d *DB) execInsert(s *Insert) (*Result, error) {
 		// its writes: VALUES rows, DO UPDATE, RETURNING (N-127).
 		sv := &stmtView{tx: tx}
 		defer sv.close()
-		ret, err := d.prepareReturning(sv, s.Table, desc, &s.Returning, res)
+		// The clauses that read the target's row know it by this name.
+		// Everything else here (CHECK, foreign keys, errors) is about the
+		// table, and keeps its own.
+		name := targetName(s.Table, s.Alias)
+		ret, err := d.prepareReturning(sv, name, desc, &s.Returning, res)
 		if err != nil {
 			return err
 		}
@@ -1862,7 +1866,7 @@ func (d *DB) execInsert(s *Insert) (*Result, error) {
 		if err != nil {
 			return err
 		}
-		up, err := d.prepareUpsert(sv, s.Table, desc, s.Conflict, checks)
+		up, err := d.prepareUpsert(sv, s.Table, name, desc, s.Conflict, checks)
 		if err != nil {
 			return err
 		}

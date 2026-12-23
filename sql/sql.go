@@ -29,7 +29,7 @@
 //	ALTER SEQUENCE s options... [RESTART [[WITH] n]]
 //	DROP SEQUENCE [IF EXISTS] s [RESTRICT]
 //	EXPLAIN statement
-//	INSERT INTO t [(c, ...)] VALUES (v, ...), ...
+//	INSERT INTO t [AS x] [(c, ...)] VALUES (v, ...), ...
 //	       [ON CONFLICT [(c, ...)] DO NOTHING |
 //	        ON CONFLICT (c, ...) DO UPDATE SET c = expr, ... [WHERE ...]]
 //	       [RETURNING ...]
@@ -394,14 +394,16 @@
 // so do unqualified ones, which Postgres refuses as ambiguous (a bytdb
 // extension); excluded.col reads the proposed one, and an optional
 // WHERE limits which conflicting pairs update — a filtered pair is
-// skipped entirely. Only rows actually inserted or updated count in
-// the result (and feed RETURNING). A NULL in a key position never
-// conflicts, matching unique-index semantics; a collision on a
-// constraint other than the named target stays an error; and, as in
-// Postgres, DO UPDATE reaching the same row twice in one statement —
-// including a row the statement itself inserted — is an error rather
-// than a silent double update. ON CONFLICT ON CONSTRAINT and partial-
-// index predicates are not supported (name the columns instead).
+// skipped entirely. INSERT INTO t AS x renames the target for DO
+// UPDATE and RETURNING, hiding t; the AS is required, as in Postgres.
+// Only rows actually inserted or updated count in the result (and feed
+// RETURNING). A NULL in a key position never conflicts, matching
+// unique-index semantics; a collision on a constraint other than the
+// named target stays an error; and, as in Postgres, DO UPDATE reaching
+// the same row twice in one statement — including a row the statement
+// itself inserted — is an error rather than a silent double update. ON
+// CONFLICT ON CONSTRAINT and partial-index predicates are not
+// supported (name the columns instead).
 //
 // Each statement is atomic: a multi-row INSERT, an UPDATE, or a DELETE
 // runs in one engine transaction and rolls back entirely on error.

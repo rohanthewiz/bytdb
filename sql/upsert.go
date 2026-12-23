@@ -43,13 +43,36 @@ type upsert struct {
 	touched map[string]bool
 }
 
+// conflictScope is the scope DO UPDATE's SET and WHERE resolve in: the
+// row already stored, under the INSERT target's name (targetName), then
+// the row that was proposed, as excluded. Both have the table's columns:
+//
+//	ordinal   0 ... w-1          w ... 2w-1
+//	name      target             excluded
+//
+// The typing pass, Describe and execution all build it here, so that a
+// name means the same column to each.
+//
+// It is the one scope that can hold a name twice, when the target is
+// itself called excluded (INSERT INTO t AS excluded). scope.resolve
+// refuses that name rather than pick one of the two rows.
+func conflictScope(target string, desc *bytdb.TableDesc) *scope {
+	w := len(desc.Columns)
+	return &scope{tables: []scopeTable{
+		{name: target, desc: desc},
+		{name: "excluded", desc: desc, off: w},
+	}, width: 2 * w}
+}
+
 // prepareUpsert resolves an INSERT's ON CONFLICT clause inside the
-// statement's transaction; nil clause prepares to nil. DO UPDATE's SET
+// statement's transaction; nil clause prepares to nil. target is the
+// name the clause has the table under (targetName); table, its own name,
+// is what CHECK constraints and errors use. DO UPDATE's SET
 // and WHERE run once per conflict, after the rows before it were
 // written, so their subqueries read through the statement's view (sv,
 // N-127); the conflict probes and the update itself use the live
 // transaction, which must see this statement's earlier rows.
-func (d *DB) prepareUpsert(sv *stmtView, table string, desc *bytdb.TableDesc, oc *OnConflict, checks []namedCheck) (*upsert, error) {
+func (d *DB) prepareUpsert(sv *stmtView, table, target string, desc *bytdb.TableDesc, oc *OnConflict, checks []namedCheck) (*upsert, error) {
 	if oc == nil {
 		return nil, nil
 	}
@@ -74,18 +97,11 @@ func (d *DB) prepareUpsert(sv *stmtView, table string, desc *bytdb.TableDesc, oc
 	}
 	u.touched = map[string]bool{}
 	u.checkEnv = d.tableEnv(tx, table, desc)
-	w := len(desc.Columns)
 	rtx, err := sv.readTx(conflictHasSub(oc))
 	if err != nil {
 		return nil, err
 	}
-	u.env = &exEnv{d: d, tx: rtx, sc: &scope{
-		tables: []scopeTable{
-			{name: table, desc: desc},
-			{name: "excluded", desc: desc, off: w},
-		},
-		width: 2 * w,
-	}, subs: newSubMemo()}
+	u.env = &exEnv{d: d, tx: rtx, sc: conflictScope(target, desc), subs: newSubMemo()}
 	// A view holds still while DO UPDATE runs per conflict, so kept
 	// hash tables stay right (keepHashes); only subqueries reading the
 	// live transaction would see the writes in between.

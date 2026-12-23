@@ -1255,7 +1255,7 @@ type AlterSequence struct {
 // at execution to the column's default, or NULL without one.
 type defaultMarker struct{}
 
-// Insert is INSERT INTO t [(cols)] VALUES (expr, ...), ...
+// Insert is INSERT INTO t [AS x] [(cols)] VALUES (expr, ...), ...
 // [RETURNING ...]. Plain literals stay parsed values — int64, float64,
 // string, bool, nil, a Param, or a defaultMarker — the fast path: they
 // coerce once at the engine and need no evaluation. Anything richer
@@ -1266,6 +1266,11 @@ type defaultMarker struct{}
 // with one empty row.
 type Insert struct {
 	Table string
+	// Alias is INSERT INTO t AS x (N-186). ON CONFLICT DO UPDATE and
+	// RETURNING name the target row by it, and by nothing else: it hides
+	// Table there (targetName). The rows' own source, VALUES or Query,
+	// sees neither name.
+	Alias string
 	Cols  []string // nil: values in declared column order
 	Rows  [][]any
 	// Query is INSERT ... SELECT (or a parenthesized query): its rows
@@ -1629,8 +1634,9 @@ type Update struct {
 	lockViews []lockRef // see Select.lockViews
 }
 
-// targetName is the qualifier an UPDATE or DELETE's clauses use for its
-// target table.
+// targetName is the qualifier an INSERT, UPDATE or DELETE's clauses use
+// for its target table: the alias, which hides the table's own name, or
+// that name.
 func targetName(table, alias string) string {
 	if alias != "" {
 		return alias

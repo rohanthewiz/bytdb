@@ -451,6 +451,13 @@ INSERT INTO t VALUES (1, 'x')
 - In `DO UPDATE`, table-qualified names read the **existing** row and
   `excluded.col` reads the proposed one, as in Postgres. The optional
   `WHERE` skips conflicting pairs that don't satisfy it.
+- `INSERT INTO kv AS q ...` gives the target an alias, which `DO UPDATE` and
+  `RETURNING` then use in place of the table's name (`SET hits = q.hits + 1
+  RETURNING q.hits`). As in Postgres the `AS` is required and `kv.hits` is an
+  error once there is an alias. With a target called `excluded`, by its own
+  name or by alias, `excluded.col` could be either row, so it is refused
+  (42P09), and so is a bare name; another alias is the way out (N-186;
+  verified in `sql/n186_test.go` and the difftest corpus).
 - **A bytdb extension:** a bare name in `DO UPDATE`'s `SET` or `WHERE` reads
   the existing row (`SET hits = hits + 1`). Postgres refuses it as ambiguous
   (42702), since `excluded` has the column too, so write `kv.hits` in SQL

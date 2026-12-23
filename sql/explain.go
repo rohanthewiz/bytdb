@@ -112,7 +112,17 @@ func (x *explainer) insertNode(s *Insert) (*planNode, error) {
 			return nil, err
 		}
 	}
-	return &planNode{title: "Insert on " + s.Table, children: []*planNode{src}}, nil
+	return &planNode{title: "Insert on " + targetDisplay(s.Table, s.Alias), children: []*planNode{src}}, nil
+}
+
+// targetDisplay is how a plan names the table a statement writes:
+// Postgres's "Update on t x" for one with an alias, the bare name for
+// one without (or whose alias repeats it).
+func targetDisplay(table, alias string) string {
+	if name := targetName(table, alias); name != table {
+		return table + " " + name
+	}
+	return table
 }
 
 // writeNode explains an UPDATE or DELETE: the write on top of the
@@ -132,10 +142,7 @@ func (x *explainer) writeNode(verb, table, alias string, more []FromItem, where 
 		return nil, noSuchTable(table)
 	}
 	name := targetName(table, alias)
-	display := table // Postgres's "Update on t x" for an aliased target
-	if name != table {
-		display += " " + name
-	}
+	display := targetDisplay(table, alias)
 	var scan *planNode
 	var err error
 	// A write's scans fetch whole rows, never index entries alone: the

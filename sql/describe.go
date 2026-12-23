@@ -140,10 +140,7 @@ func (d *DB) describeInto(st Statement, note func(any, bytdb.ColType), info *Stm
 				t := desc.Columns[i].Type
 				noteExprVals(ex, func(v any) { note(v, t) })
 			}
-			ocSc := &scope{tables: []scopeTable{
-				{name: st.Table, desc: desc},
-				{name: "excluded", desc: desc, off: len(desc.Columns)},
-			}, width: 2 * len(desc.Columns)}
+			ocSc := conflictScope(targetName(st.Table, st.Alias), desc)
 			if err := inferPredParams(oc.Where, columnType(ocSc), note); err != nil {
 				return err
 			}
@@ -157,7 +154,7 @@ func (d *DB) describeInto(st Statement, note func(any, bytdb.ColType), info *Stm
 		if st.Query != nil {
 			noteInsertQueryParams(st.Query, colTypes, note)
 		}
-		sc, err := buildScope(lk, []FromItem{{Table: st.Table}})
+		sc, err := buildScope(lk, []FromItem{{Table: st.Table, Alias: st.Alias}})
 		if err != nil {
 			return err
 		}

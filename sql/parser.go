@@ -2615,6 +2615,14 @@ func (p *parser) insert() (Statement, error) {
 		return nil, err
 	}
 	ins := &Insert{Table: table}
+	// The alias needs its AS, unlike UPDATE's and DELETE's (targetAlias):
+	// Postgres's grammar has no bare form here, because a word after the
+	// table can start the rest of the statement (INSERT INTO t values).
+	if p.acceptKw("as") {
+		if ins.Alias, err = p.ident("an alias"); err != nil {
+			return nil, err
+		}
+	}
 	// INSERT INTO t (SELECT ...) — a parenthesized query, not a column list.
 	queryNext := func() bool {
 		t := p.cur()
@@ -2683,7 +2691,7 @@ func (p *parser) insert() (Statement, error) {
 			}
 		}
 	}
-	if ins.Conflict, err = p.onConflictClause(table); err != nil {
+	if ins.Conflict, err = p.onConflictClause(targetName(table, ins.Alias)); err != nil {
 		return nil, err
 	}
 	if err := p.returningClause(&ins.Returning); err != nil {
@@ -2721,15 +2729,18 @@ func (p *parser) insertValue() (any, error) {
 // onConflictClause parses an optional ON CONFLICT [(col, ...)]
 // DO NOTHING | DO UPDATE SET ... [WHERE cond]; nil when absent.
 // Unqualified column references in the DO UPDATE assignments and
-// WHERE are qualified with the target table here, at parse time: at
-// execution they resolve against a two-table scope (the table plus
-// the excluded pseudo-table, both the same descriptor), where a bare
-// name would otherwise be ambiguous. That is a bytdb extension, kept on
-// purpose (N-185): in SET n = n + 1 the row being updated is the only
-// sensible reading, but Postgres does refuse the name (42702). Names in
-// the clause's subqueries are left as written (qualifyExprCols), so a
-// bare one that reaches this scope is ambiguous here too.
-func (p *parser) onConflictClause(table string) (*OnConflict, error) {
+// WHERE are qualified with target here, at parse time: at execution they
+// resolve against a two-table scope (conflictScope: the table plus the
+// excluded pseudo-table, both the same descriptor), where a bare name
+// would otherwise be ambiguous. target is the name that scope has the
+// table under, so the alias when the INSERT gives one (targetName).
+//
+// That is a bytdb extension, kept on purpose (N-185): in SET n = n + 1
+// the row being updated is the only sensible reading, but Postgres does
+// refuse the name (42702). Names in the clause's subqueries are left as
+// written (qualifyExprCols), so a bare one that reaches this scope is
+// ambiguous here too.
+func (p *parser) onConflictClause(target string) (*OnConflict, error) {
 	if !p.acceptKw("on") {
 		return nil, nil
 	}
@@ -2776,9 +2787,9 @@ func (p *parser) onConflictClause(table string) (*OnConflict, error) {
 			}
 		}
 		for _, ex := range oc.SetEx {
-			qualifyExprCols(ex, table)
+			qualifyExprCols(ex, target)
 		}
-		qualifyBoolCols(oc.Where, table)
+		qualifyBoolCols(oc.Where, target)
 		return oc, nil
 	}
 	return nil, p.unexpected("NOTHING or UPDATE after DO")

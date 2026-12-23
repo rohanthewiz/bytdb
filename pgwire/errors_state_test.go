@@ -180,6 +180,7 @@ func TestSQLStateMapping(t *testing.T) {
 		{"no such table users", false, "42P01"},
 		{"no such column age", false, "42703"},
 		{"column ref is ambiguous", false, "42702"},
+		{`table reference "excluded" is ambiguous`, false, "42P09"},
 
 		// Both uniqueness wordings share one code.
 		{"duplicate key value violates unique constraint", false, "23505"},

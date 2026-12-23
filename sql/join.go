@@ -269,10 +269,18 @@ func (sc *scope) onScope(items []FromItem, k int) *scope { return sc.window(join
 // The second form read a.x until N-181: the merged column was looked up
 // first and hid every other x in the FROM. Postgres refuses it (42702),
 // and the statement gave no sign of which x it had read.
+//
+// A qualifier matches one table, since buildScope refuses a repeated
+// name. The exception is ON CONFLICT DO UPDATE's scope (conflictScope),
+// where the target can be called excluded too. Reading the first match
+// there would make SET y = excluded.y assign the row its own value.
 func (sc *scope) resolve(c ColRef) (int, error) {
 	if c.Table != "" {
-		for _, st := range sc.tables {
+		for i, st := range sc.tables {
 			if st.name == c.Table {
+				if slices.ContainsFunc(sc.tables[i+1:], func(o scopeTable) bool { return o.name == c.Table }) {
+					return -1, ambiguousTable(c.Table)
+				}
 				ord, unique := st.desc.ColIndexUnique(c.Name)
 				if ord < 0 {
 					return -1, noSuchColumn(c.Table, c.Name)
@@ -361,6 +369,14 @@ func (sc *scope) resolveIn(outers []*scope, c ColRef) (lvl, ord int, ok bool) {
 
 func ambiguousColumn(name string) error {
 	return serr.New(`column reference "`+name+`" is ambiguous; qualify it`, "column", name)
+}
+
+// ambiguousTable is the error for a qualifier that two tables of its
+// scope answer to (42P09), which takes an INSERT target called excluded.
+// An alias is the way out, for a table of that name as well.
+func ambiguousTable(name string) error {
+	return serr.New(`table reference "`+name+`" is ambiguous`, "table", name,
+		"hint", "Give the INSERT's target another alias: INSERT INTO ... AS t.")
 }
 
 // table finds a scope table by alias or name (for t.* expansion).
