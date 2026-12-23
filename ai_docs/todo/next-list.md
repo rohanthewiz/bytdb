@@ -44,19 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-185** · raised `2026-1223-1545-n184-expression-names-up-front` · value medium
-  **A bare name in `ON CONFLICT DO UPDATE` reads the target row, where
-  Postgres refuses it.** `insert into u ... on conflict (id) do update set
-  n = n + 1` runs here; Postgres 17.11 answers 42702, `column reference "n"
-  is ambiguous`, as `excluded` has an `n` too, and the same in the `WHERE`.
-  A bare name in the clause's own subqueries was not compared.
-  `onConflictClause` (`sql/parser.go`) qualifies the names on purpose, and
-  its comment, `README.md` and `docs/features.md` ("Postgres semantics
-  exactly") say Postgres does so. **To decide:** refuse them as Postgres
-  does, which breaks statements that run today, or keep it and call it a
-  bytdb extension in the docs and the gotchas. The docs are wrong either
-  way.
-
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -238,6 +225,16 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-185** · raised `2026-1223-1545-n184-expression-names-up-front` · closed 2026-12-23, `2026-1223-1554-n185-do-update-bare-names`.
+  **Decided: a bare name in `ON CONFLICT DO UPDATE` keeps reading the target
+  row**, as a documented bytdb extension. Postgres refuses it as ambiguous
+  (42702), and `README.md`, `docs/features.md` and three code comments said
+  otherwise; they are corrected, and `docs/gotchas.md` lists it. No behavior
+  changed. It covers the clause's `SET` and `WHERE`. In a subquery there a
+  bare name is ambiguous in both, which N-185 had left uncompared. Tests:
+  `sql/n184_test.go`; corpus 9zf has it as `@bytdb`, so the run fails if the
+  two ever agree.
 
 - **N-184** · raised `2026-1223-1507-n183-comma-target-join-scope` · closed 2026-12-23, `2026-1223-1545-n184-expression-names-up-front`.
   **Done: a name that does not resolve is refused when the statement is
