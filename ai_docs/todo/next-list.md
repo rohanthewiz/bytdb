@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-184
+**Next ID:** N-185
 
 ## Open
 
@@ -44,18 +44,19 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-183** · raised `2026-1223-1436-n181-using-ambiguous-name` · value medium
-  **A comma, and an UPDATE or DELETE target, count as the left side of a
-  later join.** In Postgres `from a, c join d using (x)` joins c and d
-  alone, and the target of `delete from a using c join d using (x)` is in
-  no join. bytdb reads both left-deep, so with an x in a too it refuses
-  them ("appears more than once in left table"), parentheses around
-  `c join d` do not help the DELETE, and when only a has the USING column
-  it joins on a's, where Postgres says 42703. `from a, c join d on d.id =
-  a.id` runs too (Postgres: 42P01). `FromItem.Span` (N-176) can already say
-  it: a comma operand's joins, and the target's FROM, as one spanned
-  operand (`joinChain`, `sql/parser.go`). ON conditions that name an
-  earlier comma item work today and would be refused.
+- **N-184** · raised `2026-1223-1507-n183-comma-target-join-scope` · value medium
+  **A wrong name inside an expression is only found when a row reaches
+  it.** A plain comparison's columns are bound before the statement runs,
+  but an expression's are looked up as it is evaluated, so on an empty
+  table (or behind a filter that keeps no row) `update a set y = nosuch`,
+  `delete from a where nosuch in (1, 2)`, `select case when nosuch = 1
+  then 1 end from a` and `select 1 from a, b where id in (1, 2)`
+  (ambiguous) all succeed. Postgres refuses each (42703, 42702). A typo so
+  passes a test on empty tables and fails later. A function's arguments
+  and names in a subquery are checked already (N-113), and so are ON
+  conditions since N-183: `typeOn` runs `tscope.unresolvedInConds` after
+  typing. WHERE, HAVING, SET, RETURNING, the select list and ORDER BY
+  could do the same, with the same leniency for catalog queries.
 
 ## Validate
 
@@ -238,6 +239,22 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-183** · raised `2026-1223-1436-n181-using-ambiguous-name` · closed 2026-12-23, `2026-1223-1507-n183-comma-target-join-scope`.
+  **Done: a comma, and an UPDATE or DELETE target, are not the left side of
+  a later join.** `fromClause` gives each comma operand its own chain, and
+  `targetFrom` puts the target beside its FROM as one operand; both use
+  `FromItem.Span`. A span with no condition to judge (`FromItem.grouped`)
+  costs the run nothing. An ON that names a table across the comma, or the
+  target, is refused as in Postgres (42P01, "invalid reference to
+  FROM-clause entry"), before any row. Found with it: the ON conditions of
+  an UPDATE or DELETE were never typed, so `on e.ts = '2020-01-01'` failed
+  and a uuid in capitals matched nothing; they are typed as a SELECT's now.
+  Weighed: 14,100 random statements against PG17, old code and new: 981
+  that were wrongly refused agree, 206 that Postgres refuses are refused,
+  and none that agreed changed. No bytdb app on this machine is affected;
+  a stored view that relied on it fails when read until it is replaced
+  (`TestStoredViewWithCommaJoin`). Tests: `sql/n183_test.go`, corpus 9zc.
 
 - **N-181** · raised `2026-1222-1617-n176-n180-nested-joins-psql18` · closed 2026-12-23, `2026-1223-1436-n181-using-ambiguous-name`.
   **Done: a bare `USING` column is ambiguous (42702) when a table the
