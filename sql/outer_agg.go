@@ -110,6 +110,7 @@ package sql
 // rows.
 
 import (
+	"errors"
 	"slices"
 
 	"github.com/rohanthewiz/bytdb"
@@ -319,10 +320,48 @@ func (f *levelFrame) level() (lvl, held int) {
 }
 
 // colRef is the typing pass's step for every column reference it types
-// by name: it is noted in the open frames, and checked by subNameErr.
-func (t *typer) colRef(c ColRef, ts *tscope) error {
+// by name: it is noted in the open frames, and resolved. The type is ""
+// for a name the check lets pass.
+//
+// A name that does not resolve is refused here, before any row is read,
+// as Postgres refuses it at analysis (42703, 42702, 42P01). Evaluation
+// looks an expression's names up only when a row reaches them, so
+//
+//	update a set y = nosuch
+//	select case when nosuch = 1 then 1 end from a
+//	select nosuch + 1 where false
+//
+// all succeeded on an empty table, behind a filter that kept no row, or
+// in a branch not taken, and a typo passed its test to fail later. The
+// check began with subquery bodies (N-113), then ON (N-183), and covers
+// every clause since N-184. The error is scope.resolve's, the one
+// evaluation raises.
+//
+// The exception is a chain that reads a system catalog: client tools
+// send catalog queries naming columns bytdb's catalogs do not have, in
+// branches that never run, and those work as long as nothing evaluates
+// them (scopeHasCatalog).
+//
+// A derived table's body that the With pass types with no enclosing
+// scope (withEntries, CTE.InSub) fails here on an enclosing query's
+// column. That makes the entry pending, and typePending types it again
+// from the FROM that names it, against its real scopes.
+func (t *typer) colRef(c ColRef, ts *tscope) (bytdb.ColType, error) {
 	t.noteCol(c, ts)
-	return t.subNameErr(c, ts)
+	typ, err := ts.resolve(c)
+	if err == nil || ts.hasCatalog() {
+		return typ, nil
+	}
+	t.nameErr = err
+	return "", err
+}
+
+// isNameErr reports whether err is the failure of a name to resolve
+// (colRef), which is the statement's error wherever the pass meets it.
+// Other failures of a derived table's body or a function in FROM wait
+// for evaluation to report them, if it ever gets there.
+func (t *typer) isNameErr(err error) bool {
+	return err != nil && t.nameErr != nil && errors.Is(err, t.nameErr)
 }
 
 // noteCol notes a column reference typed at ts in the open frames. A

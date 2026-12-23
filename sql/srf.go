@@ -808,12 +808,9 @@ func (t *typer) typeFuncOver(it FromItem, left *scope, outer *tscope) *fromFuncT
 func (t *typer) typeLateralSub(it FromItem, ts *tscope) *fromFuncType {
 	ft := &fromFuncType{}
 	sub := it.FuncArgs[0].(*ExSub)
-	// Inside the body a name that resolves nowhere is an error at once
-	// (subNameErr, N-113), as in an expression subquery: the scan raises
-	// it when it is built, before any row.
-	t.inSub++
+	// A name in the body that resolves nowhere is an error at once
+	// (colRef, N-113): the scan raises it when it is built, before any row.
 	typed, types, err := t.sel(sub.Sel, ts)
-	t.inSub--
 	if err != nil {
 		ft.err = err
 		return ft
@@ -973,8 +970,9 @@ func (t *typer) typeTargetFuncs(table, alias string, items []FromItem) ([]FromIt
 		if left == nil && !it.Lateral && slices.ContainsFunc(it.FuncArgs, exprHasSub) {
 			// No query encloses the statement and nothing is to the left,
 			// so a name a subquery here does not resolve itself (the
-			// target's, most likely) resolves nowhere. An empty scope,
-			// rather than none, has subNameErr say so.
+			// target's, most likely) resolves nowhere, and colRef says so.
+			// An empty scope, rather than none, takes the call through
+			// typeFuncOver's levelFrame, as one with items to its left is.
 			left = &scope{}
 		}
 		fn := t.typeFuncOver(it, left, nil)
@@ -1156,14 +1154,21 @@ func (fs *fromFuncScan) rows(env *exEnv) ([][]any, error) {
 }
 
 // refIn finds the first column reference in args (outside subqueries)
-// that resolves in sc. What a subquery in the arguments reads is only
-// known once it is typed: typeFuncOver learns that from a levelFrame.
+// that is sc's by name. One sc claims but cannot resolve counts, as the
+// search for a name ends there (tscope.resolve):
+//
+//	FROM a, b, generate_series(1, id)         ambiguous, not unknown
+//	FROM a, generate_series(1, a.nosuch)      a has no such column
+//
+// Only a name that is not sc's at all is an outer query's. What a
+// subquery in the arguments reads is only known once it is typed:
+// typeFuncOver learns that from a levelFrame.
 func refIn(args []Expr, sc *scope) (ColRef, bool) {
 	var found *ColRef
 	for _, a := range args {
 		walkExpr(a, func(x Expr) bool {
 			if c, ok := x.(*ExCol); ok && found == nil {
-				if _, err := sc.resolve(c.Col); err == nil {
+				if sc.claims(c.Col) {
 					found = &c.Col
 				}
 			}

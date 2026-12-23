@@ -1066,18 +1066,21 @@ SELECT x, (SELECT s FROM (SELECT sum(t.n) s) d) FROM t GROUP BY x   -- per x
   `sql/difftest/corpus/9zb_outer_level_aggregates.sql` against Postgres
   17)*
 
-  A name inside a subquery that no enclosing scope has, or that is
-  ambiguous where it resolves, fails when the statement starts (42703,
-  42702), whatever the data, as Postgres refuses it at analysis. That
-  includes a subquery no row reaches (`SELECT (SELECT nosuch FROM u) FROM t`
-  with `u` or `t` empty), a derived table inside one, a `LATERAL` body, and
-  `Prepare`/`Describe` (N-113). One exception: while a system catalog
-  (`pg_catalog`, `information_schema`) is in the subquery's scope, a name
-  is resolved only when it runs, as before. Client tools send catalog
-  queries whose unused branches name catalog columns bytdb lacks, and
-  checking those eagerly would make the whole query fail.
-  *(verified in `sql/subquery_names_test.go` and
-  `sql/difftest/corpus/9v_subquery_name_errors.sql` against Postgres 17)*
+  A name that no scope has, or that is ambiguous where it resolves, fails
+  when the statement starts (42703, 42702; 42P01 for an unknown qualifier),
+  whatever the data, as Postgres refuses it at analysis. That covers every
+  clause of every statement, `Prepare`/`Describe` and `EXPLAIN`: a typo in
+  `UPDATE t SET y = nosuch` or `SELECT CASE WHEN nosuch = 1 THEN 1 END FROM t`
+  fails on an empty table too, as does one in a branch not taken
+  (`coalesce(1, nosuch)`), in a subquery no row reaches, or in a statement
+  with no `FROM` (N-113, N-184). One exception: while a system catalog
+  (`pg_catalog`, `information_schema`) is in scope, a name in an expression
+  is resolved only when it runs. Client tools send catalog queries whose
+  unused branches name catalog columns bytdb lacks, and checking those
+  eagerly would make the whole query fail.
+  *(verified in `sql/n184_test.go`, `sql/subquery_names_test.go` and
+  `sql/difftest/corpus/9v_subquery_name_errors.sql` and
+  `9zf_expression_name_errors.sql` against Postgres 17)*
 
 - Scalar functions: `coalesce`, `nullif`, `greatest`, `least`, `lower`,
   `upper`, `length` (text or bytea), `array_to_string`, `array_length`,
