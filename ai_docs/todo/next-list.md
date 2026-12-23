@@ -44,18 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-186** · raised `2026-1223-1554-n185-do-update-bare-names` · value low
-  **`INSERT INTO t AS q ...` is a syntax error (42601).** Postgres accepts
-  an alias on the insert's target, and `ON CONFLICT DO UPDATE` and
-  `RETURNING` then name the row by it: `insert into f as q (id, y) values
-  (1, 5) on conflict (id) do update set y = q.y + 1 returning q.y`. The
-  alias hides the table's own name, and unlike UPDATE's it needs the `AS`.
-  UPDATE and DELETE have an alias already (`targetName`, `sql/ast.go`).
-  `Insert` needs the field, `parser.insert` the clause, and the places that
-  build the insert's scopes the alias in place of the table: the typing pass
-  (`typer.insert`), Describe, `upsert.go`, RETURNING, and
-  `onConflictClause`, which qualifies bare names with the table.
-
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -237,6 +225,15 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-186** · raised `2026-1223-1554-n185-do-update-bare-names` · closed 2026-12-23, `2026-1223-1609-n186-insert-alias`.
+  **Done: `INSERT INTO t AS q ...` works as in Postgres.** `ON CONFLICT DO
+  UPDATE` and `RETURNING` name the target row by the alias, which hides the
+  table's name (42P01) and needs its `AS`. `DO UPDATE`'s scope is built in
+  one place now (`conflictScope`, `sql/upsert.go`). A target called
+  `excluded`, by alias or by its own name, made `SET y = excluded.y` change
+  nothing; it is refused as Postgres does (42P09), and so is a bare name
+  there. Tests: `sql/n186_test.go`, corpus 9zg.
 
 - **N-185** · raised `2026-1223-1545-n184-expression-names-up-front` · closed 2026-12-23, `2026-1223-1554-n185-do-update-bare-names`.
   **Decided: a bare name in `ON CONFLICT DO UPDATE` keeps reading the target
