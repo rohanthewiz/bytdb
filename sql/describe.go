@@ -252,7 +252,7 @@ func (d *DB) describeInto(st Statement, note func(any, bytdb.ColType), info *Stm
 // execution's prepareReturningJoined resolves it), and the target alone,
 // under the same name, otherwise.
 func dmlScopes(lk tableLookup, table, alias string, more []FromItem) (*scope, *scope, error) {
-	items := append([]FromItem{{Table: table, Alias: alias}}, more...)
+	items := targetFrom(table, alias, more)
 	sc, err := buildScope(lk, items)
 	if err != nil {
 		return nil, nil, err

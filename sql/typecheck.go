@@ -829,7 +829,7 @@ func (t *typer) core(s *Select, outer *tscope) (*Select, []bytdb.ColType, error)
 		if it.On == nil || ts.sc == nil {
 			continue
 		}
-		on, err := t.boolxNoAgg(it.On, &tscope{sc: ts.sc.onScope(s.From, k), outer: outer}, "JOIN conditions")
+		on, err := t.typeOn(ts.sc, s.From, k, outer)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1273,11 +1273,11 @@ func (t *typer) insert(s *Insert) (Statement, error) {
 	}
 	// ON CONFLICT DO UPDATE's SET and WHERE are an UPDATE's to Postgres.
 	if oc := c.Conflict; oc != nil {
-		if err := t.refuseDMLAggs(oc.SetEx, oc.Where, nil); err != nil {
+		if err := t.refuseDMLAggs(nil, oc.SetEx, oc.Where, nil); err != nil {
 			return nil, err
 		}
 	}
-	if err := t.refuseDMLAggs(nil, nil, c.Returning.RetItems); err != nil {
+	if err := t.refuseDMLAggs(nil, nil, nil, c.Returning.RetItems); err != nil {
 		return nil, err
 	}
 	if !changed {
@@ -1312,6 +1312,11 @@ func (t *typer) update(s *Update) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
+	from, onChanged, err := t.typeTargetOns(s.Table, s.Alias, from, ts)
+	if err != nil {
+		return nil, err
+	}
+	changed = changed || onChanged
 	c := *s
 	c.From = from
 	set, setEx, err := t.assignments(desc, s.Set, s.SetEx, ts)
@@ -1338,7 +1343,7 @@ func (t *typer) update(s *Update) (Statement, error) {
 	if retChanged {
 		c.Returning, changed = ret, true
 	}
-	if err := t.refuseDMLAggs(c.SetEx, c.Where, c.Returning.RetItems); err != nil {
+	if err := t.refuseDMLAggs(c.From, c.SetEx, c.Where, c.Returning.RetItems); err != nil {
 		return nil, err
 	}
 	if !changed {
@@ -1348,13 +1353,19 @@ func (t *typer) update(s *Update) (Statement, error) {
 }
 
 // refuseDMLAggs refuses an aggregate call of a data-changing statement's
-// own level, written in a subquery of its SET, WHERE or RETURNING
+// own level, written in a subquery of its ON conditions (those of from,
+// its FROM or USING items), SET, WHERE or RETURNING
 // (update t set n = (select sum(t.n))): the statement aggregates no
 // rows, and Postgres refuses the call with 42803 before running
 // anything (N-105, refuseOuterAggs). Only while such a call is pending.
-func (t *typer) refuseDMLAggs(set map[string]Expr, where BoolExpr, ret []SelectItem) error {
+func (t *typer) refuseDMLAggs(from []FromItem, set map[string]Expr, where BoolExpr, ret []SelectItem) error {
 	if t.upAggs == 0 {
 		return nil
+	}
+	for _, it := range from {
+		if err := refuseOuterAggsBool(t.derived, "JOIN conditions", it.On); err != nil {
+			return err
+		}
 	}
 	for _, ex := range set {
 		if err := refuseOuterAggs(t.derived, "UPDATE", ex); err != nil {
@@ -1378,12 +1389,74 @@ func (t *typer) targetScope(table, alias string, desc *bytdb.TableDesc, more []F
 	if len(more) == 0 {
 		return &tscope{sc: tableScope(targetName(table, alias), desc)}, nil
 	}
-	items := append([]FromItem{{Table: table, Alias: alias}}, more...)
+	items := targetFrom(table, alias, more)
 	sc, err := buildScope(t.lookup, items)
 	if err != nil {
 		return nil, err
 	}
 	return &tscope{sc: sc}, nil
+}
+
+// typeOn types item k's ON condition in the scope of its own join. items
+// is the whole FROM, sc its scope, and outer the enclosing queries'.
+//
+// A name the join does not have is refused here. A comparison's columns
+// are bound when the FROM is prepared, but an expression's are looked up
+// as it runs, so without this
+//
+//	FROM a, c JOIN d ON a.id IN (1, 2)
+//
+// failed or not depending on whether a row got as far as the condition.
+// Catalog queries keep that leniency, for subNameErr's reason.
+func (t *typer) typeOn(sc *scope, items []FromItem, k int, outer *tscope) (BoolExpr, error) {
+	ts := &tscope{sc: sc.onScope(items, k), outer: outer}
+	on, err := t.boolxNoAgg(items[k].On, ts, "JOIN conditions")
+	if err == nil {
+		if err = ts.unresolvedInConds(on); err != nil && ts.hasCatalog() {
+			err = nil
+		}
+	}
+	if err != nil {
+		return nil, sc.outsideJoin(err)
+	}
+	return on, nil
+}
+
+// typeTargetOns types the ON conditions of an UPDATE's FROM or DELETE's
+// USING items, as core types a SELECT's: in the scope of the condition's
+// own join, which the target is not part of (targetFrom). ts is the whole
+// statement's scope (targetScope). It returns a copy of items when a
+// condition changed.
+//
+// Until N-183 these conditions ran as written. A literal kept its text
+// form, so ON e.ts = '2020-01-01' failed and a uuid in capitals matched
+// nothing, a placeholder was described as untyped, and a name the
+// condition may not use was only met by a row that reached it.
+func (t *typer) typeTargetOns(table, alias string, items []FromItem, ts *tscope) ([]FromItem, bool, error) {
+	var all, out []FromItem // all is made for the first ON: most have none
+	for k, it := range items {
+		if it.On == nil {
+			continue
+		}
+		if all == nil {
+			all = targetFrom(table, alias, items)
+		}
+		on, err := t.typeOn(ts.sc, all, k+1, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		if on == it.On {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(items)
+		}
+		out[k].On = on
+	}
+	if out == nil {
+		return items, false, nil
+	}
+	return out, true, nil
 }
 
 func (t *typer) delete(s *Delete) (Statement, error) {
@@ -1401,6 +1474,11 @@ func (t *typer) delete(s *Delete) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
+	using, onChanged, err := t.typeTargetOns(s.Table, s.Alias, using, ts)
+	if err != nil {
+		return nil, err
+	}
+	changed = changed || onChanged
 	c := *s
 	c.Using = using
 	where, err := t.boolxNoAgg(s.Where, ts, "WHERE")
@@ -1417,7 +1495,7 @@ func (t *typer) delete(s *Delete) (Statement, error) {
 	if retChanged {
 		c.Returning, changed = ret, true
 	}
-	if err := t.refuseDMLAggs(nil, c.Where, c.Returning.RetItems); err != nil {
+	if err := t.refuseDMLAggs(c.Using, nil, c.Where, c.Returning.RetItems); err != nil {
 		return nil, err
 	}
 	if !changed {
@@ -3213,6 +3291,30 @@ func (t *typer) funcExpr(n *ExFunc, ts *tscope) (Expr, bytdb.ColType, error) {
 		}
 	}
 	return e, typ, err
+}
+
+// unresolvedInConds is unresolvedIn over a condition's expression leaves
+// (Cond).
+func (ts *tscope) unresolvedInConds(e BoolExpr) error {
+	each := func(subs []BoolExpr) error {
+		for _, sub := range subs {
+			if err := ts.unresolvedInConds(sub); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	switch n := e.(type) {
+	case *Cond:
+		return ts.unresolvedIn([]Expr{n.Ex})
+	case *Not:
+		return ts.unresolvedInConds(n.Expr)
+	case *And:
+		return each(n.Exprs)
+	case *Or:
+		return each(n.Exprs)
+	}
+	return nil
 }
 
 // unresolvedIn returns the resolution error of the first column in

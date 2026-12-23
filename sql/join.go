@@ -210,12 +210,6 @@ func nullable(items []FromItem, k int) bool {
 	return false
 }
 
-// hasSpan reports whether items hold a parenthesised join that matters
-// (FromItem.Span).
-func hasSpan(items []FromItem) bool {
-	return slices.ContainsFunc(items, func(it FromItem) bool { return it.Span > 1 })
-}
-
 // scopeOfOne is a one-table scope and its table in one allocation.
 type scopeOfOne struct {
 	sc scope
@@ -289,7 +283,7 @@ func (sc *scope) resolve(c ColRef) (int, error) {
 				return st.off + ord, nil
 			}
 		}
-		return -1, serr.New("no such table in FROM", "table", c.Table)
+		return -1, noTableInFrom(c.Table)
 	}
 	found := -1
 	for _, st := range sc.tables {
@@ -376,7 +370,7 @@ func (sc *scope) table(name string) (scopeTable, error) {
 			return st, nil
 		}
 	}
-	return scopeTable{}, serr.New("no such table in FROM", "table", name)
+	return scopeTable{}, noTableInFrom(name)
 }
 
 // starTables is the scope tables a star select item expands over, in
@@ -583,7 +577,9 @@ type fromPlan struct {
 // value of a, which materializing the inner join would lose.
 type joinNest struct {
 	// ends[k] lists the parenthesised joins whose last item is k-1, by
-	// the item each starts at, innermost first; nil without any.
+	// the item each starts at, innermost first; nil without any. Those
+	// with nothing to do at their end are left out (FromItem.grouped), so
+	// a comma or an UPDATE's FROM costs a run nothing.
 	ends [][]int
 	// on[k] is the scope step k's ON is evaluated in when it holds an
 	// expression condition and does not see the whole FROM. Such a
@@ -599,13 +595,15 @@ type joinNest struct {
 // newJoinNest builds a FROM's joinNest, nil when it needs none.
 func newJoinNest(sc *scope, items []FromItem) *joinNest {
 	var ends [][]int
-	if hasSpan(items) {
-		ends = make([][]int, len(items)+1)
-		for k := len(items) - 1; k > 0; k-- { // later starts are the inner ones
-			if s := items[k].span(); s > 1 {
-				ends[k+s] = append(ends[k+s], k)
-			}
+	for k := len(items) - 1; k > 0; k-- { // later starts are the inner ones
+		if !items[k].grouped() {
+			continue
 		}
+		if ends == nil {
+			ends = make([][]int, len(items)+1)
+		}
+		end := k + items[k].span()
+		ends[end] = append(ends[end], k)
 	}
 	var ons []*scope
 	for k := range items {
@@ -746,7 +744,7 @@ func prepareFrom(lk tableLookup, items []FromItem, where BoolExpr) (*fromPlan, e
 	for k, it := range items {
 		if it.On != nil {
 			if err := fp.b.bind(it.On, sc.onScope(items, k)); err != nil {
-				return nil, err
+				return nil, sc.outsideJoin(err)
 			}
 		}
 	}
@@ -765,6 +763,11 @@ func prepareFrom(lk tableLookup, items []FromItem, where BoolExpr) (*fromPlan, e
 	for k, it := range items {
 		st := sc.tables[k]
 		step := joinStep{it: it, st: st}
+		if !it.grouped() {
+			// To the run, and to EXPLAIN, a plain chain. The scopes of the
+			// conditions inside still come from items, which keep the span.
+			step.it.Span = 0
+		}
 		avail := appendConjuncts(abuf[:0], it.On)
 		ons := append(obuf[:0], k) // the items whose ON narrows this step
 		// The conditions of the parentheses around this item narrow its

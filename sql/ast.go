@@ -1359,7 +1359,9 @@ const (
 // it. The first item's Join and On are unset; CROSS JOIN has no On.
 //
 // A parenthesised join on the right of another join is the exception,
-// and Span records it (N-176).
+// and Span records it (N-176). So is a comma's right side when it has
+// joins of its own, and the whole FROM of an UPDATE or USING of a DELETE
+// beside its target: both read as if parenthesised (N-183).
 type FromItem struct {
 	Table    string
 	Alias    string // "" : referenced by the table name
@@ -1423,6 +1425,36 @@ type FromItem struct {
 
 // span is how many items the right side of the join it starts holds.
 func (it *FromItem) span() int { return max(int(it.Span), 1) }
+
+// grouped reports whether running a FROM has to treat the items of a
+// parenthesised join as a group: its join has a condition to judge once
+// they are all there, or NULLs to extend them with. Otherwise (CROSS
+// JOIN or a comma) the parentheses only limit which names the conditions
+// inside see, and the rows are those of the plain chain. Ask it once
+// USING is folded into On (foldUsing).
+func (it *FromItem) grouped() bool { return it.Span > 1 && (it.On != nil || it.Join == JoinLeft) }
+
+// targetFrom is the FROM an UPDATE or DELETE runs over: the target table
+// first, then the statement's own FROM or USING items. Those are one
+// operand beside the target, as if parenthesised, because the target is
+// in none of their joins (N-183):
+//
+//	DELETE FROM a USING c JOIN d USING (x)     a CROSS JOIN (c JOIN d USING (x))
+//
+// Only WHERE, SET and RETURNING see the two together. The items are
+// copied, as they belong to a parsed tree that may be shared.
+func targetFrom(table, alias string, more []FromItem) []FromItem {
+	items := make([]FromItem, 1, 1+len(more))
+	items[0] = FromItem{Table: table, Alias: alias}
+	if len(more) == 0 {
+		return items
+	}
+	items = append(items, more...)
+	// The first of them starts no join of its own, so its Join and Span
+	// are free to say how the whole operand joins.
+	items[1].Join, items[1].Span = JoinCross, int32(len(more))
+	return items
+}
 
 // CTE is one WITH entry: a named subquery materialized once, before
 // the statement body runs, and visible as a table everywhere in the

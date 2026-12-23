@@ -5,7 +5,6 @@ import (
 	"slices"
 
 	"github.com/rohanthewiz/bytdb"
-	"github.com/rohanthewiz/serr"
 )
 
 // plan is the access strategy for one table read: which path to use,
@@ -93,7 +92,7 @@ func planScanOrdered(desc *bytdb.TableDesc, alias string, where BoolExpr, keys [
 	// table; record each leaf's operand ordinals for the row filter.
 	res := func(c ColRef) (int, error) {
 		if c.Table != "" && c.Table != alias {
-			return -1, serr.New("no such table in FROM", "table", c.Table)
+			return -1, noTableInFrom(c.Table)
 		}
 		ord := desc.ColIndex(c.Name)
 		if ord < 0 {

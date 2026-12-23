@@ -29,7 +29,7 @@ func TestEverydaySQLErrors(t *testing.T) {
 		`select * from t join u using (nope)`:                    "does not exist in left table",
 		`select * from t join v using (a)`:                       "does not exist in right table",
 		`select * from v join t using (a)`:                       "does not exist in left table",
-		`select * from t, u join v using (id)`:                   "appears more than once in left table",
+		`select * from t cross join u join v using (id)`:         "appears more than once in left table",
 		`select x.t.a from t`:                                    `schema "x" does not exist`,
 		`select a from t fetch first 1 rows with ties`:           "WITH TIES",
 		`select a from t order by a nulls middle`:                "syntax error",

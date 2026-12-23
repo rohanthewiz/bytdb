@@ -145,7 +145,7 @@ func (x *explainer) writeNode(verb, table, alias string, more []FromItem, where 
 	if len(more) == 0 {
 		scan, err = x.scanNode(desc, name, display, where, nil, nil, false)
 	} else {
-		items := append([]FromItem{{Table: table, Alias: alias}}, more...)
+		items := targetFrom(table, alias, more)
 		var fp *fromPlan
 		if fp, err = prepareFrom(x.d.lookup(x.tx.TableShared), items, where); err != nil {
 			return nil, err

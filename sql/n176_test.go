@@ -61,6 +61,12 @@ func TestNestedJoinParse(t *testing.T) {
 		{`a join ((b join c on true) join d on true) on true`, "a:0-1 b:0-4 c:1-3 d:1-4"},
 		{`a join (b join (c join d on true) on true) on true`, "a:0-1 b:0-4 c:1-4 d:2-4"},
 		{`a, (b cross join c)`, "a:0-1 b:0-3 c:1-3"},
+		// A comma's right side is as if parenthesised (N-183).
+		{`a, b join c on true`, "a:0-1 b:0-3 c:1-3"},
+		{`a, b join c on true join d on true`, "a:0-1 b:0-4 c:1-3 d:1-4"},
+		{`a join b on true, c join d on true`, "a:0-1 b:0-2 c:0-4 d:2-4"},
+		{`a, (b join c on true) join d on true`, "a:0-1 b:0-4 c:1-3 d:1-4"},
+		{`a, b, c join d on true`, "a:0-1 b:0-2 c:0-4 d:2-4"},
 		// Parentheses that open a query are a derived table's, unless
 		// what follows that query says it was only a join's first table.
 		{`(select 1) s`, "sub:0-1"},
@@ -124,8 +130,8 @@ func TestNestedJoin(t *testing.T) {
 	}
 	for q, want := range map[string]string{
 		// An inner condition does not see what is outside.
-		`select 1 from a left join (b join c on b.id = a.id) on true`:   "no such table in FROM",
-		`select 1 from a left join (b join c on abs(a.id) = 1) on true`: "no such table in FROM",
+		`select 1 from a left join (b join c on b.id = a.id) on true`:   `invalid reference to FROM-clause entry for table "a"`,
+		`select 1 from a left join (b join c on abs(a.id) = 1) on true`: `invalid reference to FROM-clause entry for table "a"`,
 		`select x from a left join (b join c using (x)) on a.id = b.id`: `"x" is ambiguous`,
 		`select 1 from a join (b join c on b.id = c.id) using (x)`:      `common column name "x" appears more than once in right table`,
 		`select 1 from (a join b on true) join c using (x)`:             `common column name "x" appears more than once in left table`,

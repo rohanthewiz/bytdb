@@ -3479,7 +3479,7 @@ func resolveSetDefaults(desc *bytdb.TableDesc, set map[string]any, setEx map[str
 // running count, for the write cap and row budget.
 func (d *DB) targetJoinRows(tx *bytdb.Txn, table, alias string, desc *bytdb.TableDesc,
 	more []FromItem, where BoolExpr, charge func(int) error) (rows, combined [][]any, env *exEnv, err error) {
-	items := append([]FromItem{{Table: table, Alias: alias}}, more...)
+	items := targetFrom(table, alias, more)
 	fp, err := prepareFrom(d.lookup(tx.TableShared), items, where)
 	if err != nil {
 		return nil, nil, nil, err

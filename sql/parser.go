@@ -3692,15 +3692,48 @@ func (p *parser) deleteStmt() (Statement, error) {
 	return d, nil
 }
 
-// fromClause parses FROM t [alias] followed by any number of joins.
-// A comma-separated table reads as CROSS JOIN; RIGHT and FULL joins
-// are rejected.
-func (p *parser) fromClause() ([]FromItem, error) { return p.joinChain(true) }
+// fromClause parses a FROM clause: comma-separated operands, each a
+// table and the joins that follow it (joinChain).
+//
+// JOIN binds tighter than the comma, so an operand's joins are its own,
+// and a comma reads as CROSS JOIN with parentheses around what follows
+// (N-183):
+//
+//	a, c JOIN d ON p JOIN e ON q     a CROSS JOIN (c JOIN d ON p JOIN e ON q)
+//
+// It used to be one chain, which put a on the left side of p and q.
+// Only the first operand needs no parentheses, being on the left.
+func (p *parser) fromClause() ([]FromItem, error) {
+	items, err := p.joinChain()
+	if err != nil {
+		return nil, err
+	}
+	for p.acceptOp(",") {
+		right, err := p.joinChain()
+		if err != nil {
+			return nil, err
+		}
+		right[0].Join = JoinCross
+		items = appendOperand(items, right)
+	}
+	return items, nil
+}
 
-// joinChain parses one FROM operand and the joins that follow it. comma
-// admits the comma-separated form, which Postgres allows in a FROM
-// clause but not inside a parenthesised join.
-func (p *parser) joinChain(comma bool) ([]FromItem, error) {
+// appendOperand adds the right operand of a join to the items on its
+// left, marking one of several items as parenthesised (FromItem.Span).
+// The operand's first item already says how it joins.
+func appendOperand(items, right []FromItem) []FromItem {
+	if len(right) > 1 {
+		right[0].Span = int32(len(right))
+	}
+	return append(items, right...)
+}
+
+// joinChain parses one FROM operand and the joins that follow it. It
+// stops at a comma, which Postgres allows between the operands of a FROM
+// clause but not inside a parenthesised join. RIGHT and FULL joins are
+// rejected.
+func (p *parser) joinChain() ([]FromItem, error) {
 	items, err := p.fromOperand()
 	if err != nil {
 		return nil, err
@@ -3708,11 +3741,6 @@ func (p *parser) joinChain(comma bool) ([]FromItem, error) {
 	for {
 		var right []FromItem
 		switch {
-		case comma && p.acceptOp(","):
-			if right, err = p.fromOperand(); err != nil {
-				return nil, err
-			}
-			right[0].Join = JoinCross
 		case p.acceptKw("cross"):
 			if err := p.expectKw("join"); err != nil {
 				return nil, err
@@ -3746,10 +3774,7 @@ func (p *parser) joinChain(comma bool) ([]FromItem, error) {
 		default:
 			return items, nil
 		}
-		if len(right) > 1 {
-			right[0].Span = int32(len(right))
-		}
-		items = append(items, right...)
+		items = appendOperand(items, right)
 	}
 }
 
@@ -3796,7 +3821,7 @@ func (p *parser) fromOperand() ([]FromItem, error) {
 	}
 	defer p.leave()
 	p.advance() // (
-	items, err := p.joinChain(false)
+	items, err := p.joinChain()
 	if err != nil {
 		return nil, err
 	}
