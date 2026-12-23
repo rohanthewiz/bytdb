@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-186
+**Next ID:** N-187
 
 ## Open
 
@@ -43,6 +43,18 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
+
+- **N-186** · raised `2026-1223-1554-n185-do-update-bare-names` · value low
+  **`INSERT INTO t AS q ...` is a syntax error (42601).** Postgres accepts
+  an alias on the insert's target, and `ON CONFLICT DO UPDATE` and
+  `RETURNING` then name the row by it: `insert into f as q (id, y) values
+  (1, 5) on conflict (id) do update set y = q.y + 1 returning q.y`. The
+  alias hides the table's own name, and unlike UPDATE's it needs the `AS`.
+  UPDATE and DELETE have an alias already (`targetName`, `sql/ast.go`).
+  `Insert` needs the field, `parser.insert` the clause, and the places that
+  build the insert's scopes the alias in place of the table: the typing pass
+  (`typer.insert`), Describe, `upsert.go`, RETURNING, and
+  `onConflictClause`, which qualifies bare names with the table.
 
 ## Validate
 

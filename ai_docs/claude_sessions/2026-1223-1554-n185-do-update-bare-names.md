@@ -20,8 +20,8 @@
 - The extension stops at a subquery. In `SET y = (SELECT y + 1)` the bare `y` is
   ambiguous in bytdb as in Postgres, since `qualifyExprCols` leaves subqueries as
   written. The docs say so, and a test pins it.
-- `INSERT INTO t AS q ...` is a syntax error in bytdb and works in Postgres. Not
-  raised as an item.
+- `INSERT INTO t AS q ...` is a syntax error in bytdb and works in Postgres
+  (N-186).
 
 ## Evidence
 
@@ -34,5 +34,5 @@
 
 ## Next
 
-Closed: N-185. Declined: None. Raised: None. Deferred: None. Promoted: None.
+Closed: N-185. Declined: None. Raised: N-186. Deferred: None. Promoted: None.
 Moved: None. Updated: None. Full list: `ai_docs/todo/next-list.md`.
