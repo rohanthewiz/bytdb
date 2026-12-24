@@ -65,12 +65,6 @@ and N-049 are closed.
   Terminal and in a plain `cmd.exe` console, check prompt editing, Ctrl-C
   mid-query, `.shell` (`cmd /C`), `.edit` (notepad by default), and that
   the console is sane after exit.
-- **N-188** · raised `2026-1224-1424-memory-exhaustion-tests-open-guard-btypedb-v0.12.1` · value low
-  **btypedb's `TestLiveLen` fails on a busy machine.** It sets a key with a
-  15 ms TTL, makes another fsynced write, and expects the key to be live
-  still. With eight copies side by side on macOS, on code from before v0.12.1,
-  it failed about 98% of the time, so it can fail CI at random. Set the
-  short-lived key last and give it a longer TTL.
 
 ## Roadmap
 
@@ -231,6 +225,13 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-188** · raised `2026-1224-1424-memory-exhaustion-tests-open-guard-btypedb-v0.12.1` · closed 2026-12-24, `2026-1224-1613-release-v0.28.0`.
+  **Done: btypedb's `TestLiveLen` runs on `testing/synctest`'s fake clock**
+  (btypedb `5b38b04`), so a slow fsync no longer uses up its key's TTL. It
+  failed 27 of 48 runs under load, and 0 of 3,200 since.
+  `TestTTLExpiryHidesKey` had the same fault and got the same fix. Tests
+  only, so btypedb stays at v0.12.1.
 
 - **N-189** · raised `2026-1224-1424-memory-exhaustion-tests-open-guard-btypedb-v0.12.1` · closed 2026-12-24, `2026-1224-1613-release-v0.28.0`.
   **Done: `docs/gotchas.md` states one replay figure, measured again.** 82 ms
