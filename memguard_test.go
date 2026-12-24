@@ -10,6 +10,8 @@ import (
 	"math"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
+	"runtime/metrics"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -135,6 +137,46 @@ func TestMemoryCeilingRecovers(t *testing.T) {
 	for e.CheckMemory() != nil {
 		if time.Now().After(deadline) {
 			t.Fatal("guard still refusing a second after the heap dropped")
+		}
+		time.Sleep(memSampleInterval)
+	}
+}
+
+// TestMemoryCeilingForcesCollection: a refusing guard runs a collection
+// itself. The heap reading only moves when one completes, and refusing
+// stops the allocations that would trigger one, so without it a guard
+// could go on refusing long after the memory was freed. The collector is
+// switched off here, which leaves the guard's as the only one there is.
+func TestMemoryCeilingForcesCollection(t *testing.T) {
+	e := openEngine(t, filepath.Join(t.TempDir(), "test.db"))
+	defer e.Close()
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	runtime.GC() // finish any cycle already under way, so it is not counted
+
+	cycles := func() uint64 {
+		s := []metrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}}
+		metrics.Read(s)
+		return s[0].Value.Uint64()
+	}
+	// A heap that is over the ceiling until a collection has run, as it
+	// is after a DELETE.
+	start := cycles()
+	f := sampleFunc(func() (live, gomemlimit uint64) {
+		if cycles() > start {
+			return 100, 0
+		}
+		return 1000, 0
+	})
+	e.mem.sample.Store(&f)
+	e.SetMemoryCeiling(500)
+
+	if err := e.CheckMemory(); !errors.Is(err, ErrOutOfMemory) {
+		t.Fatalf("over: err = %v, want ErrOutOfMemory", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for e.CheckMemory() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("guard still refusing: it never ran a collection")
 		}
 		time.Sleep(memSampleInterval)
 	}
