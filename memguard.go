@@ -322,13 +322,13 @@ func (e *Engine) MemoryCeiling() int64 { return e.mem.ceiling.Load() }
 // over the memory ceiling, and nil otherwise (including when the guard
 // is inactive or disabled).
 //
-// The engine calls it before every row insert and update, index
-// build, and table rewrite; the SQL layer calls it while materializing
-// query results. Embedders running their own memory-hungry work (a
-// bulk import that buffers, an in-process cache keyed off query
-// results) can call it the same way. It is cheap — an atomic load and
-// a clock read, plus a runtime/metrics read at most once per
-// memSampleInterval — so per-row use is fine.
+// The engine calls it before every row insert and update, and before
+// and during every index build and table rewrite; the SQL layer calls
+// it while materializing query results. Embedders running their own
+// memory-hungry work (a bulk import that buffers, an in-process cache
+// keyed off query results) can call it the same way. It is cheap — an
+// atomic load and a clock read, plus a runtime/metrics read at most
+// once per memSampleInterval — so per-row use is fine.
 func (e *Engine) CheckMemory() error {
 	if e.mem.ceiling.Load() < 0 {
 		return nil

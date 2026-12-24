@@ -59,10 +59,26 @@ type IndexSpec struct {
 	IndexOnly bool
 }
 
-// indexMemCheckEvery is how many collected backfill entries pass
-// between memory-ceiling polls during an index build; CheckMemory is
-// cheap, so this only keeps it off every row.
-const indexMemCheckEvery = 1024
+// ddlMemCheckEvery is how many rows pass between memory-ceiling polls
+// in DDL that works through a whole table: index builds, foreign key
+// validation and table rewrites. CheckMemory is cheap, so this only
+// keeps it off every row.
+const ddlMemCheckEvery = 1024
+
+// pollMemory is CheckMemory for the row loops of DDL: called with each
+// row's position, it checks once per ddlMemCheckEvery rows. The check
+// comes at the end of each group, not at row 0, because every such
+// statement has already checked once before it started.
+//
+// A loop that returns the error loses nothing but the work done so far:
+// DDL runs in one transaction, which rolls back whole, so a refused
+// statement can simply be run again once memory has been freed.
+func (e *Engine) pollMemory(row int) error {
+	if row%ddlMemCheckEvery != ddlMemCheckEvery-1 {
+		return nil
+	}
+	return e.CheckMemory()
+}
 
 // CreateIndexSpec registers the index spec describes and backfills it
 // from existing rows, atomically, as CreateIndex does.
@@ -165,10 +181,8 @@ func (e *Engine) CreateIndexSpec(table string, spec IndexSpec) (*IndexDesc, erro
 			if k >= end {
 				break
 			}
-			if len(entries)%indexMemCheckEvery == indexMemCheckEvery-1 {
-				if err := e.CheckMemory(); err != nil {
-					return nil, err
-				}
+			if err := e.pollMemory(len(entries)); err != nil {
+				return nil, err
 			}
 			// Decoded with old, not the clone: the rows' layout is the
 			// same, and old carries the ID->ordinal table the clone

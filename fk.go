@@ -199,7 +199,7 @@ func validateExistingRefs(tx *btypedb.Tx[string, []byte], child, parent *TableDe
 			return err
 		}
 		keys[string(kb)] = true // the referenced columns are unique: each tuple is new
-		if len(keys)%indexMemCheckEvery == 0 {
+		if len(keys)%ddlMemCheckEvery == 0 {
 			if err := checkMem(); err != nil {
 				return serr.Wrap(err, "op", "add foreign key", "table", child.Name)
 			}

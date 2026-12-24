@@ -183,7 +183,7 @@ func (e *Engine) AlterColumnType(table, column string, ch ColumnTypeChange) erro
 		if err := e.checkRewriteLimit(tx, old, "alter column type"); err != nil {
 			return nil, err
 		}
-		if err := rebuildTable(tx, old, next, transform, ch.Validate); err != nil {
+		if err := e.rebuildTable(tx, old, next, transform, ch.Validate); err != nil {
 			return nil, err
 		}
 		return next, nil
@@ -274,7 +274,7 @@ func (e *Engine) SetPrimaryKey(table string, cols ...string) error {
 		if err := e.checkRewriteLimit(tx, old, "set primary key"); err != nil {
 			return nil, err
 		}
-		if err := rebuildTable(tx, old, next, transform, nil); err != nil {
+		if err := e.rebuildTable(tx, old, next, transform, nil); err != nil {
 			return nil, err
 		}
 		return next, nil
@@ -338,7 +338,14 @@ func checkIntWidth(tx *btypedb.Tx[string, []byte], desc *TableDesc, ord int, col
 // same column order (neither caller moves columns); it must not mutate
 // row.Vals unless it returns them unchanged. validate, when non-nil,
 // sees each coerced row under next.
-func rebuildTable(tx *btypedb.Tx[string, []byte], old, next *TableDesc,
+//
+// Phases 1 and 3 both poll the memory ceiling, because both grow the
+// heap: phase 1 holds the whole table decoded, and phase 3 builds the
+// new tree beside it while the old one stays reachable from the
+// committed root. The callers' check before the rewrite says only that
+// there was room to start. The backfill limit does not cover this
+// either: it counts rows, whatever their size, and can be switched off.
+func (e *Engine) rebuildTable(tx *btypedb.Tx[string, []byte], old, next *TableDesc,
 	transform func(Row) ([]any, error), validate func(Row) error) error {
 	prefix := tablePrefix(old.ID)
 	end := string(tuple.PrefixEnd(prefix))
@@ -346,6 +353,9 @@ func rebuildTable(tx *btypedb.Tx[string, []byte], old, next *TableDesc,
 	for k, v := range tx.Ascend(string(prefix)) {
 		if k >= end {
 			break
+		}
+		if err := e.pollMemory(len(rows)); err != nil {
+			return err
 		}
 		row, err := decodeRow(old, k, v)
 		if err != nil {
@@ -372,7 +382,10 @@ func rebuildTable(tx *btypedb.Tx[string, []byte], old, next *TableDesc,
 		return err
 	}
 
-	for _, r := range rows {
+	for i, r := range rows {
+		if err := e.pollMemory(i); err != nil {
+			return err
+		}
 		pk := pkValues(next, r)
 		key, err := rowKey(next, pk)
 		if err != nil {

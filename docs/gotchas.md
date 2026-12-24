@@ -360,6 +360,10 @@ Five semantic notes that surprise people (all Postgres-faithful):
   disable the cap with `Engine.SetBackfillLimit(n)` — `0` or less means no
   limit. The defaultless `ADD COLUMN` rewrites nothing and is never
   capped, however low the limit is set.
+- The limit counts rows, not bytes, so wide rows can fill memory below it.
+  With a memory ceiling in force, the rewrites above also check it every
+  1,024 rows and fail with SQLSTATE 53200 if they cross it part-way. The
+  whole statement rolls back and the table is left as it was.
 - `DROP COLUMN` cannot drop a primary-key column: a bytdb table always has a
   primary key. Postgres drops the key with the column. Every other dependent
   follows Postgres: the column's indexes, CHECKs and own foreign keys go

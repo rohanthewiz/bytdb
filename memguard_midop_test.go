@@ -115,9 +115,9 @@ func RequireSameStore(t *testing.T, e *Engine, what string, before map[string]st
 }
 
 // midOpRows is enough rows for two polls during a build that polls
-// every indexMemCheckEvery, so a refusal can come at the second, with
+// every ddlMemCheckEvery, so a refusal can come at the second, with
 // more than a thousand entries already collected.
-const midOpRows = 2*indexMemCheckEvery + 100
+const midOpRows = 2*ddlMemCheckEvery + 100
 
 // seedUsers inserts ids [0, n) in one transaction.
 func seedUsers(t *testing.T, e *Engine, n int) {
@@ -301,10 +301,71 @@ func TestMemoryCeilingMidTxn(t *testing.T) {
 	}
 }
 
+// TestMemoryCeilingMidRewrite: a statement that rewrites every row,
+// refused part-way, leaves rows, indexes, counters and descriptor as
+// they were, and runs once the heap has dropped.
+//
+// `after` places the refusal. Every rewrite checks once before it
+// starts, then at rows 1024 and 2048 of each loop that polls:
+//
+//	rebuildTable   1 start │ 2, 3 reading │ 4, 5 writing
+//	backfills      1 start │ 2, 3 writing
+//
+// Refusing the fifth of rebuildTable's is the hardest case to undo: the
+// table's key space has been cleared and most of it written again.
+func TestMemoryCeilingMidRewrite(t *testing.T) {
+	alterType := func(e *Engine) error {
+		return e.AlterColumnType("users", "score", ColumnTypeChange{Type: TString,
+			Using: func(old Row) (any, error) { return "x", nil }})
+	}
+	for _, tc := range []struct {
+		name  string
+		after int64
+		run   func(e *Engine) error
+	}{
+		{"alter type, reading", 2, alterType},
+		{"alter type, writing", 4, alterType},
+		{"set primary key, writing", 4, func(e *Engine) error {
+			return e.SetPrimaryKey("users", "id", "name")
+		}},
+		{"add column default", 2, func(e *Engine) error {
+			return e.AddColumn("users", Column{Name: "d", Type: TInt, Default: "7"})
+		}},
+		{"add identity column", 2, func(e *Engine) error {
+			return e.AddColumn("users", Column{Name: "n", Type: TInt, Identity: true})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for mode, e := range np26Engines(t) {
+				usersTable(t, e)
+				if _, err := e.CreateIndex("users", "users_name", false, "name"); err != nil {
+					t.Fatal(err)
+				}
+				seedUsers(t, e, midOpRows)
+				before := StoreImage(t, e)
+
+				h := TripHeap(e, tc.after)
+				requireOOM(t, mode, tc.run(e))
+				RequireSameStore(t, e, mode+": refused rewrite", before)
+
+				h.Drop()
+				if err := tc.run(e); err != nil {
+					t.Fatalf("%s: after the heap dropped: %v", mode, err)
+				}
+				if n := len(collect(t, e.Scan("users"))); n != midOpRows {
+					t.Errorf("%s: table holds %d rows, want %d", mode, n, midOpRows)
+				}
+				if n := len(collect(t, e.ScanIndex("users", "users_name", nil, nil))); n != midOpRows {
+					t.Errorf("%s: index holds %d rows, want %d", mode, n, midOpRows)
+				}
+			}
+		})
+	}
+}
+
 // TestMemoryCeilingRefusesRewrites: the two whole-table rewrites are
-// refused before they start and leave the table as it was. Both check
-// only up front (rebuildTable does not poll), so there is no
-// mid-rewrite refusal to test.
+// refused before they start when the heap is already over, on a table
+// too small to reach a poll.
 func TestMemoryCeilingRefusesRewrites(t *testing.T) {
 	e := openEngine(t, filepath.Join(t.TempDir(), "test.db"))
 	defer e.Close()

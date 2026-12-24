@@ -264,7 +264,7 @@ func (e *Engine) AddColumn(table string, col Column) error {
 				// as Postgres's ADD COLUMN ... DEFAULT gen_random_uuid() does.
 				next = func() (any, error) { return columnDefaultValue(&col, time.Now().UTC()) }
 			}
-			if err := backfillColumn(tx, desc, col.ID, fill, next, rows); err != nil {
+			if err := e.backfillColumn(tx, desc, col.ID, fill, next, rows); err != nil {
 				return nil, err
 			}
 		}
@@ -301,7 +301,12 @@ func (e *Engine) AddColumn(table string, col Column) error {
 // It used to copy the old bytes into a fresh slice and append the pair
 // to it, which regrew the copy: two allocations per row, plus the
 // pair's encoding through the boxing variadic encoder.
-func backfillColumn(tx *btypedb.Tx[string, []byte], desc *TableDesc, colID uint32, fill any, next func() (any, error), rows int64) error {
+//
+// The write loop polls the memory ceiling (see pollMemory): every new
+// value stays live until the commit. The collection before it does not,
+// as it holds a key and a slice header per row, both pointing at bytes
+// the store already has, a small share of what the writes then cost.
+func (e *Engine) backfillColumn(tx *btypedb.Tx[string, []byte], desc *TableDesc, colID uint32, fill any, next func() (any, error), rows int64) error {
 	prefix := tablePrefix(desc.ID)
 	end := string(tuple.PrefixEnd(prefix))
 	// suffix is the pair every row gets: the column ID tag alone (tagLen
@@ -323,7 +328,10 @@ func backfillColumn(tx *btypedb.Tx[string, []byte], desc *TableDesc, colID uint3
 		}
 		pending = append(pending, backfillRow{k, v})
 	}
-	for _, r := range pending {
+	for i, r := range pending {
+		if err := e.pollMemory(i); err != nil {
+			return err
+		}
 		pair := suffix
 		if next != nil {
 			val, err := next()
@@ -376,6 +384,8 @@ type backfillRow struct {
 // two int elements written with tuple.AppendInt (NP-41), where the copy
 // used to be regrown by the variadic encoder, which also boxed every
 // row number above 255.
+//
+// The write loop polls the memory ceiling, as backfillColumn's does.
 func (e *Engine) backfillIdentity(tx *btypedb.Tx[string, []byte], desc *TableDesc, col *Column) error {
 	var rows int64 // the row count when the guard counted them
 	if limit := e.backfillLimit.Load(); limit > 0 {
@@ -405,6 +415,9 @@ func (e *Engine) backfillIdentity(tx *btypedb.Tx[string, []byte], desc *TableDes
 	}
 	const pairLen = 2 * 9 // two int elements: tag byte + 8 bytes each
 	for i, r := range pending {
+		if err := e.pollMemory(i); err != nil {
+			return err
+		}
 		buf := make([]byte, len(r.val), len(r.val)+pairLen)
 		copy(buf, r.val)
 		buf = tuple.AppendInt(tuple.AppendInt(buf, int64(col.ID)), int64(i+1))
