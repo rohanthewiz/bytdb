@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-187
+**Next ID:** N-190
 
 ## Open
 
@@ -43,6 +43,19 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
+
+- **N-187** · raised `2026-1224-1424-memory-exhaustion-tests-open-guard-btypedb-v0.12.1` · value medium
+  **Release bytdb with the memory work.** On main and in no tag: `Open`
+  refusing a database that does not fit under `GOMEMLIMIT`, table rewrites
+  polling the memory ceiling, and btypedb v0.12.1. The notes must say what can
+  stop working: a database that opened only by overshooting `GOMEMLIMIT`
+  (mostly deleted ones included) is refused until the limit is raised, and a
+  rewrite that used to finish above the ceiling is refused. Use `/release`.
+- **N-189** · raised `2026-1224-1424-memory-exhaustion-tests-open-guard-btypedb-v0.12.1` · value low
+  **`docs/gotchas.md` still says bytdb gets the faster log replay "with the
+  next btypedb release".** It has had it since btypedb v0.10.0. The figure
+  beside it (0.8 s per million rows, measured with v0.9.0) is out of date the
+  same way: measure again with `BenchmarkDLOpen500k` and state one figure.
 
 ## Validate
 
@@ -65,6 +78,12 @@ and N-049 are closed.
   Terminal and in a plain `cmd.exe` console, check prompt editing, Ctrl-C
   mid-query, `.shell` (`cmd /C`), `.edit` (notepad by default), and that
   the console is sane after exit.
+- **N-188** · raised `2026-1224-1424-memory-exhaustion-tests-open-guard-btypedb-v0.12.1` · value low
+  **btypedb's `TestLiveLen` fails on a busy machine.** It sets a key with a
+  15 ms TTL, makes another fsynced write, and expects the key to be live
+  still. With eight copies side by side on macOS, on code from before v0.12.1,
+  it failed about 98% of the time, so it can fail CI at random. Set the
+  short-lived key last and give it a longer TTL.
 
 ## Roadmap
 
