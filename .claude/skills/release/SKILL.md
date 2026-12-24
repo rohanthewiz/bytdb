@@ -61,12 +61,26 @@ tags stay unbackfilled by decision (next-list N-012).
    that before tagging, so the tagged tree names itself.
 2. **Test both released modules.** Run `go vet ./...` and `go test ./...`
    at the root and again in `pgwire/`. Everything must be green before
-   anything is tagged. Also check that CI's last run on `main` is green
-   (`gh run list -L 3`): the Linux `test` job catches what macOS runs miss
-   (a Linux-only socket-timing test failure once kept it red for a day
+   anything is tagged. Then run the whole of CI by hand on the commit to be
+   tagged:
+   ```bash
+   gh workflow run ci.yml --ref main
+   gh run list --workflow ci.yml --event workflow_dispatch -L 1   # its id
+   gh run watch <id> --exit-status
+   ```
+   Pushes to `main` test on Linux only, and not at all when they change
+   nothing but `ai_docs/` or `.claude/`, so this is the one run that covers
+   macOS, and it fuzzes too. Linux matters as much: it catches what a Mac
+   misses (a Linux-only socket-timing test failure once kept CI red for a day
    unnoticed). `pgwire-released-pin` is allowed to fail until step 4.
-   If the release also takes a new btypedb, tag btypedb first, bump the
-   root's `go.mod` to it, push, and let CI pass before step 3.
+   Don't push to `main` while it runs: runs on one branch share a concurrency
+   group, so the push's run would cancel it. If the macOS job is cancelled
+   with no steps run, GitHub had no runner for it: `gh run rerun <id>
+   --failed`. If that keeps happening, the suites run on a Mac in this step
+   stand in for it; say so in the session doc.
+   If the release also takes a new btypedb, do that first: run its CI by
+   hand the same way, tag it, bump the root's `go.mod` to it and push. Then
+   do this step on the result.
 3. **Tag root and push.**
    ```bash
    git tag -a vX.Y.Z -m "vX.Y.Z: <what the release adds>" HEAD

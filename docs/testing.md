@@ -152,12 +152,18 @@ except in CI, where it fails.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` (and the same file in btypedb) runs on every push
-to `main` and every pull request:
+`.github/workflows/ci.yml` (and the same file in btypedb) runs on every pull
+request and every push to `main`, except a push that only changes `ai_docs/`
+or `.claude/`. Pushes test on Linux only. To test on macOS as well, and to
+fuzz, start a run by hand, which every release does before it is tagged:
+
+```sh
+gh workflow run ci.yml --ref main
+```
 
 | Job | What it checks |
 |---|---|
-| `test` | `go vet` and `go test -race` for the root module and `pgwire/`, on Linux and macOS, plus every benchmark once (`-benchtime=1x`) as a smoke test |
+| `test` | `go vet` and `go test -race` for the root module and `pgwire/`, on Linux (and on macOS for pull requests and runs started by hand), plus every benchmark once (`-benchtime=1x`) as a smoke test |
 | `lint` | `gofmt -l` (outside `ai_docs/`) and `staticcheck` |
 | `pgwire-no-replace` | `pgwire/go.mod` carries no `replace` (next-list N-031) |
 | `pgwire-released-pin` | `GOWORK=off` build and test of `pgwire/` against the bytdb version it pins; **allowed to fail**, since a pgwire change that needs unreleased root API stays red until the next tag |
