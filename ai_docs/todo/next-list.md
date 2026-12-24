@@ -44,19 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-187** · raised `2026-1224-1424-memory-exhaustion-tests-open-guard-btypedb-v0.12.1` · value medium
-  **Release bytdb with the memory work.** On main and in no tag: `Open`
-  refusing a database that does not fit under `GOMEMLIMIT`, table rewrites
-  polling the memory ceiling, and btypedb v0.12.1. The notes must say what can
-  stop working: a database that opened only by overshooting `GOMEMLIMIT`
-  (mostly deleted ones included) is refused until the limit is raised, and a
-  rewrite that used to finish above the ceiling is refused. Use `/release`.
-- **N-189** · raised `2026-1224-1424-memory-exhaustion-tests-open-guard-btypedb-v0.12.1` · value low
-  **`docs/gotchas.md` still says bytdb gets the faster log replay "with the
-  next btypedb release".** It has had it since btypedb v0.10.0. The figure
-  beside it (0.8 s per million rows, measured with v0.9.0) is out of date the
-  same way: measure again with `BenchmarkDLOpen500k` and state one figure.
-
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -244,6 +231,19 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-189** · raised `2026-1224-1424-memory-exhaustion-tests-open-guard-btypedb-v0.12.1` · closed 2026-12-24, `2026-1224-1613-release-v0.28.0`.
+  **Done: `docs/gotchas.md` states one replay figure, measured again.** 82 ms
+  for 500k rows and their index entries on an Apple M5 with btypedb v0.12.1
+  (`BenchmarkDLOpen500k`), about 0.16 s per million rows. The old text gave
+  0.8 s and called the faster replay unreleased.
+
+- **N-187** · raised `2026-1224-1424-memory-exhaustion-tests-open-guard-btypedb-v0.12.1` · closed 2026-12-24, `2026-1224-1613-release-v0.28.0`.
+  **Done: released as `v0.28.0`** (on `a43882e`) and `pgwire/v0.28.0` (on
+  `f42c536`), with btypedb v0.12.1. The tag notes list what is refused from
+  now on, the memory limits included, and the two wrong answers in v0.27.0
+  that this fixes (N-165, N-167). v0.27.0 and v0.28.0 open each other's
+  files.
 
 - **N-186** · raised `2026-1223-1554-n185-do-update-bare-names` · closed 2026-12-23, `2026-1223-1609-n186-insert-alias`.
   **Done: `INSERT INTO t AS q ...` works as in Postgres.** `ON CONFLICT DO
