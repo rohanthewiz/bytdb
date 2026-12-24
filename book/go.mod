@@ -4,7 +4,7 @@ go 1.26.1
 
 require (
 	github.com/jackc/pgx/v5 v5.10.0
-	github.com/rohanthewiz/bytdb v0.27.0
+	github.com/rohanthewiz/bytdb v0.28.0
 	github.com/rohanthewiz/bytdb/pgwire v0.0.0
 )
 
