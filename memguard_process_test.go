@@ -10,6 +10,8 @@ package bytdb
 //	                           reachable heap reaches the limit, stays
 //	                           under it while it keeps trying, and
 //	                           resumes after a DELETE
+//	TestOpenMemoryProcess      (openguard_test.go) a database too big for
+//	                           the limit is refused by Open
 //	TestMemoryKillRecovers     a writer killed the way the kernel's OOM
 //	                           killer does it (SIGKILL) loses nothing it
 //	                           had been told was committed
@@ -53,7 +55,8 @@ const (
 	memKillBatch      = 500     // rows per kill transaction, ~1 MB of log
 )
 
-// memReport is what the pressure child prints, as JSON, when done.
+// memReport is what the pressure and open children print, as JSON, when
+// done.
 type memReport struct {
 	RowsAtRefusal int    // committed when the first insert was refused
 	Rows          int    // committed at exit
@@ -62,6 +65,8 @@ type memReport struct {
 	Settled       uint64 // reachable heap once the retries had stopped
 	PeakTotal     uint64 // highest figure GOMEMLIMIT governs
 	Resumed       bool   // inserts went through again after the DELETE
+	InsertRefused bool   // open child: an insert got ErrOutOfMemory
+	Deleted       bool   // open child: a delete went through
 	Err           string // anything that went wrong
 }
 
@@ -72,11 +77,15 @@ func TestMemoryHelperProcess(t *testing.T) {
 	if !ok {
 		t.Skip("helper for the memory pressure tests")
 	}
-	switch mode {
-	case "pressure":
-		r := memPressureChild(path)
+	report := func(r memReport) {
 		out, _ := json.Marshal(r)
 		fmt.Printf("\nreport %s\n", out)
+	}
+	switch mode {
+	case "pressure":
+		report(memPressureChild(path))
+	case "open":
+		report(memOpenChild(path))
 	case "kill":
 		memKillChild(path) // returns only on error
 		os.Exit(1)
@@ -96,6 +105,54 @@ func insertBatch(e *Engine, id, n int) error {
 		}
 		return nil
 	})
+}
+
+// governedMemory is the figure GOMEMLIMIT applies to: everything the
+// runtime has mapped, less what it has handed back to the OS.
+func governedMemory() uint64 {
+	s := []metrics.Sample{{Name: "/memory/classes/total:bytes"}, {Name: "/memory/classes/heap/released:bytes"}}
+	metrics.Read(s)
+	return sampleUint64(s[0]) - sampleUint64(s[1])
+}
+
+// memOpenChild opens path, tries to insert a row and to delete the
+// first one, and closes.
+func memOpenChild(path string) (r memReport) {
+	// Sampled from the side, because Open does not return until it has
+	// finished loading.
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			r.PeakTotal = max(r.PeakTotal, governedMemory())
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}()
+	e, err := Open(path, WithSyncNever())
+	close(stop)
+	<-done
+	if err != nil {
+		r.Err = "open: " + ErrText(err)
+		return r
+	}
+	defer e.Close()
+	runtime.GC()
+	r.Settled = e.Stats().HeapMarked
+	r.InsertRefused = errors.Is(e.Insert("users", int64(-1), "n", 1.0, true, nil), ErrOutOfMemory)
+	for row, err := range e.Scan("users") {
+		if err != nil {
+			r.Err = "scan: " + ErrText(err)
+			return r
+		}
+		ok, err := e.Delete("users", row.Vals[0])
+		r.Deleted = ok && err == nil
+		break
+	}
+	return r
 }
 
 func memPressureChild(path string) (r memReport) {
@@ -119,13 +176,7 @@ func memPressureChild(path string) (r memReport) {
 	}
 	r.Ceiling = e.Stats().MemCeiling
 
-	// GOMEMLIMIT governs everything the runtime has mapped, less what it
-	// has handed back to the OS.
-	sample := func() {
-		s := []metrics.Sample{{Name: "/memory/classes/total:bytes"}, {Name: "/memory/classes/heap/released:bytes"}}
-		metrics.Read(s)
-		r.PeakTotal = max(r.PeakTotal, sampleUint64(s[0])-sampleUint64(s[1]))
-	}
+	sample := func() { r.PeakTotal = max(r.PeakTotal, governedMemory()) }
 
 	// Fill until refused. The bound is what keeps a broken guard from
 	// taking the machine down: it ends the child at four times the limit.
@@ -238,6 +289,21 @@ func memHelper(t *testing.T, mode, path, limit string) *exec.Cmd {
 	return cmd
 }
 
+// runMemHelper runs a reporting child to its end.
+func runMemHelper(t *testing.T, mode, path, limit string) (r memReport) {
+	t.Helper()
+	out, err := memHelper(t, mode, path, limit).Output()
+	if err != nil {
+		t.Fatalf("child: %v\n%s", err, out)
+	}
+	_, line, ok := strings.Cut(string(out), "\nreport ")
+	if err := json.NewDecoder(strings.NewReader(line)).Decode(&r); !ok || err != nil {
+		t.Fatalf("child printed no report (%v):\n%s", err, out)
+	}
+	t.Logf("%s under %s: %+v", mode, limit, r)
+	return r
+}
+
 // requireIntact reopens path and checks that ids run [0, n) without a
 // gap, each with its whole payload, in the table and in the index.
 func requireIntact(t *testing.T, path string) (n int) {
@@ -274,16 +340,7 @@ func requireIntact(t *testing.T, path string) (n int) {
 
 func TestMemoryPressureProcess(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
-	out, err := memHelper(t, "pressure", path, strconv.Itoa(memHelperLimit)).Output()
-	if err != nil {
-		t.Fatalf("child: %v\n%s", err, out)
-	}
-	_, line, ok := strings.Cut(string(out), "\nreport ")
-	var r memReport
-	if err := json.NewDecoder(strings.NewReader(line)).Decode(&r); !ok || err != nil {
-		t.Fatalf("child printed no report (%v):\n%s", err, out)
-	}
-	t.Logf("%+v", r)
+	r := runMemHelper(t, "pressure", path, strconv.Itoa(memHelperLimit))
 	if r.Err != "" {
 		t.Fatalf("child: %s", r.Err)
 	}

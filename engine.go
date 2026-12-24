@@ -1275,9 +1275,21 @@ func WithConcurrentWrites() btypedb.Option {
 // Close, so the engine needs no lock of its own — and must not take
 // one: the lock is not reentrant, so a second acquisition from this
 // engine would refuse its own open.
+//
+// Open fails with ErrOutOfMemory, leaving the file unchanged, if loading
+// the database takes the process past GOMEMLIMIT. With no GOMEMLIMIT set
+// it loads whatever it is given. See openguard.go.
 func Open(path string, opts ...btypedb.Option) (*Engine, error) {
-	kv, err := btypedb.Open(path, btypedb.StringCodec, btypedb.BytesCodec, opts...)
+	return open(path, newOpenGuard(), opts...)
+}
+
+// open is Open under a given guard, which tests supply with a fake heap.
+func open(path string, guard *openGuard, opts ...btypedb.Option) (*Engine, error) {
+	kv, err := btypedb.Open(path, guard.keyCodec(), guard.valueCodec(), opts...)
 	if err != nil {
+		if guard.limit != 0 {
+			return nil, guard.refusal(path)
+		}
 		return nil, serr.Wrap(err, "op", "open kv store")
 	}
 	e := &Engine{

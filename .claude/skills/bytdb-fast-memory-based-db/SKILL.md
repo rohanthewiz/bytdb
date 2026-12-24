@@ -354,7 +354,8 @@ bytes, 64 hex chars, or base64 of 32).
   the runtime's live heap / GOMEMLIMIT / GC figures without stopping
   the world; `Stats.HeapFraction() > 0.8` is the practical low-memory
   alarm (0 when no limit is set — set `GOMEMLIMIT` to ~80% of the
-  process budget). `bytdb.MetricsHandler(e, nil)` serves the same as
+  process budget). `Open` fails with `bytdb.ErrOutOfMemory`, file
+  unchanged, when loading goes past `GOMEMLIMIT`. `bytdb.MetricsHandler(e, nil)` serves the same as
   Prometheus text (JSON on `Accept: application/json`), and `bytdbd
   -metrics-addr 127.0.0.1:9090` exposes it at `/metrics` plus a
   `bytdb_pgwire_connections` gauge. Unauthenticated: bind privately.

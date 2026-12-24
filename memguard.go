@@ -2,6 +2,8 @@ package bytdb
 
 // memguard.go: three admission controls that turn "the process is
 // about to be OOM-killed" into an ordinary, retryable statement error.
+// (Opening a database that does not fit has a check of its own; see
+// openguard.go.)
 //
 //   - The memory ceiling (CheckMemory) refuses work that grows the heap
 //     — row inserts and updates, index builds, table rewrites, and the
@@ -206,11 +208,15 @@ func effectiveCeiling(cfg int64, gomemlimit uint64) uint64 {
 		return uint64(cfg)
 	case cfg < 0:
 		return 0
-	case gomemlimit == 0 || gomemlimit >= 1<<62:
+	case !memLimitSet(gomemlimit):
 		return 0
 	}
 	return uint64(math.Floor(float64(gomemlimit) * DefaultMemoryCeilingFraction))
 }
+
+// memLimitSet reports whether a GOMEMLIMIT reading is a limit someone
+// chose, rather than the runtime's MaxInt64 for "none".
+func memLimitSet(gomemlimit uint64) bool { return gomemlimit != 0 && gomemlimit < 1<<62 }
 
 // resample takes a fresh reading and publishes it.
 //

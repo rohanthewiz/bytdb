@@ -1044,7 +1044,15 @@ Three guards turn "about to be OOM-killed" into ordinary statement errors:
   `0` or less disables it. Unlike the ceiling, it works without
   `GOMEMLIMIT`, so on a small host without one, lower it to fit.
 
-`bytdbd` exposes all three as `-memory-ceiling auto|off|6GiB`,
+Opening has its own check, since the whole database is loaded before any
+of these can apply. If loading takes the live heap past `GOMEMLIMIT`,
+`bytdb.Open` fails with `bytdb.ErrOutOfMemory` and leaves the file
+unchanged; the message says how much of the file was loaded, and the way
+in is a higher `GOMEMLIMIT`. A database between the ceiling (90%) and the
+limit still opens, so that you can delete from it. Without a `GOMEMLIMIT`
+there is no check.
+
+`bytdbd` exposes the three guards as `-memory-ceiling auto|off|6GiB`,
 `-max-result-rows N` and `-max-txn-writes N`. A sound production setup: `GOMEMLIMIT` at about
 80% of the container limit, the ceiling left on `auto`, and an alert on
 `bytdb_heap_marked_bytes / bytdb_mem_ceiling_bytes` above 0.8.

@@ -71,6 +71,10 @@ true
 <nil>
 ```
 
+The limit counts when a database is opened, too. One that needs more than `GOMEMLIMIT`
+is refused with the same error, and its file is left as it was. Give the program a
+higher limit and it opens.
+
 ## Two more limits
 
 Single statements can use a lot of memory too:

@@ -46,6 +46,14 @@ worth knowing:
   Without a `LIMIT`, `ORDER BY` holds every matching row.
 - The cap is per row set, not per statement. A query can hold several
   capped sets at once, and the memory ceiling is what bounds their total.
+- `Open` refuses a database that takes the live heap past `GOMEMLIMIT`
+  while loading (`ErrOutOfMemory`; the file is unchanged). It loads the
+  log's history, not just what is left at the end, so a database that was
+  mostly deleted can need far more memory to open than to run. Open it once
+  with a higher `GOMEMLIMIT`, run `VACUUM`, and the next open needs only
+  the live data. A single transaction is read whole before any of it is
+  counted, so one that is itself larger than memory (a bulk load in one
+  commit, not yet compacted) can overshoot before it is refused.
 - The ceiling reads the heap as of the last GC. With an explicit
   `SetMemoryCeiling` and no `GOMEMLIMIT`, the process can briefly hold up
   to about twice that figure between collections (GOGC=100), so leave the
