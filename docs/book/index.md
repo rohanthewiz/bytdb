@@ -27,7 +27,7 @@ bytdb shed.db < toolshed.sql
 Each chapter starts from a fresh copy, so you can begin anywhere.
 
 The results under the examples are real. They were produced by running the examples
-against bytdb v0.27.0.
+against bytdb v0.28.0.
 
 ## Part I. First steps
 
