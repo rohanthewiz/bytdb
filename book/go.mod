@@ -14,7 +14,7 @@ require (
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/mattn/go-runewidth v0.0.31 // indirect
 	github.com/peterh/liner v1.2.3 // indirect
-	github.com/rohanthewiz/btypedb v0.12.0 // indirect
+	github.com/rohanthewiz/btypedb v0.12.1 // indirect
 	github.com/rohanthewiz/serr v1.4.0 // indirect
 	github.com/tidwall/btype v0.3.0 // indirect
 	golang.org/x/sys v0.49.0 // indirect

@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/rohanthewiz/btypedb"
 )
 
 // savedUsers writes a closed database of n small rows and returns its
@@ -160,38 +162,57 @@ func TestOpenConfirmsSparingly(t *testing.T) {
 
 // TestOpenMemoryProcess: for real, under GOMEMLIMIT.
 func TestOpenMemoryProcess(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "test.db")
-	e, err := Open(path, WithSyncNever())
-	if err != nil {
-		t.Fatal(err)
-	}
-	usersTable(t, e)
-	const payload = 96 << 20 // three times the limit below
-	for id := 0; id < payload/memHelperRowBytes; id += memHelperBatch {
-		if err := insertBatch(e, id, memHelperBatch); err != nil {
+	const (
+		limit   = 32 << 20
+		payload = 3 * limit
+		rows    = payload / memHelperRowBytes
+	)
+	// saved writes a database of payload bytes, perTx rows at a time.
+	// Compaction is off so that the log keeps the transactions as they
+	// were committed instead of being rewritten as single records.
+	saved := func(t *testing.T, perTx int) string {
+		path := filepath.Join(t.TempDir(), "test.db")
+		e, err := Open(path, WithSyncNever(), btypedb.WithAutoCompactDisabled())
+		if err != nil {
 			t.Fatal(err)
 		}
+		usersTable(t, e)
+		for id := 0; id < rows; id += perTx {
+			if err := insertBatch(e, id, perTx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := e.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return path
 	}
-	if err := e.Close(); err != nil {
-		t.Fatal(err)
-	}
+	path := saved(t, memHelperBatch)
 
 	// Far too big: refused, having used little more than the limit. The
 	// bound leaves room for the runtime's overshoot on a busy machine and
 	// is still well under the 150 MiB or so that loading it all takes.
-	const limit = 32 << 20
-	r := runMemHelper(t, "open", path, strconv.Itoa(limit))
-	if !strings.HasPrefix(r.Err, "open: out of memory opening "+path) {
-		t.Fatalf("open under %d: %q, want the out of memory refusal", limit, r.Err)
-	}
-	if r.PeakTotal > limit*2 {
-		t.Errorf("process memory reached %d before a refusal at %d", r.PeakTotal, limit)
+	//
+	// The same goes for a bulk load that was one transaction. That one
+	// also has to be checked whole before any of it counts, which must
+	// not mean holding it: that alone would take three times the limit.
+	for name, path := range map[string]string{
+		"many transactions": path,
+		"one transaction":   saved(t, rows),
+	} {
+		r := runMemHelper(t, "open", path, strconv.Itoa(limit))
+		if !strings.HasPrefix(r.Err, "open: out of memory opening "+path) {
+			t.Fatalf("%s: open under %d: %q, want the out of memory refusal", name, limit, r.Err)
+		}
+		if r.PeakTotal > limit*2 {
+			t.Errorf("%s: process memory reached %d before a refusal at %d", name, r.PeakTotal, limit)
+		}
 	}
 
 	// With room, to learn what it takes on this machine; then with a
 	// limit 5% above that, which is under the limit but over the 90%
 	// that writes are held to.
-	r = runMemHelper(t, "open", path, "off")
+	r := runMemHelper(t, "open", path, "off")
 	if r.Err != "" {
 		t.Fatalf("open without a limit: %s", r.Err)
 	}

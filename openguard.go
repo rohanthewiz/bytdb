@@ -57,11 +57,12 @@ const (
 // makes btypedb.Open fail before it repairs or truncates anything,
 // which is what leaves the file untouched.
 //
-// One thing the codecs cannot see: btypedb holds a transaction's
-// records back until it has read the last of them, then decodes them
-// all. A single transaction that is itself bigger than memory is
-// therefore only refused once it has been read. Compaction writes
-// records singly, so a compacted log has no such transactions.
+// The codecs see a transaction's records only once btypedb has checked
+// that all of them are there. It keeps at most 1 MiB of them in memory
+// for that and reads a larger transaction a second time, so what the
+// codecs have not counted yet stays small however large the transaction.
+// (That takes btypedb v0.12.1. Before it, one transaction bigger than
+// memory was read whole before the guard could refuse it.)
 //
 // Make one with newOpenGuard.
 type openGuard struct {

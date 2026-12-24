@@ -51,9 +51,7 @@ worth knowing:
   log's history, not just what is left at the end, so a database that was
   mostly deleted can need far more memory to open than to run. Open it once
   with a higher `GOMEMLIMIT`, run `VACUUM`, and the next open needs only
-  the live data. A single transaction is read whole before any of it is
-  counted, so one that is itself larger than memory (a bulk load in one
-  commit, not yet compacted) can overshoot before it is refused.
+  the live data.
 - The ceiling reads the heap as of the last GC. With an explicit
   `SetMemoryCeiling` and no `GOMEMLIMIT`, the process can briefly hold up
   to about twice that figure between collections (GOGC=100), so leave the
