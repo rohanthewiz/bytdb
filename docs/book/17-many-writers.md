@@ -232,6 +232,39 @@ inserting one, concurrent writes were about 2.8 times as fast. For very short
 transactions the gain shrinks, and can turn into a small loss. Measure with your
 own work before you change.
 
+!!! info "Sidebar: what OCC means for speed"
+
+    In the README, the reference docs and bytdb's source, this mode is called
+    **OCC**, short for *optimistic concurrency control*. Whether it is faster
+    comes down to which work has to wait.
+
+    In the default mode a writer holds the lock for its whole transaction.
+    Everything it does there, from reading rows to parsing and planning its SQL,
+    happens while the other writers wait. Under OCC all of that overlaps. Only
+    the check at `COMMIT` is left, and it costs a little every time, whether
+    anyone collided or not.
+
+    So the more work a transaction does before it commits, the more it gains. In the
+    project's benchmark, with eight writers and syncing to disk turned off so that
+    only the transactions were compared:
+
+    | each transaction | default | OCC | OCC is |
+    |---|---|---|---|
+    | inserts one row | 11.5 µs | 7.7 µs | 1.5 times as fast |
+    | reads 400 rows, inserts one | 80 µs | 28 µs | 2.8 times as fast |
+    | reads 2,000 rows, writes 5 | 430 µs | 107 µs | 2 to 4 times as fast |
+    | reads 20 rows, writes 5 | 16.7 µs | 23.4 µs | slower |
+
+    The last two rows were measured on the storage layer under the SQL, where no
+    parsing or planning overlaps. With only 20 reads, the check at `COMMIT` costs
+    more than the overlap saves.
+
+    Collisions cost more again, because the losing transaction runs again from
+    the start. The 2,000-read row writes random rows, so some of its
+    transactions collide, and its gain depends on how many do. When writers
+    touch different rows, collisions are rare. When they all touch one row they
+    happen all the time, so a hot row is the worst case for this mode.
+
 ## Summary
 
 - `concurrent_writes=true` lets writers overlap and checks for conflicts at
