@@ -44,14 +44,6 @@ recommendations. Every phase of it (0–9) is on main and released in
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
 
-- **N-191** · raised `2026-1225-0840-ci-linux-only-flaky-ttl-tests` · value low
-  **CI's GitHub actions are several major versions behind.** Both repos use
-  `actions/checkout@v4`, `setup-go@v5` and `upload-artifact@v4`, which target
-  Node 20. GitHub already runs them on Node 24 instead and warns in every
-  run. Latest on 2026-12-25: checkout v7, setup-go v7, upload-artifact v7.
-  Read their release notes for changed defaults (caching, credentials), then
-  bump both `ci.yml` files.
-
 ## Validate
 
 - **N-033** · raised `2026-1104-1337-bytdb-cli-shell` · value low
@@ -241,6 +233,14 @@ section. The entries below are the text as of `3b603e9`, unchanged.*
   `sync.Map` per version.
 
 ## Closed
+
+- **N-191** · raised `2026-1225-0840-ci-linux-only-flaky-ttl-tests` · closed 2026-12-25, `2026-1225-0840-ci-linux-only-flaky-ttl-tests`.
+  **Done: both repos use checkout v7, setup-go v7 and upload-artifact v7**
+  (btypedb `510bdb6`, bytdb `441170b`), and the Node 20 warnings are gone.
+  Tried first on a temporary branch with one fuzz job failing on purpose, so
+  that the upload of a failing input ran too. setup-go now sets
+  `GOTOOLCHAIN=local`: a tool or module that needs a newer Go than `go.mod`
+  names fails in CI instead of downloading it.
 
 - **N-188** · raised `2026-1224-1424-memory-exhaustion-tests-open-guard-btypedb-v0.12.1` · closed 2026-12-24, `2026-1224-1613-release-v0.28.0`.
   **Done: btypedb's `TestLiveLen` runs on `testing/synctest`'s fake clock**

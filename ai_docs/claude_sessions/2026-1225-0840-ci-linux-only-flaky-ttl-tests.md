@@ -14,6 +14,7 @@
 | `TestLiveLen` and `TestTTLExpiryHidesKey` on a fake clock (N-188) | `5b38b04` | |
 | Pushes that only change `ai_docs/` or `.claude/` start no run; macOS off pushes | `e6de99f` | `60f4a47` |
 | macOS out of CI altogether | `eac8943` | `fb76598` |
+| checkout v7, setup-go v7, upload-artifact v7 (N-191) | `510bdb6` | `441170b` |
 
 No product code changed after `v0.28.0`. btypedb stays at `v0.12.1`.
 
@@ -48,6 +49,9 @@ No product code changed after `v0.28.0`. btypedb stays at `v0.12.1`.
   macOS pass in CI is `a0fe03c`; the Go code has not changed since.
 - A manual run on `60f4a47` passed all ten fuzz targets.
 - Both repos are green on the Linux-only setup.
+- The new action versions ran every job on a temporary branch, with one fuzz job in each
+  repo failing on purpose. The upload step only runs when fuzzing finds something, so a
+  green run says nothing about it. Both uploads were downloaded and checked.
 
 ## For the next session
 
@@ -57,10 +61,12 @@ No product code changed after `v0.28.0`. btypedb stays at `v0.12.1`.
   manual one included, unless it only changes the skipped folders.
 - `gh run watch` gave up early once while the job was still queued. A loop on
   `gh run view --json status` survives that.
+- **CI no longer downloads a newer Go by itself.** setup-go sets `GOTOOLCHAIN=local`, so
+  a tool that needs more than the Go in `go.mod`, a newer `staticcheck` say, fails there.
 - **`testing/synctest` suits tests that need a key live at one check and expired at the
   next**: time stands still during file I/O.
 
 ## Next
 
-Closed: None. Declined: None. Raised: N-190, N-191. Deferred: N-190. Promoted: None.
+Closed: N-191. Declined: None. Raised: N-190, N-191. Deferred: N-190. Promoted: None.
 Moved: None. Updated: None. Full list: `ai_docs/todo/next-list.md`.
