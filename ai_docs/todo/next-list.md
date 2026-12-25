@@ -31,7 +31,7 @@ through all 74 docs.
   `merged into N-xxx`. Moving an item between Open and Roadmap is fine.
 - Open and Roadmap stay in ID order.
 
-**Next ID:** N-190
+**Next ID:** N-192
 
 ## Open
 
@@ -43,6 +43,14 @@ recommendations. Every phase of it (0–9) is on main and released in
 `v0.23.0` (N-044, closed). The pieces deliberately deferred are settled
 too: N-045 was declined after measuring (see Non-goals), and N-046, N-047
 and N-049 are closed.
+
+- **N-191** · raised `2026-1225-0840-ci-linux-only-flaky-ttl-tests` · value low
+  **CI's GitHub actions are several major versions behind.** Both repos use
+  `actions/checkout@v4`, `setup-go@v5` and `upload-artifact@v4`, which target
+  Node 20. GitHub already runs them on Node 24 instead and warns in every
+  run. Latest on 2026-12-25: checkout v7, setup-go v7, upload-artifact v7.
+  Read their release notes for changed defaults (caching, credentials), then
+  bump both `ci.yml` files.
 
 ## Validate
 
@@ -124,6 +132,14 @@ arrives.
   CLI's `.dump` (`docs/cli.md`) writes a portable SQL script. **Trigger:**
   someone needs Postgres's own tooling to move data out of bytdb, or a tool
   that shells out to pg_dump.
+- **N-190** · raised `2026-1225-0840-ci-linux-only-flaky-ttl-tests` · value low
+  **Bring macOS back to CI.** Dropped for now in both repos: GitHub's macOS
+  runners were so scarce that the job was cancelled before it started, which
+  marked good runs as failed. Until then the release steps run the same
+  commands on a Mac. Adding `macos-latest` to the `test` job's `os` list in
+  each `ci.yml` restores it; the release skill's step 2 and `docs/testing.md`
+  say Linux only and need changing with it. **Trigger:** macOS runners are
+  readily available again, or someone without a Mac makes a release.
 
 ## Non-goals
 
