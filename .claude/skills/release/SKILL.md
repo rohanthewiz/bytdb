@@ -59,28 +59,28 @@ tags stay unbackfilled by decision (next-list N-012).
    The book's front page names the version its examples ran against. Set it
    in `book/src/index.md`, run `go test -update .` in `book/`, and commit
    that before tagging, so the tagged tree names itself.
-2. **Test both released modules.** Run `go vet ./...` and `go test ./...`
-   at the root and again in `pgwire/`. Everything must be green before
-   anything is tagged. Then run the whole of CI by hand on the commit to be
-   tagged:
+2. **Test both released modules, on a Mac.** CI tests on Linux only (GitHub's
+   macOS runners were too scarce to rely on), so this is the only macOS
+   check a release gets. Run what CI's `test` job runs, at the root and
+   again in `pgwire/`:
    ```bash
-   gh workflow run ci.yml --ref main
-   gh run list --workflow ci.yml --event workflow_dispatch -L 1   # its id
-   gh run watch <id> --exit-status
+   go vet ./... && go test -race -count=1 ./...
+   go test -run='^$' -bench=. -benchtime=1x ./...
    ```
-   Pushes to `main` test on Linux only, and not at all when they change
-   nothing but `ai_docs/` or `.claude/`, so this is the one run that covers
-   macOS, and it fuzzes too. Linux matters as much: it catches what a Mac
-   misses (a Linux-only socket-timing test failure once kept CI red for a day
-   unnoticed). `pgwire-released-pin` is allowed to fail until step 4.
-   Don't push to `main` while it runs: runs on one branch share a concurrency
-   group, so the push's run would cancel it. If the macOS job is cancelled
-   with no steps run, GitHub had no runner for it: `gh run rerun <id>
-   --failed`. If that keeps happening, the suites run on a Mac in this step
-   stand in for it; say so in the session doc.
-   If the release also takes a new btypedb, do that first: run its CI by
-   hand the same way, tag it, bump the root's `go.mod` to it and push. Then
-   do this step on the result.
+   Use a workspace without `../btypedb`, as CI does, so that the tests run
+   against the btypedb that `go.mod` pins. A copy of `go.work` elsewhere,
+   with absolute paths and that entry dropped, does it: `GOWORK=<copy>`.
+   Everything must be green before anything is tagged.
+
+   Also check that CI's last run on `main` is green (`gh run list -L 3`) and
+   that it covers the code to be tagged; a push that only changes `ai_docs/`
+   or `.claude/` starts no run. Linux catches what a Mac misses: a Linux-only
+   socket-timing test failure once kept CI red for a day unnoticed.
+   `pgwire-released-pin` is allowed to fail until step 4.
+
+   If the release also takes a new btypedb, do that first: test it on the Mac
+   and check its CI the same way, tag it, bump the root's `go.mod` to it and
+   push. Then do this step on the result.
 3. **Tag root and push.**
    ```bash
    git tag -a vX.Y.Z -m "vX.Y.Z: <what the release adds>" HEAD
